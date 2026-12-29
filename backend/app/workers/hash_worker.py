@@ -166,7 +166,30 @@ class HashWorker:
                 if auto_ai:
                     ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
                     if not ai_job:
-                        db.add(Job(file_id=file_id,status="queued",stage="queued"))
+                        # Recover only the known AI jobs that were incorrectly
+                        # failed by the old undefined perceptual_hash call.
+                        failed_phash_job=db.scalar(
+                            select(Job).where(
+                                Job.file_id==file_id,
+                                Job.status=='error',
+                                Job.error.ilike("%perceptual_hash%not defined%"),
+                            ).order_by(Job.id.desc()).limit(1)
+                        )
+                        if failed_phash_job:
+                            failed_phash_job.status='queued'
+                            failed_phash_job.stage='queued'
+                            failed_phash_job.error=''
+                            failed_phash_job.attempts=0
+                            failed_phash_job.retry_after=None
+                            failed_phash_job.lease_until=None
+                            failed_phash_job.worker_id=''
+                            failed_phash_job.heartbeat_at=datetime.utcnow()
+                            media.status='queued'
+                            media.stage='queued'
+                            media.progress=0
+                            media.error=''
+                        else:
+                            db.add(Job(file_id=file_id,status="queued",stage="queued"))
                 if settings.enable_nudenet:
                     nude_fingerprint=hashlib.sha256(f'{fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
                     nude_job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==file_id))
