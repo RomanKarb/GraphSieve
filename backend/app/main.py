@@ -54,7 +54,7 @@ def migrate_existing_database():
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
 
 migrate_existing_database()
-app = FastAPI(title='GraphSieve API', version='0.13.1', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='GraphSieve API', version='0.13.7', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
