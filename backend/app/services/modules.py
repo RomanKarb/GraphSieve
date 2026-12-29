@@ -378,7 +378,7 @@ class ModuleRegistry:
    return self.scan()
   if key == 'pytorch_cuda':
    target_python=self._module_python(key)
-   probe_code="import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"
+   probe_code="import torch,json; available=torch.cuda.is_available(); device=torch.cuda.get_device_name(0) if available else None; capability=torch.cuda.get_device_capability(0) if available else None; test=False\nif available:\n x=torch.randn((32,32),device='cuda'); y=x@x; torch.cuda.synchronize(); test=bool(torch.isfinite(y).all().item())\nprint(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':available,'device':device,'capability':capability,'operation_test':test}))"
    try:
     probe=subprocess.run([target_python,'-c',probe_code],capture_output=True,text=True,timeout=60,cwd=str(_project_root()))
     runtime=json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode==0 and probe.stdout.strip() else None
@@ -407,7 +407,7 @@ class ModuleRegistry:
     self._save(); say('PyTorch CPU готов. GPU-ускорение для этого backend недоступно; CPU-режим сохранён.')
     return self.scan()
    say('Обнаружена NVIDIA: '+gpu_info)
-   if runtime and runtime.get('cuda') and runtime.get('available'):
+   if runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
     say(f"Подходящая CUDA-сборка уже работает: PyTorch {runtime.get('version')}, CUDA {runtime.get('cuda')}, {runtime.get('device')}. Переустановка не требуется.")
     self.state['compute_backend']={'kind':'cuda','device':runtime.get('device'),'cuda':runtime.get('cuda'),'torch':runtime.get('version')}
     self._save(); return self.scan()
@@ -426,14 +426,14 @@ class ModuleRegistry:
    check=subprocess.run([target_python,'-c',probe_code],capture_output=True,text=True,timeout=90,cwd=str(_project_root()))
    try: cuda_runtime=json.loads(check.stdout.strip().splitlines()[-1]) if check.returncode==0 and check.stdout.strip() else None
    except Exception: cuda_runtime=None
-   if not cuda_runtime or not cuda_runtime.get('cuda') or not cuda_runtime.get('available'):
+   if not cuda_runtime or not cuda_runtime.get('cuda') or not cuda_runtime.get('available') or not cuda_runtime.get('operation_test'):
     say('CUDA wheel установился, но реальный запуск на видеокарте не прошёл. Переключаю PyTorch на CPU-сборку, чтобы не оставить окружение сломанным.')
     cpu=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
     if cpu.returncode: raise RuntimeError('CUDA PyTorch не запустился, а CPU PyTorch не удалось восстановить: '+(cpu.stdout or cpu.stderr or '')[-2500:])
     self.state['compute_backend']={'kind':'cpu','reason':'CUDA runtime/device validation failed'}
     self._save(); say('CPU PyTorch восстановлен. GPU backend для этой видеокарты/драйвера не поддержан текущей сборкой.')
     return self.scan()
-   self.state['compute_backend']={'kind':'cuda','device':cuda_runtime.get('device'),'cuda':cuda_runtime.get('cuda'),'torch':cuda_runtime.get('version')}
+   self.state['compute_backend']={'kind':'cuda','device':cuda_runtime.get('device'),'capability':cuda_runtime.get('capability'),'cuda':cuda_runtime.get('cuda'),'torch':cuda_runtime.get('version')}
    if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
    self._save(); say(f"CUDA PyTorch готов: {cuda_runtime.get('device')} · CUDA {cuda_runtime.get('cuda')}. Перезапусти приложение для применения к уже загруженным моделям.")
    return self.scan()
