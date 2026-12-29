@@ -38,13 +38,14 @@ def _uv_executable() -> str | None:
   if candidate and candidate.is_file(): return str(candidate)
  return shutil.which('uv')
 
-def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None, index_url: str | None = None, force_reinstall: bool = False) -> subprocess.CompletedProcess:
- """Manage packages in this exact venv without assuming that pip is bootstrapped."""
+def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None, index_url: str | None = None, force_reinstall: bool = False, python_executable: str | None = None) -> subprocess.CompletedProcess:
+ """Manage packages in the selected project venv without assuming pip is bootstrapped."""
  if not packages or any(pkg not in PIP_ALLOWLIST for pkg in packages):
   raise ValueError('Пакет отсутствует в разрешённом списке модулей')
+ target_python = python_executable or sys.executable
  uv = _uv_executable()
  if uv:
-  command = [uv, 'pip', action, '--python', sys.executable]
+  command = [uv, 'pip', action, '--python', target_python]
   if force_reinstall and action == 'install':
    # uv otherwise considers torch 2.8.0+cpu already satisfied and leaves the CPU wheel in place.
    command.extend(['--reinstall', '--no-cache'])
@@ -55,11 +56,11 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
  else:
   # Fallback for manual/server installs where uv is not present. Bootstrap pip in the
   # already-running venv; never install into the global Python interpreter.
-  bootstrap = subprocess.run([sys.executable, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
+  bootstrap = subprocess.run([target_python, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
   if bootstrap.returncode != 0:
    detail = (bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2500:]
    raise RuntimeError(f'Не найден uv и не удалось подготовить pip в проектном venv: {detail}. Запусти УСТАНОВИТЬ.bat для восстановления окружения.')
-  command = [sys.executable, '-m', 'pip', action]
+  command = [target_python, '-m', 'pip', action]
   if force_reinstall and action == 'install':
    command.extend(['--force-reinstall', '--no-cache-dir'])
   if index_url: command.extend(['--index-url', index_url])
@@ -100,12 +101,29 @@ class ModuleRegistry:
   except Exception:return {'paths':{},'disabled':[],'audio_engine':'faster_whisper','model_modes':{},'ollama_url':getattr(settings,'ollama_url','http://127.0.0.1:11434')}
  def _save(self):
   tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(self.state,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(self.path)
- def _python_present(self, names):
-  return all(importlib.util.find_spec(n) is not None for n in names)
+ def _module_python(self,key):
+  custom=self.state.get('paths',{}).get(key)
+  if not custom or key=='vosk': return sys.executable
+  candidate=Path(custom).expanduser()
+  if candidate.is_dir():
+   options=[candidate/'Scripts'/'python.exe',candidate/'bin'/'python',candidate/'python.exe']
+   candidate=next((p for p in options if p.is_file()),candidate)
+  if candidate.is_file() and candidate.name.lower().startswith('python'): return str(candidate.resolve())
+  return sys.executable
+ def _python_present(self, names, python_executable=None):
+  if not python_executable or python_executable==sys.executable:
+   return all(importlib.util.find_spec(n) is not None for n in names)
+  probe="import importlib.util,json; print(json.dumps({n: importlib.util.find_spec(n) is not None for n in "+repr(names)+"}))"
+  try:
+   result=subprocess.run([python_executable,'-c',probe],capture_output=True,text=True,timeout=25)
+   values=json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode==0 else {}
+   return all(values.get(n,False) for n in names)
+  except Exception:return False
  def _check(self,key,meta):
   custom=self.state.get('paths',{}).get(key)
   if meta['kind']=='python':
-   ok=self._python_present(meta.get('imports',[]))
+   python_executable=self._module_python(key)
+   ok=self._python_present(meta.get('imports',[]),python_executable)
    if key=='pytorch_cuda':
     try:
      probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
@@ -119,7 +137,7 @@ class ModuleRegistry:
     except Exception as exc:
      return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
-   return ok,(sys.executable if ok else ''),'python'
+   return ok,(python_executable if ok else ''),'python'
   if custom:
    p=Path(custom).expanduser()
    if p.exists():return True,str(p), 'custom'
@@ -275,7 +293,7 @@ class ModuleRegistry:
     raise RuntimeError('Драйвер NVIDIA найден, но nvidia-smi не смог получить видеокарту. Проверь установку драйвера.')
    say('Обнаружена NVIDIA: ' + driver.stdout.strip().splitlines()[0])
    say('Удаляю CPU-wheel PyTorch и принудительно устанавливаю CUDA 12.6 wheel из официального индекса. Повторная загрузка может занять несколько гигабайт.')
-   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=True)
+   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=True,python_executable=self._module_python(key))
    if p.returncode: raise RuntimeError((p.stdout or 'Установка CUDA PyTorch завершилась с ошибкой')[-3000:])
    check=subprocess.run([sys.executable,'-c',"import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=90,cwd=str(_project_root()))
    output=(check.stdout or check.stderr or '').strip()
@@ -298,10 +316,10 @@ class ModuleRegistry:
     self.install('pytorch_cuda',log)
    elif not torch_installed:
     say('Устанавливаю PyTorch в окружение проекта…')
-    p=_run_python_package_manager('install',['torch'],3600,log)
+    p=_run_python_package_manager('install',['torch'],3600,log,python_executable=self._module_python(key))
     if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить PyTorch')[-3000:])
    say('Устанавливаю Transformers для SigLIP…')
-   p=_run_python_package_manager('install',['transformers'],3600,log)
+   p=_run_python_package_manager('install',['transformers'],3600,log,python_executable=self._module_python(key))
    if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить Transformers')[-3000:])
    self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
    self._save(); return self.scan()
@@ -315,7 +333,7 @@ class ModuleRegistry:
   if meta['kind']!='python' or meta.get('package') not in PIP_ALLOWLIST:raise ValueError('Этот модуль нельзя устанавливать через менеджер Python-пакетов')
   packages=meta.get('packages') or [meta['package']]
   say(f"Устанавливаю {', '.join(packages)} в виртуальное окружение проекта: {sys.executable}")
-  p=_run_python_package_manager('install',packages,3600,log)
+  p=_run_python_package_manager('install',packages,3600,log,python_executable=self._module_python(key))
   if p.returncode:raise RuntimeError((p.stdout or 'Менеджер пакетов завершился с ошибкой')[-3000:])
   self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
   self._save();return self.scan()
@@ -335,7 +353,7 @@ class ModuleRegistry:
    return self.scan()
   if meta['kind']!='python' or meta.get('package') not in PIP_ALLOWLIST or not meta.get('removable',True):raise ValueError('Этот модуль защищён от удаления; его можно отключить.')
   packages=meta.get('packages') or [meta['package']]
-  p=_run_python_package_manager('uninstall',packages,900)
+  p=_run_python_package_manager('uninstall',packages,900,python_executable=self._module_python(key))
   if p.returncode:raise RuntimeError((p.stderr or p.stdout or 'Менеджер пакетов завершился с ошибкой')[-2000:])
   self.state.setdefault('disabled',[]).append(key);self._save();return self.scan()
 
