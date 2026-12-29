@@ -2440,7 +2440,12 @@ def places_map(
     ])
     protected_ids=select(GroupFile.file_id).join(Group,GroupFile.group_id==Group.id).where(group_marker)
     path_marker=or_(*[MediaFile.path.ilike(pattern) for pattern in adult_patterns])
-    stmt=select(MediaFile).where(
+    # Select only map fields; descriptions/transcripts can be large and are
+    # not needed to draw a marker or its preview.
+    stmt=select(
+        MediaFile.id,MediaFile.name,MediaFile.gps_lat,MediaFile.gps_lon,
+        MediaFile.media_type,MediaFile.taken_at,MediaFile.thumbnail,
+    ).where(
         MediaFile.gps_lat.is_not(None),MediaFile.gps_lon.is_not(None),
         MediaFile.gps_lat>=south,MediaFile.gps_lat<=north,
         MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False),
@@ -2463,7 +2468,7 @@ def places_map(
     batch_size=750
     offset=0
     while scanned<scan_limit:
-        batch=db.scalars(stmt.offset(offset).limit(min(batch_size,scan_limit-scanned))).all()
+        batch=db.execute(stmt.offset(offset).limit(min(batch_size,scan_limit-scanned))).all()
         if not batch:
             break
         offset+=len(batch)
