@@ -205,6 +205,15 @@ def legacy_bootstrap(root: Path, service_dir: Path, old_pid: int, log) -> int:
     log_line(log, f"legacy bootstrap waiting for old supervisor pid={old_pid}")
     if not wait_for_exit(old_pid, timeout=120.0):
         raise RuntimeError("Legacy supervisor did not exit within 120 seconds; refusing to start a duplicate.")
+    watchdog_pid_file = service_dir / "watchdog.pid"
+    if watchdog_pid_file.is_file():
+        try:
+            watchdog_pid = int(watchdog_pid_file.read_text(encoding="ascii").strip())
+        except Exception:
+            watchdog_pid = 0
+        if watchdog_pid > 0 and not wait_for_exit(watchdog_pid, timeout=30.0):
+            raise RuntimeError("Legacy watchdog did not exit; refusing to start a second supervisor.")
+        watchdog_pid_file.unlink(missing_ok=True)
     state_file = service_dir / "state.json"
     for attempt in range(1, 3):
         proc = None
