@@ -169,7 +169,7 @@ class ModuleRegistry:
    if key=='ollama':
     try:
      req=urllib.request.Request(self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434')).rstrip('/')+'/api/tags')
-     with urllib.request.urlopen(req,timeout=4.0) as response: connected=response.status==200
+     with urllib.request.urlopen(req,timeout=1.0) as response: connected=response.status==200
      if connected: ok=True;source='HTTP service';path=self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))
     except Exception: pass
    disabled=key in self.state.get('disabled',[])
