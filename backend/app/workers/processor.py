@@ -327,13 +327,13 @@ class Processor:
                 media.adult_confidence=1.0; media.adult_reason='Материал находится в защищённом каталоге или группе 18+.'
             context=(f"Имя файла: {name}. Путь: {path}. Каталог: {catalog_name}. "
                      "Имя каталога является подсказкой контекста, а не доказательством содержания.")
-            self._stage(db,job_id,media,'visual_analysis',15)
-
         await self._pause_checkpoint()
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
-            # Make the preview available before the slow Vision model call.
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
             thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
@@ -341,14 +341,11 @@ class Processor:
                     preview_media.thumbnail=thumbnail
                     preview_db.commit()
 
-            # Keep GPU-heavy inference serialized; optional local detectors are lazy-loaded.
-            with scheduler.inference_lock():
-                result=await self.ai.describe_image(path, context=context)
-            await self._pause_checkpoint()
+            # Run inexpensive local extractors before loading an Ollama Vision model.
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',38)
-            ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
+                if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',28)
+            ocr=await asyncio.to_thread(extract_ocr,path)
             await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
             await self._pause_checkpoint()
@@ -358,8 +355,31 @@ class Processor:
                 with SessionLocal() as hash_db:
                     item=hash_db.get(MediaFile,file_id)
                     if item: item.perceptual_hash=phash; hash_db.commit()
+
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
+            image_context=context
+            if ocr:
+                image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
+            with scheduler.inference_lock():
+                result=await self.ai.describe_image(path, context=image_context)
+            await self._pause_checkpoint()
+            if not ocr:
+                ocr=str(result.get('visible_text') or '')
         elif ext in VIDEO:
-            result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0),job_id=job_id)
+            # Speech is transcribed first, so the frame model receives time-coded
+            # dialogue instead of analysing the video without its audio context.
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',20)
+            transcript=await self._transcribe(path)
+            await asyncio.to_thread(self._release_whisper_model)
+            await self._pause_checkpoint()
+            result=await self._analyze_video(
+                path,context,file_id,duration=float(meta.get('duration') or 0),
+                transcript=transcript,job_id=job_id
+            )
             await self._pause_checkpoint()
             transcript=result.pop('transcript','')
             thumbnail=result.pop('thumbnail','')
@@ -429,7 +449,13 @@ class Processor:
             group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
             db.commit()
 
+        # AI-based topic assignment consumes the completed OCR/transcript/Vision
+        # context. It belongs before vector indexing, not hidden inside that step.
         await self._pause_checkpoint()
+        if settings.auto_create_groups and not media.is_adult:
+            await self._create_ai_groups(file_id,context,description,tags)
+            await self._pause_checkpoint()
+
         with SessionLocal() as stage_db:
             stage_media=stage_db.get(MediaFile,file_id)
             if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
@@ -439,9 +465,6 @@ class Processor:
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
             await self._apply_semantic_groups(file_id,vector)
             await self._pause_checkpoint()
-            if not media.is_adult:
-                await self._create_ai_groups(file_id,context,description,result.get('tags') or [])
-                await self._pause_checkpoint()
         except ProcessingYield:
             raise
         except Exception as exc:
