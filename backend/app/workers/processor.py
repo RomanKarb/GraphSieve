@@ -570,64 +570,108 @@ class Processor:
                      "Имя каталога является подсказкой контекста, а не доказательством содержания. "
                      +location_context)
         await self._pause_checkpoint()
-        result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
-        transcript=''; thumbnail=''; ocr=''; faces=[]
-        if ext in IMAGE:
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
-            thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
-            with SessionLocal() as preview_db:
-                preview_media=preview_db.get(MediaFile,file_id)
-                if preview_media:
-                    preview_media.thumbnail=thumbnail
-                    preview_db.commit()
-
-            # Run inexpensive local extractors before loading an Ollama Vision model.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media:
-                    ocr_label="OCR — распознавание текста" if self._ocr_is_enabled() else "OCR отключён — пропуск"
-                    self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-            ocr=await asyncio.to_thread(extract_ocr,path)
-            await self._pause_checkpoint()
-            faces=await asyncio.to_thread(detect_faces,path)
-            await self._pause_checkpoint()
-            # Perceptual hashes belong to the dedicated HashWorker stage.
-            # AI analysis must never recompute them or fail if ImageHash is absent.
-            # The first-stage worker fills missing pHash values independently.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
-            image_context=context
-            if ocr:
-                image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
-            with scheduler.inference_lock():
-                result=await self.ai.describe_image(path, context=image_context)
-            await self._pause_checkpoint()
-            if not ocr:
-                ocr=str(result.get('visible_text') or '')
-        elif ext in VIDEO:
-            # Speech is transcribed first, so the frame model receives time-coded
-            # dialogue instead of analysing the video without its audio context.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media:
-                    whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
-                    self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+        def stored_result(item):
             try:
-                transcript=await self._transcribe(path)
-            finally:
-                await asyncio.to_thread(self._release_whisper_model)
-            await self._pause_checkpoint()
-            result=await self._analyze_video(
-                path,context,file_id,duration=float(meta.get('duration') or 0),
-                transcript=transcript,job_id=job_id
-            )
-            await self._pause_checkpoint()
-            transcript=result.pop('transcript','')
-            thumbnail=result.pop('thumbnail','')
-            ocr=result.pop('ocr_text','')
+                stored_tags=json.loads(item.tags or "[]")
+                if not isinstance(stored_tags,list): stored_tags=[]
+            except Exception:
+                stored_tags=[]
+            try:
+                stored_objects=json.loads(item.objects or "[]")
+                if not isinstance(stored_objects,list): stored_objects=[]
+            except Exception:
+                stored_objects=[]
+            return {
+                "description":item.description or "",
+                "objects":stored_objects,
+                "tags":stored_tags,
+                "scene":item.scene or "",
+                "visible_text":item.ocr_text or "",
+                "adult_content":bool(item.is_adult),
+                "adult_confidence":float(item.adult_confidence or 0.0),
+                "adult_reason":item.adult_reason or "",
+            }
+
+        result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
+        transcript=media.transcript or ""
+        thumbnail=media.thumbnail or ""
+        ocr=media.ocr_text or ""
+        faces=[]
+
+        if ext in IMAGE:
+            if should_run('preprocessing'):
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
+                thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
+                with SessionLocal() as preview_db:
+                    preview_media=preview_db.get(MediaFile,file_id)
+                    if preview_media:
+                        preview_media.thumbnail=thumbnail
+                        preview_db.commit()
+
+            if should_run('ocr'):
+                # Run inexpensive local extractors before loading an Ollama Vision model.
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        ocr_label="OCR — распознавание текста" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                        self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
+                ocr=await asyncio.to_thread(extract_ocr,path)
+                await self._pause_checkpoint()
+                faces=await asyncio.to_thread(detect_faces,path)
+                await self._pause_checkpoint()
+            else:
+                with SessionLocal() as reuse_db:
+                    faces=[
+                        {"x":row.x,"y":row.y,"width":row.width,"height":row.height}
+                        for row in reuse_db.scalars(
+                            select(FaceRegion).where(FaceRegion.file_id==file_id).order_by(FaceRegion.face_index)
+                        ).all()
+                    ]
+
+            if should_run('visual_analysis'):
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
+                image_context=context
+                if ocr:
+                    image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
+                with scheduler.inference_lock():
+                    result=await self.ai.describe_image(path, context=image_context)
+                await self._pause_checkpoint()
+                if not ocr:
+                    ocr=str(result.get('visible_text') or '')
+            else:
+                result=stored_result(media)
+
+        elif ext in VIDEO:
+            # Whisper is run only when the chosen resume point includes transcription.
+            if should_run('transcription'):
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                        self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+                try:
+                    transcript=await self._transcribe(path)
+                finally:
+                    await asyncio.to_thread(self._release_whisper_model)
+                await self._pause_checkpoint()
+
+            if should_run('video_frames') or should_run('ocr') or should_run('visual_analysis'):
+                result=await self._analyze_video(
+                    path,context,file_id,duration=float(media.duration or 0),
+                    transcript=transcript,job_id=job_id,
+                    run_ocr=should_run('ocr'),
+                    run_visual=should_run('visual_analysis'),
+                )
+                await self._pause_checkpoint()
+                transcript=result.pop('transcript','')
+                thumbnail=result.pop('thumbnail','') or thumbnail
+                ocr=result.pop('ocr_text','') or ocr
+            else:
+                result=stored_result(media)
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
