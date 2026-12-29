@@ -13,9 +13,24 @@ class OllamaService:
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
         except Exception: pass
     async def models(self):
-        async with httpx.AsyncClient(timeout=15) as client:
-            response=await client.get(f'{self.base}/api/tags'); response.raise_for_status()
-            return response.json().get('models',[])
+        # Ollama may take a moment to answer immediately after Windows login/startup.
+        # Retry transient connection/5xx failures before reporting it offline.
+        last_error = None
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+                    response = await client.get(f'{self.base}/api/tags')
+                    response.raise_for_status()
+                    payload = response.json()
+                    return payload.get('models', [])
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.HTTPStatusError) as exc:
+                last_error = exc
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+                    raise RuntimeError(f'Ollama ответила HTTP {exc.response.status_code}: {exc.response.text[:1000]}') from exc
+                if attempt < 2:
+                    import asyncio
+                    await asyncio.sleep(0.7 * (attempt + 1))
+        raise RuntimeError(f'Ollama не ответила после 3 попыток ({self.base}): {last_error}')
     async def generate(self,prompt:str,model:str|None=None,images:list[str]|None=None,options:dict|None=None):
         payload={'model':model or settings.text_model,'prompt':prompt,'stream':False,'options':options or {'temperature':0.15}}
         if images: payload['images']=images
