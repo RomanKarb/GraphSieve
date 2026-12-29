@@ -14,6 +14,7 @@ from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
+from app.services.modules import module_registry
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -316,10 +317,14 @@ class Processor:
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
             path=media.path; name=media.name; ext=media.extension
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
+            # Bump this whenever the order or semantics of the analysis pipeline changes.
+            # Older "completed" records must not be skipped under the new evidence-first flow.
+            pipeline_version = "whisper-ocr-before-ollama-v2"
             model_fingerprint=hashlib.sha256((
-                f"{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
+                f"{pipeline_version}|{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
                 f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
-                f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}"
+                f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}|"
+                f"audio_engine={module_registry.state.get('audio_engine','faster_whisper') if module_registry else 'unknown'}"
             ).encode('utf-8')).hexdigest()
             if media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
                 job=db.get(Job,job_id)
