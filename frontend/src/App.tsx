@@ -508,10 +508,13 @@ function Processing({status,notify}:any){
   }catch(e:any){notify(e.message)}
  };
  const restartCurrent=async()=>{
-  const currentFile=(status.current||catalogCurrent||{}).name||'текущий файл';
+  const snapshot=status.current||catalogCurrent||{};
+  const currentFile=snapshot.name||'текущий файл';
+  const expectedJobId=Number(snapshot.job_id||0);
+  if(!expectedJobId){notify('Не удалось определить ID текущей AI-задачи. Обнови страницу.');return}
   if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/7? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
   try{
-   const result=await api.restartCurrentAnalysis();
+   const result=await api.restartCurrentAnalysis(expectedJobId);
    notify(result.message||'Текущий файл сброшен и возвращён в начало очереди');
    load();
   }catch(e:any){notify(e.message)}
