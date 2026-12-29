@@ -40,12 +40,13 @@ def catalog_path_filter(db, catalog_id: int | None):
     if catalog is None:
         return false()
 
-    root = str(catalog.path).rstrip("/\\")
+    root = os.path.normpath(str(catalog.path))
     predicates = [MediaFile.path == root]
-    # Catalog paths are stored in the platform's native form. Include both
-    # separators so migrated Windows paths remain queryable on another host.
-    for separator in {os.sep, "/", "\\"}:
-        predicates.append(MediaFile.path.startswith(root + separator, autoescape=True))
+    # Keep a root separator intact (for example C:\\ or /), otherwise use
+    # a separator boundary so "Photos" never matches "Photos-old".
+    for separator in {os.sep, "/", "\\\\"}:
+        prefix = root if root.endswith(separator) else root + separator
+        predicates.append(MediaFile.path.startswith(prefix, autoescape=True))
     return or_(*predicates)
 
 
