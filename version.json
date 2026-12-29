@@ -1,8 +1,8 @@
 {
-  "version": "0.13.7",
+  "version": "0.13.10",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-29T12:40:00Z",
-  "release_notes": "PyTorch и TorchVision устанавливаются и проверяются как совместимая пара; добавлены проверки нативных CPU/CUDA ops и автоматическое исправление рассинхронизированных wheels.",
+  "published_at": "2026-12-29T13:45:00Z",
+  "release_notes": "PyTorch и TorchVision устанавливаются и проверяются как совместимая пара (фикс бинарной совместимости); также включены журнал событий, watchdog и ручная проверка обновлений.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
