@@ -188,45 +188,64 @@ def _run_hidden(args: list[str], *, cwd: Path, log, timeout: int) -> None:
 
 
 def restore_project_update(snapshot: dict, log) -> None:
-    """Restore source files and the previous production frontend after a failed update."""
+    """Restore source files, dependencies and the previous production frontend."""
     backup_dir = Path(snapshot["backup_dir"])
+    errors: list[str] = []
     for relative in snapshot.get("created", []):
         try:
             (ROOT / relative).unlink(missing_ok=True)
         except OSError as exc:
-            log.write(f"[{utc_now()}] rollback could not remove {relative}: {exc!r}\n")
+            errors.append(f"remove {relative}: {exc!r}")
     for relative in snapshot.get("backed_up", []):
         source = backup_dir / "files" / relative
         destination = ROOT / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_file():
+        try:
+            if not source.is_file():
+                raise FileNotFoundError(f"rollback copy is missing: {source}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+        except OSError as exc:
+            errors.append(f"restore {relative}: {exc!r}")
     dist_backup = backup_dir / "frontend-dist"
     dist_target = FRONTEND / "dist"
-    if snapshot.get("dist_backed_up") and dist_backup.is_dir():
-        if dist_target.exists():
-            shutil.rmtree(dist_target, ignore_errors=True)
-        shutil.copytree(dist_backup, dist_target)
-    # Reconcile package sets against the restored manifests after a failed update.
+    if snapshot.get("dist_backed_up"):
+        try:
+            if not dist_backup.is_dir():
+                raise FileNotFoundError(f"frontend rollback build is missing: {dist_backup}")
+            if dist_target.exists():
+                shutil.rmtree(dist_target)
+            shutil.copytree(dist_backup, dist_target)
+        except OSError as exc:
+            errors.append(f"restore frontend/dist: {exc!r}")
+
     python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = ROOT / "backend" / "requirements.txt"
-    if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
+    if snapshot.get("python_dependencies_touched"):
         try:
+            if not python.is_file() or not requirements.is_file():
+                raise FileNotFoundError("backend Python runtime or requirements.txt is missing")
             _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                         cwd=ROOT / "backend", log=log, timeout=1800)
         except Exception as exc:
-            log.write(f"[{utc_now()}] dependency rollback warning (Python): {exc!r}\n")
-    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
-    if snapshot.get("frontend_dependencies_touched") and npm and (FRONTEND / "package.json").is_file():
+            errors.append(f"restore Python dependencies: {exc!r}")
+
+    if snapshot.get("frontend_dependencies_touched"):
+        npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
         try:
+            if not npm or not (FRONTEND / "package.json").is_file():
+                raise FileNotFoundError("npm or frontend/package.json is missing")
             _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                         cwd=FRONTEND, log=log, timeout=1800)
         except Exception as exc:
-            log.write(f"[{utc_now()}] dependency rollback warning (frontend): {exc!r}\n")
-    log.write(f"[{utc_now()}] previous application files restored from update snapshot\n")
+            errors.append(f"restore frontend dependencies: {exc!r}")
+
+    if errors:
+        message = "; ".join(errors)
+        log.write(f"[{utc_now()}] CRITICAL: rollback incomplete: {message}\n")
+        log.flush()
+        raise RuntimeError(message)
+    log.write(f"[{utc_now()}] previous application files and dependencies restored from update snapshot\n")
     log.flush()
-
-
 def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
                          timeout: float = 60.0) -> tuple[bool, str]:
     api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
@@ -411,12 +430,14 @@ def apply_project_update(manifest: dict, log) -> dict:
         archive_path.unlink(missing_ok=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
         return snapshot
-    except Exception:
+    except Exception as update_error:
         try:
             restore_project_update(snapshot, log)
+            shutil.rmtree(backup_dir, ignore_errors=True)
         except Exception as rollback_error:
-            log.write(f"[{utc_now()}] CRITICAL: update rollback failed: {rollback_error!r}\n")
+            log.write(f"[{utc_now()}] CRITICAL: update rollback failed; backup retained at {backup_dir}: {rollback_error!r}\n")
             log.flush()
+            raise RuntimeError(f"UPDATE_ROLLBACK_FAILED: update error={update_error!r}; rollback error={rollback_error!r}; backup={backup_dir}") from update_error
         raise
 
 def serve() -> int:
@@ -625,14 +646,25 @@ def serve() -> int:
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                         except Exception as exc:
-                            manager_log.write(f"[{utc_now()}] update failed and was rolled back: {exc!r}\n")
+                            rollback_failed = str(exc).startswith("UPDATE_ROLLBACK_FAILED:")
+                            manager_log.write(f"[{utc_now()}] update failed; rollback_failed={rollback_failed}: {exc!r}\n")
                             manager_log.flush()
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                             update_snapshot = None
                             update_version = None
+                            if rollback_failed:
+                                watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
+                                if watchdog_process is not None:
+                                    stop_child(watchdog_process, "watchdog", manager_log)
+                                    watchdog_process = None
                             write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}",
-                                                    "updated_at": utc_now(), "recovered_previous_version": True})
+                                                    "updated_at": utc_now(), "recovered_previous_version": not rollback_failed,
+                                                    "critical": rollback_failed})
+                            if rollback_failed:
+                                manager_log.write(f"[{utc_now()}] CRITICAL: supervisor will remain stopped; inspect rollback backup path in service.log\n")
+                                manager_log.flush()
+                                break
                             time.sleep(1.0)
                             continue
                     manager_log.write(f"[{utc_now()}] restarting service stack\n")
@@ -661,11 +693,19 @@ def serve() -> int:
                     except Exception as rollback_error:
                         manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\n")
                         manager_log.flush()
+                        watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
+                        if watchdog_process is not None:
+                            stop_child(watchdog_process, "watchdog", manager_log)
+                            watchdog_process = None
+                        write_json(state_file, {"running": False, "error": str(exc), "rollback_error": str(rollback_error),
+                                                "rollback_backup": update_snapshot.get("backup_dir"), "updated_at": utc_now(),
+                                                "recovered_previous_version": False, "critical": True})
+                        break
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
     finally:
         if watchdog_process is not None and watchdog_process.poll() is None:
-            if stop_file.exists() or UPDATE_REQUEST.exists():
+            if stop_file.exists() or UPDATE_REQUEST.exists() or watchdog_stop_file.exists():
                 stop_child(watchdog_process, "watchdog", manager_log)
         if managed_ollama is not None:
             stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
