@@ -2235,8 +2235,38 @@ def processing_stage_summary(
         return output
 
     selected_catalog=db.get(Catalog,catalog_id) if catalog_id else None
+    media_query=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    if catalog_id is not None:
+        media_scope=catalog_path_filter(db,catalog_id)
+        if media_scope is not None:
+            media_query=media_query.where(media_scope)
+    hash_total=int(db.scalar(select(func.count(MediaFile.id)).where(*media_query._where_criteria)) or 0)
+    core_missing=or_(
+        MediaFile.sha256.is_(None),MediaFile.sha256=='',
+        MediaFile.fast_hash.is_(None),MediaFile.fast_hash=='',
+        MediaFile.content_fingerprint.is_(None),MediaFile.content_fingerprint=='',
+        MediaFile.hash_status!='done',
+    )
+    hash_missing=int(db.scalar(select(func.count(MediaFile.id)).where(*media_query._where_criteria,core_missing)) or 0)
+    hash_queue_query=db.query(HashJob.status,func.count(HashJob.id)).join(MediaFile,HashJob.file_id==MediaFile.id).filter(MediaFile.is_missing.is_(False))
+    if catalog_id is not None:
+        media_scope=catalog_path_filter(db,catalog_id)
+        if media_scope is not None:
+            hash_queue_query=hash_queue_query.filter(media_scope)
+    hash_queue_counts={str(state):int(count) for state,count in hash_queue_query.group_by(HashJob.status).all()}
+    hash_stage={
+        'label':'XXH3 + SHA-256',
+        'total':hash_total,
+        'completed':max(0,hash_total-hash_missing),
+        'remaining':hash_missing,
+        'pending':hash_queue_counts.get('pending',0),
+        'processing':hash_queue_counts.get('processing',0),
+        'error':hash_queue_counts.get('failed',0),
+        'percent':round(max(0,hash_total-hash_missing)/hash_total*100,1) if hash_total else 0.0,
+    }
     return {
         'catalog_id':catalog_id,
+        'hash_stage':hash_stage,
         'catalog_name':selected_catalog.name if selected_catalog else 'Вся библиотека',
         'total_jobs':len(visible),
         'image_jobs':sum(1 for _job,media in visible if media.media_type=='image'),
