@@ -18,7 +18,7 @@ MODULES = {
  'sherpa_onnx': {'title':'sherpa-onnx','kind':'python','binary':'','imports':['sherpa_onnx'],'package':'sherpa-onnx'},
  'kuzu': {'title':'Kuzu Graph DB','kind':'python','binary':'','imports':['kuzu'],'package':'kuzu','removable':True},
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':True},
- 'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch'],'package':'torch','packages':['torch'],'install':'CUDA-сборка PyTorch для NVIDIA (CUDA 12.6, RTX 20/30/40/50 series compatible).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
+ 'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision'],'package':'torch','packages':['torch','torchvision'],'install':'CUDA-сборка PyTorch для NVIDIA (CUDA 12.6, RTX 20/30/40/50 series compatible).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
  'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
 }
@@ -45,10 +45,9 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
  target_python = python_executable or sys.executable
  # uv's pip-compatible output can announce a multi-gigabyte wheel and then stay silent.
  # For CUDA torch use pip's byte progress + ETA and retain its cache across restarts.
- if action == 'install' and packages == ['torch'] and index_url:
-  # Always use pip for torch wheels: unlike uv's terse output, pip exposes byte-level
-  # download progress. Upgrade (not force-reinstall) keeps the current CPU wheel intact
-  # until the CUDA wheel and its dependencies have been downloaded and resolved.
+ if action == 'install' and any(pkg in packages for pkg in ('torch','torchvision')) and index_url:
+  # Always use pip for the PyTorch domain-library set: pip exposes byte-level progress,
+  # and resolving torch + torchvision together prevents stale native extensions.
   bootstrap=subprocess.run([target_python,'-m','ensurepip','--upgrade'],capture_output=True,text=True,timeout=300,cwd=str(_project_root()))
   if bootstrap.returncode != 0:
    detail=(bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2000:]
@@ -195,14 +194,14 @@ class ModuleRegistry:
     if not deep:
      return bool(ok),(python_executable if ok else ''),'python-package' if ok else 'missing'
     try:
-     probe=subprocess.run([python_executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
-     if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch CUDA не запускается')[-180:]
+     probe=subprocess.run([python_executable,'-c',"import torch,torchvision,json; from torchvision.ops import nms; boxes=torch.tensor([[0.,0.,10.,10.],[1.,1.,9.,9.]]); scores=torch.tensor([0.9,0.8]); cpu_ok=nms(boxes,scores,0.5).tolist()==[0]; available=torch.cuda.is_available(); cuda_ok=False; device=torch.cuda.get_device_name(0) if available else None; cuda=torch.version.cuda;\nif available:\n x=torch.randn((32,32),device='cuda'); torch.cuda.synchronize(); cuda_ok=bool(torch.isfinite(x@x).all().item()) and nms(boxes.cuda(),scores.cuda(),0.5).cpu().tolist()==[0]\nprint(json.dumps({'version':torch.__version__,'torchvision':torchvision.__version__,'cuda':cuda,'available':available,'device':device,'ops_ok':cpu_ok and (not available or cuda_ok)}))"],capture_output=True,text=True,timeout=90)
+     if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch/TorchVision не запускаются или несовместимы')[-500:]
      runtime=json.loads(probe.stdout.strip().splitlines()[-1])
-     detail=f"PyTorch {runtime['version']}; CUDA {runtime['cuda'] or 'недоступна'}"
+     detail=f"PyTorch {runtime['version']}; TorchVision {runtime['torchvision']}; CUDA {runtime['cuda'] or 'недоступна'}"
      if runtime['available']: detail+=f"; {runtime['device']}"
      elif runtime['cuda'] is None: detail+='; установлена CPU-сборка PyTorch (GPU wheel требуется переустановить)'
      elif runtime['cuda']: detail+='; CUDA wheel есть, но драйвер/runtime не смог открыть устройство'
-     return bool(runtime['available']),(python_executable if runtime['available'] else ''),detail
+     return bool(runtime['ops_ok'] and runtime['available']),(python_executable if runtime['ops_ok'] and runtime['available'] else ''),detail + ('; TorchVision native ops OK' if runtime['ops_ok'] else '; TorchVision native ops FAILED')
     except Exception as exc:
      return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
@@ -400,7 +399,13 @@ class ModuleRegistry:
    return self.scan()
   if key == 'pytorch_cuda':
    target_python=self._module_python(key)
-   probe_code="import torch,json; available=torch.cuda.is_available(); device=torch.cuda.get_device_name(0) if available else None; capability=torch.cuda.get_device_capability(0) if available else None; test=False\nif available:\n x=torch.randn((32,32),device='cuda'); y=x@x; torch.cuda.synchronize(); test=bool(torch.isfinite(y).all().item())\nprint(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':available,'device':device,'capability':capability,'operation_test':test}))"
+   torch_probe_code="import json,torch; available=torch.cuda.is_available(); device=torch.cuda.get_device_name(0) if available else None; test=False\\nif available:\\n x=torch.randn((32,32),device='cuda'); torch.cuda.synchronize(); test=bool(torch.isfinite(x).all().item())\\nprint(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':available,'device':device,'operation_test':test}))"
+   try:
+    torch_probe=subprocess.run([target_python,'-c',torch_probe_code],capture_output=True,text=True,timeout=60,cwd=str(_project_root()))
+    torch_runtime=json.loads(torch_probe.stdout.strip().splitlines()[-1]) if torch_probe.returncode==0 and torch_probe.stdout.strip() else None
+   except Exception:
+    torch_runtime=None
+   probe_code="import json, torch, torchvision; from torchvision.ops import nms; boxes=torch.tensor([[0.,0.,10.,10.],[1.,1.,9.,9.]]); scores=torch.tensor([0.9,0.8]); cpu_nms=nms(boxes,scores,0.5).tolist(); available=torch.cuda.is_available(); device=torch.cuda.get_device_name(0) if available else None; capability=torch.cuda.get_device_capability(0) if available else None; cuda_test=False\nif available:\n x=torch.randn((32,32),device='cuda'); y=x@x; torch.cuda.synchronize(); cuda_test=bool(torch.isfinite(y).all().item()); cuda_nms=nms(boxes.cuda(),scores.cuda(),0.5).cpu().tolist()\nprint(json.dumps({'version':torch.__version__,'torchvision':torchvision.__version__,'cuda':torch.version.cuda,'available':available,'device':device,'capability':capability,'operation_test':bool(cpu_nms==[0] and (not available or (cuda_test and cuda_nms==[0])))}))"
    try:
     probe=subprocess.run([target_python,'-c',probe_code],capture_output=True,text=True,timeout=60,cwd=str(_project_root()))
     runtime=json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode==0 and probe.stdout.strip() else None
@@ -417,20 +422,41 @@ class ModuleRegistry:
      driver=subprocess.run([nvidia_smi,'--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],capture_output=True,text=True,timeout=15)
      if driver.returncode==0 and driver.stdout.strip(): gpu_info=driver.stdout.strip().splitlines()[0]
     except Exception: pass
-   if not gpu_info and runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
+   if not gpu_info and torch_runtime and torch_runtime.get('cuda') and torch_runtime.get('available') and torch_runtime.get('operation_test'):
     gpu_info=str(runtime.get('device') or 'NVIDIA GPU')+' (подтверждена рабочим CUDA runtime PyTorch)'
    if not gpu_info:
-    say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Оставляю существующий PyTorch без изменений; если PyTorch отсутствует, установлю CPU-сборку.')
-    if runtime and runtime.get('cuda') is None:
-     say(f"Уже установлена CPU-сборка PyTorch {runtime.get('version')}; переустановка не нужна.")
+    say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Подготавливаю CPU backend и проверяю обе библиотеки.')
+    if runtime and runtime.get('cuda') is None and runtime.get('operation_test'):
+     say(f"Уже установлена рабочая CPU-пара PyTorch {runtime.get('version')} + TorchVision {runtime.get('torchvision')}; переустановка не нужна.")
+    elif torch_runtime and torch_runtime.get('cuda') is None:
+     say('PyTorch CPU работает, но TorchVision не проходит импорт/проверку. Переустанавливаю только TorchVision, не скачивая заново PyTorch.')
+     repair=_run_python_package_manager('install',['torchvision'],1800,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
+     repaired=subprocess.run([target_python,'-c',probe_code],capture_output=True,text=True,timeout=90,cwd=str(_project_root())) if repair.returncode==0 else None
+     try: repaired_runtime=json.loads(repaired.stdout.strip().splitlines()[-1]) if repaired and repaired.returncode==0 and repaired.stdout.strip() else None
+     except Exception: repaired_runtime=None
+     if not repaired_runtime or repaired_runtime.get('cuda') is not None or not repaired_runtime.get('operation_test'):
+      say('Отдельное восстановление TorchVision не помогло. Переустанавливаю совместимую CPU-пару целиком.')
+      p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
+      if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось восстановить CPU-пару PyTorch/TorchVision')[-3000:])
     else:
-     p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=bool(runtime),python_executable=target_python)
+     p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=bool(torch_runtime),python_executable=target_python)
      if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось подготовить CPU-сборку PyTorch')[-3000:])
     if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
     self.state['compute_backend']={'kind':'cpu','reason':'NVIDIA CUDA device unavailable'}
     self._save(); say('PyTorch CPU готов. GPU-ускорение для этого backend недоступно; CPU-режим сохранён.')
     return self.scan()
    say('Обнаружена NVIDIA: '+gpu_info)
+   if (not runtime or not runtime.get('operation_test')) and torch_runtime and torch_runtime.get('cuda') and torch_runtime.get('available') and torch_runtime.get('operation_test'):
+    say('CUDA PyTorch уже работает. Восстанавливаю только TorchVision, чтобы не скачивать повторно гигабайты PyTorch.')
+    repair=_run_python_package_manager('install',['torchvision'],1800,log,index_url=meta['cuda_index_url'],force_reinstall=True,python_executable=target_python)
+    repaired=subprocess.run([target_python,'-c',probe_code],capture_output=True,text=True,timeout=90,cwd=str(_project_root())) if repair.returncode==0 else None
+    try: repaired_runtime=json.loads(repaired.stdout.strip().splitlines()[-1]) if repaired and repaired.returncode==0 and repaired.stdout.strip() else None
+    except Exception: repaired_runtime=None
+    if repaired_runtime and repaired_runtime.get('cuda') and repaired_runtime.get('available') and repaired_runtime.get('operation_test'):
+     self.state['compute_backend']={'kind':'cuda','device':repaired_runtime.get('device'),'capability':repaired_runtime.get('capability'),'cuda':repaired_runtime.get('cuda'),'torch':repaired_runtime.get('version')}
+     self._save(); say(f" TorchVision восстановлен: PyTorch {repaired_runtime.get('version')} + TorchVision {repaired_runtime.get('torchvision')}; CUDA работает.")
+     return self.scan()
+    say('Отдельное восстановление TorchVision не помогло. Перехожу к переустановке совместимой пары.')
    if runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
     say(f"Подходящая CUDA-сборка уже работает: PyTorch {runtime.get('version')}, CUDA {runtime.get('cuda')}, {runtime.get('device')}. Переустановка не требуется.")
     self.state['compute_backend']={'kind':'cuda','device':runtime.get('device'),'cuda':runtime.get('cuda'),'torch':runtime.get('version')}
@@ -439,10 +465,10 @@ class ModuleRegistry:
     say('Обнаружена CPU-сборка PyTorch. Заменяю её на CUDA wheel, совместимый с NVIDIA-драйвером и RTX-классом видеокарты.')
    else:
     say('Проверяю/обновляю CUDA-сборку PyTorch из официального индекса CUDA 12.6.')
-   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=False,python_executable=target_python)
+   p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=False,python_executable=target_python)
    if p.returncode:
     say('CUDA wheel установить не удалось. Возвращаю/устанавливаю CPU-сборку PyTorch, чтобы AI-модули продолжили работать.')
-    cpu=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
+    cpu=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
     if cpu.returncode: raise RuntimeError('Не удалось установить ни CUDA, ни CPU PyTorch. CUDA: '+(p.stdout or p.stderr or '')[-1200:]+'; CPU: '+(cpu.stdout or cpu.stderr or '')[-1200:])
     self.state['compute_backend']={'kind':'cpu','reason':'CUDA wheel installation failed'}
     self._save(); say('CPU PyTorch восстановлен. CUDA недоступна для этой конфигурации.')
@@ -471,7 +497,7 @@ class ModuleRegistry:
     probe=subprocess.run([target_python,'-c',"import torch; print(torch.__version__)"],capture_output=True,text=True,timeout=45)
     if probe.returncode!=0:
      say('PyTorch не найден. Устанавливаю CPU-совместимую зависимость для SigLIP.')
-     p=_run_python_package_manager('install',['torch'],3600,log,index_url=MODULES['pytorch_cuda']['cpu_index_url'],python_executable=target_python)
+     p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=MODULES['pytorch_cuda']['cpu_index_url'],python_executable=target_python)
      if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось установить PyTorch')[-3000:])
    say('Устанавливаю Transformers для SigLIP…')
    p=_run_python_package_manager('install',['transformers'],3600,log,python_executable=self._module_python(key))
