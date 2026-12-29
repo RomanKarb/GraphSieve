@@ -485,18 +485,21 @@ def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(
         "debug": ("DEBUG",),
     }
     for name, path in selected.items():
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
-        except FileNotFoundError:
-            continue
-        except Exception as exc:
-            rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
-            continue
-        for line in lines:
-            upper = line.upper()
-            detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
-            if level == "all" or detected == level:
-                rows.append({"source": name, "level": detected, "message": line})
+        # Include rotated generations as well as the active file; oldest first.
+        generations = [path.with_name(path.name + f".{index}") for index in range(4, 0, -1)] + [path]
+        for generation in generations:
+            try:
+                lines = generation.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
+                continue
+            for line in lines:
+                upper = line.upper()
+                detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
+                if level == "all" or detected == level:
+                    rows.append({"source": name, "level": detected, "message": line})
     rows = rows[-limit:]
     return {"items": rows, "sources": {name: str(path) for name, path in paths.items()},
             "count": len(rows), "updated_at": time.time()}
