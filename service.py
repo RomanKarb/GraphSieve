@@ -10,6 +10,9 @@ import socket
 import subprocess
 import sys
 import time
+import stat
+from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen
@@ -268,9 +271,83 @@ def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, su
     return False, last_error
 
 
+
+def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_size: int = 2 * 1024 * 1024 * 1024) -> None:
+    """Extract a source archive without allowing path traversal, symlinks or zip bombs."""
+    root = destination.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    total_size = 0
+    seen: set[str] = set()
+    for member in archive.infolist():
+        normalized = member.filename.replace("\\", "/")
+        posix_path = PurePosixPath(normalized)
+        windows_path = PureWindowsPath(member.filename)
+        if (not normalized or posix_path.is_absolute() or windows_path.is_absolute()
+                or windows_path.drive or any(part in {"", ".", ".."} for part in posix_path.parts)
+                or len(normalized) > 4096):
+            raise RuntimeError(f"Недопустимый путь в архиве обновления: {member.filename!r}")
+        collision_key = normalized.casefold()
+        if collision_key in seen:
+            raise RuntimeError(f"Повторяющийся путь в архиве обновления: {member.filename!r}")
+        seen.add(collision_key)
+        total_size += int(member.file_size or 0)
+        if total_size > max_total_size:
+            raise RuntimeError("Архив обновления превышает допустимый распакованный размер (2 ГБ).")
+        target = root.joinpath(*posix_path.parts).resolve()
+        if target != root and root not in target.parents:
+            raise RuntimeError(f"Путь обновления выходит за пределы каталога: {member.filename!r}")
+        if stat.S_ISLNK(member.external_attr >> 16):
+            raise RuntimeError(f"Символические ссылки в архиве обновления запрещены: {member.filename!r}")
+        if member.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(member, "r") as source, target.open("wb") as output:
+            shutil.copyfileobj(source, output)
+
+
+
+def start_update_handoff(snapshot: dict, version: str, log) -> int:
+    """Start a tiny independent coordinator that relaunches the freshly updated supervisor."""
+    script = ROOT / "scripts" / "update_handoff.py"
+    if not script.is_file():
+        raise RuntimeError("Не найден scripts/update_handoff.py; безопасная передача новому апдейтеру невозможна.")
+    # Fail before shutting down the current supervisor if the handoff script is malformed.
+    compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
+    handoff_file = SERVICE_DIR / "update-handoff.json"
+    write_json(handoff_file, {
+        "version": version,
+        "snapshot": snapshot,
+        "old_manager_pid": os.getpid(),
+        "created_at": utc_now(),
+    })
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+        python = python.with_name("python.exe")
+    env = os.environ.copy()
+    env["ROSH_PROJECT_ROOT"] = str(ROOT)
+    env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(
+        [str(python), str(script), "--project-root", str(ROOT),
+         "--service-dir", str(SERVICE_DIR), "--handoff-file", str(handoff_file)],
+        cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
+        stdout=log, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True,
+    )
+    log.write(f"[{utc_now()}] update handoff coordinator started pid={proc.pid}; it will relaunch the new supervisor after this process exits\\n")
+    log.flush()
+    return proc.pid
+
+
 def apply_project_update(manifest: dict, log) -> dict:
     """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
+    parsed_url = urlparse(url)
+    if (parsed_url.scheme != "https" or parsed_url.hostname not in {"github.com", "codeload.github.com"}
+            or "RomanKarb/GraphSieve" not in parsed_url.path or "/archive/" not in parsed_url.path):
+        raise RuntimeError("Источник обновления не прошёл проверку домена и репозитория GitHub.")
     updates_dir = RUNTIME / "updates"
     updates_dir.mkdir(parents=True, exist_ok=True)
     archive_path = updates_dir / "release.zip"
@@ -288,7 +365,7 @@ def apply_project_update(manifest: dict, log) -> dict:
         with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
             shutil.copyfileobj(response, target)
         with zipfile.ZipFile(archive_path) as archive:
-            archive.extractall(extract_dir)
+            safe_extract_zip(archive, extract_dir)
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
         if len(roots) != 1:
             raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
@@ -453,11 +530,34 @@ def serve() -> int:
                     write_json(state_file, {"running": False, "error": startup_error, "updated_at": utc_now()})
                     break
                 if update_snapshot is not None:
-                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks\\n")
+                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks; handing off to the updated supervisor\\n")
                     manager_log.flush()
-                    shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
-                    update_snapshot = None
-                    notify_windows_update(update_version or "новая версия", manager_log)
+                    # The currently running Python interpreter has the OLD service.py loaded in
+                    # memory. Stop the old watchdog and children, then let a separate process wait
+                    # for this PID to exit and launch the new service.py from disk. The rollback
+                    # snapshot stays intact until that new supervisor reports healthy.
+                    watchdog_stop_file.write_text("updater handoff", encoding="utf-8")
+                    if watchdog_process is not None:
+                        stop_child(watchdog_process, "watchdog", manager_log)
+                        watchdog_process = None
+                    stop_child(children.get("frontend"), "frontend", manager_log)
+                    stop_child(children.get("backend"), "backend", manager_log)
+                    try:
+                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log)
+                    except Exception as handoff_error:
+                        manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\\n")
+                        manager_log.flush()
+                        restore_project_update(update_snapshot, manager_log)
+                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        update_snapshot = None
+                        update_version = None
+                        write_json(state_file, {"running": False, "error": f"Не удалось перезапустить обновлённый диспетчер: {handoff_error}", "updated_at": utc_now(), "recovered_previous_version": True})
+                        continue
+                    write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
+                                            "handoff_pid": helper_pid, "updated_at": utc_now()})
+                    manager_log.write(f"[{utc_now()}] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\\n")
+                    manager_log.flush()
+                    break
                 state = {
                     "running": True, "manager_pid": os.getpid(),
                     "backend_pid": children["backend"].pid, "frontend_pid": children["frontend"].pid,
