@@ -116,15 +116,15 @@ function Start-LegacySupervisorBootstrap {
 
     if (-not (Test-Path -LiteralPath $pidFile)) {
         Write-NotificationLog 'Legacy bootstrap skipped: manager.pid is missing.'
-        return
+        return $false
     }
     if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $helper)) {
         Write-NotificationLog 'Legacy bootstrap skipped: updated Python runtime or handoff helper is missing.'
-        return
+        return $false
     }
     if (Test-Path -LiteralPath $stopFile) {
         Write-NotificationLog 'Legacy bootstrap skipped: a stop request already exists.'
-        return
+        return $false
     }
 
     $managerPid = 0
@@ -147,6 +147,7 @@ function Start-LegacySupervisorBootstrap {
         throw "Legacy supervisor bootstrap failed with exit code $bootstrapExitCode."
     }
     Write-NotificationLog 'Legacy updater bootstrap completed; new supervisor is healthy.'
+    return $true
 }
 
 function Show-GraphSieveToast {
@@ -185,15 +186,17 @@ try {
 # Compatibility bridge: releases before 0.13.15 call this script with only -Version.
 # They cannot restart their already-loaded service.py, so this script requests a clean
 # stop and lets the freshly installed helper launch the new supervisor from disk.
+$bootstrapSucceeded = [bool]$NoBootstrap
 if (-not $NoBootstrap) {
     try {
-        Start-LegacySupervisorBootstrap
+        $bootstrapSucceeded = [bool](Start-LegacySupervisorBootstrap)
     } catch {
+        $bootstrapSucceeded = $false
         Write-NotificationLog ("Legacy supervisor bootstrap failed: " + $_.Exception.ToString())
     }
 }
 
-if ($identityReady) {
+if ($identityReady -and $bootstrapSucceeded) {
     try {
         Show-GraphSieveToast
         Write-NotificationLog "Native Windows toast submitted successfully for version $Version (AUMID=$Aumid)."
@@ -202,5 +205,8 @@ if ($identityReady) {
         Write-NotificationLog ("Windows toast failed: " + $_.Exception.ToString())
         exit 1
     }
+}
+if (-not $bootstrapSucceeded) {
+    Write-NotificationLog 'Toast suppressed because the legacy supervisor bootstrap did not complete.'
 }
 exit 1
