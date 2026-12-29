@@ -18,5 +18,13 @@ class HashWorkerTests(unittest.TestCase):
             self.assertEqual(fast, fast2)
             self.assertEqual(sha, sha2)
 
+    def test_ai_processor_does_not_recompute_perceptual_hash(self):
+        backend=Path(__file__).resolve().parents[1]
+        processor_source=(backend/"app"/"workers"/"processor.py").read_text(encoding="utf-8")
+        hash_worker_source=(backend/"app"/"workers"/"hash_worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("perceptual_hash(path)", processor_source)
+        self.assertIn("from app.services.advanced_media import perceptual_hash", hash_worker_source)
+
+
 if __name__ == "__main__":
     unittest.main()
