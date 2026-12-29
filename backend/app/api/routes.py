@@ -1436,6 +1436,176 @@ def hash_queue_status():
     """Operational status for the persistent, lightweight hashing queue."""
     return hash_worker.status()
 
+
+@router.get('/queue/hash-audit')
+def hash_queue_audit(
+    catalog_id:int|None=Query(None,ge=1),
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Count media whose primary checksums or optional perceptual hashes are missing."""
+    core_missing=or_(
+        MediaFile.fast_hash.is_(None),MediaFile.fast_hash=='',
+        MediaFile.sha256.is_(None),MediaFile.sha256=='',
+        MediaFile.content_fingerprint.is_(None),MediaFile.content_fingerprint=='',
+        MediaFile.hash_status!='done',
+    )
+    perceptual_missing=and_(
+        MediaFile.media_type=='image',
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+    )
+    base=select(MediaFile.id).where(MediaFile.is_missing.is_(False))
+    if catalog_id is not None:
+        if not db.get(Catalog,catalog_id):
+            raise HTTPException(404,'Каталог не найден.')
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            base=base.where(scope_filter)
+    total=int(db.scalar(select(func.count()).select_from(base.subquery())) or 0)
+    core_count=int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.id.in_(base),core_missing)) or 0)
+    p_hash_count=int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.id.in_(base),perceptual_missing)) or 0)
+    queue=hash_worker.status()
+    return {
+        'total_media':total,
+        'missing_core_hashes':core_count,
+        'missing_perceptual_hashes':p_hash_count,
+        'perceptual_enabled':bool(settings.enable_perceptual_hash),
+        'hash_worker_running':bool(queue.get('running')),
+        'queue_counts':queue.get('counts') or {},
+    }
+
+
+@router.post('/queue/hash/rebuild-missing')
+def rebuild_missing_hashes(
+    include_perceptual:bool=True,
+    catalog_id:int|None=Query(None,ge=1),
+    actor:User=Depends(require_admin),
+    db:Session=Depends(get_db),
+):
+    """Queue only files with missing primary hashes and/or optional image pHash."""
+    if catalog_id is not None and not db.get(Catalog,catalog_id):
+        raise HTTPException(404,'Каталог не найден.')
+
+    p_hash_available=True
+    if include_perceptual and settings.enable_perceptual_hash:
+        try:
+            import imagehash  # noqa: F401
+        except Exception:
+            p_hash_available=False
+
+    queue_perceptual=bool(include_perceptual and settings.enable_perceptual_hash and p_hash_available)
+    core_missing=or_(
+        MediaFile.fast_hash.is_(None),MediaFile.fast_hash=='',
+        MediaFile.sha256.is_(None),MediaFile.sha256=='',
+        MediaFile.content_fingerprint.is_(None),MediaFile.content_fingerprint=='',
+        MediaFile.hash_status!='done',
+    )
+    perceptual_missing=and_(
+        MediaFile.media_type=='image',
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+    )
+    needs_work=or_(core_missing,perceptual_missing) if queue_perceptual else core_missing
+
+    base=select(
+        MediaFile.id,MediaFile.path,MediaFile.media_type,
+        MediaFile.fast_hash,MediaFile.sha256,MediaFile.content_fingerprint,
+        MediaFile.hash_status,MediaFile.perceptual_hash,
+    ).where(MediaFile.is_missing.is_(False),needs_work).order_by(MediaFile.id.asc())
+    if catalog_id is not None:
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            base=base.where(scope_filter)
+
+    queued_core=0
+    queued_perceptual=0
+    already_processing=0
+    missing_source=0
+    offset=0
+    batch_size=500
+    while True:
+        rows=db.execute(base.offset(offset).limit(batch_size)).all()
+        if not rows:
+            break
+        offset+=len(rows)
+        ids=[int(row.id) for row in rows]
+        existing_jobs={
+            int(job.file_id):job
+            for job in db.scalars(select(HashJob).where(HashJob.file_id.in_(ids))).all()
+        }
+        for row in rows:
+            path=Path(str(row.path or ''))
+            if not path.is_file():
+                missing_source+=1
+                continue
+            missing_core=(
+                not row.fast_hash or not row.sha256 or
+                not row.content_fingerprint or row.hash_status!='done'
+            )
+            missing_p_hash=bool(
+                queue_perceptual and row.media_type=='image' and not row.perceptual_hash
+            )
+            if not missing_core and not missing_p_hash:
+                continue
+            job=existing_jobs.get(int(row.id))
+            if job and job.status=='processing':
+                already_processing+=1
+                continue
+            perceptual_only=bool(not missing_core and missing_p_hash)
+            if job is None:
+                job=HashJob(
+                    file_id=int(row.id),
+                    status='pending',
+                    attempts=0,
+                    queue_ai=False,
+                    perceptual_only=perceptual_only,
+                )
+                db.add(job)
+                existing_jobs[int(row.id)]=job
+            else:
+                job.status='pending'
+                job.attempts=0
+                job.error=''
+                job.retry_after=None
+                job.lease_until=None
+                job.worker_id=''
+                job.queue_ai=False if perceptual_only else bool(job.queue_ai)
+                job.perceptual_only=perceptual_only
+                job.updated_at=datetime.utcnow()
+            if missing_core:
+                media=db.get(MediaFile,int(row.id))
+                if media:
+                    media.hash_status='pending'
+                queued_core+=1
+            elif missing_p_hash:
+                queued_perceptual+=1
+        db.commit()
+
+    total_queued=queued_core+queued_perceptual
+    if total_queued:
+        hash_worker.wake()
+    details=[]
+    if queued_core:
+        details.append(f'основные хеши (SHA-256 + XXH3): {queued_core}')
+    if queued_perceptual:
+        details.append(f'перцептивные хеши (pHash): {queued_perceptual}')
+    if not p_hash_available and include_perceptual:
+        details.append('pHash пропущен: модуль ImageHash не установлен')
+    if missing_source:
+        details.append(f'исходный файл отсутствует: {missing_source}')
+    if already_processing:
+        details.append(f'уже обрабатываются: {already_processing}')
+    message=('В очередь добавлено: '+', '.join(details)) if details else 'Недостающих хешей не найдено.'
+    return {
+        'queued':total_queued,
+        'queued_core':queued_core,
+        'queued_perceptual':queued_perceptual,
+        'already_processing':already_processing,
+        'missing_source':missing_source,
+        'perceptual_enabled':queue_perceptual,
+        'message':message,
+    }
+
+
 @router.get('/queue/hash-errors')
 def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     total=int(db.scalar(select(func.count(HashJob.id)).where(HashJob.status=='failed')) or 0)
