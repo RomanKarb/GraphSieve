@@ -124,11 +124,23 @@ class ModuleRegistry:
   if meta['kind']=='python':
    python_executable=self._module_python(key)
    ok=self._python_present(meta.get('imports',[]),python_executable)
-   if key=='pytorch_cuda' and not deep:
+   if key=='pytorch_cuda':
     # Fast discovery must never launch a second Python interpreter or import CUDA.
-    # Package presence is reported immediately; the explicit deep scan performs
-    # the expensive CUDA runtime/device validation.
-    return bool(ok),(python_executable if ok else ''),'python-package' if ok else 'missing'
+    # Package presence is reported immediately; only an explicit deep scan
+    # performs the expensive CUDA runtime/device validation.
+    if not deep:
+     return bool(ok),(python_executable if ok else ''),'python-package' if ok else 'missing'
+    try:
+     probe=subprocess.run([python_executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
+     if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch CUDA не запускается')[-180:]
+     runtime=json.loads(probe.stdout.strip().splitlines()[-1])
+     detail=f"PyTorch {runtime['version']}; CUDA {runtime['cuda'] or 'недоступна'}"
+     if runtime['available']: detail+=f"; {runtime['device']}"
+     elif runtime['cuda'] is None: detail+='; установлена CPU-сборка PyTorch (GPU wheel требуется переустановить)'
+     elif runtime['cuda']: detail+='; CUDA wheel есть, но драйвер/runtime не смог открыть устройство'
+     return bool(runtime['available']),(python_executable if runtime['available'] else ''),detail
+    except Exception as exc:
+     return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
    return ok,(python_executable if ok else ''),'python'
   if custom:
