@@ -1046,9 +1046,11 @@ function Processing({status,notify}:any){
           <div className="processing-stage-summary-name"><b>{item.label}</b><small>{Number(item.percent||0)}% · {Number(item.done||0).toLocaleString('ru-RU')} обработано</small></div>
           <div className="processing-stage-summary-numbers">
            <span className="done">{Number(item.completed||0).toLocaleString('ru-RU')} готово</span>
+           {Number(item.inferred||0)>0&&<span className="skip">{Number(item.inferred).toLocaleString('ru-RU')} восстановлено по истории</span>}
            <span className="skip">{Number(item.skipped||0).toLocaleString('ru-RU')} пропуск</span>
            <span className="wait">{Number(item.remaining||0).toLocaleString('ru-RU')} осталось</span>
            {Number(item.error||0)>0&&<span className="error">{Number(item.error).toLocaleString('ru-RU')} ошибок</span>}
+           {Number(item.unknown||0)>0&&<span>{Number(item.unknown).toLocaleString('ru-RU')} без точного этапа</span>}
           </div>
           <div className="progress-track"><i style={{width:(item.percent||0)+'%'}}/></div>
          </div>)}
@@ -1082,8 +1084,7 @@ function Processing({status,notify}:any){
         <label><span>Начальный этап</span><select value={selectedResumeStage} onChange={e=>setSelectedResumeStage(e.target.value)}>
          {(resumeScope==='current'
            ?(stageSummary.active?.media_type==='video'?stageSummary.video_stages:stageSummary.image_stages)
-           :(stageSummary.image_stages||[]).filter((x:any)=>x.key!=='preprocessing').concat((stageSummary.video_stages||[]).filter((x:any)=>!['metadata','ocr','visual_analysis','summarization','grouping','embedding','graph'].includes(x.key)))
-          ).filter((item:any,index:number,all:any[])=>all.findIndex((x:any)=>x.key===item.key)===index)
+           :[...(stageSummary.image_stages||[]),...(stageSummary.video_stages||[])]).filter((item:any,index:number,all:any[])=>all.findIndex((x:any)=>x.key===item.key)===index)
           .map((item:any)=><option value={item.key} key={item.key}>{item.label}</option>)}
         </select></label>
        </div>
