@@ -71,6 +71,38 @@ def local_addresses() -> list[str]:
     return sorted(found)
 
 
+def recovery_enabled() -> bool:
+    try:
+        value = json.loads((SERVICE_DIR / "recovery.json").read_text(encoding="utf-8"))
+        return bool(value.get("auto_restart_after_crash", False))
+    except Exception:
+        return False
+
+
+def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
+    if not recovery_enabled():
+        return None
+    watchdog_script = ROOT / "watchdog.py"
+    if not watchdog_script.is_file():
+        log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\\n")
+        log.flush()
+        return None
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        proc = subprocess.Popen([str(python), str(watchdog_script)], cwd=str(ROOT), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags, close_fds=True)
+        log.write(f"[{utc_now()}] [INFO] independent watchdog started pid={proc.pid}\\n")
+        log.flush()
+        return proc
+    except Exception as exc:
+        log.write(f"[{utc_now()}] [ERROR] failed to start watchdog: {exc!r}\\n")
+        log.flush()
+        return None
+
+
 def health_ok(url: str) -> bool:
     try:
         with urlopen(url, timeout=1.0) as response:
@@ -208,6 +240,8 @@ def serve() -> int:
         return 2
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    watchdog_process = None
+    crash_restarts: list[float] = []
     try:
         if not health_ok("http://127.0.0.1:11434/api/tags"):
             ollama_exe = shutil.which("ollama") or shutil.which("ollama.exe")
@@ -220,6 +254,8 @@ def serve() -> int:
                 manager_log.flush()
 
         while True:
+            if recovery_enabled() and (watchdog_process is None or watchdog_process.poll() is not None):
+                watchdog_process = start_watchdog(python, base_env, manager_log)
             stop_file.unlink(missing_ok=True)
             restart_file.unlink(missing_ok=True)
             cfg = read_network()
@@ -296,6 +332,19 @@ def serve() -> int:
                 stop_child(children.get("frontend"), "frontend", manager_log)
                 stop_child(children.get("backend"), "backend", manager_log)
                 if failure:
+                    if recovery_enabled():
+                        now = time.time()
+                        crash_restarts = [value for value in crash_restarts if now - value < 3600]
+                        if len(crash_restarts) < 5:
+                            crash_restarts.append(now)
+                            manager_log.write(f"[{utc_now()}] [WARNING] child crash detected; restarting stack ({len(crash_restarts)}/5 per hour): {failure}\\n")
+                            manager_log.flush()
+                            state.update({"running": False, "recovering": True, "error": failure, "updated_at": utc_now()})
+                            write_json(state_file, state)
+                            time.sleep(min(15, 2 ** len(crash_restarts)))
+                            continue
+                        manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\\n")
+                        manager_log.flush()
                     state.update({"running": False, "error": failure, "stopped_at": utc_now(), "updated_at": utc_now()})
                     write_json(state_file, state)
                     break
@@ -328,6 +377,9 @@ def serve() -> int:
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
     finally:
+        if watchdog_process is not None and watchdog_process.poll() is None:
+            if stop_file.exists() or UPDATE_REQUEST.exists():
+                stop_child(watchdog_process, "watchdog", manager_log)
         if managed_ollama is not None:
             stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
         pid_file.unlink(missing_ok=True)
