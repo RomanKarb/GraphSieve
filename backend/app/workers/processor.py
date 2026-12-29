@@ -334,12 +334,9 @@ class Processor:
                 media.adult_confidence = adult_confidence
                 media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
                 media.adult_source = "ai_suspected"
-            media.status='processing'; media.progress=70; media.stage='grouping'; media.error=''
-            job=db.get(Job,job_id)
-            if job:
-                job.status='processing'; job.stage='grouping'; job.error=''
-                job.heartbeat_at=datetime.utcnow()
-                job.lease_until=datetime.utcnow()+timedelta(minutes=15)
+            self._stage(db,job_id,media,'grouping',70)
+            media.status='processing'
+            media.error=''
             if faces:
                 db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
                 for idx,face in enumerate(faces[:50]):
@@ -654,6 +651,7 @@ class Processor:
         return summary
 
     async def _transcribe(self,path):
+        engine = "Whisper"
         try:
             from app.services.modules import module_registry
             registry=module_registry.state
@@ -771,6 +769,6 @@ class Processor:
             return f"[language: {language}]\n{text}" if text else ''
         except Exception as exc:
             logger.exception('Ошибка транскрибации %s: %s',path,exc)
-            return ''
+            raise RuntimeError(f'Ошибка {engine} для файла {Path(path).name}: {exc}') from exc
 
 processor=Processor()
