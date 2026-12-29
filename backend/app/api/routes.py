@@ -2407,6 +2407,198 @@ def places(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
     visible=[f for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
     return {"items":[{"id":f.id,"name":f.name,"lat":f.gps_lat,"lon":f.gps_lon,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None} for f in visible]}
 
+@router.get('/places/map')
+def places_map(
+    request:Request,
+    north:float=Query(85.05112878,ge=-85.05112878,le=85.05112878),
+    south:float=Query(-85.05112878,ge=-85.05112878,le=85.05112878),
+    east:float=Query(180,ge=-180,le=180),
+    west:float=Query(-180,ge=-180,le=180),
+    zoom:int=Query(2,ge=0,le=19),
+    media_type:str=Query('all',pattern='^(all|image|video)
+@router.get('/faces')
+def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
+    visible=[media_dict(f) for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
+    return {"enabled":settings.enable_face_detection,"items":visible}
+
+@router.post('/chat')
+async def memory_chat(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    question=str(payload.get('message','')).strip()
+    if len(question)<2: raise HTTPException(400,'Напиши вопрос')
+    # Retrieval first; the model only sees already indexed local metadata, never entire folders.
+    try:
+        result=await search(question,request=request,actor=actor,db=db)
+        snippets=[]
+        for item in result['items'][:18]:
+            snippets.append(f"ID {item['id']} | {item['name']} | дата {item['taken_at']} | {item['description']} | OCR {item['ocr_text'][:500]} | речь {item['transcript'][:700]}")
+        context='\n'.join(snippets) or 'По локальному индексу ничего не найдено.'
+        prompt=("Ты помощник по личной медиатеке. Отвечай строго по найденным материалам. "
+                "Не выдумывай факты и даты. Если данных мало, прямо скажи об этом. "
+                "Указывай ID файлов в квадратных скобках, например [ID 12].\n\n"+context+"\n\nВопрос: "+question)
+        answer=await OllamaService().generate(prompt)
+        return {"answer":answer,"items":result['items'][:18],"semantic_enabled":result['semantic_enabled']}
+    except Exception as exc:
+        raise HTTPException(502,f'Не удалось выполнить AI-запрос: {exc}')
+
+
+@router.get('/backups', dependencies=[Depends(require_admin)])
+def get_backup_status():
+    return backup_service.status()
+
+
+@router.post('/backups/config', dependencies=[Depends(require_admin)])
+def save_backup_config(payload: dict):
+    try:
+        return backup_service.save(payload)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post('/backups/create', dependencies=[Depends(require_admin)])
+def create_backup(payload: dict):
+    password = str(payload.get('password') or '') or None
+    try:
+        return backup_service.create(password=password)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.get('/modules')
+def modules_status():
+    return module_registry.scan()
+
+@router.post('/modules/scan', dependencies=[Depends(require_admin)])
+def modules_scan():
+    return module_registry.scan(deep=True)
+
+@router.patch('/modules/{module_id}', dependencies=[Depends(require_admin)])
+def modules_update(module_id: str, payload: dict):
+    try:
+        result=module_registry.update(module_id, payload)
+        if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
+        return result
+    except ValueError as exc: raise HTTPException(400, str(exc))
+
+@router.post('/modules/{module_id}/install', dependencies=[Depends(require_admin)])
+async def modules_install(module_id: str):
+    from app.services.realtime import hub
+    def emit(line):
+        hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
+        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':{k:v for k,v in module_registry.install_state.get(module_id,{}).items() if k in {'status','progress','eta_seconds','phase','error','updated_at'}}})
+    emit(f'Подготовка установки модуля {module_id}…')
+    try:
+        result = await asyncio.to_thread(module_registry.install, module_id, emit)
+        emit(f'Установка {module_id} завершена успешно.')
+        hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':True})
+        return result
+    except ValueError as exc:
+        emit(f'ОШИБКА: {exc}'); hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':False})
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        emit(f'ОШИБКА: {exc}'); hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':False})
+        raise HTTPException(500, f'Не удалось установить модуль: {exc}')
+
+@router.delete('/modules/{module_id}', dependencies=[Depends(require_admin)])
+def modules_uninstall(module_id: str):
+    try: return module_registry.uninstall(module_id)
+    except ValueError as exc: raise HTTPException(400, str(exc))
+    except Exception as exc: raise HTTPException(500, f'Не удалось удалить модуль из окружения проекта: {exc}')
+),
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Viewport-bounded, privacy-filtered photo clusters for the OSM map."""
+    if south>north:
+        raise HTTPException(400,'Некорректные границы карты: south больше north.')
+    precision=0 if zoom<=3 else 1 if zoom<=6 else 2 if zoom<=9 else 3 if zoom<=12 else 4 if zoom<=15 else 5
+    scale_label=('Регион / край' if zoom<=3 else 'Область' if zoom<=6 else
+                 'Город / район' if zoom<=9 else 'Район / квартал' if zoom<=12 else
+                 'Отдельные места' if zoom<=15 else 'Точные точки')
+    stmt=select(MediaFile).where(
+        MediaFile.gps_lat.is_not(None),MediaFile.gps_lon.is_not(None),
+        MediaFile.gps_lat>=south,MediaFile.gps_lat<=north,
+        MediaFile.gps_lon.is_not(None),MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+    )
+    if west<=east:
+        stmt=stmt.where(MediaFile.gps_lon>=west,MediaFile.gps_lon<=east)
+    else:
+        stmt=stmt.where(or_(MediaFile.gps_lon>=west,MediaFile.gps_lon<=east))
+    if media_type in {'image','video'}:
+        stmt=stmt.where(MediaFile.media_type==media_type)
+    stmt=stmt.order_by(MediaFile.id.asc())
+
+    # Access is checked for each returned asset, not inferred from a client flag.
+    # A hard scan cap keeps broad world views responsive on very large archives.
+    groups={}
+    scanned=0
+    visible_total=0
+    scan_limit=30000
+    batch_size=750
+    offset=0
+    session_id=_current_session(request)
+    while scanned<scan_limit:
+        batch=db.scalars(stmt.offset(offset).limit(min(batch_size,scan_limit-scanned))).all()
+        if not batch:
+            break
+        offset+=len(batch)
+        scanned+=len(batch)
+        for media in batch:
+            if media_adult_state(db,media,actor,session_id)!='safe':
+                continue
+            lat=float(media.gps_lat); lon=float(media.gps_lon)
+            key=(round(lat,precision),round(lon,precision))
+            group=groups.get(key)
+            if group is None:
+                group={
+                    'key':f'{key[0]:.{precision}f}:{key[1]:.{precision}f}',
+                    'count':0,'lat_sum':0.0,'lon_sum':0.0,
+                    'south':lat,'north':lat,'west':lon,'east':lon,
+                    'samples':[],
+                }
+                groups[key]=group
+            group['count']+=1
+            group['lat_sum']+=lat;group['lon_sum']+=lon
+            group['south']=min(group['south'],lat);group['north']=max(group['north'],lat)
+            group['west']=min(group['west'],lon);group['east']=max(group['east'],lon)
+            visible_total+=1
+            if len(group['samples'])<6:
+                group['samples'].append({
+                    'id':media.id,'name':media.name,
+                    'media_type':media.media_type,
+                    'taken_at':media.taken_at.isoformat() if media.taken_at else None,
+                    'lat':lat,'lon':lon,
+                    'thumbnail_url':f'/api/thumbs/{Path(media.thumbnail).name}' if media.thumbnail else f'/api/media/{media.id}/preview',
+                    'content_url':f'/api/media/{media.id}/content',
+                })
+        if len(batch)<batch_size:
+            break
+
+    items=[]
+    for group in groups.values():
+        count=group['count']
+        items.append({
+            'key':group['key'],'count':count,
+            'lat':group['lat_sum']/count,'lon':group['lon_sum']/count,
+            'bounds':[group['south'],group['west'],group['north'],group['east']],
+            'thumbnail_url':group['samples'][0]['thumbnail_url'] if group['samples'] else None,
+            'samples':group['samples'],
+            'label':scale_label,
+        })
+    # Large results are explicitly marked as partial; users can zoom into a
+    # smaller viewport to load the omitted assets instead of getting a false total.
+    truncated=scanned>=scan_limit
+    return {
+        'items':items,
+        'visible_total':visible_total,
+        'cluster_count':len(items),
+        'precision':precision,
+        'scale_label':scale_label,
+        'truncated':truncated,
+        'scan_limit':scan_limit,
+    }
+
 @router.get('/faces')
 def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
