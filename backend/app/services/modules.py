@@ -292,13 +292,18 @@ class ModuleRegistry:
     import re, time
     updates={'logs':logs,'status':'running','phase':line[:160]}
     match=re.search(r'(\d+(?:\.\d+)?)%',line)
+    amount=re.search(r'(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*(B|kB|MB|GB|KiB|MiB|GiB)',line,re.I)
     if match:
      updates['progress']=max(1,min(99,float(match.group(1))))
-     eta=re.search(r'eta\s+([0-9:]+)',line,re.I)
-     if eta:
-      seconds=0
-      for part in eta.group(1).split(':'): seconds=seconds*60+int(part)
-      updates['eta_seconds']=seconds
+    elif amount and float(amount.group(2))>0:
+     factors={'b':1,'kb':1000,'mb':1000**2,'gb':1000**3,'kib':1024,'mib':1024**2,'gib':1024**3}
+     unit=amount.group(3).lower()
+     updates['progress']=max(1,min(99,100*float(amount.group(1))*factors[unit]/(float(amount.group(2))*factors[unit])))
+    eta=re.search(r'eta\s+([0-9:]+)',line,re.I)
+    if eta:
+     seconds=0
+     for part in eta.group(1).split(':'): seconds=seconds*60+int(part)
+     updates['eta_seconds']=seconds
     now=time.monotonic()
     if not match or now-last_state_write[0]>=0.75:
      last_state_write[0]=now
