@@ -28,6 +28,22 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def rotate_log(path: Path, max_bytes: int = 5 * 1024 * 1024, backups: int = 4) -> None:
+    """Bound supervisor log growth while retaining recent crash history."""
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        oldest = path.with_name(path.name + f".{backups}")
+        oldest.unlink(missing_ok=True)
+        for index in range(backups - 1, 0, -1):
+            source = path.with_name(path.name + f".{index}")
+            if source.exists():
+                source.replace(path.with_name(path.name + f".{index + 1}"))
+        path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 def write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
@@ -225,6 +241,8 @@ def serve() -> int:
     watchdog_stop_file = SERVICE_DIR / "watchdog.stop"
     watchdog_stop_file.unlink(missing_ok=True)
     state_file = SERVICE_DIR / "state.json"
+    for log_name in ("service.log", "backend.log", "frontend.log", "watchdog.log", "ollama.log"):
+        rotate_log(SERVICE_DIR / log_name)
     manager_log = (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1)
     backend_log = (SERVICE_DIR / "backend.log").open("a", encoding="utf-8", buffering=1)
     frontend_log = (SERVICE_DIR / "frontend.log").open("a", encoding="utf-8", buffering=1)
