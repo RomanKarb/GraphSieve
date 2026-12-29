@@ -276,6 +276,7 @@ $env:PYTHONUTF8 = '1'
 $env:ROSH_PROJECT_ROOT = $ProjectRoot
 $env:ROSH_SERVICE_DIR = $serviceDir
 $env:ROSH_NODE_EXE = $nodeCommand.Source
+$env:ROSH_NPM_EXE = $npmCommand.Source
 $serviceScript = Join-Path $ProjectRoot 'service.py'
 if (-not (Test-Path -LiteralPath $serviceScript)) { Stop-WithMessage "Не найден supervisor: $serviceScript" }
 
