@@ -1,3 +1,5 @@
+import importlib.util
+import os
 import stat
 import sys
 import tempfile
@@ -7,6 +9,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import service
+
+_HANDOFF_PATH = Path(__file__).resolve().parents[1] / "scripts" / "update_handoff.py"
+_HANDOFF_SPEC = importlib.util.spec_from_file_location("update_handoff", _HANDOFF_PATH)
+update_handoff = importlib.util.module_from_spec(_HANDOFF_SPEC)
+_HANDOFF_SPEC.loader.exec_module(update_handoff)
+
+
+class HandoffProcessTests(unittest.TestCase):
+    def test_current_process_is_detected_as_alive(self):
+        self.assertTrue(update_handoff.process_alive(os.getpid()))
+
+    def test_zero_pid_is_detected_as_exited(self):
+        self.assertFalse(update_handoff.process_alive(0))
 
 
 class SafeUpdateArchiveTests(unittest.TestCase):
