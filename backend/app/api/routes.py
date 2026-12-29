@@ -1742,7 +1742,7 @@ def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),status_filter
 def retry_job(job_id:int,db:Session=Depends(get_db)):
     job=db.get(Job,job_id)
     if not job: raise HTTPException(404,'Задача не найдена')
-    job.status='queued'; job.stage='queued'; job.error=''; job.lease_until=None; job.worker_id=''
+    job.status='queued'; job.stage='queued'; job.error=''; job.attempts=0; job.retry_after=None; job.lease_until=None; job.worker_id=''
     media=db.get(MediaFile,job.file_id)
     if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
     db.commit(); processor.start(); return {"ok":True}
