@@ -15,6 +15,10 @@ try:
 except Exception:  # graceful fallback; XXH3 is an optional acceleration
     xxhash = None
 
+class HashYield(Exception):
+    """Raised when a catalog switch reaches a safe hashing checkpoint."""
+
+
 class HashWorker:
     def __init__(self):
         self._thread = None
@@ -46,11 +50,19 @@ class HashWorker:
         self._wake.set()
 
     def _pause_checkpoint(self):
+        active_catalog_id = processing_scope.get_active_catalog_id()
+        current_catalog_id = (self.current or {}).get("catalog_id")
+        if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+            raise HashYield("Оператор переключил активный каталог")
         waiting = False
         while not self._stop.is_set() and not self._resume_gate.wait(0.25):
             if not waiting and self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
                 waiting = True
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            current_catalog_id = (self.current or {}).get("catalog_id")
+            if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+                raise HashYield("Оператор переключил активный каталог")
         if waiting and self.current is not None:
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
 
@@ -108,7 +120,9 @@ class HashWorker:
             job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
             if not job or not media: return
             path=media.path; expected_size=media.size; expected_mtime=media.mtime; perceptual_only=bool(job.perceptual_only)
-        self.current={"job_id":job_id,"file_id":file_id,"path":path}
+        with SessionLocal() as scope_db:
+            current_catalog_id = catalog_id_for_path(scope_db, path)
+        self.current={"job_id":job_id,"file_id":file_id,"path":path,"catalog_id":current_catalog_id,"stage_index":1,"stage_total":7,"stage_label":"Хеширование"}
         try:
             stat=Path(path).stat()
             if stat.st_size != expected_size or stat.st_mtime != expected_mtime:
@@ -180,6 +194,21 @@ class HashWorker:
             if auto_ai and self._loop and self._loop.is_running():
                 from app.workers.processor import processor
                 self._loop.call_soon_threadsafe(processor.start)
+        except HashYield:
+            # Catalog switching is not a failure: make this hash job claimable later.
+            with SessionLocal() as db:
+                job = db.get(HashJob, job_id)
+                media = db.get(MediaFile, file_id)
+                if job:
+                    job.status = "pending"
+                    job.error = ""
+                    job.lease_until = None
+                    job.retry_after = None
+                    job.worker_id = ""
+                    job.heartbeat_at = datetime.utcnow()
+                if media and not perceptual_only:
+                    media.hash_status = "pending"
+                db.commit()
         except Exception as exc:
             with SessionLocal() as db:
                 job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
