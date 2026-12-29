@@ -43,6 +43,27 @@ class SafeUpdateArchiveTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         service.safe_extract_zip(archive, target)
 
+    def test_rejects_duplicate_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "extract"
+            archive_path = Path(tmp) / "source.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("GraphSieve-main/file.txt", "first")
+                archive.writestr("GraphSieve-main/file.txt", "second")
+            with zipfile.ZipFile(archive_path) as archive:
+                with self.assertRaises(RuntimeError):
+                    service.safe_extract_zip(archive, target)
+
+    def test_rejects_oversized_unpacked_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "extract"
+            archive_path = Path(tmp) / "source.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("GraphSieve-main/file.txt", "too large")
+            with zipfile.ZipFile(archive_path) as archive:
+                with self.assertRaises(RuntimeError):
+                    service.safe_extract_zip(archive, target, max_total_size=4)
+
     def test_rejects_symbolic_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "extract"
