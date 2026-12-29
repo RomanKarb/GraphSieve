@@ -1013,3 +1013,57 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .storage-card>small{line-height:1.5}
 @media(min-width:761px){.menu-btn,.mobile-close{display:none!important}.sidebar{transform:translateX(0)!important}.sidebar-backdrop{display:none!important}}
 @media(max-width:760px){.menu-btn{display:grid!important}.mobile-close{display:grid!important}}
+
+
+/* Stability patch: shared accent tokens and complete light-surface coverage. */
+:root{--blue:var(--accent);--accent-soft:color-mix(in srgb,var(--accent) 13%,transparent)}
+.brand-mark{background:linear-gradient(145deg,color-mix(in srgb,var(--accent) 78%,white),var(--accent));}
+.brand b span,.eyebrow,.text-link{color:var(--accent)}
+.storage-bar i,.progress-track i{background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 58%,white))}
+.stat-icon.blue{background:color-mix(in srgb,var(--accent) 18%,var(--panel));color:var(--accent)}
+.graph-canvas{overflow:auto;max-width:100%;min-height:360px}
+.graph-canvas svg{display:block;min-width:900px;height:auto;transform-origin:top left}
+.graph-point{cursor:pointer}
+.graph-point:focus rect{stroke:var(--accent);stroke-width:3}
+.danger-hover{border-color:color-mix(in srgb,#e16b75 35%,var(--border))!important;color:#d96b75!important}
+[data-theme="light"] .processing-banner,
+[data-theme="light"] .models-hero,
+[data-theme="light"] .graph-intro,
+[data-theme="light"] .graph-canvas,
+[data-theme="light"] .settings-card,
+[data-theme="light"] .backup-panel,
+[data-theme="light"] .model-config,
+[data-theme="light"] .job-row,
+[data-theme="light"] .catalog-row,
+[data-theme="light"] .module-card,
+[data-theme="light"] .module-audio,
+[data-theme="light"] .hint-box,
+[data-theme="light"] .workspace-menu,
+[data-theme="light"] .workspace-menu-current,
+[data-theme="light"] .quick-setup-card,
+[data-theme="light"] .account-row,
+[data-theme="light"] .session-row{
+ background:var(--panel)!important;color:var(--text)!important;border-color:var(--border)!important
+}
+[data-theme="light"] .processing-banner h2,
+[data-theme="light"] .models-hero h3,
+[data-theme="light"] .graph-intro h2,
+[data-theme="light"] .model-config>span,
+[data-theme="light"] .job-name b,
+[data-theme="light"] .catalog-row b,
+[data-theme="light"] .module-card b{color:var(--text)!important}
+[data-theme="light"] .processing-banner p,
+[data-theme="light"] .model-config small,
+[data-theme="light"] .job-name small,
+[data-theme="light"] .catalog-row small,
+[data-theme="light"] .module-card small{color:var(--muted)!important}
+[data-theme="light"] .model-config select,
+[data-theme="light"] .model-config input:not([type=range]),
+[data-theme="light"] .module-path input,
+[data-theme="light"] .module-audio input,
+[data-theme="light"] .module-audio select{background:var(--panel2)!important;color:var(--text)!important;border-color:var(--border)!important}
+[data-theme="light"] .graph-point rect{fill:color-mix(in srgb,var(--accent) 75%,#334155);stroke:color-mix(in srgb,var(--accent) 55%,#fff)}
+[data-theme="light"] .graph-point text{fill:#fff!important}
+[data-theme="light"] .graph-edges line{stroke:#aab4c4}
+[data-theme="light"] .menu-btn,[data-theme="light"] .mobile-close{color:var(--text)}
+@media(min-width:761px){.menu-btn,.mobile-close{display:none!important}.sidebar{transform:translateX(0)!important}.sidebar-backdrop{display:none!important}}
