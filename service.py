@@ -200,10 +200,26 @@ def restore_project_update(snapshot: dict, log) -> None:
             shutil.copy2(source, destination)
     dist_backup = backup_dir / "frontend-dist"
     dist_target = FRONTEND / "dist"
-    if dist_backup.is_dir():
+    if snapshot.get("dist_backed_up") and dist_backup.is_dir():
         if dist_target.exists():
             shutil.rmtree(dist_target, ignore_errors=True)
         shutil.copytree(dist_backup, dist_target)
+    # Reconcile package sets against the restored manifests after a failed update.
+    python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    requirements = ROOT / "backend" / "requirements.txt"
+    if python.is_file() and requirements.is_file():
+        try:
+            _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
+                        cwd=ROOT / "backend", log=log, timeout=1800)
+        except Exception as exc:
+            log.write(f"[{utc_now()}] dependency rollback warning (Python): {exc!r}\n")
+    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
+    if npm and (FRONTEND / "package.json").is_file():
+        try:
+            _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
+                        cwd=FRONTEND, log=log, timeout=1800)
+        except Exception as exc:
+            log.write(f"[{utc_now()}] dependency rollback warning (frontend): {exc!r}\n")
     log.write(f"[{utc_now()}] previous application files restored from update snapshot\n")
     log.flush()
 
@@ -265,7 +281,7 @@ def apply_project_update(manifest: dict, log) -> dict:
     if backup_dir.exists():
         shutil.rmtree(backup_dir, ignore_errors=True)
     backup_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": []}
+    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": [], "dist_backed_up": False}
     try:
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
@@ -280,6 +296,7 @@ def apply_project_update(manifest: dict, log) -> dict:
         dist_target = FRONTEND / "dist"
         if dist_target.is_dir():
             shutil.copytree(dist_target, backup_dir / "frontend-dist")
+            snapshot["dist_backed_up"] = True
         protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
         for current, dirs, files in os.walk(source_root):
             current_path = Path(current)
