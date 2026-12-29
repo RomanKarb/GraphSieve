@@ -382,7 +382,9 @@ class Processor:
             # Run inexpensive local extractors before loading an Ollama Vision model.
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',28)
+                if stage_media:
+                    ocr_label="OCR — распознавание текста" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                    self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
             ocr=await asyncio.to_thread(extract_ocr,path)
             await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
@@ -410,9 +412,13 @@ class Processor:
             # dialogue instead of analysing the video without its audio context.
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',20)
-            transcript=await self._transcribe(path)
-            await asyncio.to_thread(self._release_whisper_model)
+                if stage_media:
+                    whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                    self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+            try:
+                transcript=await self._transcribe(path)
+            finally:
+                await asyncio.to_thread(self._release_whisper_model)
             await self._pause_checkpoint()
             result=await self._analyze_video(
                 path,context,file_id,duration=float(meta.get('duration') or 0),
