@@ -21,6 +21,7 @@ RESTART = SERVICE_DIR / "restart.request"
 UPDATE = SERVICE_DIR / "update.request"
 WATCHDOG_STOP = SERVICE_DIR / "watchdog.stop"
 PID_FILE = SERVICE_DIR / "manager.pid"
+WATCHDOG_PID_FILE = SERVICE_DIR / "watchdog.pid"
 LOG = SERVICE_DIR / "watchdog.log"
 
 
@@ -69,6 +70,7 @@ def main() -> int:
     if not enabled():
         write_log("recovery disabled; watchdog exits")
         return 0
+    WATCHDOG_PID_FILE.write_text(str(os.getpid()), encoding="ascii")
     write_log(f"watchdog started; pid={os.getpid()}")
     try:
         manager_pid = int(PID_FILE.read_text(encoding="ascii").strip())
