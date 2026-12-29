@@ -422,7 +422,7 @@ class ModuleRegistry:
      driver=subprocess.run([nvidia_smi,'--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],capture_output=True,text=True,timeout=15)
      if driver.returncode==0 and driver.stdout.strip(): gpu_info=driver.stdout.strip().splitlines()[0]
     except Exception: pass
-   if not gpu_info and runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
+   if not gpu_info and torch_runtime and torch_runtime.get('cuda') and torch_runtime.get('available') and torch_runtime.get('operation_test'):
     gpu_info=str(runtime.get('device') or 'NVIDIA GPU')+' (подтверждена рабочим CUDA runtime PyTorch)'
    if not gpu_info:
     say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Подготавливаю CPU backend и проверяю обе библиотеки.')
