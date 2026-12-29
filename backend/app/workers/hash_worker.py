@@ -204,6 +204,7 @@ class HashWorker:
                 if job:
                     job.status = "pending"
                     job.error = ""
+                    job.attempts = max(0, int(job.attempts or 0) - 1)
                     job.lease_until = None
                     job.retry_after = None
                     job.worker_id = ""
