@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json, os, re, asyncio, sys, time, subprocess
+import httpx
 from datetime import datetime
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -1512,31 +1513,65 @@ async def pull_model(payload:dict):
     service=OllamaService()
     last_publish=0.0
     latest={'status':'starting','completed':0,'total':0,'model':name}
+    last_error='Неизвестная ошибка Ollama'
     try:
-        # Ollama's streaming pull endpoint reports real byte progress. Publish a
-        # throttled snapshot (at most once every two seconds) instead of one event
-        # per layer/chunk, keeping the UI live without flooding every client.
-        async with httpx.AsyncClient(timeout=None) as client:
-            async with client.stream('POST',f'{service.base}/api/pull',json={'name':name,'stream':True}) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line.strip(): continue
-                    try: payload_line=json.loads(line)
-                    except json.JSONDecodeError: continue
-                    latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
-                    now=time.monotonic()
-                    if now-last_publish>=2.0:
-                        await hub.publish({'type':'model.pull.progress',**latest})
-                        last_publish=now
-                    if payload_line.get('error'):
-                        raise RuntimeError(str(payload_line['error']))
+        # Warm up the local daemon before a large pull. A newly started Ollama
+        # process can accept its TCP port slightly before its API is ready.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+            ready=False
+            for attempt in range(3):
+                try:
+                    health=await client.get(f'{service.base}/api/tags')
+                    health.raise_for_status()
+                    ready=True
+                    break
+                except (httpx.TimeoutException,httpx.ConnectError,httpx.RemoteProtocolError,httpx.HTTPStatusError) as exc:
+                    last_error=str(exc)
+                    if isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code<500:
+                        raise RuntimeError(f'Ollama API вернула HTTP {exc.response.status_code}: {exc.response.text[:1000]}') from exc
+                    if attempt<2: await asyncio.sleep(.7*(attempt+1))
+            if not ready: raise RuntimeError(f'Ollama не готова после 3 проверок ({service.base}): {last_error}')
+        # Stream byte progress. Retry transient daemon errors, but never hide a
+        # model-not-found/invalid-request response (4xx) behind a generic message.
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=15.0)) as client:
+                    async with client.stream('POST',f'{service.base}/api/pull',json={'name':name,'stream':True}) as response:
+                        if response.status_code>=500:
+                            body=(await response.aread()).decode('utf-8','replace')[:1500]
+                            last_error=f'Ollama HTTP {response.status_code}: {body or response.reason_phrase}'
+                            if attempt==0:
+                                await asyncio.sleep(1.0)
+                                continue
+                            raise RuntimeError(last_error)
+                        if response.status_code>=400:
+                            body=(await response.aread()).decode('utf-8','replace')[:1500]
+                            raise RuntimeError(f'Ollama HTTP {response.status_code}: {body or response.reason_phrase}')
+                        async for line in response.aiter_lines():
+                            if not line.strip(): continue
+                            try: payload_line=json.loads(line)
+                            except json.JSONDecodeError: continue
+                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
+                            now=time.monotonic()
+                            if now-last_publish>=2.0:
+                                await hub.publish({'type':'model.pull.progress',**latest})
+                                last_publish=now
+                            if payload_line.get('error'):
+                                raise RuntimeError(str(payload_line['error']))
+                break
+            except (httpx.TimeoutException,httpx.ConnectError,httpx.RemoteProtocolError) as exc:
+                last_error=str(exc)
+                if attempt==0:
+                    await asyncio.sleep(1.0)
+                    continue
+                raise RuntimeError(f'Ошибка соединения с Ollama при загрузке {name}: {last_error}') from exc
         latest.update({'status':'success','completed':latest.get('total') or latest.get('completed',0)})
         await hub.publish({'type':'model.pull.completed',**latest})
         return {'ok':True,'name':name,'status':'success'}
     except Exception as exc:
         latest.update({'status':'error','error':str(exc)[:1500]})
         await hub.publish({'type':'model.pull.failed',**latest})
-        raise HTTPException(502,f'Не удалось скачать модель: {exc}')
+        raise HTTPException(502,f'Не удалось скачать модель {name}: {exc}')
 
 @router.post('/models/unload')
 async def unload_model(payload:dict):
