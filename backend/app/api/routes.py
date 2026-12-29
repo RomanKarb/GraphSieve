@@ -1381,7 +1381,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
-    if media_adult_state(db,media,_current_session(request))!='safe':
+    if media_adult_state(db,media,actor,_current_session(request))!='safe':
         raise HTTPException(404,'Предпросмотр недоступен или заблокирован.')
     source=Path(media.path)
     if not source.is_file():
@@ -1691,21 +1691,34 @@ def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin)
 
 
 @router.get('/jobs')
-def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    # The former endpoint silently stopped at 200 rows, making a 10k+ library
-    # look as if only 200 AI jobs existed. Return true aggregate counts plus a
-    # bounded page so the browser can infinite-scroll without loading everything.
-    total=int(db.scalar(select(func.count(Job.id))) or 0)
-    counts={str(status):int(count) for status,count in db.query(Job.status,func.count(Job.id)).group_by(Job.status).all()}
+def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),status_filter:str|None=None,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    # Return true aggregate counts plus a bounded page; optional status filtering
+    # powers the dedicated error inspector without fetching the entire queue.
+    allowed_statuses={None,'queued','processing','completed','error','cancelled'}
+    if status_filter not in allowed_statuses:
+        raise HTTPException(400,'Недопустимый фильтр статуса задачи.')
+    base_query=select(Job)
+    count_query=select(func.count(Job.id))
+    grouped_query=db.query(Job.status,func.count(Job.id))
+    if status_filter:
+        base_query=base_query.where(Job.status==status_filter)
+        count_query=count_query.where(Job.status==status_filter)
+        grouped_query=grouped_query.filter(Job.status==status_filter)
+    total=int(db.scalar(count_query) or 0)
+    counts={str(status):int(count) for status,count in grouped_query.group_by(Job.status).all()}
     output=[]
-    rows=db.scalars(select(Job).order_by(Job.id.desc()).offset(offset).limit(limit)).all()
+    rows=db.scalars(base_query.order_by(Job.id.desc()).offset(offset).limit(limit)).all()
     for j in rows:
         f=db.get(MediaFile,j.file_id)
         if not f: continue
         state=media_adult_state(db,f,actor,_current_session(request))
         if state=='forbidden': continue
-        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,"status":j.status,"stage":j.stage,"error":"" if state=='locked' else j.error,"attempts":j.attempts})
-    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,"has_more":offset+len(rows)<total}
+        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,
+                       "path":"" if state=='locked' else f.path,"status":j.status,"stage":j.stage,
+                       "error":"" if state=='locked' else j.error,"attempts":j.attempts,
+                       "updated_at":j.updated_at.isoformat() if j.updated_at else None})
+    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,
+            "has_more":offset+len(rows)<total,"status_filter":status_filter}
 
 @router.post('/jobs/{job_id}/retry')
 def retry_job(job_id:int,db:Session=Depends(get_db)):
