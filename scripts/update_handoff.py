@@ -214,6 +214,15 @@ def main() -> int:
             snapshot = payload["snapshot"]
             version = str(payload.get("version") or "unknown")
             old_pid = int(payload["old_manager_pid"])
+            expected_handoff = (service_dir / "update-handoff.json").resolve()
+            if handoff_file != expected_handoff:
+                raise RuntimeError("Unexpected update handoff state-file location.")
+            if old_pid <= 0:
+                raise RuntimeError("Invalid old supervisor PID in handoff state.")
+            backup_dir = Path(snapshot["backup_dir"]).resolve()
+            updates_root = (root / ".runtime" / "updates").resolve()
+            if updates_root not in backup_dir.parents:
+                raise RuntimeError("Rollback snapshot path is outside the GraphSieve update directory.")
             log_line(log, f"waiting for old supervisor pid={old_pid} to exit")
             if not wait_for_exit(old_pid):
                 raise RuntimeError("Old supervisor did not exit within 90 seconds; refusing to start a duplicate.")
