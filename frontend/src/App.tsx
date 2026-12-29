@@ -549,7 +549,7 @@ function MapPage(){
   <div className="map-toolbar">
    <div className="map-toolbar-copy">
     <div className="map-toolbar-title"><MapPinned size={17}/><b>География медиатеки</b></div>
-    <span>{loading?'Обновляю точки…':`${total.toLocaleString('ru-RU')} фото и видео с GPS`} · {mapData.scale_label||'Карта'}</span>
+    <span>{loading?'Обновляю точки…':`${total.toLocaleString('ru-RU')} медиа в этой области`} · {mapData.scale_label||'Карта'}</span>
    </div>
    <div className="map-toolbar-actions">
     <div className="map-type-switch">
@@ -616,8 +616,8 @@ function MapPage(){
    <div className="photo-map-attribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div>
    {!loading&&total===0&&<div className="photo-map-empty">
     <div className="photo-map-empty-icon"><MapPinned size={23}/></div>
-    <b>Пока нет медиа с GPS-координатами</b>
-    <p>Карта показывает фотографии и видео, у которых удалось прочитать GPS из EXIF. Новые AI-анализы теперь также получают координаты как контекст.</p>
+    <b>В этой области нет медиа с GPS</b>
+    <p>Перемести карту или нажми «Вся карта». Здесь отображаются фото и видео, у которых GPS удалось прочитать из EXIF; новые AI-анализы также получают координаты как контекст.</p>
    </div>}
   </div>
   <div className="map-footer">
