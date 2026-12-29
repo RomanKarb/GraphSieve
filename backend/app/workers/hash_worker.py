@@ -52,7 +52,7 @@ class HashWorker:
     def _pause_checkpoint(self):
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
-        if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+        if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
             raise HashYield("Оператор переключил активный каталог")
         waiting = False
         while not self._stop.is_set() and not self._resume_gate.wait(0.25):
@@ -61,7 +61,7 @@ class HashWorker:
                 waiting = True
             active_catalog_id = processing_scope.get_active_catalog_id()
             current_catalog_id = (self.current or {}).get("catalog_id")
-            if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+            if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
                 raise HashYield("Оператор переключил активный каталог")
         if waiting and self.current is not None:
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
