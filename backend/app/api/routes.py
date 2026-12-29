@@ -1969,7 +1969,7 @@ async def modules_install(module_id: str):
     from app.services.realtime import hub
     def emit(line):
         hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
-        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':module_registry.install_state.get(module_id,{})})
+        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':{k:v for k,v in module_registry.install_state.get(module_id,{}).items() if k in {'status','progress','eta_seconds','phase','error','updated_at'}}})
     emit(f'Подготовка установки модуля {module_id}…')
     try:
         result = await asyncio.to_thread(module_registry.install, module_id, emit)
