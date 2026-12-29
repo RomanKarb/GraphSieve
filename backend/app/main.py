@@ -142,7 +142,7 @@ def _read_update_preferences() -> dict:
     return defaults
 
 def _fetch_release_manifest() -> dict:
-    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
+    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "GraphSieve-Updater"})
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
