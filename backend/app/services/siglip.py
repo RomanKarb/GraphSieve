@@ -24,9 +24,15 @@ class SigLIPEncoder:
         import torch
         from transformers import AutoProcessor, AutoModel
         requested=settings.siglip_device
-        if requested=='auto':
+        compute_mode=getattr(settings,'compute_device_mode','auto')
+        if compute_mode=='cpu':
+            device='cpu'
+        elif compute_mode=='gpu':
+            device='cuda'
+        elif requested=='auto':
             device='cuda' if torch.cuda.is_available() else 'cpu'
-        else: device=requested
+        else:
+            device=requested
         if device=='cuda' and not torch.cuda.is_available(): device='cpu'
         self._processor=AutoProcessor.from_pretrained(settings.siglip_model)
         model=AutoModel.from_pretrained(settings.siglip_model)
