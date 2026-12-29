@@ -587,6 +587,7 @@ function Processing({status,notify}:any){
        {c.is_current&&<div className="catalog-current-stage">
         <div className="progress-meta"><span>{c.current_file||'Текущий файл'} · {c.stage_label||statusLabel(c.current_stage)}</span><b>{c.stage_index||1}/7</b></div>
         <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
+        {c.is_ai_current&&c.is_hash_current&&<small style={{display:'block',marginTop:6,color:'#8995a8'}}>Параллельно хешируется: {c.hash_current_file||'ещё один файл'}</small>}
        </div>}
        {!c.is_current&&queueCount>0&&<div className="catalog-current-stage">
         <div className="progress-meta"><span>{c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>{c.stage_index||1}/7</b></div>
