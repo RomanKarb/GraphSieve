@@ -61,6 +61,16 @@ class Processor:
     def resume(self): self.paused = False; self.start()
     def stop(self): self.stop_requested = True; self.paused = False
 
+    async def _pause_checkpoint(self):
+        """Cooperatively pause between non-interruptible inference stages."""
+        while self.paused and not self.stop_requested:
+            if self.current is not None:
+                self.current = {**self.current, "waiting_for_pause": True}
+            await asyncio.sleep(0.25)
+        if self.current is not None and self.current.get("waiting_for_pause"):
+            self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
+
+
     async def loop(self):
         self.running = True
         try:
@@ -173,12 +183,14 @@ class Processor:
                      "Имя каталога является подсказкой контекста, а не доказательством содержания.")
             self._stage(db,job_id,media,'visual_analysis',15)
 
+        await self._pause_checkpoint()
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
             # Keep GPU-heavy inference serialized; optional local detectors are lazy-loaded.
             with scheduler.inference_lock():
                 result=await self.ai.describe_image(path, context=context)
+            await self._pause_checkpoint()
             thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
             ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
             faces=await asyncio.to_thread(detect_faces,path)
@@ -189,6 +201,7 @@ class Processor:
                     if item: item.perceptual_hash=phash; hash_db.commit()
         elif ext in VIDEO:
             result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0))
+            await self._pause_checkpoint()
             transcript=result.pop('transcript','')
             thumbnail=result.pop('thumbnail','')
             ocr=result.pop('ocr_text','')
@@ -198,6 +211,7 @@ class Processor:
         description=(result.get('description') or '').strip()
         all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
+        await self._pause_checkpoint()
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
             self._stage(db,job_id,media,'embedding',78)
