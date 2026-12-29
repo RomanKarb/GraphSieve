@@ -1465,11 +1465,17 @@ def hash_queue_audit(
     core_count=int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.id.in_(base),core_missing)) or 0)
     p_hash_count=int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.id.in_(base),perceptual_missing)) or 0)
     queue=hash_worker.status()
+    try:
+        import imagehash  # noqa: F401
+        imagehash_available=True
+    except Exception:
+        imagehash_available=False
     return {
         'total_media':total,
         'missing_core_hashes':core_count,
         'missing_perceptual_hashes':p_hash_count,
         'perceptual_enabled':bool(settings.enable_perceptual_hash),
+        'perceptual_available':imagehash_available,
         'hash_worker_running':bool(queue.get('running')),
         'queue_counts':queue.get('counts') or {},
     }
