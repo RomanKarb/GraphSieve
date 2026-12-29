@@ -1267,9 +1267,9 @@ def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),
     return {"groups":groups[offset:offset+30],"total_groups":total,"page":page}
 
 @router.get('/media')
-def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,
+def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
     if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
     if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
@@ -1277,6 +1277,14 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
         try: datetime.strptime(date,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
         stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))==date)
+    if date_from or date_to:
+        try:
+            if date_from: datetime.strptime(date_from,'%Y-%m-%d')
+            if date_to: datetime.strptime(date_to,'%Y-%m-%d')
+        except ValueError: raise HTTPException(400,'Диапазон дат должен быть в формате YYYY-MM-DD')
+        effective=func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))
+        if date_from: stmt=stmt.where(effective>=date_from)
+        if date_to: stmt=stmt.where(effective<=date_to)
     if q:
         term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
@@ -1295,6 +1303,21 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
         offset+=len(batch)
         if len(batch)<batch_size: break
     return {"items":visible,"total":total_visible,"page":page,"pages":(total_visible+limit-1)//limit}
+
+
+@router.get('/hidden/count')
+def hidden_count(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.is_hidden.is_(True),MediaFile.is_missing.is_(False))).all()
+    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request))=='safe')
+    return {'count':count}
+
+@router.post('/media/{file_id}/hidden')
+def set_media_hidden(file_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing: raise HTTPException(404,'Файл не найден')
+    media.is_hidden=bool(payload.get('hidden',True))
+    db.commit()
+    return {'ok':True,'is_hidden':media.is_hidden}
 
 
 @router.get('/media/{file_id}')
@@ -2021,7 +2044,7 @@ def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Sessio
             try: effective_date=datetime.fromtimestamp(float(f.mtime))
             except (TypeError, ValueError, OSError): effective_date=None
         if effective_date is None: effective_date=f.created_at
-        if effective_date and effective_date.year==year and media_adult_state(db,f,actor,_current_session(request))=='safe':
+        if effective_date and effective_date.year==year and not f.is_hidden and media_adult_state(db,f,actor,_current_session(request))=='safe':
             key=effective_date.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
             if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
     return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
