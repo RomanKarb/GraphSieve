@@ -637,7 +637,7 @@ def apply_available_update():
         service_dir = _service_dir()
         service_dir.mkdir(parents=True, exist_ok=True)
         (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        (service_dir / "update.request").write_text("requested\\n", encoding="ascii")
+        (service_dir / "update.request").write_text("requested\n", encoding="ascii")
         try:
             processor.stop()
         except Exception:
