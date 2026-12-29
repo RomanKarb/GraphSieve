@@ -1967,7 +1967,9 @@ def modules_update(module_id: str, payload: dict):
 @router.post('/modules/{module_id}/install', dependencies=[Depends(require_admin)])
 async def modules_install(module_id: str):
     from app.services.realtime import hub
-    def emit(line): hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
+    def emit(line):
+        hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
+        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':module_registry.install_state.get(module_id,{})})
     emit(f'Подготовка установки модуля {module_id}…')
     try:
         result = await asyncio.to_thread(module_registry.install, module_id, emit)
