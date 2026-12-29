@@ -242,7 +242,7 @@ class OllamaService:
                 response.raise_for_status()
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as native_error:
-                if native_error.response.status_code != 404:
+                if not self._is_missing_endpoint(native_error):
                     raise
             response=await client.post(f'{self.base}/v1/chat/completions',json={
                 'model':selected_model,'messages':messages,'stream':False,'temperature':0.2
