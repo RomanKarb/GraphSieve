@@ -626,6 +626,14 @@ def apply_available_update():
             manifest = json.loads(response.read().decode("utf-8"))
         if not isinstance(manifest, dict) or not manifest.get("version"):
             raise ValueError("Некорректный version.json.")
+        current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+        def _version_tuple(value):
+            parts = [int(part) for part in str(value).split(".")[:3]]
+            return tuple((parts + [0, 0, 0])[:3])
+        latest_version = str(manifest["version"])
+        installed_version = str(current.get("version", "0.0.0"))
+        if _version_tuple(latest_version) <= _version_tuple(installed_version):
+            raise HTTPException(409, f"Обновление не требуется: установлена версия {installed_version}, доступна {latest_version}.")
         service_dir = _service_dir()
         service_dir.mkdir(parents=True, exist_ok=True)
         (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
