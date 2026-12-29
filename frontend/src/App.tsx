@@ -515,6 +515,9 @@ function Processing({status,notify}:any){
  const running=!!status.running||!!hash.running||paused||counts.processing>0;
  const stopping=!!status.stop_requested;
  const resources=capabilities?.resources||{};
+ const policy=capabilities?.settings||{};
+ const freeGpuMb=resources.gpu_total_mb!=null&&resources.gpu_used_mb!=null?Math.max(0,Number(resources.gpu_total_mb)-Number(resources.gpu_used_mb)):null;
+ const gpuReserveMb=Number(policy.resource_gpu_free_mb??700);
  const current=status.current||catalogCurrent||{};
  const currentStageIndex=Number(current.stage_index||0);
  const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/7*100)):0;
@@ -534,9 +537,16 @@ function Processing({status,notify}:any){
    {hash.current&&<small>Сейчас хешируется: {hash.current.path||`файл #${hash.current.file_id}`}</small>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
-    <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {resources.gpu_total_mb!=null&&resources.gpu_used_mb!=null?Math.max(0,resources.gpu_total_mb-resources.gpu_used_mb)+' MB':'—'} · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
+    <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
     </span>
    </div>
+   {resources.pressure==='critical'&&policy.pause_heavy_on_pressure!==false&&<div className="hint-box" style={{marginTop:9,border:'1px solid #9a5b32',background:'#a85c2018',color:'#f4c18b',alignItems:'flex-start'}}>
+    <AlertCircle size={16}/>
+    <span><b>Запуск новых тяжёлых задач приостановлен ограничителем ресурсов.</b><br/>
+     {freeGpuMb!=null&&freeGpuMb<gpuReserveMb? `Свободно VRAM ${freeGpuMb} МБ, требуется резерв ${gpuReserveMb} МБ. `:''}
+     Профиль «Сервер · автоматический» не отключает защиту от нехватки памяти. Освободи видеопамять или используй более лёгкую модель; снижать резерв ради обхода OOM не рекомендуется.
+    </span>
+   </div>}
    {(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
   </div>
 
