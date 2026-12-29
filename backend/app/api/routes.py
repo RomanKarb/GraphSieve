@@ -1478,12 +1478,27 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
 
 @router.post('/processing/{action}')
 def processing(action:str):
-    if action=='start': processor.start()
-    elif action=='pause': processor.pause()
-    elif action=='resume': processor.resume()
-    elif action=='stop': processor.stop()
-    else: raise HTTPException(400,'Неизвестное действие')
-    return {"running":processor.running,"paused":processor.paused,"stop_requested":processor.stop_requested,"current":processor.current}
+    from app.workers.hash_worker import hash_worker
+    if action=='start':
+        processor.start()
+        hash_worker.resume()
+    elif action=='pause':
+        # The processing-page control pauses both stages: indexing/hash and AI.
+        processor.pause()
+        hash_worker.pause()
+    elif action=='resume':
+        hash_worker.resume()
+        processor.resume()
+    elif action=='stop':
+        processor.stop()
+        hash_worker.stop()
+    else:
+        raise HTTPException(400,'Неизвестное действие')
+    return {"running":processor.running or bool(hash_worker._thread and hash_worker._thread.is_alive()),
+            "paused":processor.paused and hash_worker.paused,
+            "ai_paused":processor.paused,"hash_paused":hash_worker.paused,
+            "stop_requested":processor.stop_requested,"current":processor.current,
+            "hash_current":hash_worker.current}
 
 @router.get('/models')
 async def models():
