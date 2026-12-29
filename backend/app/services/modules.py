@@ -126,7 +126,7 @@ class ModuleRegistry:
    ok=self._python_present(meta.get('imports',[]),python_executable)
    if key=='pytorch_cuda':
     try:
-     probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
+     probe=subprocess.run([python_executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
      if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch CUDA не запускается')[-180:]
      runtime=json.loads(probe.stdout.strip().splitlines()[-1])
      detail=f"PyTorch {runtime['version']}; CUDA {runtime['cuda'] or 'недоступна'}"
