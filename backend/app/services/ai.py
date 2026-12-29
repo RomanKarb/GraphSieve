@@ -107,14 +107,16 @@ class OllamaService:
         payload={'model':selected_model,'prompt':prompt,'stream':False,'keep_alive':self.keep_alive,'options':options}
         if images: payload['images']=images
         async with httpx.AsyncClient(timeout=600) as client:
+            native_status = None
             try:
                 response=await client.post(f'{self.base}/api/generate',json=payload)
                 response.raise_for_status()
                 self.api_compatibility='native-generate'
                 return response.json().get('response','')
-            except httpx.HTTPStatusError as native_error:
-                if not self._is_missing_endpoint(native_error):
+            except httpx.HTTPStatusError as exc:
+                if not self._is_missing_endpoint(exc):
                     raise
+                native_status = exc.response.status_code
 
             # Native /api/chat supports both text and base64 images and is the
             # preferred fallback when a local proxy omits /api/generate.
@@ -125,14 +127,16 @@ class OllamaService:
                 'keep_alive':self.keep_alive,
                 'options':options,
             }
+            chat_status = None
             try:
                 response=await client.post(f'{self.base}/api/chat',json=chat_payload)
                 response.raise_for_status()
                 self.api_compatibility='native-chat-fallback'
                 return response.json().get('message',{}).get('content','')
-            except httpx.HTTPStatusError as chat_error:
-                if not self._is_missing_endpoint(chat_error):
+            except httpx.HTTPStatusError as exc:
+                if not self._is_missing_endpoint(exc):
                     raise
+                chat_status = exc.response.status_code
 
             # Last resort for OpenAI-compatible Ollama gateways. The standard
             # API route above remains first because it carries Ollama keep_alive
@@ -149,14 +153,14 @@ class OllamaService:
             try:
                 response=await client.post(f'{self.base}/v1/chat/completions',json=openai_payload)
                 response.raise_for_status()
-            except httpx.HTTPStatusError as openai_error:
+            except httpx.HTTPStatusError as exc:
                 raise RuntimeError(
                     f'Ollama не предоставляет рабочий endpoint генерации. '
-                    f'/api/generate вернул HTTP {native_error.response.status_code}; '
-                    f'/api/chat вернул HTTP {chat_error.response.status_code}; '
-                    f'/v1/chat/completions вернул HTTP {openai_error.response.status_code}. '
+                    f'/api/generate вернул HTTP {native_status}; '
+                    f'/api/chat вернул HTTP {chat_status}; '
+                    f'/v1/chat/completions вернул HTTP {exc.response.status_code}. '
                     f'Проверь URL Ollama: {self.base}'
-                ) from openai_error
+                ) from exc
             self.api_compatibility='openai-chat-fallback'
             return response.json().get('choices',[{}])[0].get('message',{}).get('content','')
     async def describe_image(self,path:str,context:str=''):
