@@ -134,8 +134,15 @@ function Start-LegacySupervisorBootstrap {
 
     [System.IO.File]::WriteAllText($stopFile, 'legacy updater bootstrap', [System.Text.Encoding]::ASCII)
     Write-NotificationLog "Legacy updater handoff requested for manager PID $managerPid."
-    & $python $helper --legacy-bootstrap --project-root $ProjectRoot --service-dir $serviceDir --old-manager-pid $managerPid
-    $bootstrapExitCode = $LASTEXITCODE
+    $pythonw = Join-Path $ProjectRoot 'backend\.venv\Scripts\pythonw.exe'
+    if (Test-Path -LiteralPath $pythonw) {
+        & $pythonw $helper --legacy-bootstrap --project-root $ProjectRoot --service-dir $serviceDir --old-manager-pid $managerPid
+        $bootstrapExitCode = $LASTEXITCODE
+    } else {
+        $argumentLine = '--legacy-bootstrap --project-root "{0}" --service-dir "{1}" --old-manager-pid {2}' -f $ProjectRoot, $serviceDir, $managerPid
+        $bootstrapProcess = Start-Process -FilePath $python -ArgumentList $argumentLine -WindowStyle Hidden -Wait -PassThru
+        $bootstrapExitCode = $bootstrapProcess.ExitCode
+    }
     if ($bootstrapExitCode -ne 0) {
         throw "Legacy supervisor bootstrap failed with exit code $bootstrapExitCode."
     }
