@@ -246,17 +246,13 @@ async def status_socket(ws: WebSocket):
     await ws.accept()
     try:
         while True:
-            await ws.send_json({'running': processor.running, 'paused': processor.paused,
+            from app.workers.hash_worker import hash_worker
+            await ws.send_json({'running': processor.running or bool(hash_worker._thread and hash_worker._thread.is_alive()),
+                                'paused': processor.paused and hash_worker.paused,
+                                'ai_paused': processor.paused, 'hash_paused': hash_worker.paused,
+                                'hash_running': bool(hash_worker._thread and hash_worker._thread.is_alive()),
+                                'hash_current': hash_worker.current,
                                 'stop_requested': processor.stop_requested, 'current': processor.current})
-            # Hash worker has its own thread; expose its state so the UI can distinguish
-            # AI pause from a still-running indexing stage.
-            try:
-                from app.workers.hash_worker import hash_worker
-                await ws.send_json({'type':'processing_workers','hash_paused':hash_worker.paused,
-                                    'hash_running':bool(hash_worker._thread and hash_worker._thread.is_alive()),
-                                    'hash_current':hash_worker.current})
-            except Exception:
-                pass
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         pass
