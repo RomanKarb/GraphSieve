@@ -1,8 +1,8 @@
 {
-  "version": "0.13.5",
+  "version": "0.13.6",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-29T09:18:00Z",
-  "release_notes": "Доработан автоматический подбор CPU/CUDA PyTorch: проверяется реальный CUDA-вычислительный запуск, при несовместимости выполняется безопасный откат на CPU.",
+  "published_at": "2026-12-29T12:15:00Z",
+  "release_notes": "Исправлены зависание вывода установки CUDA PyTorch, потоковый прогресс pip, безопасная замена CPU/CUDA wheel, таймауты и вложенная установка SigLIP.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
