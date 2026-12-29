@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import asyncio
+import time
 import json
 import urllib.request
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
@@ -184,11 +185,26 @@ async def _update_monitor():
             print(f"[GraphSieve] Update check failed: {exc}")
         await asyncio.sleep(3600)
 
+async def _publish_initialization(phase: str, title: str, detail: str, progress: int, state: str = "running"):
+    await hub.publish({
+        "type": "system.initialization",
+        "retain_key": "system.initialization",
+        "state": state,
+        "phase": phase,
+        "title": title,
+        "detail": detail,
+        "progress": max(0, min(100, int(progress))),
+        "updated_at": time.time(),
+    })
+
+
 @app.on_event('startup')
 async def startup():
     global update_monitor_task
     hub.bind(asyncio.get_running_loop())
+    await _publish_initialization("starting", "Запуск GraphSieve", "Подготавливаю локальный медиа-сервер…", 3)
     processor.bind_loop(asyncio.get_running_loop())
+    await _publish_initialization("configuration", "Загрузка конфигурации", "Читаю настройки моделей, путей и локальных компонентов.", 12)
     config_path = DATA_DIR / 'model_config.json'
     if config_path.exists():
         try:
@@ -197,6 +213,8 @@ async def startup():
                     setattr(settings, key, value)
         except Exception as exc:
             print(f'[GraphSieve] Не удалось прочитать model_config.json: {exc}')
+            await _publish_initialization("configuration_warning", "Настройки загружены с предупреждением", str(exc)[:240], 18)
+    await _publish_initialization("recovery", "Восстановление очередей", "Возвращаю незавершённые задачи в очередь после предыдущего запуска.", 28)
     with SessionLocal() as db:
         db.execute(text("UPDATE jobs SET status='queued', stage='queued', worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
@@ -207,17 +225,20 @@ async def startup():
         db.execute(text("UPDATE catalogs SET scan_status='interrupted', scan_error='Сканирование было прервано перезапуском приложения' WHERE scan_status='scanning'"))
         has_jobs = db.scalar(select(models.Job.id).where(models.Job.status == 'queued').limit(1))
         db.commit()
+    await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
     visual_worker.start()
     nude_worker.start()
     if has_jobs:
         processor.start()
+    await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
     update_monitor_task = asyncio.create_task(_update_monitor())
     print(f'[GraphSieve] Data directory: {DATA_DIR}')
     print(f'[GraphSieve] Vector store: {processor.vectors.mode}')
     print(f'[GraphSieve] Graph DB: {"connected" if processor.graph.conn else processor.graph.error}')
+    await _publish_initialization("ready", "GraphSieve готов", "Медиа-сервер запущен. Можно открывать библиотеку и работать с архивом.", 100, "complete")
 
 
 @app.on_event('shutdown')
