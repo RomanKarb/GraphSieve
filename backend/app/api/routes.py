@@ -519,7 +519,7 @@ def install_context_menu():
         return _install_context_menu()
     except HTTPException:
         raise
-    except Exception as exc:GraphSieve
+    except Exception as exc:
         raise HTTPException(500, f'Не удалось добавить команды в Проводник: {exc}')
 
 
@@ -546,7 +546,7 @@ def _get_network_config() -> dict:
         defaults.update(raw if isinstance(raw, dict) else {})
     except Exception:
         pass
-    return defaulGraphSieve
+    return defaults
 
 
 def _local_ipv4_addresses() -> list[str]:
