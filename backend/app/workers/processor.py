@@ -368,10 +368,15 @@ class Processor:
             if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
         try:
             vector=await self.ai.embed(all_text[:16000])
+            await self._pause_checkpoint()
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
             await self._apply_semantic_groups(file_id,vector)
+            await self._pause_checkpoint()
             if not media.is_adult:
                 await self._create_ai_groups(file_id,context,description,result.get('tags') or [])
+                await self._pause_checkpoint()
+        except ProcessingYield:
+            raise
         except Exception as exc:
             self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
 
@@ -384,6 +389,7 @@ class Processor:
         except Exception as exc:
             logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
 
+        await self._pause_checkpoint()
         # Only report "completed" after semantic indexing and graph work have run.
         with SessionLocal() as complete_db:
             completed_media=complete_db.get(MediaFile,file_id)
