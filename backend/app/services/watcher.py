@@ -242,7 +242,7 @@ class CatalogWatcher:
                         normalized_parent = parent_norm
                         group = db.scalar(select(Group).where(Group.kind == 'folder', Group.auto_created_from == normalized_parent))
                         adult_hint = any(token in (parent.name + ' ' + str(parent)).casefold() for token in adult_markers)
-                        if not group and settings.auto_create_groups and generated_count < 250:
+                        if not group and settings.auto_create_groups and any(os.path.dirname(normalized_parent) == root for root in roots) and generated_count < 100:
                             group = Group(name=parent.name[:255], description=f'Материалы из каталога {parent}', kind='folder',
                                           rules=str(parent), auto_enabled=True, is_adult=adult_hint, adult_access_mode='owner_admin',
                                           is_auto_generated=True, auto_created_from=normalized_parent)
