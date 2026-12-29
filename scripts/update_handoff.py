@@ -188,7 +188,7 @@ def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
         result = subprocess.run(
             [powershell, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
              "-File", str(script), "-Version", version, "-ProjectRoot", str(root),
-             "-LogPath", str(service_dir / "notification.log")],
+             "-LogPath", str(service_dir / "notification.log"), "-NoBootstrap"],
             cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=flags, timeout=30, check=False,
         )
