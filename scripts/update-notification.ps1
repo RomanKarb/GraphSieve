@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = 'новая версия',
     [Parameter(Mandatory = $true)][string]$ProjectRoot,
     [Parameter(Mandatory = $true)][string]$LogPath
