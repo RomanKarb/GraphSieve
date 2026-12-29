@@ -157,10 +157,11 @@ class HashWorker:
                 if phash: media.perceptual_hash=phash
                 canonical=db.scalar(select(MediaFile).where(MediaFile.fast_hash==fast, MediaFile.sha256==sha, MediaFile.id!=file_id).order_by(MediaFile.id).limit(1))
                 media.duplicate_of=canonical.id if canonical else None
+                was_cancelled = job.status == "cancelled"
                 job.status="done"; job.error=""; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                 # A catalog cancel may mark the in-flight hash row while this
-                # file is being read. Do not enqueue AI work after that request.
-                auto_ai=bool(job.status != "cancelled" and (job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at)))
+                # file is being read. Preserve the hash result, but do not enqueue AI.
+                auto_ai=bool(not was_cancelled and (job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at)))
                 job.queue_ai=False
                 if auto_ai:
                     ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
