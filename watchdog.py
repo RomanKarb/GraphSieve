@@ -19,6 +19,7 @@ CONFIG = SERVICE_DIR / "recovery.json"
 STOP = SERVICE_DIR / "stop.request"
 RESTART = SERVICE_DIR / "restart.request"
 UPDATE = SERVICE_DIR / "update.request"
+WATCHDOG_STOP = SERVICE_DIR / "watchdog.stop"
 PID_FILE = SERVICE_DIR / "manager.pid"
 LOG = SERVICE_DIR / "watchdog.log"
 
@@ -42,7 +43,7 @@ def enabled() -> bool:
 
 
 def intentional_exit() -> bool:
-    return STOP.exists() or RESTART.exists() or UPDATE.exists()
+    return STOP.exists() or RESTART.exists() or UPDATE.exists() or WATCHDOG_STOP.exists()
 
 
 def start_manager() -> subprocess.Popen:
