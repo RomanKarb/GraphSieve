@@ -175,6 +175,7 @@ export const api = {
   calendar: (year: number) => request<any>(`/calendar?year=${year}`),
   graph: () => request<any>('/graph'),
   chat: (message: string) => request<any>('/chat', { method: 'POST', body: JSON.stringify({ message }) }),
+  mapPlaces: (bounds:any) => { const params=new URLSearchParams({north:String(bounds.north),south:String(bounds.south),east:String(bounds.east),west:String(bounds.west),zoom:String(bounds.zoom),media_type:String(bounds.media_type||'all')}); return request<any>(`/places/map?${params.toString()}`); },
   events: () => request<any[]>('/events'),
   faces: () => request<any>('/faces'),
   backupStatus: () => request<any>('/backups'),
