@@ -1761,6 +1761,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
     hash_catalog_id=hash_current.get('catalog_id')
     current_catalog_id=ai_catalog_id if ai_catalog_id is not None else hash_catalog_id
     display_current=ai_current if ai_current.get('stage') else hash_current
+    current_catalog=db.get(Catalog,int(current_catalog_id)) if current_catalog_id is not None else None
+    if display_current and current_catalog:
+        display_current={**display_current,'catalog_id':current_catalog.id,'catalog_name':current_catalog.name}
     output=[]
     catalogs=db.scalars(select(Catalog).order_by(Catalog.id.asc())).all()
     for catalog in catalogs:
@@ -1817,6 +1820,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         })
     return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
             'current':{k:v for k,v in display_current.items() if k not in {'resources'}},
+            'current_catalog':({'id':current_catalog.id,'name':current_catalog.name,'path':current_catalog.path} if current_catalog else None),
             'ai_current':{k:v for k,v in ai_current.items() if k not in {'resources'}},
             'hash_current':{k:v for k,v in hash_current.items() if k not in {'resources'}},
             'paused':bool(processor.paused or hash_worker.paused)}
