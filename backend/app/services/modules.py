@@ -103,11 +103,12 @@ class ModuleRegistry:
    ok=self._python_present(meta.get('imports',[]))
    if key=='pytorch_cuda':
     try:
-     import torch
-     cuda_ok=bool(torch.cuda.is_available())
-     detail=f"PyTorch {torch.__version__}; CUDA {torch.version.cuda or 'недоступна'}"
-     if cuda_ok: detail+=f"; {torch.cuda.get_device_name(0)}"
-     return cuda_ok,(sys.executable if cuda_ok else ''),detail
+     probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
+     if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch CUDA не запускается')[-180:]
+     runtime=json.loads(probe.stdout.strip().splitlines()[-1])
+     detail=f"PyTorch {runtime['version']}; CUDA {runtime['cuda'] or 'недоступна'}"
+     if runtime['available']: detail+=f"; {runtime['device']}"
+     return bool(runtime['available']),(sys.executable if runtime['available'] else ''),detail
     except Exception as exc:
      return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
@@ -172,8 +173,9 @@ class ModuleRegistry:
     line=p.stdout.strip().splitlines()[0].split(',');result['gpu']=line[0].strip();result['vram_mb']=int(line[1].strip())
   except Exception:pass
   try:
-   import torch
-   result['pytorch']={'installed':True,'version':torch.__version__,'cuda_available':bool(torch.cuda.is_available()),'cuda_version':torch.version.cuda,'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}
+   probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda_available':torch.cuda.is_available(),'cuda_version':torch.version.cuda,'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
+   result['pytorch']=json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode==0 and probe.stdout.strip() else {'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
+   result['pytorch']['installed']=bool(probe.returncode==0)
   except Exception: result['pytorch']={'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
   vram=result['vram_mb'];ram=result['ram_gb'] or 8
   result['recommendations']={'vision':'qwen2.5vl:3b' if vram<8000 else 'qwen2.5vl:7b','text':'qwen2.5:3b' if ram<16 else 'qwen2.5:7b','siglip_device':'cuda' if vram>=4000 else 'cpu','whisper':'tiny' if ram<8 else 'small' if ram<16 or vram<6000 else 'medium'}
