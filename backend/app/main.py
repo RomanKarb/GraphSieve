@@ -51,7 +51,6 @@ def migrate_existing_database():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
 
-GraphSieve
 migrate_existing_database()
 app = FastAPI(title='GraphSieve API', version='0.12.0', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
@@ -108,7 +107,7 @@ async def security_headers_and_write_roles(request: Request, call_next):
     return response
 
 
-@app.get('/healthz')GraphSieve
+@app.get('/healthz')
 def healthz():
     return {'ok': True, 'service': 'GraphSieve'}
 
@@ -122,7 +121,7 @@ update_monitor_task = None
 def _version_tuple(value: str) -> tuple:
     try:
         return tuple(int(part) for part in str(value).split(".")[:3])
-    except Exception:GraphSieve
+    except Exception:
         return (0, 0, 0)
 
 
@@ -140,9 +139,8 @@ def _read_update_preferences() -> dict:
     defaults["enabled"] = bool(defaults.get("enabled", True))
     return defaults
 
-GraphSieve
-def _fetch_reGraphSieveest() -> dict:
-    request =GraphSieveuest.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
+def _fetch_release_manifest() -> dict:
+    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
