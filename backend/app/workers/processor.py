@@ -679,68 +679,87 @@ class Processor:
         all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
-        with SessionLocal() as db:
-            media=db.get(MediaFile,file_id)
-            self._stage(db,job_id,media,'summarization',62)
-            media.description=description
-            media.transcript=transcript
-            media.ocr_text=ocr
-            media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
-            media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
-            media.scene=result.get('scene') or ''
-            media.thumbnail=thumbnail
-            media.face_count=len(faces)
-            adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
-            adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
-            adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-            path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
-            if path_hint:
-                adult_flag = True
-            if adult_flag:
-                media.is_adult = True
-                media.adult_classification = 'confirmed'
-                media.adult_confidence = 1.0 if path_hint else adult_confidence
-                media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
-                media.adult_source = 'folder' if path_hint else 'ai'
-            elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
-                # Conservative privacy policy: an uncertain positive result stays hidden
-                # until a human reviews it. It is not silently treated as safe.
-                media.is_adult = True
-                media.adult_classification = "suspected"
-                media.adult_confidence = adult_confidence
-                media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
-                media.adult_source = "ai_suspected"
-            self._stage(db,job_id,media,'grouping',70)
-            media.status='processing'
-            media.error=''
-            if faces:
-                db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
-                for idx,face in enumerate(faces[:50]):
-                    db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
-            event_id=None; event_name=''; event_date=''
-            if media.taken_at:
-                day=media.taken_at.strftime('%Y-%m-%d')
-                event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
-                event=db.scalar(select(Event).where(Event.event_key==event_key))
-                if not event:
-                    event=Event(event_key=event_key,name=f"{catalog_name} · {day}",date_start=media.taken_at,date_end=media.taken_at,description='Автоматически сгруппировано по каталогу и дате съёмки.',source='folder-date')
-                    db.add(event); db.flush()
-                else:
-                    event.date_start=min(event.date_start or media.taken_at,media.taken_at)
-                    event.date_end=max(event.date_end or media.taken_at,media.taken_at)
-                if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
-                    db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
-                event_id=event.id; event_name=event.name; event_date=day
-            tags=result.get('tags') or []
-            self._apply_rule_groups(db,media,all_text,tags)
-            self._apply_folder_group_membership(db, media)
-            group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
-            db.commit()
+        event_id=None; event_name=''; event_date=''
+        tags=result.get('tags') or []
+        if should_run('summarization'):
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                self._stage(db,job_id,media,'summarization',62)
+                media.description=description
+                media.transcript=transcript
+                media.ocr_text=ocr
+                media.tags=json.dumps(tags,ensure_ascii=False)
+                media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
+                media.scene=result.get('scene') or ''
+                if thumbnail:
+                    media.thumbnail=thumbnail
+                media.face_count=len(faces) if faces else int(media.face_count or 0)
+                adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
+                adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
+                adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+                path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
+                if path_hint:
+                    adult_flag = True
+                if adult_flag:
+                    media.is_adult = True
+                    media.adult_classification = 'confirmed'
+                    media.adult_confidence = 1.0 if path_hint else adult_confidence
+                    media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
+                    media.adult_source = 'folder' if path_hint else 'ai'
+                elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
+                    media.is_adult = True
+                    media.adult_classification = "suspected"
+                    media.adult_confidence = adult_confidence
+                    media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
+                    media.adult_source = "ai_suspected"
+                db.commit()
+
+        if should_run('grouping'):
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                self._stage(db,job_id,media,'grouping',70)
+                media.status='processing'
+                media.error=''
+                if faces:
+                    db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
+                    for idx,face in enumerate(faces[:50]):
+                        db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
+                if media.taken_at:
+                    day=media.taken_at.strftime('%Y-%m-%d')
+                    event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
+                    event=db.scalar(select(Event).where(Event.event_key==event_key))
+                    if not event:
+                        event=Event(event_key=event_key,name=f"{catalog_name} · {day}",date_start=media.taken_at,date_end=media.taken_at,description='Автоматически сгруппировано по каталогу и дате съёмки.',source='folder-date')
+                        db.add(event); db.flush()
+                    else:
+                        event.date_start=min(event.date_start or media.taken_at,media.taken_at)
+                        event.date_end=max(event.date_end or media.taken_at,media.taken_at)
+                    if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
+                        db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
+                    event_id=event.id; event_name=event.name; event_date=day
+                self._apply_rule_groups(db,media,all_text,tags)
+                self._apply_folder_group_membership(db, media)
+                db.commit()
+
+        # Recover event/group context when continuing from an already completed stage.
+        with SessionLocal() as context_db:
+            media=context_db.get(MediaFile,file_id)
+            media_event=context_db.scalar(select(MediaEvent).where(MediaEvent.file_id==file_id).order_by(MediaEvent.id.asc()).limit(1))
+            if media_event:
+                event=context_db.get(Event,media_event.event_id)
+                if event:
+                    event_id=event.id; event_name=event.name
+                    event_date=event.date_start.strftime('%Y-%m-%d') if event.date_start else ''
+            group_links=[
+                (row.group_id,context_db.get(Group,row.group_id).name)
+                for row in context_db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all()
+                if context_db.get(Group,row.group_id)
+            ]
 
         # AI-based topic assignment consumes the completed OCR/transcript/Vision
         # context. It belongs before vector indexing, not hidden inside that step.
         await self._pause_checkpoint()
-        if settings.auto_create_groups and not media.is_adult:
+        if should_run('grouping') and settings.auto_create_groups and not media.is_adult:
             await self._create_ai_groups(file_id,context,description,tags)
             await self._pause_checkpoint()
 
