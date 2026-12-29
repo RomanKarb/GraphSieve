@@ -429,6 +429,82 @@ async def shutdown_background_service():
 
 
 
+def _recovery_preferences_path() -> Path:
+    path = _service_dir() / "recovery.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _recovery_preferences() -> dict:
+    defaults = {"auto_restart_after_crash": False}
+    try:
+        raw = json.loads(_recovery_preferences_path().read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update(raw)
+    except Exception:
+        pass
+    defaults["auto_restart_after_crash"] = bool(defaults.get("auto_restart_after_crash", False))
+    return defaults
+
+
+@router.get('/system/recovery')
+def get_recovery_settings():
+    return _recovery_preferences()
+
+
+@router.post('/system/recovery', dependencies=[Depends(require_admin)])
+def save_recovery_settings(payload: dict):
+    value = {
+        "auto_restart_after_crash": bool(payload.get("auto_restart_after_crash", False)),
+    }
+    path = _recovery_preferences_path()
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"saved": True, **value}
+
+
+@router.get('/system/logs', dependencies=[Depends(require_admin)])
+def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(300, ge=1, le=2000)):
+    allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
+    allowed_levels = {"all", "critical", "error", "warning", "info", "debug", "crash"}
+    if source not in allowed_sources or level not in allowed_levels:
+        raise HTTPException(400, "Неизвестный фильтр журнала.")
+    paths = {
+        "service": _service_dir() / "service.log",
+        "backend": _service_dir() / "backend.log",
+        "frontend": _service_dir() / "frontend.log",
+        "watchdog": _service_dir() / "watchdog.log",
+        "ollama": _service_dir() / "ollama.log",
+    }
+    selected = paths if source == "all" else {source: paths[source]}
+    rows = []
+    markers = {
+        "critical": ("CRITICAL", "FATAL", "PANIC"),
+        "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "SEGFAULT", "EXITED UNEXPECTEDLY", "CHILD PROCESS EXITED"),
+        "error": ("ERROR", "EXCEPTION", "TRACEBACK", "FAILED", "FAILURE"),
+        "warning": ("WARNING", "WARN"),
+        "debug": ("DEBUG",),
+    }
+    for name, path in selected.items():
+        # Include rotated generations as well as the active file; oldest first.
+        generations = [path.with_name(path.name + f".{index}") for index in range(4, 0, -1)] + [path]
+        for generation in generations:
+            try:
+                lines = generation.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+            except FileNotFoundError:
+                continue
+            except Exception as exc:
+                rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
+                continue
+            for line in lines:
+                upper = line.upper()
+                detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
+                if level == "all" or detected == level:
+                    rows.append({"source": name, "level": detected, "message": line})
+    rows = rows[-limit:]
+    return {"items": rows, "sources": {name: str(path) for name, path in paths.items()},
+            "count": len(rows), "updated_at": time.time()}
+
+
 def _update_preferences_path() -> Path:
     path = resolve_data_path(settings.data_dir) / "update_settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -468,6 +544,36 @@ def get_update_settings():
     return {"settings": preferences, "current_version": current.get("version", "unknown"),
             "available_update": available, "check_interval_hours": 1,
             "source": "github.com/RomanKarb/GraphSieve"}
+
+
+@router.post('/system/updates/check', dependencies=[Depends(require_admin)])
+def check_updates_now():
+    try:
+        import urllib.request
+        url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+        request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            manifest = json.loads(response.read().decode("utf-8"))
+        if not isinstance(manifest, dict) or not manifest.get("version"):
+            raise ValueError("GitHub вернул некорректный version.json.")
+        current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+        def version_tuple(value):
+            parts = [int(part) for part in str(value).split(".")[:3]]
+            return tuple((parts + [0, 0, 0])[:3])
+        latest = str(manifest["version"])
+        installed = str(current.get("version", "0.0.0"))
+        available = version_tuple(latest) > version_tuple(installed)
+        target = resolve_data_path(settings.data_dir) / "update_available.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if available:
+            target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+        return {"ok": True, "available": available, "current_version": installed,
+                "latest_version": latest, "manifest": manifest if available else None,
+                "message": f"Доступно обновление {latest}." if available else f"Установлена последняя версия ({installed})."}
+    except Exception as exc:
+        raise HTTPException(502, f"Не удалось проверить обновления GitHub: {exc}")
 
 
 @router.post('/system/updates', dependencies=[Depends(require_admin)])
