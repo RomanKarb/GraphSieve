@@ -1119,3 +1119,9 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 
 .progress-track.paused-progress{background:color-mix(in srgb,var(--accent) 12%,var(--surface-2));overflow:hidden}
 .progress-track.paused-progress i{width:100%!important;animation:none!important;transform:none!important;opacity:.38;transition:none!important}
+
+/* Runtime manager: grouped module inventory and compact configuration controls. */
+.module-category{display:flex;flex-direction:column;gap:10px}.module-category-head{display:flex;align-items:center;justify-content:space-between;padding:2px 2px 0}.module-category-head h3{margin:0;font-size:13px;font-weight:750}.module-category-head span{font-size:10px;color:var(--muted)}
+.module-description{margin:0;color:var(--muted);font-size:11px;line-height:1.55;min-height:34px}.module-source{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:10px;min-width:0}.module-source code{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:6px 8px;border:1px solid var(--border);border-radius:7px;background:var(--surface-2);font-size:9px}.audio-model-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.audio-model-settings label{display:flex;flex-direction:column;gap:7px;font-size:11px;color:var(--muted)}.audio-model-settings select{width:100%;padding:10px 11px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:8px}.audio-model-settings small{font-size:10px;line-height:1.5;color:var(--muted)}
+[data-theme="light"] .module-source code{background:#f7f8fb;border-color:#e1e6ef}
+@media(max-width:760px){.audio-model-settings{grid-template-columns:1fr}.module-description{min-height:0}.module-category-head{padding-inline:3px}}
