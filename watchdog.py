@@ -66,6 +66,14 @@ def start_manager() -> subprocess.Popen:
         )
 
 
+
+def clear_watchdog_pid() -> None:
+    try:
+        if int(WATCHDOG_PID_FILE.read_text(encoding="ascii").strip()) == os.getpid():
+            WATCHDOG_PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+
 def main() -> int:
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     if not enabled():
@@ -82,6 +90,7 @@ def main() -> int:
         time.sleep(2.0)
         if not enabled() or intentional_exit():
             write_log("watchdog stopped by configuration or intentional shutdown")
+            clear_watchdog_pid()
             return 0
         alive = False
         if manager_pid > 0:
@@ -122,6 +131,7 @@ def main() -> int:
             except Exception:
                 pass
             write_log("restart limit reached (5 per hour); automatic recovery disabled to prevent a crash loop")
+            clear_watchdog_pid()
             return 2
         if intentional_exit():
             write_log("manager exited intentionally; no restart")
