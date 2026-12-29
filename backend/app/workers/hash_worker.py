@@ -45,8 +45,13 @@ class HashWorker:
         self._wake.set()
 
     def _pause_checkpoint(self):
+        waiting = False
         while not self._stop.is_set() and not self._resume_gate.wait(0.25):
-            pass
+            if not waiting and self.current is not None:
+                self.current = {**self.current, "waiting_for_pause": True}
+                waiting = True
+        if waiting and self.current is not None:
+            self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
 
     def stop(self):
         self._stop.set(); self._resume_gate.set(); self._wake.set()
