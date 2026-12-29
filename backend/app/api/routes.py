@@ -1837,6 +1837,15 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
             item.attempts=0;requeued_ai+=1
             media=db.get(MediaFile,item.file_id)
             if media: media.status='queued';media.stage='queued';media.progress=0;media.error=''
+        # A hash job cancelled while it was already reading the file may finish as
+        # hash_status=done without ever creating an AI job. An explicit Start
+        # re-creates that missing AI task rather than leaving the item stranded.
+        for media in db.scalars(select(MediaFile).where(scope_filter,MediaFile.status=='cancelled',MediaFile.hash_status=='done')).all():
+            existing=db.scalars(select(Job).where(Job.file_id==media.id)).all()
+            if not existing:
+                db.add(Job(file_id=media.id,status='queued',stage='queued'))
+                media.status='queued';media.stage='queued';media.progress=0;media.error=''
+                requeued_ai+=1
         db.commit()
         # Switching the scope makes the current workers yield the previous file
         # at their next safe checkpoint and pick work from this catalog.
@@ -1871,11 +1880,15 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
         if media and media.status!='completed':
             media.hash_status='cancelled';media.status='cancelled';media.stage='cancelled';media.progress=0;media.error=''
     if active_hash_file_id is not None:
-        current_hash=db.scalar(select(HashJob).where(HashJob.file_id==int(active_hash_file_id)))
+        current_hash=db.scalar(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+            HashJob.file_id==int(active_hash_file_id),scope_filter))
         if current_hash and current_hash.status=='processing':
             current_hash.queue_ai=False
             current_hash.status='cancelled'
             current_hash.error='Каталог отменён; активное хеширование завершится без постановки AI-задачи'
+            current_media=db.get(MediaFile,current_hash.file_id)
+            if current_media and current_media.status!='completed':
+                current_media.status='cancelled';current_media.stage='cancelled';current_media.progress=0
     db.commit()
     processing_scope.set_active_catalog_id(catalog_id)
     return {'ok':True,'action':action,'catalog_id':catalog_id,'cancelled_ai':cancelled_ai,
@@ -1889,6 +1902,7 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
 def processing(action:str):
     from app.workers.hash_worker import hash_worker
     if action=='start':
+        processing_scope.set_active_catalog_id(None)
         processor.start()
         hash_worker.resume()
     elif action=='pause':
