@@ -207,15 +207,15 @@ def main() -> int:
             log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping and rolling back")
             kill_tree(proc, log)
             restore_snapshot(snapshot, root, log)
-            shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
-            handoff_file.unlink(missing_ok=True)
             log_line(log, "starting restored previous supervisor")
             restored = start_manager(root, service_dir, log)
             if wait_for_ready(restored, state_file):
-                log_line(log, f"previous supervisor restored and healthy pid={restored.pid}")
+                shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                handoff_file.unlink(missing_ok=True)
+                log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; rollback snapshot committed")
                 return 2
             kill_tree(restored, log)
-            log_line(log, "CRITICAL: rollback completed but previous supervisor did not become healthy; backup retained if present")
+            log_line(log, "CRITICAL: previous supervisor did not become healthy; rollback snapshot retained for manual recovery")
             return 3
         except Exception as exc:
             log_line(log, f"CRITICAL handoff error: {exc!r}")
