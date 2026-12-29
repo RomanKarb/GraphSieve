@@ -1,8 +1,8 @@
 {
-  "version": "0.13.15",
+  "version": "0.13.16",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
   "published_at": "2026-12-29T00:00:00Z",
-  "release_notes": "Исправлена передача обновления новому диспетчеру, запуск скрытых фоновых процессов и системные уведомления Windows; усилена проверка архива обновления.",
+  "release_notes": "Исправлен первый переход со старого апдейтера: совместимый bootstrap перезапускает новый диспетчер; сохранены безопасный rollback, скрытый запуск и системные уведомления Windows.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }

@@ -1,11 +1,19 @@
 ﻿param(
     [string]$Version = 'новая версия',
-    [Parameter(Mandatory = $true)][string]$ProjectRoot,
-    [Parameter(Mandatory = $true)][string]$LogPath
+    [string]$ProjectRoot = '',
+    [string]$LogPath = '',
+    [switch]$NoBootstrap
 )
 
 $ErrorActionPreference = 'Stop'
 $Aumid = 'RoSH.GraphSieve.Desktop'
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    $ProjectRoot = Split-Path -Parent $PSScriptRoot
+}
+$ProjectRoot = [System.IO.Path]::GetFullPath($ProjectRoot)
+if ([string]::IsNullOrWhiteSpace($LogPath)) {
+    $LogPath = Join-Path $ProjectRoot '.runtime\service\notification.log'
+}
 
 function Write-NotificationLog {
     param([string]$Message)
@@ -19,8 +27,7 @@ function Write-NotificationLog {
     } catch { }
 }
 
-try {
-    $ProjectRoot = [System.IO.Path]::GetFullPath($ProjectRoot)
+function Register-GraphSieveToastIdentity {
     $startMenu = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs'
     $appFolder = Join-Path $startMenu 'GraphSieve'
     New-Item -ItemType Directory -Force -Path $appFolder | Out-Null
@@ -98,7 +105,52 @@ namespace RoSH.ToastInterop {
         }
         [Runtime.InteropServices.Marshal]::ReleaseComObject($shellLink) | Out-Null
     }
+}
 
+function Start-LegacySupervisorBootstrap {
+    $serviceDir = Join-Path $ProjectRoot '.runtime\service'
+    $pidFile = Join-Path $serviceDir 'manager.pid'
+    $stopFile = Join-Path $serviceDir 'stop.request'
+    $python = Join-Path $ProjectRoot 'backend\.venv\Scripts\python.exe'
+    $helper = Join-Path $ProjectRoot 'scripts\update_handoff.py'
+
+    if (-not (Test-Path -LiteralPath $pidFile)) {
+        Write-NotificationLog 'Legacy bootstrap skipped: manager.pid is missing.'
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $helper)) {
+        Write-NotificationLog 'Legacy bootstrap skipped: updated Python runtime or handoff helper is missing.'
+        return $false
+    }
+    if (Test-Path -LiteralPath $stopFile) {
+        Write-NotificationLog 'Legacy bootstrap skipped: a stop request already exists.'
+        return $false
+    }
+
+    $managerPid = 0
+    if (-not [int]::TryParse(([System.IO.File]::ReadAllText($pidFile)).Trim(), [ref]$managerPid) -or $managerPid -le 0) {
+        throw 'manager.pid contains an invalid process ID.'
+    }
+
+    [System.IO.File]::WriteAllText($stopFile, 'legacy updater bootstrap', [System.Text.Encoding]::ASCII)
+    Write-NotificationLog "Legacy updater handoff requested for manager PID $managerPid."
+    $pythonw = Join-Path $ProjectRoot 'backend\.venv\Scripts\pythonw.exe'
+    if (Test-Path -LiteralPath $pythonw) {
+        & $pythonw $helper --legacy-bootstrap --project-root $ProjectRoot --service-dir $serviceDir --old-manager-pid $managerPid
+        $bootstrapExitCode = $LASTEXITCODE
+    } else {
+        $argumentLine = '--legacy-bootstrap --project-root "{0}" --service-dir "{1}" --old-manager-pid {2}' -f $ProjectRoot, $serviceDir, $managerPid
+        $bootstrapProcess = Start-Process -FilePath $python -ArgumentList $argumentLine -WindowStyle Hidden -Wait -PassThru
+        $bootstrapExitCode = $bootstrapProcess.ExitCode
+    }
+    if ($bootstrapExitCode -ne 0) {
+        throw "Legacy supervisor bootstrap failed with exit code $bootstrapExitCode."
+    }
+    Write-NotificationLog 'Legacy updater bootstrap completed; new supervisor is healthy.'
+    return $true
+}
+
+function Show-GraphSieveToast {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
     $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
@@ -120,10 +172,41 @@ namespace RoSH.ToastInterop {
     $notification = [Windows.UI.Notifications.ToastNotification]::new($xml)
     $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($Aumid)
     $notifier.Show($notification)
-    Write-NotificationLog "Native Windows toast submitted successfully for version $Version (AUMID=$Aumid)."
-    exit 0
 }
-catch {
-    Write-NotificationLog ("Windows toast failed: " + $_.Exception.ToString())
-    exit 1
+
+$identityReady = $false
+try {
+    Register-GraphSieveToastIdentity
+    $identityReady = $true
+    Write-NotificationLog "GraphSieve toast identity registered (AUMID=$Aumid)."
+} catch {
+    Write-NotificationLog ("Windows toast identity registration failed: " + $_.Exception.ToString())
 }
+
+# Compatibility bridge: releases before 0.13.15 call this script with only -Version.
+# They cannot restart their already-loaded service.py, so this script requests a clean
+# stop and lets the freshly installed helper launch the new supervisor from disk.
+$bootstrapSucceeded = [bool]$NoBootstrap
+if (-not $NoBootstrap) {
+    try {
+        $bootstrapSucceeded = [bool](Start-LegacySupervisorBootstrap)
+    } catch {
+        $bootstrapSucceeded = $false
+        Write-NotificationLog ("Legacy supervisor bootstrap failed: " + $_.Exception.ToString())
+    }
+}
+
+if ($identityReady -and $bootstrapSucceeded) {
+    try {
+        Show-GraphSieveToast
+        Write-NotificationLog "Native Windows toast submitted successfully for version $Version (AUMID=$Aumid)."
+        exit 0
+    } catch {
+        Write-NotificationLog ("Windows toast failed: " + $_.Exception.ToString())
+        exit 1
+    }
+}
+if (-not $bootstrapSucceeded) {
+    Write-NotificationLog 'Toast suppressed because the legacy supervisor bootstrap did not complete.'
+}
+exit 1

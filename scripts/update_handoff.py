@@ -188,7 +188,7 @@ def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
         result = subprocess.run(
             [powershell, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
              "-File", str(script), "-Version", version, "-ProjectRoot", str(root),
-             "-LogPath", str(service_dir / "notification.log")],
+             "-LogPath", str(service_dir / "notification.log"), "-NoBootstrap"],
             cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=flags, timeout=30, check=False,
         )
@@ -197,19 +197,63 @@ def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
         log_line(log, f"Windows notification could not be displayed: {exc!r}")
 
 
+
+def legacy_bootstrap(root: Path, service_dir: Path, old_pid: int, log) -> int:
+    """One-time bridge for releases whose supervisor cannot hand off to a new updater."""
+    if old_pid <= 0:
+        raise RuntimeError("Invalid legacy supervisor PID.")
+    log_line(log, f"legacy bootstrap waiting for old supervisor pid={old_pid}")
+    if not wait_for_exit(old_pid, timeout=120.0):
+        raise RuntimeError("Legacy supervisor did not exit within 120 seconds; refusing to start a duplicate.")
+    watchdog_pid_file = service_dir / "watchdog.pid"
+    if watchdog_pid_file.is_file():
+        try:
+            watchdog_pid = int(watchdog_pid_file.read_text(encoding="ascii").strip())
+        except Exception:
+            watchdog_pid = 0
+        if watchdog_pid > 0 and not wait_for_exit(watchdog_pid, timeout=30.0):
+            raise RuntimeError("Legacy watchdog did not exit; refusing to start a second supervisor.")
+        watchdog_pid_file.unlink(missing_ok=True)
+    state_file = service_dir / "state.json"
+    for attempt in range(1, 3):
+        proc = None
+        try:
+            log_line(log, f"legacy bootstrap starting updated supervisor (attempt {attempt}/2)")
+            proc = start_manager(root, service_dir, log)
+            if wait_for_ready(proc, state_file, timeout=120.0):
+                log_line(log, f"legacy bootstrap completed; updated supervisor is healthy pid={proc.pid}")
+                return 0
+            log_line(log, f"legacy bootstrap readiness failed for pid={proc.pid}, rc={proc.poll()}")
+        except Exception as exc:
+            log_line(log, f"legacy bootstrap attempt {attempt} failed: {exc!r}")
+        if proc is not None:
+            kill_tree(proc, log)
+        if attempt < 2:
+            time.sleep(2.0)
+    raise RuntimeError("Updated supervisor did not become healthy after the legacy bootstrap retries.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project-root", required=True)
     parser.add_argument("--service-dir", required=True)
-    parser.add_argument("--handoff-file", required=True)
+    parser.add_argument("--handoff-file")
+    parser.add_argument("--legacy-bootstrap", action="store_true")
+    parser.add_argument("--old-manager-pid", type=int)
     args = parser.parse_args()
     root = Path(args.project_root).resolve()
     service_dir = Path(args.service_dir).resolve()
-    handoff_file = Path(args.handoff_file).resolve()
+    handoff_file = Path(args.handoff_file).resolve() if args.handoff_file else None
     log_path = service_dir / "service.log"
     service_dir.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         try:
+            if args.legacy_bootstrap:
+                if args.old_manager_pid is None:
+                    raise RuntimeError("--old-manager-pid is required for legacy bootstrap.")
+                return legacy_bootstrap(root, service_dir, args.old_manager_pid, log)
+            if handoff_file is None:
+                raise RuntimeError("--handoff-file is required for normal update handoff.")
             payload = json.loads(handoff_file.read_text(encoding="utf-8"))
             snapshot = payload["snapshot"]
             version = str(payload.get("version") or "unknown")
