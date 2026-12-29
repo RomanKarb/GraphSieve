@@ -88,11 +88,23 @@ def main() -> int:
             try:
                 if os.name == "nt":
                     import ctypes
-                    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, manager_pid)
+                    from ctypes import wintypes
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                    kernel32.OpenProcess.restype = wintypes.HANDLE
+                    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+                    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+                    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                    kernel32.CloseHandle.restype = wintypes.BOOL
+                    handle = kernel32.OpenProcess(0x1000, False, manager_pid)
                     if handle:
-                        code = ctypes.c_ulong()
-                        alive = bool(ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
-                        ctypes.windll.kernel32.CloseHandle(handle)
+                        code = wintypes.DWORD()
+                        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        alive = code.value == 259  # STILL_ACTIVE
+                        kernel32.CloseHandle(handle)
+                    else:
+                        alive = ctypes.get_last_error() == 5  # ACCESS_DENIED: assume PID still exists
                 else:
                     os.kill(manager_pid, 0)
                     alive = True
