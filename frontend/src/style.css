@@ -1072,3 +1072,6 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .module-log-lines{max-height:180px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}
 .model-config>button{align-self:flex-start}
 [data-theme="light"] .module-log-lines{background:#f5f7fb;color:#475467;border-color:#e1e6ef}
+
+.indeterminate-progress i{width:28%!important;animation:rosh-progress-sweep 1.8s ease-in-out infinite}
+@keyframes rosh-progress-sweep{0%{transform:translateX(-110%)}100%{transform:translateX(390%)}}
