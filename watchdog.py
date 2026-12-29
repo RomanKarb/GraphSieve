@@ -107,11 +107,13 @@ def main() -> int:
                     kernel32.CloseHandle.restype = wintypes.BOOL
                     handle = kernel32.OpenProcess(0x1000, False, manager_pid)
                     if handle:
-                        code = wintypes.DWORD()
-                        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                            raise ctypes.WinError(ctypes.get_last_error())
-                        alive = code.value == 259  # STILL_ACTIVE
-                        kernel32.CloseHandle(handle)
+                        try:
+                            code = wintypes.DWORD()
+                            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                                raise ctypes.WinError(ctypes.get_last_error())
+                            alive = code.value == 259  # STILL_ACTIVE
+                        finally:
+                            kernel32.CloseHandle(handle)
                     else:
                         alive = ctypes.get_last_error() == 5  # ACCESS_DENIED: assume PID still exists
                 else:
@@ -135,6 +137,7 @@ def main() -> int:
             return 2
         if intentional_exit():
             write_log("manager exited intentionally; no restart")
+            clear_watchdog_pid()
             return 0
         try:
             child = start_manager()
