@@ -1209,7 +1209,9 @@ def processing_capabilities(actor:User=Depends(require_user)):
     return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
             'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
                         'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
-                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure,'compute_device_mode':settings.compute_device_mode}}
+                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure,'compute_device_mode':settings.compute_device_mode,
+                        'resource_gpu_free_mb':settings.resource_gpu_free_mb,'resource_cpu_limit':settings.resource_cpu_limit,
+                        'resource_memory_limit':settings.resource_memory_limit}}
 
 
 @router.post('/queue/hash/build-perceptual')
