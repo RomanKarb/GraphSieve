@@ -45,6 +45,14 @@ async def _map_tile_lock(key:str)->asyncio.Lock:
         if lock is None:
             lock=asyncio.Lock()
             _MAP_TILE_LOCKS[key]=lock
+        # Bound idle lock metadata without evicting locks that have in-flight
+        # requests waiting on them.
+        if len(_MAP_TILE_LOCKS)>4096:
+            for old_key,old_lock in list(_MAP_TILE_LOCKS.items()):
+                if old_key!=key and not old_lock.locked():
+                    _MAP_TILE_LOCKS.pop(old_key,None)
+                    if len(_MAP_TILE_LOCKS)<=3072:
+                        break
         return lock
 
 
@@ -192,10 +200,6 @@ async def map_tile(z:int,x:int,y:int,request:Request,actor:User=Depends(require_
                 response_headers['Warning']='110 - "Response is stale; upstream tile unavailable"'
                 return Response(tile_path.read_bytes(),media_type='image/png',headers=response_headers)
             raise HTTPException(503,f'Не удалось загрузить карту OpenStreetMap: {exc}') from exc
-        finally:
-            async with _MAP_TILE_LOCKS_GUARD:
-                if _MAP_TILE_LOCKS.get(cache_key) is lock:
-                    _MAP_TILE_LOCKS.pop(cache_key,None)
 
 
 def _verify_unlock_password(db: Session, scope_key: str, stored_hash: str | None, supplied: str, invalid_message: str) -> None:
