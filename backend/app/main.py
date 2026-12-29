@@ -247,7 +247,7 @@ async def status_socket(ws: WebSocket):
     try:
         while True:
             from app.workers.hash_worker import hash_worker
-            await ws.send_json({'running': processor.running or bool(hash_worker._thread and hash_worker._thread.is_alive()),
+            await ws.send_json({'running': processor.running or hash_worker.current is not None or (processor.paused and hash_worker.paused),
                                 'paused': processor.paused and hash_worker.paused,
                                 'ai_paused': processor.paused, 'hash_paused': hash_worker.paused,
                                 'hash_running': bool(hash_worker._thread and hash_worker._thread.is_alive()),
