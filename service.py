@@ -155,7 +155,9 @@ def apply_project_update(manifest: dict, log) -> None:
     if python.is_file():
         requirements = ROOT / "backend" / "requirements.txt"
         if requirements.is_file():
-            log.write(f"[{utc_now()}] updating backend dependencies\\n"); log.flush()
+            log.write(f"[{utc_now()}] ensuring pip and updating backend dependencies\\n"); log.flush()
+            subprocess.run([str(python), "-m", "ensurepip", "--upgrade"], cwd=str(ROOT / "backend"),
+                           check=True, timeout=300, stdout=log, stderr=subprocess.STDOUT)
             subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)],
                            cwd=str(ROOT / "backend"), check=True, timeout=1800,
                            stdout=log, stderr=subprocess.STDOUT)
