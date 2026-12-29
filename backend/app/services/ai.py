@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import base64, json
+import base64, json, time
 from io import BytesIO
 from pathlib import Path
 import httpx
@@ -10,6 +10,8 @@ class OllamaService:
         self.base=settings.ollama_url.rstrip('/')
         self.models_source = '/api/tags'
         self.models_warning = ''
+        self._model_cache = []
+        self._model_cache_at = 0.0
         try:
             from app.services.modules import module_registry
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
@@ -23,6 +25,41 @@ class OllamaService:
         if "not found" in body and ("model" in body or "pull" in body):
             return False
         return True
+
+    @staticmethod
+    def _model_key(name: str) -> str:
+        value = str(name or '').strip().casefold()
+        return value[:-7] if value.endswith(':latest') else value
+
+    async def _ensure_model_installed(self, requested: str) -> list[dict]:
+        """Fail before generation when the configured model is not installed."""
+        requested = str(requested or '').strip()
+        if not requested:
+            raise RuntimeError('В настройках Ollama не назначена модель для этой AI-задачи.')
+        now = time.monotonic()
+        if now - self._model_cache_at > 20.0:
+            try:
+                self._model_cache = await self.models()
+                self._model_cache_at = now
+            except Exception as exc:
+                raise RuntimeError(
+                    f'Не удалось проверить установленные модели Ollama по адресу {self.base}: {exc}'
+                ) from exc
+        available = self._model_cache or []
+        wanted = self._model_key(requested)
+        names = [
+            str(item.get('name') or item.get('model') or '').strip()
+            for item in available if isinstance(item, dict)
+        ]
+        if not any(self._model_key(name) == wanted for name in names):
+            installed = ', '.join(name for name in names if name) or 'нет установленных моделей'
+            raise RuntimeError(
+                f"Модель Ollama '{requested}' не найдена на сервере {self.base}. "
+                f"Установленные модели: {installed}. "
+                f"Установи именно '{requested}' на странице «AI-модели» или исправь назначение модели в настройках. "
+                f"До появления модели запрос /api/generate будет возвращать 404."
+            )
+        return available
 
     @property
     def keep_alive(self) -> str | int:
@@ -104,19 +141,32 @@ class OllamaService:
     async def generate(self,prompt:str,model:str|None=None,images:list[str]|None=None,options:dict|None=None):
         selected_model=model or settings.text_model
         options=options or {'temperature':0.15}
+        # /api/generate returns HTTP 404 for a missing model on a valid Ollama
+        # server. Check /api/tags first so that this is not confused with an
+        # unsupported endpoint and so hundreds of queue jobs do not retry it.
+        await self._ensure_model_installed(selected_model)
         payload={'model':selected_model,'prompt':prompt,'stream':False,'keep_alive':self.keep_alive,'options':options}
         if images: payload['images']=images
         async with httpx.AsyncClient(timeout=600) as client:
             native_status = None
+            native_body = ''
             try:
                 response=await client.post(f'{self.base}/api/generate',json=payload)
                 response.raise_for_status()
                 self.api_compatibility='native-generate'
                 return response.json().get('response','')
             except httpx.HTTPStatusError as exc:
-                if not self._is_missing_endpoint(exc):
-                    raise
                 native_status = exc.response.status_code
+                native_body = (exc.response.text or '')[:1200]
+                if exc.response.status_code == 404 and 'model' in native_body.casefold() and 'not found' in native_body.casefold():
+                    raise RuntimeError(
+                        f"Ollama не нашла модель '{selected_model}' для /api/generate: {native_body}. "
+                        f"Проверь назначение Vision-модели и наличие модели в /api/tags."
+                    ) from exc
+                if not self._is_missing_endpoint(exc):
+                    raise RuntimeError(
+                        f'Ollama /api/generate вернула HTTP {native_status}: {native_body or exc.response.reason_phrase}'
+                    ) from exc
 
             # Native /api/chat supports both text and base64 images and is the
             # preferred fallback when a local proxy omits /api/generate.
@@ -128,19 +178,26 @@ class OllamaService:
                 'options':options,
             }
             chat_status = None
+            chat_body = ''
             try:
                 response=await client.post(f'{self.base}/api/chat',json=chat_payload)
                 response.raise_for_status()
                 self.api_compatibility='native-chat-fallback'
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as exc:
-                if not self._is_missing_endpoint(exc):
-                    raise
                 chat_status = exc.response.status_code
+                chat_body = (exc.response.text or '')[:1200]
+                if exc.response.status_code == 404 and 'model' in chat_body.casefold() and 'not found' in chat_body.casefold():
+                    raise RuntimeError(
+                        f"Ollama не нашла модель '{selected_model}' для /api/chat: {chat_body}. "
+                        f"Проверь назначение модели и /api/tags."
+                    ) from exc
+                if not self._is_missing_endpoint(exc):
+                    raise RuntimeError(
+                        f'Ollama /api/chat вернула HTTP {chat_status}: {chat_body or exc.response.reason_phrase}'
+                    ) from exc
 
-            # Last resort for OpenAI-compatible Ollama gateways. The standard
-            # API route above remains first because it carries Ollama keep_alive
-            # and native image payloads without translation.
+            # Last resort for OpenAI-compatible Ollama gateways.
             content=[{'type':'text','text':prompt}]
             for encoded in images or []:
                 content.append({'type':'image_url','image_url':{'url':f'data:image/jpeg;base64,{encoded}'}})
@@ -154,11 +211,12 @@ class OllamaService:
                 response=await client.post(f'{self.base}/v1/chat/completions',json=openai_payload)
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
+                openai_body=(exc.response.text or '')[:1200]
                 raise RuntimeError(
-                    f'Ollama не предоставляет рабочий endpoint генерации. '
-                    f'/api/generate вернул HTTP {native_status}; '
-                    f'/api/chat вернул HTTP {chat_status}; '
-                    f'/v1/chat/completions вернул HTTP {exc.response.status_code}. '
+                    f'Ollama не предоставляет рабочий endpoint генерации для модели {selected_model}. '
+                    f'/api/generate: HTTP {native_status} {native_body}; '
+                    f'/api/chat: HTTP {chat_status} {chat_body}; '
+                    f'/v1/chat/completions: HTTP {exc.response.status_code} {openai_body}. '
                     f'Проверь URL Ollama: {self.base}'
                 ) from exc
             self.api_compatibility='openai-chat-fallback'
