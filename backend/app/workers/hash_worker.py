@@ -161,20 +161,23 @@ class HashWorker:
                 job.status="done"; job.error=""; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                 # A catalog cancel may mark the in-flight hash row while this
                 # file is being read. Preserve the hash result, but do not enqueue AI.
-                auto_ai=bool(not was_cancelled and (job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at)))
+                # The old AI image path failed with NameError after calling a
+                # pHash function that was never imported. Recover that exact class
+                # of failed AI task once the primary file hashes are complete.
+                failed_phash_job=db.scalar(
+                    select(Job).where(
+                        Job.file_id==file_id,
+                        Job.status=='error',
+                        Job.error.ilike("%perceptual_hash%not defined%"),
+                    ).order_by(Job.id.desc()).limit(1)
+                )
+                auto_ai=bool(not was_cancelled and (
+                    job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at) or failed_phash_job
+                ))
                 job.queue_ai=False
                 if auto_ai:
                     ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
                     if not ai_job:
-                        # Recover only the known AI jobs that were incorrectly
-                        # failed by the old undefined perceptual_hash call.
-                        failed_phash_job=db.scalar(
-                            select(Job).where(
-                                Job.file_id==file_id,
-                                Job.status=='error',
-                                Job.error.ilike("%perceptual_hash%not defined%"),
-                            ).order_by(Job.id.desc()).limit(1)
-                        )
                         if failed_phash_job:
                             failed_phash_job.status='queued'
                             failed_phash_job.stage='queued'
