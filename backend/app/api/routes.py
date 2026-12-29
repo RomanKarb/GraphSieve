@@ -454,16 +454,17 @@ def get_update_settings():
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
     except Exception:
         current = {"version": "0.11.4"}
+    preferences = _update_preferences()
     available = None
     try:
         candidate = json.loads((resolve_data_path(settings.data_dir) / "update_available.json").read_text(encoding="utf-8"))
         installed_parts = tuple(int(x) for x in str(current.get("version", "0")).split(".")[:3])
         candidate_parts = tuple(int(x) for x in str(candidate.get("version", "0")).split(".")[:3])
-        if candidate_parts > installed_parts:
+        if preferences["enabled"] and candidate_parts > installed_parts:
             available = candidate
     except Exception:
         pass
-    return {"settings": _update_preferences(), "current_version": current.get("version", "unknown"),
+    return {"settings": preferences, "current_version": current.get("version", "unknown"),
             "available_update": available, "check_interval_hours": 1,
             "source": "github.com/RomanKarb/GraphSieve"}
 
