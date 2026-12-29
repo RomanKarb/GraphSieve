@@ -862,8 +862,7 @@ class Processor:
             # mode must never silently select CPU or use a CPU-only audio engine.
             compute_mode=getattr(settings,'compute_device_mode','auto')
             if compute_mode=='gpu' and engine in {'whisper_cpp','vosk'}:
-                logger.error('GPU mode: выбранный движок %s не поддерживает CUDA в текущей конфигурации.',engine)
-                return ''
+                raise RuntimeError(f'В режиме GPU выбранный Whisper движок {engine} не использует CUDA в текущей конфигурации. Выбери faster-whisper/WhisperX с CUDA либо режим CPU/авто.')
             whisper_device='cpu'
             whisper_compute='int8'
             if compute_mode in {'auto','gpu','balanced'} and engine in {'faster_whisper','whisperx'}:
