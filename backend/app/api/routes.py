@@ -1408,8 +1408,34 @@ async def models():
 async def pull_model(payload:dict):
     name=str(payload.get('name','')).strip()
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}',name): raise HTTPException(400,'Некорректное имя модели')
-    try: return await OllamaService().pull(name)
-    except Exception as exc: raise HTTPException(502,f'Не удалось скачать модель: {exc}')
+    service=OllamaService()
+    last_publish=0.0
+    latest={'status':'starting','completed':0,'total':0,'model':name}
+    try:
+        # Ollama's streaming pull endpoint reports real byte progress. Publish a
+        # throttled snapshot (at most once every two seconds) instead of one event
+        # per layer/chunk, keeping the UI live without flooding every client.
+        async with httpx.AsyncClient(timeout=None) as client:
+            async with client.stream('POST',f'{service.base}/api/pull',json={'name':name,'stream':True}) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.strip(): continue
+                    try: payload_line=json.loads(line)
+                    except json.JSONDecodeError: continue
+                    latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
+                    now=time.monotonic()
+                    if now-last_publish>=2.0:
+                        await hub.publish({'type':'model.pull.progress',**latest})
+                        last_publish=now
+                    if payload_line.get('error'):
+                        raise RuntimeError(str(payload_line['error']))
+        latest.update({'status':'success','completed':latest.get('total') or latest.get('completed',0)})
+        await hub.publish({'type':'model.pull.completed',**latest})
+        return {'ok':True,'name':name,'status':'success'}
+    except Exception as exc:
+        latest.update({'status':'error','error':str(exc)[:1500]})
+        await hub.publish({'type':'model.pull.failed',**latest})
+        raise HTTPException(502,f'Не удалось скачать модель: {exc}')
 
 @router.post('/models/unload')
 async def unload_model(payload:dict):
