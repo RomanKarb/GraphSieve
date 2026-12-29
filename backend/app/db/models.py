@@ -108,6 +108,23 @@ class Job(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     retry_after: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     worker_id: Mapped[str] = mapped_column(String(80), default="")
+    resume_from_stage: Mapped[str] = mapped_column(String(50), default="")
+
+
+class JobStage(Base):
+    """Durable per-file stage ledger used by the processing summary and resume controls."""
+    __tablename__ = "job_stages"
+    __table_args__ = (UniqueConstraint("job_id", "stage", name="uq_job_stage"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    stage: Mapped[str] = mapped_column(String(50), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
 
 class HashJob(Base):
     """Durable lightweight hashing queue, independent from expensive AI analysis."""
