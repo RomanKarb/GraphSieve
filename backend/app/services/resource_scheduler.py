@@ -55,9 +55,13 @@ class ResourceScheduler:
                     )
                     if result.returncode == 0 and result.stdout.strip():
                         first = result.stdout.strip().splitlines()[0].split(",")
-                        name = first[0].strip()
-                        utilization = int(first[1].strip())
-                        used, total = int(first[2].strip()), int(first[3].strip())
+                        name = first[0].strip() or None
+                        def parse_metric(value):
+                            value = value.strip()
+                            return int(value) if value and value.upper() not in {"N/A", "[N/A]"} else None
+                        utilization = parse_metric(first[1]) if len(first) > 1 else None
+                        used = parse_metric(first[2]) if len(first) > 2 else None
+                        total = parse_metric(first[3]) if len(first) > 3 else None
                 except Exception:
                     pass
             from app.core.config import settings
