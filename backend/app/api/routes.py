@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, JobStage, HashJob, Event, MediaEvent, FaceRegion, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
 from app.services.ai import OllamaService
 from app.services.stores import GraphStore
@@ -22,6 +22,7 @@ from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
+from app.services.pipeline import pipeline_stages, STAGE_LABELS, infer_legacy_failed_stage
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
@@ -2130,6 +2131,225 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
         'file_id':current['file_id'],
         'file':current['name'],
         'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/7."
+    }
+
+
+@router.get('/processing/stage-summary')
+def processing_stage_summary(
+    catalog_id:int|None=Query(None,ge=1),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Per-stage counts for image and video jobs, backed by durable stage records."""
+    if catalog_id is not None and not db.get(Catalog,catalog_id):
+        raise HTTPException(404,'Каталог не найден.')
+    query=select(Job,MediaFile).join(MediaFile,MediaFile.id==Job.file_id).where(MediaFile.is_missing.is_(False))
+    if catalog_id is not None:
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            query=query.where(scope_filter)
+    rows=db.execute(query.order_by(Job.id.asc())).all()
+    visible=[]
+    session_id=_current_session(request)
+    for job,media in rows:
+        if actor.role!='owner' and _has_adult_marker(media.path,media.name):
+            continue
+        if media_adult_state(db,media,actor,session_id)=='forbidden':
+            continue
+        visible.append((job,media))
+    job_ids=[int(job.id) for job,_media in visible]
+    stage_rows=db.scalars(select(JobStage).where(JobStage.job_id.in_(job_ids))).all() if job_ids else []
+    by_job={}
+    for row in stage_rows:
+        by_job.setdefault(int(row.job_id),{})[row.stage]=row
+
+    buckets={
+        'image':{key:{'total':0,'completed':0,'skipped':0,'processing':0,'queued':0,'error':0,'inferred':0} for key in pipeline_stages('image')},
+        'video':{key:{'total':0,'completed':0,'skipped':0,'processing':0,'queued':0,'error':0,'inferred':0} for key in pipeline_stages('video')},
+    }
+    active=processor.current or {}
+    active_job_id=int(active.get('job_id') or 0)
+    active_details=None
+    for job,media in visible:
+        media_kind='video' if media.media_type=='video' else 'image'
+        plan=pipeline_stages(media_kind)
+        records=by_job.get(int(job.id),{})
+        inferred_stage=None
+        if job.status=='error' and not records:
+            inferred_stage=infer_legacy_failed_stage(job.error,media_kind)
+        if active_job_id==int(job.id):
+            active_details={'job_id':job.id,'file_id':media.id,'name':media.name,'media_type':media_kind,'stage':active.get('stage') or job.stage,'stage_label':active.get('stage_label') or STAGE_LABELS.get(str(job.stage or ''),str(job.stage or ''))}
+        for index,key in enumerate(plan):
+            bucket=buckets[media_kind][key]
+            bucket['total']+=1
+            record=records.get(key)
+            state=record.status if record else None
+            if state is None:
+                if job.status=='completed':
+                    state='completed'
+                    bucket['inferred']+=1
+                elif job.status=='processing':
+                    current_stage=str(job.stage or active.get('stage') or '')
+                    if current_stage in plan:
+                        current_index=plan.index(current_stage)
+                        if index<current_index:
+                            state='completed'; bucket['inferred']+=1
+                        elif index==current_index:
+                            state='processing'
+                        else:
+                            state='queued'
+                    else:
+                        state='queued'
+                elif job.status=='error':
+                    if inferred_stage and inferred_stage in plan:
+                        current_index=plan.index(inferred_stage)
+                        if index<current_index:
+                            state='completed'; bucket['inferred']+=1
+                        elif index==current_index:
+                            state='error'
+                        else:
+                            state='queued'
+                    else:
+                        state='error' if index==0 else 'queued'
+                else:
+                    resume_stage=str(getattr(job,'resume_from_stage','') or 'metadata')
+                    resume_index=plan.index(resume_stage) if resume_stage in plan else 0
+                    state='skipped' if index<resume_index else 'queued'
+            if state not in {'completed','skipped','processing','queued','error'}:
+                state='queued'
+            bucket[state]+=1
+
+    def serialize(kind):
+        plan=pipeline_stages(kind)
+        output=[]
+        for key in plan:
+            item=buckets[kind][key]
+            done=item['completed']+item['skipped']
+            remaining=max(0,item['total']-done)
+            output.append({
+                'key':key,'label':STAGE_LABELS.get(key,key),
+                **item,'done':done,'remaining':remaining,
+                'percent':round(done/item['total']*100,1) if item['total'] else 0.0,
+            })
+        return output
+
+    selected_catalog=db.get(Catalog,catalog_id) if catalog_id else None
+    return {
+        'catalog_id':catalog_id,
+        'catalog_name':selected_catalog.name if selected_catalog else 'Вся библиотека',
+        'total_jobs':len(visible),
+        'image_jobs':sum(1 for _job,media in visible if media.media_type=='image'),
+        'video_jobs':sum(1 for _job,media in visible if media.media_type=='video'),
+        'image_stages':serialize('image'),
+        'video_stages':serialize('video'),
+        'active':active_details,
+        'legacy_untracked_errors':sum(1 for job,_media in visible if job.status=='error' and not by_job.get(int(job.id))),
+    }
+
+
+@router.post('/processing/resume-stage')
+def processing_resume_stage(
+    payload:dict,
+    actor:User=Depends(require_admin),
+    db:Session=Depends(get_db),
+):
+    """Restart one active file or all failed files in the selected catalog from a chosen stage."""
+    stage=str(payload.get('stage') or '').strip()
+    scope=str(payload.get('scope') or 'current').strip()
+    catalog_id=payload.get('catalog_id')
+    try:
+        job_id=int(payload.get('job_id')) if payload.get('job_id') is not None else None
+        catalog_id=int(catalog_id) if catalog_id is not None else None
+    except (TypeError,ValueError):
+        raise HTTPException(400,'Некорректный ID задачи или каталога.')
+    if scope not in {'current','errors'}:
+        raise HTTPException(400,'Недопустимая область перезапуска.')
+    if scope=='current':
+        if not job_id:
+            current=processor.current or {}
+            job_id=int(current.get('job_id') or 0) or None
+        if not job_id:
+            raise HTTPException(409,'Сейчас нет активного AI-файла. Выбери режим ошибочных задач каталога.')
+        job=db.get(Job,job_id)
+        media=db.get(MediaFile,job.file_id) if job else None
+        if not job or not media:
+            raise HTTPException(404,'AI-задача или медиафайл не найдены.')
+        plan=pipeline_stages(media.media_type)
+        if stage not in plan:
+            raise HTTPException(400,f'Этап «{stage}» не подходит для типа {media.media_type}.')
+        if stage in {'summarization','grouping','embedding','graph'} and not (media.description or '').strip():
+            raise HTTPException(409,'У этого файла ещё нет сохранённого результата Ollama Vision. Начни с этапа «Ollama Vision».')
+        active_request=processor.request_stage_resume(job_id,stage)
+        if active_request.get('active'):
+            processor.resume()
+            return {
+                'ok':True,'queued':1,'active':True,'stage':stage,
+                'message':f"Запрошено безопасное продолжение файла «{media.name}» с этапа «{STAGE_LABELS.get(stage,stage)}». Текущая операция завершится на контрольной точке."
+            }
+        processor.queue_file_from_stage(job_id,media.id,stage)
+        processor.resume()
+        return {
+            'ok':True,'queued':1,'active':False,'stage':stage,
+            'message':f"Файл «{media.name}» поставлен в очередь с этапа «{STAGE_LABELS.get(stage,stage)}»."
+        }
+
+    if catalog_id is None or not db.get(Catalog,catalog_id):
+        raise HTTPException(400,'Для перезапуска ошибочных задач укажи существующий каталог.')
+    scope_filter=catalog_path_filter(db,catalog_id)
+    query=select(Job,MediaFile).join(MediaFile,MediaFile.id==Job.file_id).where(
+        Job.status=='error',MediaFile.is_missing.is_(False)
+    )
+    if scope_filter is not None:
+        query=query.where(scope_filter)
+    rows=db.execute(query.order_by(Job.id.asc())).all()
+    queued=0
+    incompatible=0
+    insufficient=0
+    now=datetime.utcnow()
+    for job,media in rows:
+        plan=pipeline_stages(media.media_type)
+        if stage not in plan:
+            incompatible+=1
+            continue
+        if stage in {'summarization','grouping','embedding','graph'} and not (media.description or '').strip():
+            insufficient+=1
+            continue
+        start_index=plan.index(stage)
+        records={
+            row.stage:row
+            for row in db.scalars(select(JobStage).where(JobStage.job_id==job.id)).all()
+        }
+        for index,key in enumerate(plan):
+            record=records.get(key)
+            if index<start_index:
+                if record is None:
+                    db.add(JobStage(job_id=job.id,stage=key,status='skipped',
+                                    error='Пропущен по выбранной точке продолжения.',completed_at=now,updated_at=now))
+                elif record.status not in {'completed','skipped'}:
+                    record.status='skipped'
+                    record.error='Пропущен оператором при продолжении с более позднего этапа.'
+                    record.completed_at=now
+                    record.updated_at=now
+            else:
+                if record is None:
+                    db.add(JobStage(job_id=job.id,stage=key,status='pending',updated_at=now))
+                else:
+                    record.status='pending'; record.error=''; record.started_at=None
+                    record.completed_at=None; record.updated_at=now
+        job.status='queued'; job.stage='queued'; job.error=''; job.attempts=0
+        job.retry_after=None; job.lease_until=None; job.worker_id=''
+        job.resume_from_stage=stage; job.heartbeat_at=now
+        media.status='queued'; media.stage='queued'; media.progress=0
+        media.error=''; media.analysis_fingerprint=''
+        queued+=1
+    db.commit()
+    if queued:
+        processor.resume()
+    return {
+        'ok':True,'queued':queued,'incompatible':incompatible,'insufficient_data':insufficient,
+        'stage':stage,
+        'message':f"В очередь с этапа «{STAGE_LABELS.get(stage,stage)}» поставлено ошибочных файлов: {queued}; неподходящий тип медиа: {incompatible}; недостаточно ранее сохранённых данных для позднего этапа: {insufficient}."
     }
 
 
