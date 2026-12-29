@@ -8,7 +8,7 @@ Pillow==11.1.0
 pillow-heif>=0.20.0
 watchdog==6.0.0
 faster-whisper==1.1.1
-qdrant-client==1.13.3
+qdrant-client==1.21.0
 kuzu==0.11.3
 pytesseract==0.3.13
 opencv-python-headless==4.10.0.84
