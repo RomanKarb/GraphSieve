@@ -63,6 +63,7 @@ class Processor:
         self.paused = True
 
     def resume(self):
+        self.stop_requested = False
         self.paused = False
         if not self.task or self.task.done():
             self.start()
