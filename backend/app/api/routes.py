@@ -1751,12 +1751,14 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
 def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     """Per-catalog queue state for the processing dashboard."""
     active_catalog_id=processing_scope.get_active_catalog_id()
-    current=processor.current or hash_worker.current or {}
-    current_catalog_id=current.get('catalog_id')
-    if current_catalog_id is None and current.get('path'):
-        current_catalog_id=catalog_id_for_path(db,current.get('path'))
-    if current.get('stage')=='waiting_for_resources' and current_catalog_id is None:
-        current_catalog_id=active_catalog_id
+    ai_current=processor.current or {}
+    hash_current=hash_worker.current or {}
+    if ai_current.get('stage')=='waiting_for_resources' and ai_current.get('catalog_id') is None:
+        ai_current={**ai_current,'catalog_id':active_catalog_id}
+    ai_catalog_id=ai_current.get('catalog_id')
+    hash_catalog_id=hash_current.get('catalog_id')
+    current_catalog_id=ai_catalog_id if ai_catalog_id is not None else hash_catalog_id
+    display_current=ai_current if ai_current.get('stage') else hash_current
     output=[]
     catalogs=db.scalars(select(Catalog).order_by(Catalog.id.asc())).all()
     for catalog in catalogs:
@@ -1768,13 +1770,16 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         ai_rows=db.query(Job.status,func.count(Job.id)).join(MediaFile,Job.file_id==MediaFile.id).filter(scope_filter).group_by(Job.status).all()
         hash_counts={str(status):int(count) for status,count in hash_rows}
         ai_counts={str(status):int(count) for status,count in ai_rows}
-        is_current=int(current_catalog_id or 0)==catalog.id
+        ai_is_current=int(ai_catalog_id or 0)==catalog.id
+        hash_is_current=int(hash_catalog_id or 0)==catalog.id
+        is_current=ai_is_current or hash_is_current
         is_selected=int(active_catalog_id or 0)==catalog.id
-        current_stage=current.get('stage') if is_current else ''
-        stage_index=int(current.get('stage_index') or (1 if current.get('path') and is_current and current.get('job_id') is None else 2)) if is_current else (
+        current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
+        current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
+        stage_index=int(current_item.get('stage_index') or (1 if hash_is_current else 2)) if is_current else (
             1 if hash_counts.get('pending',0)>0 else 2 if ai_counts.get('queued',0)>0 else 7
         )
-        stage_label=current.get('stage_label') if is_current else (
+        stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа') if is_current else (
             'Хеширование' if stage_index==1 else 'Ожидание AI-анализа' if stage_index==2 else 'Очередь завершена'
         )
         has_queue=bool(
@@ -1799,15 +1804,19 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'hash_cancelled':hash_counts.get('cancelled',0),'ai_queued':ai_counts.get('queued',0),
             'ai_processing':ai_counts.get('processing',0),'ai_completed':ai_counts.get('completed',0),
             'ai_error':ai_counts.get('error',0),'ai_cancelled':ai_counts.get('cancelled',0),
-            'has_queue':has_queue,'state':state,'is_current':is_current,'is_selected':is_selected,'paused':paused,
-            'current_file':current.get('name') if is_current else '',
-            'current_path':current.get('path') if is_current else '',
+            'has_queue':has_queue,'state':state,'is_current':is_current,'is_ai_current':ai_is_current,
+            'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
+            'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
+            'current_path':current_item.get('path') or '',
             'current_stage':current_stage,'stage_index':stage_index,'stage_total':7,'stage_label':stage_label,
-            'stage_progress':int(current.get('progress') or 0) if is_current else 0,
-            'hash_worker_running':hash_worker.status().get('running',False),
+            'stage_progress':int(current_item.get('progress') or 0) if is_current else 0,
+            'ai_current_file':ai_current.get('name') if ai_is_current else '',
+            'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
         })
     return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
-            'current':{k:v for k,v in current.items() if k not in {'resources'}},
+            'current':{k:v for k,v in display_current.items() if k not in {'resources'}},
+            'ai_current':{k:v for k,v in ai_current.items() if k not in {'resources'}},
+            'hash_current':{k:v for k,v in hash_current.items() if k not in {'resources'}},
             'paused':bool(processor.paused or hash_worker.paused)}
 
 
