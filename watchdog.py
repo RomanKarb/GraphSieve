@@ -102,7 +102,13 @@ def main() -> int:
         now = time.time()
         last_restarts = [value for value in last_restarts if now - value < 3600]
         if len(last_restarts) >= 5:
-            write_log("restart limit reached (5 per hour); watchdog disabled itself to prevent a crash loop")
+            try:
+                config = json.loads(CONFIG.read_text(encoding="utf-8"))
+                config["auto_restart_after_crash"] = False
+                CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            write_log("restart limit reached (5 per hour); automatic recovery disabled to prevent a crash loop")
             return 2
         if intentional_exit():
             write_log("manager exited intentionally; no restart")
