@@ -441,7 +441,7 @@ function MapPage(){
    const wrappedX=((x%tileCount)+tileCount)%tileCount;
    tiles.push({
     key:view.zoom+':'+x+':'+y,
-    url:`https://tile.openstreetmap.org/${view.zoom}/${wrappedX}/${y}.png`,
+    url:`/api/map/tiles/${view.zoom}/${wrappedX}/${y}`,
     left:x*MAP_TILE_SIZE-topLeft.x,
     top:y*MAP_TILE_SIZE-topLeft.y
    });
