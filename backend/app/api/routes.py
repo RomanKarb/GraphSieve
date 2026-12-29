@@ -2515,11 +2515,25 @@ def modules_uninstall(module_id: str):
     scale_label=('Регион / край' if zoom<=3 else 'Область' if zoom<=6 else
                  'Город / район' if zoom<=9 else 'Район / квартал' if zoom<=12 else
                  'Отдельные места' if zoom<=15 else 'Точные точки')
+    # The map intentionally includes only non-protected media. This SQL
+    # pre-filter avoids an N+1 privacy lookup for every pin and prevents even
+    # cluster counts from leaking the existence of locked/hidden assets.
+    adult_patterns=('%18+%','%18 plus%','%nsfw%','%adult%','%xxx%','%эротик%','%порно%','%для взрослых%')
+    group_marker=or_(Group.is_adult.is_(True), *[
+        expr for pattern in adult_patterns for expr in (
+            Group.name.ilike(pattern),Group.description.ilike(pattern),
+            Group.rules.ilike(pattern),Group.auto_created_from.ilike(pattern)
+        )
+    ])
+    protected_ids=select(GroupFile.file_id).join(Group,GroupFile.group_id==Group.id).where(group_marker)
+    path_marker=or_(*[MediaFile.path.ilike(pattern) for pattern in adult_patterns])
     stmt=select(MediaFile).where(
         MediaFile.gps_lat.is_not(None),MediaFile.gps_lon.is_not(None),
         MediaFile.gps_lat>=south,MediaFile.gps_lat<=north,
-        MediaFile.gps_lon.is_not(None),MediaFile.is_missing.is_(False),
-        MediaFile.is_hidden.is_(False),
+        MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False),
+        MediaFile.is_adult.is_(False),MediaFile.adult_classification!='suspected',
+        ~MediaFile.id.in_(protected_ids),
+        or_(MediaFile.adult_source=='reviewed',~path_marker),
     )
     if west<=east:
         stmt=stmt.where(MediaFile.gps_lon>=west,MediaFile.gps_lon<=east)
@@ -2537,7 +2551,6 @@ def modules_uninstall(module_id: str):
     scan_limit=30000
     batch_size=750
     offset=0
-    session_id=_current_session(request)
     while scanned<scan_limit:
         batch=db.scalars(stmt.offset(offset).limit(min(batch_size,scan_limit-scanned))).all()
         if not batch:
@@ -2545,8 +2558,6 @@ def modules_uninstall(module_id: str):
         offset+=len(batch)
         scanned+=len(batch)
         for media in batch:
-            if media_adult_state(db,media,actor,session_id)!='safe':
-                continue
             lat=float(media.gps_lat); lon=float(media.gps_lon)
             key=(round(lat,precision),round(lon,precision))
             group=groups.get(key)
