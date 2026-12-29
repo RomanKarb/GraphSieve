@@ -51,16 +51,25 @@ class Processor:
             loop.call_soon_threadsafe(self._start_on_loop)
 
     def _start_on_loop(self):
+        # Enqueue/wake calls must never resume a queue that an operator paused.
         if self.task and not self.task.done():
-            self.paused = False
+            return
+        if self.paused:
             return
         self.stop_requested = False
-        self.paused = False
         self.task = asyncio.create_task(self.loop())
 
-    def pause(self): self.paused = True
-    def resume(self): self.paused = False; self.start()
-    def stop(self): self.stop_requested = True; self.paused = False
+    def pause(self):
+        self.paused = True
+
+    def resume(self):
+        self.paused = False
+        if not self.task or self.task.done():
+            self.start()
+
+    def stop(self):
+        self.stop_requested = True
+        self.paused = False
 
     async def _pause_checkpoint(self):
         """Cooperatively pause between non-interruptible inference stages."""
@@ -159,6 +168,7 @@ class Processor:
             media.duration=float(meta.get('duration') or 0)
             media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
             media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+            await self._pause_checkpoint()
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
@@ -194,9 +204,12 @@ class Processor:
             await self._pause_checkpoint()
             thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
             ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
+            await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
+            await self._pause_checkpoint()
             if settings.enable_perceptual_hash:
                 phash=await asyncio.to_thread(perceptual_hash,path)
+                await self._pause_checkpoint()
                 with SessionLocal() as hash_db:
                     item=hash_db.get(MediaFile,file_id)
                     if item: item.perceptual_hash=phash; hash_db.commit()
@@ -273,6 +286,7 @@ class Processor:
             group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
             db.commit()
 
+        await self._pause_checkpoint()
         try:
             vector=await self.ai.embed(all_text[:16000])
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
