@@ -1899,7 +1899,8 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
             if current_media and current_media.status!='completed':
                 current_media.status='cancelled';current_media.stage='cancelled';current_media.progress=0
     db.commit()
-    processing_scope.set_active_catalog_id(catalog_id)
+    # Cancelling a queued catalog must not steal the active worker scope from
+    # a different catalog that is currently being processed.
     return {'ok':True,'action':action,'catalog_id':catalog_id,'cancelled_ai':cancelled_ai,
             'cancelled_hash':cancelled_hash,'current_file_finishes':bool(
                 (processor.current or {}).get('catalog_id')==catalog_id or
