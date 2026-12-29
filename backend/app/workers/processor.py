@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, hashlib, json, os, shutil, subprocess
+import asyncio, hashlib, json, os, shutil, subprocess, logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -16,6 +16,7 @@ from app.services.advanced_media import scene_frames
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
+logger = logging.getLogger(__name__)
 
 class Processor:
     def __init__(self):
@@ -502,20 +503,32 @@ class Processor:
             engine=registry.get('audio_engine','faster_whisper')
             model_name=settings.whisper_model
             if not module_registry.is_enabled(engine if engine in {'faster_whisper','whisperx','vosk','whisper_cpp'} else 'faster_whisper'):return ''
-            # faster-whisper / WhisperX can use CUDA. Select it only when the
-            # configured policy allows it and the GPU has enough free VRAM.
+            # faster-whisper / WhisperX use CUDA through CTranslate2. Strict GPU
+            # mode must never silently select CPU or use a CPU-only audio engine.
+            compute_mode=getattr(settings,'compute_device_mode','auto')
+            if compute_mode=='gpu' and engine in {'whisper_cpp','vosk'}:
+                logger.error('GPU mode: выбранный движок %s не поддерживает CUDA в текущей конфигурации.',engine)
+                return ''
             whisper_device='cpu'
             whisper_compute='int8'
-            if getattr(settings,'compute_device_mode','auto') in {'auto','gpu','balanced'}:
+            if compute_mode in {'auto','gpu','balanced'} and engine in {'faster_whisper','whisperx'}:
                 try:
                     import ctranslate2
-                    from app.services.resource_scheduler import scheduler
-                    snap=scheduler.snapshot()
-                    free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
-                    if ctranslate2.get_cuda_device_count()>0 and free_vram>=max(settings.resource_gpu_free_mb,1200):
-                        whisper_device='cuda'; whisper_compute='float16'
-                except Exception:
-                    pass
+                    cuda_devices=int(ctranslate2.get_cuda_device_count())
+                except Exception as exc:
+                    cuda_devices=0
+                    if compute_mode=='gpu':
+                        raise RuntimeError(f'GPU Whisper требует CUDA-сборку CTranslate2. Сейчас CUDA недоступна: {exc}') from exc
+                from app.services.resource_scheduler import scheduler
+                snap=scheduler.snapshot()
+                free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
+                required=max(settings.resource_gpu_free_mb,1200)
+                if compute_mode=='gpu' and cuda_devices<1:
+                    raise RuntimeError('GPU Whisper требует CUDA-сборку CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. Установка PyTorch сама по себе этого не гарантирует.')
+                if compute_mode=='gpu' and free_vram<required:
+                    raise RuntimeError(f'Недостаточно свободной VRAM для Whisper GPU: {free_vram} МБ, требуется {required} МБ.')
+                if cuda_devices>0 and free_vram>=required:
+                    whisper_device='cuda'; whisper_compute='float16'
             if engine=='whisperx':
                 import whisperx
                 cache_key=f'whisperx:{model_name}:{whisper_device}:{whisper_compute}'
@@ -577,7 +590,8 @@ class Processor:
                 return '\n'.join(f"{s.start:.2f}-{s.end:.2f}: {s.text.strip()}" for s in segments),info.language
             text,language=await asyncio.to_thread(run)
             return f"[language: {language}]\n{text}" if text else ''
-        except Exception:
+        except Exception as exc:
+            logger.exception('Ошибка транскрибации %s: %s',path,exc)
             return ''
 
 processor=Processor()
