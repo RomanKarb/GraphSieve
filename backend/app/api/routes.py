@@ -311,7 +311,7 @@ def health():
 @router.get('/dashboard')
 def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     count=lambda stmt: db.scalar(stmt) or 0
-    media_filters=[]
+    media_filters=[MediaFile.is_hidden.is_(False)]
     catalog_filters=[]
     if actor.role!='owner':
         # Do not leak protected-media counts through aggregate dashboard cards.
@@ -1252,10 +1252,10 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
 @router.get('/duplicates')
 def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     page=max(1,page)
-    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
+    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None),MediaFile.is_hidden.is_(False)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
     groups=[]
     for digest in hashes:
-        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest).order_by(MediaFile.id)).all()
+        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest,MediaFile.is_hidden.is_(False)).order_by(MediaFile.id)).all()
         visible=[]
         for item in files:
             state=media_adult_state(db,item,actor,_current_session(request))
@@ -1553,7 +1553,7 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
     if not group: raise HTTPException(404,'Группа не найдена')
     group_state=group_adult_state(db,group,actor,_current_session(request))
     if group_state=='forbidden': raise HTTPException(404,'Группа не найдена')
-    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
+    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
     rows=db.scalars(stmt.offset((max(1,page)-1)*48).limit(144)).all()
     items=[]
     for f in rows:
@@ -1994,9 +1994,9 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                  request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     term=q.strip()
     if len(term)<2: raise HTTPException(400,'Запрос должен содержать минимум два символа')
-    stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False))
     if kind in ('image','video'): stmt=stmt.where(MediaFile.media_type==kind)
-    if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
+    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(MediaFile.mtime,'unixepoch'),MediaFile.created_at))==str(year))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
     pattern=f'%{term}%'
     lexical=db.scalars(stmt.where(or_(MediaFile.name.ilike(pattern),MediaFile.path.ilike(pattern),MediaFile.description.ilike(pattern),MediaFile.transcript.ilike(pattern),MediaFile.ocr_text.ilike(pattern),MediaFile.tags.ilike(pattern))).limit(150)).unique().all()
@@ -2071,7 +2071,7 @@ def places(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
 
 @router.get('/faces')
 def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
+    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
     visible=[media_dict(f) for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
     return {"enabled":settings.enable_face_detection,"items":visible}
 
