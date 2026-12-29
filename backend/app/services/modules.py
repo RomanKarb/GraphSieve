@@ -392,7 +392,8 @@ class ModuleRegistry:
    say('Удаляю CPU-wheel PyTorch и принудительно устанавливаю CUDA 12.6 wheel из официального индекса. Повторная загрузка может занять несколько гигабайт.')
    p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=True,python_executable=self._module_python(key))
    if p.returncode: raise RuntimeError((p.stdout or 'Установка CUDA PyTorch завершилась с ошибкой')[-3000:])
-   check=subprocess.run([sys.executable,'-c',"import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=90,cwd=str(_project_root()))
+   target_python=self._module_python(key)
+   check=subprocess.run([target_python,'-c',"import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=90,cwd=str(_project_root()))
    output=(check.stdout or check.stderr or '').strip()
    say(output)
    lines=output.splitlines()
@@ -403,18 +404,16 @@ class ModuleRegistry:
    self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти GraphSieve.')
    return self.scan()
   if key == 'siglip':
-   torch_installed=False; cuda_ready=False
-   try:
-    import torch
-    torch_installed=True; cuda_ready=bool(torch.cuda.is_available())
-   except Exception: pass
-   if settings.compute_device_mode in {'gpu','balanced'} and not cuda_ready:
-    say('Сначала устанавливаю или обновляю PyTorch до официальной CUDA-сборки…')
-    self.install('pytorch_cuda',log)
-   elif not torch_installed:
-    say('Устанавливаю PyTorch в окружение проекта…')
-    p=_run_python_package_manager('install',['torch'],3600,log,python_executable=self._module_python(key))
+   target_python=self._module_python(key)
+   probe=subprocess.run([target_python,'-c',"import torch; print(torch.cuda.is_available())"],capture_output=True,text=True,timeout=45)
+   torch_installed=(probe.returncode==0)
+   cuda_ready=(torch_installed and probe.stdout.strip().splitlines()[-1].lower()=='true')
+   if not torch_installed:
+    say('PyTorch не найден. Устанавливаю обычную зависимость PyTorch; для CUDA выбери отдельный модуль «PyTorch CUDA» на странице «Модули».')
+    p=_run_python_package_manager('install',['torch'],3600,log,python_executable=target_python)
     if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить PyTorch')[-3000:])
+   if settings.compute_device_mode == 'gpu' and not cuda_ready:
+    raise RuntimeError('В строгом GPU-режиме SigLIP не запускается на CPU. Установи/проверь модуль «PyTorch CUDA» на странице «Модули» и повтори запуск.')
    say('Устанавливаю Transformers для SigLIP…')
    p=_run_python_package_manager('install',['transformers'],3600,log,python_executable=self._module_python(key))
    if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить Transformers')[-3000:])
