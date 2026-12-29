@@ -148,7 +148,7 @@ function AppShell(){
               <Route path="/memory-chat" element={<ChatPage notify={notify}/>}/>
               <Route path="/faces" element={<FacesPage notify={notify}/>}/>
               <Route path="/duplicates" element={<DuplicatesPage notify={notify} currentUser={user}/>}/>
-              <Route path="/settings" element={<SettingsPage notify={notify} currentUser={user}/>}/>
+              <Route path="/settings/*" element={<SettingsPage notify={notify} currentUser={user}/>}/>
               <Route path="/accounts" element={<AccountsPage currentUser={user} notify={notify}/>}/>
               <Route path="*" element={<Navigate to="/overview" replace/>}/>
             </Routes>
