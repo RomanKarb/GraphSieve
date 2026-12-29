@@ -456,6 +456,8 @@ class Processor:
         for old in frame_dir.glob('*.jpg'):
             try: old.unlink()
             except OSError: pass
+        # Scene extraction is not interruptible while FFmpeg is running; pause immediately after it.
+        await self._pause_checkpoint()
         frames=await asyncio.to_thread(
             scene_frames, path, str(frame_dir),
             interval_seconds=max(1,int(settings.video_frame_interval)),
@@ -463,6 +465,7 @@ class Processor:
             min_scene_seconds=float(settings.scene_min_seconds),
             threshold=float(settings.scene_detection_threshold), use_scenes=bool(settings.enable_scene_detection), duration_seconds=float(duration or 0),
         )
+        await self._pause_checkpoint()
         # Drop visually redundant samples (near-identical consecutive frames).
         unique=[]; hashes=[]
         try:
@@ -479,20 +482,27 @@ class Processor:
             unique=frames
         descriptions=[]; ocr_parts=[]
         for frame_path,stamp in unique:
+            await self._pause_checkpoint()
             try:
                 with scheduler.inference_lock():
                     description=await self.ai.describe_image(frame_path,context=context+f' Видеокадр примерно на {int(stamp)} секунде.')
                 descriptions.append(f"[{int(stamp)}s] {description.get('description','')}")
+                await self._pause_checkpoint()
                 text=await asyncio.to_thread(extract_ocr,frame_path)
+                await self._pause_checkpoint()
                 if text: ocr_parts.append(f"[{int(stamp)}s] {text}")
             except Exception: continue
+        await self._pause_checkpoint()
         transcript=await self._transcribe(path)
+        await self._pause_checkpoint()
         prompt=("Суммируй видео по описаниям кадров и речи. Верни JSON: description, tags, objects, scene, "
                 "adult_content (true только при явной наготе/сексуальном контенте для взрослых), adult_confidence (0..1), adult_reason. "
                 "Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"+context+
                 "\nКадры:\n"+'\n'.join(descriptions)+"\nРечь:\n"+transcript[:18000])
+        await self._pause_checkpoint()
         raw=await self.ai.generate(prompt)
+        await self._pause_checkpoint()
         summary=self.ai.parse_json(raw)
         thumb=''
         if unique:
