@@ -441,7 +441,7 @@ function MapPage(){
    const wrappedX=((x%tileCount)+tileCount)%tileCount;
    tiles.push({
     key:view.zoom+':'+x+':'+y,
-    url:`https://tile.openstreetmap.org/${view.zoom}/${wrappedX}/${y}.png`,
+    url:`/api/map/tiles/${view.zoom}/${wrappedX}/${y}`,
     left:x*MAP_TILE_SIZE-topLeft.x,
     top:y*MAP_TILE_SIZE-topLeft.y
    });
@@ -790,24 +790,60 @@ function Processing({status,notify}:any){
  const policy=capabilities?.settings||{};
  const freeGpuMb=resources.gpu_total_mb!=null&&resources.gpu_used_mb!=null?Math.max(0,Number(resources.gpu_total_mb)-Number(resources.gpu_used_mb)):null;
  const gpuReserveMb=Number(policy.resource_gpu_free_mb??700);
- const current={...(catalogCurrent||{}),...(status.current||{})};
+ // Per-catalog processing status is refreshed by /processing/catalogs and is
+ // authoritative over the global status snapshot, which may lag one poll behind.
+ const current={...(status.current||{}),...(catalogCurrent||{})};
+ const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
  const queuedCatalogs=catalogs.filter((c:any)=>c.has_queue&&!c.is_current&&!c.is_ai_current&&!c.is_hash_current);
- const currentStageIndex=Number(current.stage_index||0);
- const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/7*100)):0;
+ const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
+ const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||7);
+ const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/currentStageTotal*100)):0;
+ const stageIsAi=!!(current.job_id&&current.stage&&current.stage!=='hashing');
+ const stageIsHash=current.stage==='hashing'||(!stageIsAi&&!!hash.running);
+ const stageTitle=stageIsAi
+  ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
+  : stageIsHash?'Этап 1 · Индексация и хеширование':'Индексация и AI-обработка';
+ const stageDescription=stageIsAi
+  ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · Файл: ${current.name||current.path||'—'} · Всего файлов: ${activeCatalog?.total??'—'}`
+  : stageIsHash
+   ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
+   : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
+ const stageBadge=paused?'На паузе':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
+ const stageBadgeClass=paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  return <>
-  <div className="panel" style={{marginBottom:18,padding:20}}>
+  <div className="panel processing-stage-overview" style={{marginBottom:18,padding:20}}>
    <div className="panel-title">
-    <div><h3>Этап 1 · Индексация и хеширование</h3><p>Быстрый проход по файлам до запуска тяжёлых AI-моделей.</p></div>
-    <span className={`badge ${hash.paused?'queued':hash.running?'completed':'queued'}`}>{hash.paused?'На паузе':hash.running?'Worker активен':'Ожидание'}</span>
+    <div>
+     <h3>{stageTitle}</h3>
+     <p>{stageDescription}</p>
+    </div>
+    <span className={`badge ${stageBadgeClass}`}>{stageBadge}</span>
    </div>
-   <div className="stats-grid compact-stats">
-    <Stat label="Ожидают хеширования" value={hashCounts.pending??0} sub="Очередь SQLite" icon={HardDrive}/>
-    <Stat label="Хешируются" value={hashCounts.processing??0} sub="XXH3 + SHA-256 · CPU" icon={Shield} color="orange"/>
-    <Stat label="Проверено" value={hashCounts.done??0} sub="Содержимое идентифицировано" icon={CheckCircle2} color="green"/>
-    <Stat label="Ошибки" value={hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
-   </div>
-   {hash.current&&<small>Сейчас хешируется: {hash.current.path||`файл #${hash.current.file_id}`}</small>}
+   {stageIsAi&&activeCatalog?
+    <div className="stats-grid compact-stats">
+     <Stat label="Ожидают AI" value={activeCatalog.ai_queued??0} sub="В очереди текущего каталога" icon={HardDrive}/>
+     <Stat label="В работе AI" value={activeCatalog.ai_processing??0} sub="Активные AI-задачи" icon={Cpu} color="orange"/>
+     <Stat label="Завершено AI" value={activeCatalog.ai_completed??0} sub={`Из ${activeCatalog.total??0} файлов каталога`} icon={CheckCircle2} color="green"/>
+     <Stat label="Ошибки AI" value={activeCatalog.ai_error??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('ai')}/>
+    </div>:
+    <div className="stats-grid compact-stats">
+     <Stat label="Ожидают хеширования" value={hashCounts.pending??0} sub="Очередь SQLite" icon={HardDrive}/>
+     <Stat label="Хешируются" value={hashCounts.processing??0} sub="XXH3 + SHA-256 · CPU" icon={Shield} color="orange"/>
+     <Stat label="Проверено" value={hashCounts.done??0} sub="Содержимое идентифицировано" icon={CheckCircle2} color="green"/>
+     <Stat label="Ошибки хеширования" value={hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
+    </div>}
+   {stageIsAi&&<div className="processing-stage-meta">
+    <span>Текущий этап: <b>{current.stage_label||statusLabel(current.stage)}</b></span>
+    <span><b>{currentStageIndex||1}/{currentStageTotal}</b></span>
+   </div>}
+   {(stageIsAi||stageIsHash)&&<div className="processing-stage-meta processing-stage-secondary">
+    <span>{stageIsAi?'Хеширование выполняется отдельной очередью':'Текущий hash-файл'}</span>
+    <span>{stageIsAi
+      ? `${hashCounts.processing??0} выполняются · ${hashCounts.pending??0} ожидают · ${hashCounts.done??0} проверено`
+      : (hash.current?.path||hash.current?.name||'Подготовка файлов')}</span>
+   </div>}
+   {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
     <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
@@ -820,7 +856,7 @@ function Processing({status,notify}:any){
      Профиль «Сервер · автоматический» не отключает защиту от нехватки памяти. Освободи видеопамять или используй более лёгкую модель; снижать резерв ради обхода OOM не рекомендуется.
     </span>
    </div>}
-   {(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
+   {!stageIsAi&&(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
   </div>
 
   <div className="processing-banner">
