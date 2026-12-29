@@ -163,7 +163,10 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
     if snapshot.get("python_dependencies_touched"):
         if not python.is_file() or not requirements.is_file():
             raise FileNotFoundError("backend Python runtime or requirements.txt is missing during rollback")
-        run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)], root / "backend", log)
+        freeze_file = Path(snapshot.get("python_freeze_file") or (backup_dir / "python-freeze.txt"))
+        if not freeze_file.is_file():
+            raise FileNotFoundError("pre-update Python package snapshot is missing during rollback")
+        run_hidden([str(python), "-m", "pip", "install", "-r", str(freeze_file)], root / "backend", log, timeout=3600)
     if snapshot.get("frontend_dependencies_touched"):
         npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
         if not npm or not (root / "frontend" / "package.json").is_file():
