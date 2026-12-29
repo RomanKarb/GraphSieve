@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess
+import json, os, re, asyncio, sys, time, subprocess, shutil
 import httpx
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +21,7 @@ from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
+from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
@@ -284,7 +285,7 @@ def media_dict(f, adult_state: str = "safe"):
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
+        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -1208,7 +1209,9 @@ def processing_capabilities(actor:User=Depends(require_user)):
     return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
             'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
                         'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
-                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure,'compute_device_mode':settings.compute_device_mode}}
+                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure,'compute_device_mode':settings.compute_device_mode,
+                        'resource_gpu_free_mb':settings.resource_gpu_free_mb,'resource_cpu_limit':settings.resource_cpu_limit,
+                        'resource_memory_limit':settings.resource_memory_limit}}
 
 
 @router.post('/queue/hash/build-perceptual')
@@ -1249,6 +1252,24 @@ def retry_failed_hash_jobs(actor:User=Depends(require_admin),db:Session=Depends(
 def hash_queue_status():
     """Operational status for the persistent, lightweight hashing queue."""
     return hash_worker.status()
+
+@router.get('/queue/hash-errors')
+def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    total=int(db.scalar(select(func.count(HashJob.id)).where(HashJob.status=='failed')) or 0)
+    rows=db.scalars(select(HashJob).where(HashJob.status=='failed').order_by(HashJob.id.desc()).offset(offset).limit(limit)).all()
+    output=[]
+    for item in rows:
+        media=db.get(MediaFile,item.file_id)
+        if not media: continue
+        state=media_adult_state(db,media,actor,_current_session(request))
+        if state=='forbidden': continue
+        output.append({'id':item.id,'file_id':item.file_id,
+                       'file':'Контент 18+' if state=='locked' else media.name,
+                       'path':'' if state=='locked' else media.path,
+                       'error':'' if state=='locked' else item.error,
+                       'attempts':item.attempts,'status':item.status,'stage':'hashing'})
+    return {'items':output,'total':total,'offset':offset,'limit':limit,'has_more':offset+len(rows)<total}
+
 
 @router.get('/duplicates/visual')
 def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -1372,6 +1393,65 @@ def get_media(file_id:int,request:Request,actor:User=Depends(require_user),db:Se
     payload['groups']=[{'id':g.id,'name':g.name} for g in db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)).all() if group_adult_state(db,g,actor,_current_session(request))=='safe']
     payload['events']=[{'id':e.id,'name':e.name,'date_start':e.date_start.isoformat() if e.date_start else None} for e in db.scalars(select(Event).join(MediaEvent,MediaEvent.event_id==Event.id).where(MediaEvent.file_id==file_id)).all()]
     return payload
+
+
+@router.get('/media/{file_id}/preview')
+def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Return a cached thumbnail or generate one without waiting for AI analysis."""
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Файл не найден')
+    if media_adult_state(db,media,actor,_current_session(request))!='safe':
+        raise HTTPException(404,'Предпросмотр недоступен или заблокирован.')
+    source=Path(media.path)
+    if not source.is_file():
+        raise HTTPException(410,'Исходный файл недоступен.')
+    folder=resolve_data_path(settings.data_dir)/'thumbnails'
+    folder.mkdir(parents=True,exist_ok=True)
+    existing=(folder/Path(media.thumbnail).name) if media.thumbnail else None
+    if existing and existing.is_file():
+        return FileResponse(existing,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+    target=folder/f'{media.id}.jpg'
+    if target.is_file():
+        media.thumbnail=target.name
+        db.commit()
+        return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+    try:
+        if media.media_type=='video' or source.suffix.lower() in VIDEO:
+            try:
+                ffmpeg=module_registry.binary_path('ffmpeg','ffmpeg')
+            except Exception:
+                ffmpeg=shutil.which('ffmpeg')
+            if not ffmpeg:
+                raise RuntimeError('FFmpeg не найден. Установи или включи модуль FFmpeg.')
+            command=[str(ffmpeg),'-hide_banner','-loglevel','error','-i',str(source),'-ss','0.2',
+                     '-frames:v','1','-an','-vf','scale=720:720:force_original_aspect_ratio=decrease',
+                     '-q:v','4','-y',str(target)]
+            result=subprocess.run(command,capture_output=True,text=True,timeout=90,check=False,
+                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if result.returncode!=0 or not target.is_file():
+                detail=(result.stderr or result.stdout or 'FFmpeg не смог извлечь кадр').strip()[-1200:]
+                raise RuntimeError(detail)
+        else:
+            from PIL import Image, ImageOps
+            try:
+                from pillow_heif import register_heif_opener
+                register_heif_opener()
+            except Exception:
+                pass
+            with Image.open(source) as image:
+                image=ImageOps.exif_transpose(image)
+                image.thumbnail((720,720))
+                if image.mode not in ('RGB','L'):
+                    image=image.convert('RGB')
+                image.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503,f'Не удалось создать предпросмотр: {exc}') from exc
+    media.thumbnail=target.name
+    db.commit()
+    return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
 
 
 @router.get('/media/{file_id}/content')
@@ -1631,35 +1711,210 @@ def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin)
 
 
 @router.get('/jobs')
-def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    # The former endpoint silently stopped at 200 rows, making a 10k+ library
-    # look as if only 200 AI jobs existed. Return true aggregate counts plus a
-    # bounded page so the browser can infinite-scroll without loading everything.
-    total=int(db.scalar(select(func.count(Job.id))) or 0)
-    counts={str(status):int(count) for status,count in db.query(Job.status,func.count(Job.id)).group_by(Job.status).all()}
+def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),status_filter:str|None=None,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    # Return true aggregate counts plus a bounded page; optional status filtering
+    # powers the dedicated error inspector without fetching the entire queue.
+    allowed_statuses={None,'queued','processing','completed','error','cancelled'}
+    if status_filter not in allowed_statuses:
+        raise HTTPException(400,'Недопустимый фильтр статуса задачи.')
+    base_query=select(Job)
+    count_query=select(func.count(Job.id))
+    grouped_query=db.query(Job.status,func.count(Job.id))
+    if status_filter:
+        base_query=base_query.where(Job.status==status_filter)
+        count_query=count_query.where(Job.status==status_filter)
+        grouped_query=grouped_query.filter(Job.status==status_filter)
+    total=int(db.scalar(count_query) or 0)
+    counts={str(status):int(count) for status,count in grouped_query.group_by(Job.status).all()}
     output=[]
-    rows=db.scalars(select(Job).order_by(Job.id.desc()).offset(offset).limit(limit)).all()
+    rows=db.scalars(base_query.order_by(Job.id.desc()).offset(offset).limit(limit)).all()
     for j in rows:
         f=db.get(MediaFile,j.file_id)
         if not f: continue
         state=media_adult_state(db,f,actor,_current_session(request))
         if state=='forbidden': continue
-        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,"status":j.status,"stage":j.stage,"error":"" if state=='locked' else j.error,"attempts":j.attempts})
-    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,"has_more":offset+len(rows)<total}
+        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,
+                       "path":"" if state=='locked' else f.path,"status":j.status,"stage":j.stage,
+                       "error":"" if state=='locked' else j.error,"attempts":j.attempts,
+                       "updated_at":j.updated_at.isoformat() if j.updated_at else None})
+    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,
+            "has_more":offset+len(rows)<total,"status_filter":status_filter}
 
 @router.post('/jobs/{job_id}/retry')
 def retry_job(job_id:int,db:Session=Depends(get_db)):
     job=db.get(Job,job_id)
     if not job: raise HTTPException(404,'Задача не найдена')
-    job.status='queued'; job.stage='queued'; job.error=''; job.lease_until=None; job.worker_id=''
+    job.status='queued'; job.stage='queued'; job.error=''; job.attempts=0; job.retry_after=None; job.lease_until=None; job.worker_id=''
     media=db.get(MediaFile,job.file_id)
     if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
     db.commit(); processor.start(); return {"ok":True}
+
+@router.get('/processing/catalogs')
+def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Per-catalog queue state for the processing dashboard."""
+    active_catalog_id=processing_scope.get_active_catalog_id()
+    ai_current=processor.current or {}
+    hash_current=hash_worker.current or {}
+    if ai_current.get('stage')=='waiting_for_resources' and ai_current.get('catalog_id') is None:
+        ai_current={**ai_current,'catalog_id':active_catalog_id}
+    ai_catalog_id=ai_current.get('catalog_id')
+    hash_catalog_id=hash_current.get('catalog_id')
+    current_catalog_id=ai_catalog_id if ai_catalog_id is not None else hash_catalog_id
+    display_current=ai_current if ai_current.get('stage') else hash_current
+    output=[]
+    catalogs=db.scalars(select(Catalog).order_by(Catalog.id.asc())).all()
+    for catalog in catalogs:
+        if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
+            continue
+        scope_filter=catalog_path_filter(db,catalog.id)
+        media_total=int(db.scalar(select(func.count(MediaFile.id)).where(scope_filter,MediaFile.is_missing.is_(False))) or 0)
+        hash_rows=db.query(HashJob.status,func.count(HashJob.id)).join(MediaFile,HashJob.file_id==MediaFile.id).filter(scope_filter).group_by(HashJob.status).all()
+        ai_rows=db.query(Job.status,func.count(Job.id)).join(MediaFile,Job.file_id==MediaFile.id).filter(scope_filter).group_by(Job.status).all()
+        hash_counts={str(status):int(count) for status,count in hash_rows}
+        ai_counts={str(status):int(count) for status,count in ai_rows}
+        ai_is_current=int(ai_catalog_id or 0)==catalog.id
+        hash_is_current=int(hash_catalog_id or 0)==catalog.id
+        is_current=ai_is_current or hash_is_current
+        is_selected=int(active_catalog_id or 0)==catalog.id
+        current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
+        current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
+        stage_index=int(current_item.get('stage_index') or (1 if hash_is_current else 2)) if is_current else (
+            1 if hash_counts.get('pending',0)>0 else 2 if ai_counts.get('queued',0)>0 else 7
+        )
+        stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа') if is_current else (
+            'Хеширование' if stage_index==1 else 'Ожидание AI-анализа' if stage_index==2 else 'Очередь завершена'
+        )
+        has_queue=bool(
+            hash_counts.get('pending',0) or hash_counts.get('processing',0) or
+            ai_counts.get('queued',0) or ai_counts.get('processing',0)
+        )
+        paused=bool(is_selected and (processor.paused or hash_worker.paused))
+        if is_current:
+            state='processing'
+        elif paused:
+            state='paused'
+        elif has_queue:
+            state='queued' if not is_selected else 'waiting'
+        elif ai_counts.get('error',0) or hash_counts.get('failed',0):
+            state='error'
+        else:
+            state='idle'
+        output.append({
+            'id':catalog.id,'name':catalog.name,'path':catalog.path,'enabled':bool(catalog.enabled),
+            'total':media_total,'hash_pending':hash_counts.get('pending',0),'hash_processing':hash_counts.get('processing',0),
+            'hash_done':hash_counts.get('done',0),'hash_failed':hash_counts.get('failed',0),
+            'hash_cancelled':hash_counts.get('cancelled',0),'ai_queued':ai_counts.get('queued',0),
+            'ai_processing':ai_counts.get('processing',0),'ai_completed':ai_counts.get('completed',0),
+            'ai_error':ai_counts.get('error',0),'ai_cancelled':ai_counts.get('cancelled',0),
+            'has_queue':has_queue,'state':state,'is_current':is_current,'is_ai_current':ai_is_current,
+            'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
+            'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
+            'current_path':current_item.get('path') or '',
+            'current_stage':current_stage,'stage_index':stage_index,'stage_total':7,'stage_label':stage_label,
+            'stage_progress':int(current_item.get('progress') or 0) if is_current else 0,
+            'ai_current_file':ai_current.get('name') if ai_is_current else '',
+            'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
+        })
+    return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
+            'current':{k:v for k,v in display_current.items() if k not in {'resources'}},
+            'ai_current':{k:v for k,v in ai_current.items() if k not in {'resources'}},
+            'hash_current':{k:v for k,v in hash_current.items() if k not in {'resources'}},
+            'paused':bool(processor.paused or hash_worker.paused)}
+
+
+@router.post('/processing/catalogs/{catalog_id}/{action}')
+def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    catalog=db.get(Catalog,catalog_id)
+    if not catalog:
+        raise HTTPException(404,'Каталог не найден')
+    if action not in {'start','pause','cancel'}:
+        raise HTTPException(400,'Неизвестное действие каталога')
+    scope_filter=catalog_path_filter(db,catalog_id)
+    media_ids=select(MediaFile.id).where(scope_filter)
+    cancelled_ai=0
+    cancelled_hash=0
+    requeued_ai=0
+    requeued_hash=0
+
+    if action=='start':
+        for item in db.scalars(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+            scope_filter,HashJob.status=='cancelled')).all():
+            item.status='pending';item.error='';item.retry_after=None;item.lease_until=None;item.worker_id=''
+            item.attempts=0;requeued_hash+=1
+            media=db.get(MediaFile,item.file_id)
+            if media: media.hash_status='pending';media.status='queued';media.stage='hashing';media.progress=0
+        for item in db.scalars(select(Job).where(Job.file_id.in_(media_ids),Job.status=='cancelled')).all():
+            item.status='queued';item.stage='queued';item.error='';item.retry_after=None;item.lease_until=None;item.worker_id=''
+            item.attempts=0;requeued_ai+=1
+            media=db.get(MediaFile,item.file_id)
+            if media: media.status='queued';media.stage='queued';media.progress=0;media.error=''
+        # A hash job cancelled while it was already reading the file may finish as
+        # hash_status=done without ever creating an AI job. An explicit Start
+        # re-creates that missing AI task rather than leaving the item stranded.
+        for media in db.scalars(select(MediaFile).where(scope_filter,MediaFile.status=='cancelled',MediaFile.hash_status=='done')).all():
+            existing=db.scalars(select(Job).where(Job.file_id==media.id)).all()
+            if not existing:
+                db.add(Job(file_id=media.id,status='queued',stage='queued'))
+                media.status='queued';media.stage='queued';media.progress=0;media.error=''
+                requeued_ai+=1
+        db.commit()
+        # Switching the scope makes the current workers yield the previous file
+        # at their next safe checkpoint and pick work from this catalog.
+        processing_scope.set_active_catalog_id(catalog_id)
+        hash_worker.resume()
+        processor.resume()
+        hash_worker.wake()
+        return {'ok':True,'action':action,'catalog_id':catalog_id,'requeued_ai':requeued_ai,
+                'requeued_hash':requeued_hash,'message':'Каталог выбран. Текущая операция другого каталога безопасно вернётся в очередь.'}
+
+    if action=='pause':
+        processing_scope.set_active_catalog_id(catalog_id)
+        processor.pause()
+        hash_worker.pause()
+        return {'ok':True,'action':action,'catalog_id':catalog_id,
+                'message':'Пауза запрошена; текущий вызов модели завершится до безопасной точки.'}
+
+    # Cancel waiting work, but never kill FFmpeg or a model call mid-write.
+    # An already-running AI file may finish; all remaining files stay cancelled.
+    for item in db.scalars(select(Job).where(Job.file_id.in_(media_ids),Job.status=='queued')).all():
+        item.status='cancelled';item.stage='cancelled';item.error='Отменено пользователем'
+        item.lease_until=None;item.worker_id='';cancelled_ai+=1
+        media=db.get(MediaFile,item.file_id)
+        if media and media.status!='completed':
+            media.status='cancelled';media.stage='cancelled';media.progress=0;media.error=''
+    active_hash_file_id=(hash_worker.current or {}).get('file_id')
+    for item in db.scalars(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+        scope_filter,HashJob.status.in_(['pending','failed']))).all():
+        item.status='cancelled';item.error='Отменено пользователем';item.retry_after=None
+        item.lease_until=None;item.worker_id='';cancelled_hash+=1
+        media=db.get(MediaFile,item.file_id)
+        if media and media.status!='completed':
+            media.hash_status='cancelled';media.status='cancelled';media.stage='cancelled';media.progress=0;media.error=''
+    if active_hash_file_id is not None:
+        current_hash=db.scalar(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+            HashJob.file_id==int(active_hash_file_id),scope_filter))
+        if current_hash and current_hash.status=='processing':
+            current_hash.queue_ai=False
+            current_hash.status='cancelled'
+            current_hash.error='Каталог отменён; активное хеширование завершится без постановки AI-задачи'
+            current_media=db.get(MediaFile,current_hash.file_id)
+            if current_media and current_media.status!='completed':
+                current_media.status='cancelled';current_media.stage='cancelled';current_media.progress=0
+    db.commit()
+    # Cancelling a queued catalog must not steal the active worker scope from
+    # a different catalog that is currently being processed.
+    return {'ok':True,'action':action,'catalog_id':catalog_id,'cancelled_ai':cancelled_ai,
+            'cancelled_hash':cancelled_hash,'current_file_finishes':bool(
+                (processor.current or {}).get('catalog_id')==catalog_id or
+                (hash_worker.current or {}).get('catalog_id')==catalog_id
+            ),'message':'Ожидающие задачи каталога отменены. Уже выполняющийся файл завершится безопасно.'}
+
 
 @router.post('/processing/{action}')
 def processing(action:str):
     from app.workers.hash_worker import hash_worker
     if action=='start':
+        processing_scope.set_active_catalog_id(None)
         processor.start()
         hash_worker.resume()
     elif action=='pause':

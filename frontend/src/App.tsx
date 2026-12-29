@@ -243,7 +243,7 @@ function AccountsPage({currentUser,notify}:any){
 }
 function formatBytes(n:number){if(!n)return '0 Б';let i=0,u=['Б','КБ','МБ','ГБ','ТБ'];while(n>=1024&&i<u.length-1){n/=1024;i++}return `${n.toFixed(1)} ${u[i]}`}
 function pageSubtitle(p:Page){return ({overview:'Всё, что происходит с твоими воспоминаниями, — в одном месте.',gallery:'Фотографии и видео, собранные в единую интеллектуальную библиотеку.',hidden:'Скрытые фотографии и видео. Оригиналы и AI-данные остаются на месте.',favorites:'Материалы, которые ты отметил сердечком.',catalogs:'Подключай папки с диска — система сама разберёт их содержимое.',groups:'Объединяй материалы по смыслу, даже если они лежат в разных папках.',search:'Ищи по названиям, описаниям, транскрипциям и визуальному смыслу.',chat:'Задавай вопросы по локально проиндексированным воспоминаниям.',faces:'Локальное обнаружение лиц без установления личности.',duplicates:'Одинаковые файлы, найденные по SHA-256. Оригиналы не удаляются.',calendar:'Хронология твоих фотографий и видео по датам съёмки.',processing:'Управляй очередью анализа и следи за каждым этапом.',models:'Настрой локальные AI-модели для разных задач.',graph:'Связи между файлами, каталогами, темами и событиями.',settings:'Параметры локальной библиотеки, сети и безопасности.',accounts:'Управление пользователями, ролями и устройствами с активными сессиями.'} as any)[p]}
-function Stat({label,value,sub,icon:Icon,color='blue'}:any){return <div className="stat-card"><div className={`stat-icon ${color}`}><Icon size={18}/></div><div className="stat-label">{label}</div><div className="stat-value">{value??'—'}</div><div className="stat-sub">{sub}</div></div>}
+function Stat({label,value,sub,icon:Icon,color='blue',onClick}:any){return <div className="stat-card" role={onClick?'button':undefined} tabIndex={onClick?0:undefined} onClick={onClick} onKeyDown={onClick?(e:any)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();onClick()}}:undefined} style={onClick?{cursor:'pointer'}:undefined}><div className={`stat-icon ${color}`}><Icon size={18}/></div><div className="stat-label">{label}</div><div className="stat-value">{value??'—'}</div><div className="stat-sub">{sub}</div></div>}
 function Overview({data,status,setPage}:any){return <><div className="stats-grid"><Stat label="Всего материалов" value={data?.total??'—'} sub="В личной библиотеке" icon={GalleryHorizontal}/><Stat label="Фотографии" value={data?.photos??'—'} sub="Изображения и скриншоты" icon={ImageIcon} color="violet"/><Stat label="Видеозаписи" value={data?.videos??'—'} sub="Видеоархив" icon={Video} color="orange"/><Stat label="Проиндексировано" value={data?.completed??'—'} sub={`${data?.pending??0} ожидают анализа`} icon={CheckCircle2} color="green"/></div><div className="overview-grid"><div className="panel welcome-panel"><div className="welcome-art"><div className="orb orb-one"/><div className="orb orb-two"/><div className="memory-symbol"><Sparkles size={31}/></div><div className="float-chip chip-a"><Images size={15}/> Фото</div><div className="float-chip chip-b"><Video size={15}/> Видео</div><div className="float-chip chip-c"><Network size={15}/> Контекст</div></div><div className="welcome-copy"><div className="eyebrow">ТВОЯ ИСТОРИЯ, НАКОНЕЦ-ТО ПОИСКОВАЯ</div><h2>Воспоминания обретают смысл.</h2><p>GraphSieve анализирует содержимое файлов, понимает контекст каталогов и связывает похожие события. Всё работает локально на твоём компьютере.</p><button className="primary-btn" onClick={()=>setPage('catalogs')}>Начать с папки <ChevronRight size={16}/></button></div></div><div className="panel activity-panel"><div className="panel-title"><div><h3>Состояние системы</h3><p>Текущая активность</p></div><span className="live-dot">LIVE</span></div><div className="activity-state"><div className="activity-icon"><Cpu size={20}/></div><div><b>{status.running?(status.paused?'Обработка приостановлена':'Идёт анализ файлов'):'Ожидание задач'}</b><small>{status.current?.name||'Добавь каталог, чтобы начать'}</small></div></div>{status.current&&<><div className="progress-meta"><span>{status.current.stage||'Обработка'}</span><b>{status.current.progress||0}%</b></div><div className="progress-track"><i style={{width:`${status.current.progress||0}%`}}/></div></>}<div className="activity-footer"><span><i className="green-dot"/> Ollama API</span><span><i className="green-dot"/> Локальная БД</span></div><button className="text-btn" onClick={()=>setPage('processing')}>Открыть центр обработки <ChevronRight size={15}/></button></div></div><div className="section-row"><div><h3>Быстрый доступ</h3><p>Основные разделы библиотеки</p></div></div><div className="quick-grid">{[{icon:FolderOpen,title:'Каталоги',desc:'Источники файлов',id:'catalogs',tone:'blue'},{icon:Tags,title:'Умные группы',desc:'Подборки по смыслу',id:'groups',tone:'violet'},{icon:Network,title:'Граф знаний',desc:'Связи и контекст',id:'graph',tone:'orange'},{icon:Search,title:'Семантический поиск',desc:'Найди по описанию',id:'search',tone:'green'}].map(x=><button className="quick-card" key={x.id} onClick={()=>setPage(x.id)}><div className={`quick-icon ${x.tone}`}><x.icon size={19}/></div><div><b>{x.title}</b><small>{x.desc}</small></div><ChevronRight size={16}/></button>)}</div></>}
 function Empty({icon:Icon,title,desc,action,click}:any){return <div className="empty"><div className="empty-icon"><Icon size={25}/></div><h3>{title}</h3><p>{desc}</p>{action&&<button className="primary-btn" onClick={click}><Plus size={16}/>{action}</button>}</div>}
 function Catalogs({notify,refresh}:any){
@@ -284,7 +284,7 @@ function PhotoViewer({items,selected,onClose,onSelect,onHide,canManage,onRestore
  const move=(step:number)=>{const next=items[index+step];if(next)onSelect(next)};
  useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose();if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1);if(e.key==='i')setInfo(v=>!v)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[index,items]);
  useEffect(()=>setZoom(1),[selected.id]);
- return <div className="photos-viewer-backdrop" onClick={onClose} onTouchStart={e=>{touchStart.current=e.touches[0].clientX}} onTouchEnd={e=>{const delta=e.changedTouches[0].clientX-touchStart.current;if(Math.abs(delta)>65)move(delta>0?-1:1)}}><div className="photos-viewer" onClick={e=>e.stopPropagation()}><header className="photos-viewer-top"><div><b>{selected.name}</b><small>{selected.timeline_at||selected.taken_at||'Дата не определена'} · {index+1}/{items.length}</small></div><div className="photos-viewer-actions"><button onClick={()=>setZoom(v=>Math.max(.5,v-.25))}>−</button><span>{Math.round(zoom*100)}%</span><button onClick={()=>setZoom(v=>Math.min(3,v+.25))}>+</button><button onClick={()=>setInfo(v=>!v)}><Eye size={16}/></button><button onClick={onClose}><X/></button></div></header><div className="photos-viewer-stage"><button className="viewer-arrow" disabled={index<=0} onClick={()=>move(-1)}><ChevronLeft/></button><div className="viewer-media">{selected.media_type==='video'?<video ref={videoRef} src={selected.content_url} controls preload="metadata"/>:viewerImage.url?<img src={viewerImage.url} alt={selected.name} style={{transform:'scale('+zoom+')'}}/>:viewerImage.failed?<img src={selected.content_url} alt={selected.name} style={{transform:'scale('+zoom+')'}}/>:<div className="lazy-photo-placeholder"/>}</div><button className="viewer-arrow" disabled={index>=items.length-1} onClick={()=>move(1)}><ChevronRight/></button>{info&&<aside className="viewer-info"><div className="eyebrow">ИНФОРМАЦИЯ</div><h3>{selected.name}</h3><p>{selected.description||'AI-описание отсутствует.'}</p><div className="viewer-info-row"><span>Дата съёмки</span><b>{selected.taken_at||'—'}</b></div><div className="viewer-info-row"><span>Дата хронологии</span><b>{selected.timeline_at||'—'} · {selected.timeline_date_source||selected.date_source||'unknown'}</b></div><div className="viewer-info-row"><span>Разрешение</span><b>{selected.width||'—'} × {selected.height||'—'}</b></div><div className="viewer-info-row"><span>Размер</span><b>{formatBytes(selected.size||0)}</b></div><div className="viewer-info-row"><span>Формат</span><b>{selected.extension||'—'}</b></div>{selected.tags?.length>0&&<div className="tag-list">{selected.tags.map((t:string)=><span key={t}>{t}</span>)}</div>}{selected.objects?.length>0&&<div className="transcript"><b>Объекты</b><p>{selected.objects.join(', ')}</p></div>}{selected.scene&&<div className="transcript"><b>Сцена</b><p>{selected.scene}</p></div>}{selected.ocr_text&&<div className="transcript"><b>OCR</b><p>{selected.ocr_text}</p></div>}{selected.transcript&&<div className="transcript"><b>Транскрипция речи</b><div className="transcript-segments">{String(selected.transcript).split(/\r?\n/).map((line:string,i:number)=>{const match=line.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?(.*)$/);if(!match)return <p key={i}>{line}</p>;const stamp=Number(match[1]);return <button key={i} onClick={()=>{if(videoRef.current){videoRef.current.currentTime=stamp;void videoRef.current.play()}}}><time>{Math.floor(stamp/60)+':'+String(Math.floor(stamp%60)).padStart(2,'0')}</time>{match[3]&&<em>{match[3]}</em>}<span>{match[4]}</span></button>})}</div></div>}<details className="viewer-technical"><summary>Технические данные</summary><p>Путь: {selected.path}</p><p>SHA-256: {selected.sha256||'Нет данных'}</p><p>Fast hash: {selected.fast_hash||'Нет данных'}</p><p>Perceptual hash: {selected.perceptual_hash||'Нет данных'}</p><p>Визуальный embedding: {selected.visual_embedding_status||'Нет данных'}</p><p>Классификация приватности: {selected.adult_classification||'Нет данных'} · confidence {selected.adult_confidence??'—'}</p><p>Статус: {selected.status} · {selected.stage}</p></details><div className="viewer-bottom-actions">{onFavorite&&<button className="subtle-btn" onClick={()=>onFavorite(selected)}><Heart size={14} fill={selected.is_favorite?'currentColor':'none'}/>{selected.is_favorite?'Убрать из избранного':'В избранное'}</button>}{onRestore&&<button className="primary-btn" onClick={()=>onRestore(selected)}><Eye size={14}/> Вернуть в галерею</button>}{!onRestore&&canManage&&<button className="subtle-btn" onClick={()=>onHide(selected)}><EyeOff size={14}/> В скрытый альбом</button>}<a className="subtle-btn" href={selected.content_url} target="_blank" rel="noreferrer">Открыть оригинал</a></div></aside>}</div></div></div>
+ return <div className="photos-viewer-backdrop" onClick={onClose} onTouchStart={e=>{touchStart.current=e.touches[0].clientX}} onTouchEnd={e=>{const delta=e.changedTouches[0].clientX-touchStart.current;if(Math.abs(delta)>65)move(delta>0?-1:1)}}><div className="photos-viewer" onClick={e=>e.stopPropagation()}><header className="photos-viewer-top"><div><b>{selected.name}</b><small>{selected.timeline_at||selected.taken_at||'Дата не определена'} · {index+1}/{items.length}</small></div><div className="photos-viewer-actions"><button onClick={()=>setZoom(v=>Math.max(.5,v-.25))}>−</button><span>{Math.round(zoom*100)}%</span><button onClick={()=>setZoom(v=>Math.min(3,v+.25))}>+</button><button onClick={()=>setInfo(v=>!v)}><Eye size={16}/></button><button onClick={onClose}><X/></button></div></header><div className="photos-viewer-stage"><button className="viewer-arrow" disabled={index<=0} onClick={()=>move(-1)}><ChevronLeft/></button><div className="viewer-media">{selected.media_type==='video'?<video ref={videoRef} src={selected.content_url} poster={selected.thumbnail_url||undefined} controls preload="metadata"/>:viewerImage.url?<img src={viewerImage.url} alt={selected.name} style={{transform:'scale('+zoom+')'}}/>:viewerImage.failed?<img src={selected.content_url} alt={selected.name} style={{transform:'scale('+zoom+')'}}/>:<div className="lazy-photo-placeholder"/>}</div><button className="viewer-arrow" disabled={index>=items.length-1} onClick={()=>move(1)}><ChevronRight/></button>{info&&<aside className="viewer-info"><div className="eyebrow">ИНФОРМАЦИЯ</div><h3>{selected.name}</h3><p>{selected.description||'AI-описание отсутствует.'}</p><div className="viewer-info-row"><span>Дата съёмки</span><b>{selected.taken_at||'—'}</b></div><div className="viewer-info-row"><span>Дата хронологии</span><b>{selected.timeline_at||'—'} · {selected.timeline_date_source||selected.date_source||'unknown'}</b></div><div className="viewer-info-row"><span>Разрешение</span><b>{selected.width||'—'} × {selected.height||'—'}</b></div><div className="viewer-info-row"><span>Размер</span><b>{formatBytes(selected.size||0)}</b></div><div className="viewer-info-row"><span>Формат</span><b>{selected.extension||'—'}</b></div>{selected.tags?.length>0&&<div className="tag-list">{selected.tags.map((t:string)=><span key={t}>{t}</span>)}</div>}{selected.objects?.length>0&&<div className="transcript"><b>Объекты</b><p>{selected.objects.join(', ')}</p></div>}{selected.scene&&<div className="transcript"><b>Сцена</b><p>{selected.scene}</p></div>}{selected.ocr_text&&<div className="transcript"><b>OCR</b><p>{selected.ocr_text}</p></div>}{selected.transcript&&<div className="transcript"><b>Транскрипция речи</b><div className="transcript-segments">{String(selected.transcript).split(/\r?\n/).map((line:string,i:number)=>{const match=line.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?(.*)$/);if(!match)return <p key={i}>{line}</p>;const stamp=Number(match[1]);return <button key={i} onClick={()=>{if(videoRef.current){videoRef.current.currentTime=stamp;void videoRef.current.play()}}}><time>{Math.floor(stamp/60)+':'+String(Math.floor(stamp%60)).padStart(2,'0')}</time>{match[3]&&<em>{match[3]}</em>}<span>{match[4]}</span></button>})}</div></div>}<details className="viewer-technical"><summary>Технические данные</summary><p>Путь: {selected.path}</p><p>SHA-256: {selected.sha256||'Нет данных'}</p><p>Fast hash: {selected.fast_hash||'Нет данных'}</p><p>Perceptual hash: {selected.perceptual_hash||'Нет данных'}</p><p>Визуальный embedding: {selected.visual_embedding_status||'Нет данных'}</p><p>Классификация приватности: {selected.adult_classification||'Нет данных'} · confidence {selected.adult_confidence??'—'}</p><p>Статус: {selected.status} · {selected.stage}</p></details><div className="viewer-bottom-actions">{onFavorite&&<button className="subtle-btn" onClick={()=>onFavorite(selected)}><Heart size={14} fill={selected.is_favorite?'currentColor':'none'}/>{selected.is_favorite?'Убрать из избранного':'В избранное'}</button>}{onRestore&&<button className="primary-btn" onClick={()=>onRestore(selected)}><Eye size={14}/> Вернуть в галерею</button>}{!onRestore&&canManage&&<button className="subtle-btn" onClick={()=>onHide(selected)}><EyeOff size={14}/> В скрытый альбом</button>}<a className="subtle-btn" href={selected.content_url} target="_blank" rel="noreferrer">Открыть оригинал</a></div></aside>}</div></div></div>
 }
 function Gallery({notify,currentUser}:any){
  const [items,setItems]=useState<any[]>([]);const [type,setType]=useState('all');const [scale,setScale]=useState('month');const [q,setQ]=useState('');const [selected,setSelected]=useState<any>(null);const [page,setPage]=useState(1);const [pages,setPages]=useState(1);const [total,setTotal]=useState(0);const [busy,setBusy]=useState(false);const [loadingMore,setLoadingMore]=useState(false);
@@ -393,25 +393,274 @@ function CalendarPage({currentUser}:any){
 }
 
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',error:'Ошибка',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'Анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',error:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 function Processing({status,notify}:any){
- const [jobs,setJobs]=useState<any[]>([]);const [totalJobs,setTotalJobs]=useState(0);const [jobCounts,setJobCounts]=useState<any>({});const [hasMore,setHasMore]=useState(false);const [loadingMore,setLoadingMore]=useState(false);
- const [hash,setHash]=useState<any>({running:false,current:null,counts:{}});const [capabilities,setCapabilities]=useState<any>(null);
+ const [jobs,setJobs]=useState<any[]>([]);
+ const [totalJobs,setTotalJobs]=useState(0);
+ const [jobCounts,setJobCounts]=useState<any>({});
+ const [hasMore,setHasMore]=useState(false);
+ const [loadingMore,setLoadingMore]=useState(false);
+ const [hash,setHash]=useState<any>({running:false,current:null,counts:{}});
+ const [capabilities,setCapabilities]=useState<any>(null);
+ const [catalogs,setCatalogs]=useState<any[]>([]);
+ const [catalogCurrent,setCatalogCurrent]=useState<any>(null);
  const [controllerPaused,setControllerPaused]=useState(!!status.paused);
+ const [errorOpen,setErrorOpen]=useState(false);
+ const [errorKind,setErrorKind]=useState<'ai'|'hash'>('ai');
+ const [errorItems,setErrorItems]=useState<any[]>([]);
+ const [errorTotal,setErrorTotal]=useState(0);
+ const [errorLoading,setErrorLoading]=useState(false);
+ const [errorMore,setErrorMore]=useState(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
- const load=async()=>{try{const page=await api.jobs(0,Math.min(500,Math.max(100,jobs.length)));const items=Array.isArray(page)?page:(page.items||[]);const merged=[...items,...jobs.filter((j:any)=>!items.some((item:any)=>item.id===j.id))];setJobs(merged);const total=Number(page.total??items.length);setTotalJobs(total);setJobCounts(page.counts||{});setHasMore(total>merged.length)}catch{}api.hashQueue().then(setHash).catch(()=>{});api.processingCapabilities().then(setCapabilities).catch(()=>{})};
- const loadMore=async()=>{if(loadingMore||!hasMore)return;setLoadingMore(true);try{const page=await api.jobs(jobs.length,100);const items=Array.isArray(page)?page:(page.items||[]);setJobs(v=>[...v,...items]);setTotalJobs(Number(page.total??totalJobs));setJobCounts(page.counts||jobCounts);setHasMore(!!page.has_more)}catch(e:any){notify(e.message)}finally{setLoadingMore(false)}};
+
+ const load=async()=>{
+  try{
+   const [page,hashData,capabilityData,catalogData]=await Promise.all([
+    api.jobs(0,Math.min(500,Math.max(100,jobs.length))),
+    api.hashQueue(),
+    api.processingCapabilities(),
+    api.processingCatalogs()
+   ]);
+   const items=Array.isArray(page)?page:(page.items||[]);
+   const merged=[...items,...jobs.filter((j:any)=>!items.some((item:any)=>item.id===j.id))];
+   setJobs(merged);
+   const total=Number(page.total??items.length);
+   setTotalJobs(total);
+   setJobCounts(page.counts||{});
+   setHasMore(!!page.has_more||total>merged.length);
+   setHash(hashData||{running:false,current:null,counts:{}});
+   setCapabilities(capabilityData||null);
+   setCatalogs(catalogData.items||[]);
+   setCatalogCurrent(catalogData.current||null);
+   if(typeof catalogData.paused==='boolean')setControllerPaused(catalogData.paused);
+  }catch{}
+ };
+ const loadMore=async()=>{
+  if(loadingMore||!hasMore)return;
+  setLoadingMore(true);
+  try{
+   const page=await api.jobs(jobs.length,100);
+   const items=Array.isArray(page)?page:(page.items||[]);
+   setJobs(v=>[...v,...items]);
+   setTotalJobs(Number(page.total??totalJobs));
+   setJobCounts(page.counts||jobCounts);
+   setHasMore(!!page.has_more);
+  }catch(e:any){notify(e.message)}finally{setLoadingMore(false)}
+ };
  useEffect(()=>{load();const t=setInterval(load,5000);return()=>clearInterval(t)},[jobs.length]);
- useEffect(()=>{if(!hasMore||loadingMore)return;const node=document.getElementById('jobs-sentinel');if(!node)return;const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))loadMore()},{rootMargin:'500px'});observer.observe(node);return()=>observer.disconnect()},[hasMore,loadingMore,jobs.length]);
- const act=async(a:string)=>{if(a==='stop'&&!await askConfirm('Отменить текущую AI-задачу и остановить очередь? Уже сохранённые результаты останутся.'))return;try{const result=await api.action(a);if(typeof result?.paused==='boolean')setControllerPaused(result.paused);notify(({start:'Обработка запущена',pause:'Пауза применена: AI и хеширование остановятся на ближайшей безопасной контрольной точке.',resume:'AI-анализ и хеширование продолжены',stop:'Отмена запрошена; текущий AI-этап безопасно завершится'} as any)[a]);load()}catch(e:any){notify(e.message)}};
- const counts={queued:Number(jobCounts.queued??jobs.filter(j=>j.status==='queued').length),processing:Number(jobCounts.processing??jobs.filter(j=>j.status==='processing').length),completed:Number(jobCounts.completed??jobs.filter(j=>j.status==='completed').length),error:Number(jobCounts.error??jobs.filter(j=>j.status==='error').length)};
- const hashCounts=hash.counts||{};const paused=controllerPaused||!!hash.paused;const running=!!status.running||paused;const stopping=!!status.stop_requested;const resources=capabilities?.resources||{};
- return <><div className="panel" style={{marginBottom:18,padding:20}}><div className="panel-title"><div><h3>Этап 1 · Индексация и хеширование</h3><p>Отдельный этап индексации. Кнопка «Пауза» останавливает и хеширование, и AI-анализ.</p></div><span className={`badge ${hash.paused?'queued':hash.running?'completed':'queued'}`}>{hash.paused?'На паузе':hash.running?'Worker активен':'Ожидание'}</span></div><div className="stats-grid compact-stats"><Stat label="Ожидают хеширования" value={hashCounts.pending??0} sub="Очередь SQLite" icon={HardDrive}/><Stat label="Хешируются" value={hashCounts.processing??0} sub="XXH3 + SHA-256 · CPU" icon={Shield} color="orange"/><Stat label="Проверено" value={hashCounts.done??0} sub="Содержимое идентифицировано" icon={CheckCircle2} color="green"/><Stat label="Ошибки" value={hashCounts.failed??0} sub="Требуют проверки" icon={AlertCircle} color="violet"/></div>{hash.current&&<small>Сейчас: {hash.current.path||`файл #${hash.current.file_id}`}</small>}<div className="hint-box" style={{marginTop:10}}><Cpu size={16}/><span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`: 'не обнаружен'} · нагрузка: {resources.pressure||'—'} · режим: {resources.compute_device_mode||'авто'}</span></div>{(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={async()=>{try{const r=await api.retryFailedHashes();notify(r.message);load()}catch(e:any){notify(e.message)}}}>Повторить ошибки хеширования</button>}</div>
- <div className="processing-banner"><div className="processing-top"><div><div className="eyebrow">AI TASK CONTROLLER</div><h2>{running?(stopping?'Остановка после текущего этапа':paused?(status.current?.waiting_for_pause||hash.current?.waiting_for_pause?'Обработка приостановлена':'Пауза запрошена · завершается текущая операция'):'Система обрабатывает файлы'):'Очередь AI ожидает задач'}</h2><p>{status.current?.name||'Индексация и хеширование могут идти независимо от AI.'}</p></div><div className="processing-buttons">{!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}{running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Отменить'}</button>}</div></div>{status.current&&<div className="current-task"><div className="progress-meta"><span>Текущий этап: {statusLabel(status.current.stage)}</span><b>{paused?(status.current.waiting_for_pause?'На паузе':'Завершает текущую операцию'):stopping?'Останавливается':'Выполняется'}</b></div><div className={`progress-track ${paused&&status.current.waiting_for_pause?'paused-progress':'indeterminate-progress'}`}><i/></div><small className="muted">Точный процент внутри AI-этапа не измеряется; показываем реальный этап без выдуманной шкалы.</small></div>}</div>
- <div className="stats-grid compact-stats"><Stat label="В очереди AI" value={counts.queued} sub="Все ожидающие задачи" icon={Activity}/><Stat label="В работе" value={counts.processing} sub="Активные задачи" icon={Zap} color="orange"/><Stat label="Завершено" value={counts.completed} sub="Успешный анализ" icon={CheckCircle2} color="green"/><Stat label="Ошибки" value={counts.error} sub="Требуют внимания" icon={AlertCircle} color="violet"/></div>
- <div className="section-row"><div><h3>Последние AI-задачи</h3><p>Всего задач: {totalJobs.toLocaleString('ru-RU')} · загружаются автоматически при прокрутке.</p></div><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button></div><div className="jobs-list">{jobs.length===0?<Empty icon={Activity} title="Очередь AI пуста" desc="После завершения хеширования и включения автоанализа задачи появятся здесь."/>:jobs.map(j=><div className="job-row" key={j.id}><div className={`job-status ${j.status}`}><Activity size={16}/></div><div className="job-name"><b>{j.file}</b><small>{statusLabel(j.stage)} {j.error&&'· '+j.error}</small></div><span className={`badge ${j.status}`}>{statusLabel(j.status)}</span>{j.status==='error'&&<button className="subtle-btn" onClick={async()=>{await api.retryJob(j.id);load();notify('Задача поставлена повторно')}}>Повторить</button>}</div>)}</div>{hasMore&&<div id="jobs-sentinel" className="jobs-sentinel">{loadingMore?'Загружаю следующие задачи…':'Прокрути ниже для загрузки следующих задач'}</div>}</>;
+ useEffect(()=>{
+  if(!hasMore||loadingMore)return;
+  const node=document.getElementById('jobs-sentinel');
+  if(!node)return;
+  const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))loadMore()},{rootMargin:'500px'});
+  observer.observe(node);
+  return()=>observer.disconnect();
+ },[hasMore,loadingMore,jobs.length]);
+
+ const openErrors=async(kind:'ai'|'hash')=>{
+  setErrorKind(kind);setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
+  try{
+   const page=kind==='ai'?await api.jobs(0,200,'error'):await api.hashErrors(0,200);
+   setErrorItems(page.items||[]);
+   setErrorTotal(Number(page.total||0));
+   setErrorMore(!!page.has_more);
+  }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
+ };
+ const loadMoreErrors=async()=>{
+  if(errorLoading||!errorMore)return;
+  setErrorLoading(true);
+  try{
+   const page=errorKind==='ai'?await api.jobs(errorItems.length,200,'error'):await api.hashErrors(errorItems.length,200);
+   setErrorItems(v=>[...v,...(page.items||[])]);
+   setErrorMore(!!page.has_more);
+  }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
+ };
+ const retryError=async(id:number)=>{
+  try{await api.retryJob(id);notify('AI-задача поставлена повторно');await openErrors('ai');load()}
+  catch(e:any){notify(e.message)}
+ };
+ const retryAllHashes=async()=>{
+  try{const r=await api.retryFailedHashes();notify(r.message);await openErrors('hash');load()}
+  catch(e:any){notify(e.message)}
+ };
+ const act=async(a:string)=>{
+  if(a==='stop'&&!await askConfirm('Остановить глобальную очередь? Текущая операция завершится на безопасной контрольной точке.'))return;
+  try{
+   const result=await api.action(a);
+   if(typeof result?.paused==='boolean')setControllerPaused(result.paused);
+   notify(({start:'Общая очередь запущена',pause:'Пауза запрошена для обеих очередей.',resume:'Обработка продолжена',stop:'Остановка запрошена; текущий файл завершится безопасно'} as any)[a]);
+   load();
+  }catch(e:any){notify(e.message)}
+ };
+ const catalogAction=async(id:number,action:'start'|'pause'|'cancel')=>{
+  if(action==='cancel'&&!await askConfirm('Отменить все ожидающие задачи этого каталога? Уже выполняющийся файл завершится безопасно.'))return;
+  try{
+   const result=await api.catalogProcessingAction(id,action);
+   if(action==='pause')setControllerPaused(true);
+   if(action==='start')setControllerPaused(false);
+   notify(result.message||'Состояние каталога обновлено');
+   load();
+  }catch(e:any){notify(e.message)}
+ };
+ const counts={
+  queued:Number(jobCounts.queued??jobs.filter(j=>j.status==='queued').length),
+  processing:Number(jobCounts.processing??jobs.filter(j=>j.status==='processing').length),
+  completed:Number(jobCounts.completed??jobs.filter(j=>j.status==='completed').length),
+  error:Number(jobCounts.error??jobs.filter(j=>j.status==='error').length)
+ };
+ const hashCounts=hash.counts||{};
+ const paused=controllerPaused||!!hash.paused;
+ const running=!!status.running||!!hash.running||paused||counts.processing>0;
+ const stopping=!!status.stop_requested;
+ const resources=capabilities?.resources||{};
+ const policy=capabilities?.settings||{};
+ const freeGpuMb=resources.gpu_total_mb!=null&&resources.gpu_used_mb!=null?Math.max(0,Number(resources.gpu_total_mb)-Number(resources.gpu_used_mb)):null;
+ const gpuReserveMb=Number(policy.resource_gpu_free_mb??700);
+ const current=status.current||catalogCurrent||{};
+ const currentStageIndex=Number(current.stage_index||0);
+ const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/7*100)):0;
+
+ return <>
+  <div className="panel" style={{marginBottom:18,padding:20}}>
+   <div className="panel-title">
+    <div><h3>Этап 1 · Индексация и хеширование</h3><p>Быстрый проход по файлам до запуска тяжёлых AI-моделей.</p></div>
+    <span className={`badge ${hash.paused?'queued':hash.running?'completed':'queued'}`}>{hash.paused?'На паузе':hash.running?'Worker активен':'Ожидание'}</span>
+   </div>
+   <div className="stats-grid compact-stats">
+    <Stat label="Ожидают хеширования" value={hashCounts.pending??0} sub="Очередь SQLite" icon={HardDrive}/>
+    <Stat label="Хешируются" value={hashCounts.processing??0} sub="XXH3 + SHA-256 · CPU" icon={Shield} color="orange"/>
+    <Stat label="Проверено" value={hashCounts.done??0} sub="Содержимое идентифицировано" icon={CheckCircle2} color="green"/>
+    <Stat label="Ошибки" value={hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
+   </div>
+   {hash.current&&<small>Сейчас хешируется: {hash.current.path||`файл #${hash.current.file_id}`}</small>}
+   <div className="hint-box" style={{marginTop:10}}>
+    <Cpu size={16}/>
+    <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
+    </span>
+   </div>
+   {resources.pressure==='critical'&&policy.pause_heavy_on_pressure!==false&&<div className="hint-box" style={{marginTop:9,border:'1px solid #9a5b32',background:'#a85c2018',color:'#f4c18b',alignItems:'flex-start'}}>
+    <AlertCircle size={16}/>
+    <span><b>Запуск новых тяжёлых задач приостановлен ограничителем ресурсов.</b><br/>
+     {freeGpuMb!=null&&freeGpuMb<gpuReserveMb? `Свободно VRAM ${freeGpuMb} МБ, требуется резерв ${gpuReserveMb} МБ. `:''}
+     Профиль «Сервер · автоматический» не отключает защиту от нехватки памяти. Освободи видеопамять или используй более лёгкую модель; снижать резерв ради обхода OOM не рекомендуется.
+    </span>
+   </div>}
+   {(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
+  </div>
+
+  <div className="processing-banner">
+   <div className="processing-top">
+    <div>
+     <div className="eyebrow">AI TASK CONTROLLER</div>
+     <h2>{running?(stopping?'Остановка после текущего этапа':paused?(current.waiting_for_pause||hash.current?.waiting_for_pause?'Обработка приостановлена':'Пауза запрошена · завершается текущая операция'):'Система обрабатывает файлы'):'Очередь AI ожидает задач'}</h2>
+     <p>{current.name||current.path||'Индексация и AI-анализ выполняются отдельными очередями.'}</p>
+    </div>
+    <div className="processing-buttons">
+     {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
+     {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Остановить'}</button>}
+    </div>
+   </div>
+   {current.stage&&<div className="current-task">
+    <div className="progress-meta">
+     <span>Текущий этап: {current.stage_label||statusLabel(current.stage)}</span>
+     <b>{currentStageIndex?currentStageIndex+'/7':statusLabel(current.stage)}</b>
+    </div>
+    <div className={`progress-track ${paused&&current.waiting_for_pause?'paused-progress':''}`}><i style={{width:currentProgress+'%'}}/></div>
+    <small className="muted">Счётчик этапов показывает реальный шаг конвейера. Процент — доля пройденных этапов, а не оценка времени.</small>
+   </div>}
+  </div>
+
+  <div className="panel" style={{padding:18,marginBottom:18}}>
+   <div className="panel-title">
+    <div><h3>Обработка по каталогам</h3><p>Запуск другого каталога возвращает текущий файл в очередь на ближайшей безопасной точке.</p></div>
+    <button className="subtle-btn" onClick={load}><RefreshCw size={14}/> Обновить</button>
+   </div>
+   <div className="catalog-list" style={{marginTop:14}}>
+    {catalogs.length===0?<Empty icon={FolderOpen} title="Каталоги не найдены" desc="Сначала добавь папки в разделе «Каталоги»."/>:catalogs.map((c:any)=>{
+     const queueCount=Number(c.hash_pending||0)+Number(c.ai_queued||0);
+     const done=Number(c.ai_completed||0);
+     const stageIndex=Math.max(1,Math.min(7,Number(c.stage_index||1)));
+     const barWidth=stageIndex/7*100;
+     const stateLabel=c.is_current?(c.is_selected?'Сейчас обрабатывается':'Передаёт очередь другому каталогу'):c.paused?'На паузе':c.state==='error'?'Есть ошибки':queueCount?'Ожидает запуска':'Нет ожидающих задач';
+     const isBusy=c.is_current&&c.is_selected&&!c.paused;
+     return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
+      <div className="catalog-icon"><FolderOpen size={18}/></div>
+      <div className="catalog-info" style={{minWidth:0}}>
+       <b>{c.name}</b>
+       <small title={c.path}>{c.path}</small>
+       <div style={{display:'flex',gap:12,flexWrap:'wrap',marginTop:7,fontSize:9,color:'#8b97aa'}}>
+        <span>Хеши: {c.hash_done||0} готово · {c.hash_pending||0} в очереди · {c.hash_processing||0} сейчас</span>
+        <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_error||0} ошибок</span>
+       </div>
+       {c.is_current&&<div className="catalog-current-stage">
+        <div className="progress-meta"><span>{c.current_file||'Текущий файл'} · {c.stage_label||statusLabel(c.current_stage)}</span><b>{c.stage_index||1}/7</b></div>
+        <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
+        {c.is_ai_current&&c.is_hash_current&&<small style={{display:'block',marginTop:6,color:'#8995a8'}}>Параллельно хешируется: {c.hash_current_file||'ещё один файл'}</small>}
+       </div>}
+       {!c.is_current&&queueCount>0&&<div className="catalog-current-stage">
+        <div className="progress-meta"><span>{c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>{c.stage_index||1}/7</b></div>
+        <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
+       </div>}
+      </div>
+      <div className="catalog-actions" style={{display:'flex',gap:6,flexWrap:'wrap',justifyContent:'flex-end'}}>
+       {isBusy?<button className="subtle-btn" onClick={()=>catalogAction(c.id,'pause')}><Pause size={13}/> Пауза</button>:
+        c.paused||c.is_current||c.has_queue?<button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>:null}
+       {(c.has_queue||c.is_current||c.ai_error>0||c.hash_failed>0)&&<button className="subtle-btn danger-hover" onClick={()=>catalogAction(c.id,'cancel')}><X size={13}/> Отменить</button>}
+      </div>
+      <span className={`badge ${c.state==='processing'?'completed':c.state==='error'?'error':'queued'}`}>{stateLabel}</span>
+     </div>
+    })}
+   </div>
+  </div>
+
+  <div className="stats-grid compact-stats">
+   <Stat label="В очереди AI" value={counts.queued} sub="Все ожидающие задачи" icon={Activity}/>
+   <Stat label="В работе" value={counts.processing} sub="Активные задачи" icon={Zap} color="orange"/>
+   <Stat label="Завершено" value={counts.completed} sub="Полный анализ и индексация" icon={CheckCircle2} color="green"/>
+   <Stat label="Ошибки" value={counts.error} sub="Нажми, чтобы открыть список ошибок" icon={AlertCircle} color="violet" onClick={()=>openErrors('ai')}/>
+  </div>
+
+  <div className="section-row">
+   <div><h3>Последние AI-задачи</h3><p>Всего задач: {totalJobs.toLocaleString('ru-RU')} · список обновляется автоматически.</p></div>
+   <button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button>
+  </div>
+  <div className="jobs-list">
+   {jobs.length===0?<Empty icon={Activity} title="Очередь AI пуста" desc="После завершения хеширования и включения автоанализа задачи появятся здесь."/>:
+    jobs.map(j=><div className="job-row" key={j.id}>
+     <div className={`job-status ${j.status}`}><Activity size={16}/></div>
+     <div className="job-name"><b>{j.file}</b><small>{statusLabel(j.stage)} {j.error&&'· '+j.error}</small></div>
+     <span className={`badge ${j.status}`}>{statusLabel(j.status)}</span>
+     {j.status==='error'&&<button className="subtle-btn" onClick={()=>retryError(j.id)}>Повторить</button>}
+    </div>)}
+  </div>
+  {hasMore&&<div id="jobs-sentinel" className="jobs-sentinel">{loadingMore?'Загружаю следующие задачи…':'Прокрути ниже для загрузки следующих задач'}</div>}
+
+  {errorOpen&&<div className="modal-backdrop" onClick={()=>setErrorOpen(false)}>
+   <div className="detail-modal processing-error-modal" onClick={(e:any)=>e.stopPropagation()}>
+    <button className="subtle-btn modal-close" onClick={()=>setErrorOpen(false)}><X size={16}/></button>
+    <div className="detail-body">
+     <div className="eyebrow">{errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
+     <h2>{errorKind==='ai'?'Ошибки AI-анализа':'Ошибки хеширования'}</h2>
+     <p>Всего ошибок: {errorTotal}. Здесь показаны реальные сообщения worker, а не только счётчик.</p>
+     {errorKind==='hash'&&errorTotal>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить все ошибки хеширования</button>}
+     {errorLoading&&!errorItems.length?<div className="photos-loading">Загружаю список…</div>:!errorItems.length?<Empty icon={CheckCircle2} title="Ошибок нет" desc="В выбранной очереди нет задач со статусом error/failed."/>:
+      <div className="processing-error-list">
+       {errorItems.map((item:any)=><article className="processing-error-item" key={item.id}>
+        <div className="processing-error-heading"><b>{item.file}</b><span className="badge error">{statusLabel(item.stage||'error')}</span></div>
+        {item.path&&<small className="processing-error-path">{item.path}</small>}
+        <pre>{item.error||'Worker не сохранил подробное сообщение ошибки.'}</pre>
+        <div className="processing-error-footer"><small>Попыток: {item.attempts??'—'} · ID задачи: {item.id}</small>
+         {errorKind==='ai'&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
+        </div>
+       </article>)}
+      </div>}
+     {errorMore&&<button className="subtle-btn" disabled={errorLoading} onClick={loadMoreErrors}>{errorLoading?'Загружаю…':'Показать следующие ошибки'}</button>}
+    </div>
+   </div>
+  </div>}
+ </>;
 }
 
 function Models(){

@@ -8,11 +8,16 @@ from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import HashJob, MediaFile, Job, NudeDetectionJob
 from app.core.config import settings
+from app.services.processing_scope import processing_scope, catalog_path_filter
 
 try:
     import xxhash
 except Exception:  # graceful fallback; XXH3 is an optional acceleration
     xxhash = None
+
+class HashYield(Exception):
+    """Raised when a catalog switch reaches a safe hashing checkpoint."""
+
 
 class HashWorker:
     def __init__(self):
@@ -45,11 +50,19 @@ class HashWorker:
         self._wake.set()
 
     def _pause_checkpoint(self):
+        active_catalog_id = processing_scope.get_active_catalog_id()
+        current_catalog_id = (self.current or {}).get("catalog_id")
+        if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
+            raise HashYield("Оператор переключил активный каталог")
         waiting = False
         while not self._stop.is_set() and not self._resume_gate.wait(0.25):
             if not waiting and self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
                 waiting = True
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            current_catalog_id = (self.current or {}).get("catalog_id")
+            if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
+                raise HashYield("Оператор переключил активный каталог")
         if waiting and self.current is not None:
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
 
@@ -78,7 +91,13 @@ class HashWorker:
     def _claim(self):
         now=datetime.utcnow()
         with SessionLocal() as db:
-            job=db.scalar(select(HashJob).where(or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now), (HashJob.status == "processing") & (HashJob.lease_until < now))).order_by(HashJob.id).limit(1))
+            query=select(HashJob).join(MediaFile, HashJob.file_id == MediaFile.id).where(
+                or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now),
+                    (HashJob.status == "processing") & (HashJob.lease_until < now)))
+            scope_filter=catalog_path_filter(db, processing_scope.get_active_catalog_id())
+            if scope_filter is not None:
+                query=query.where(scope_filter)
+            job=db.scalar(query.order_by(HashJob.id).limit(1))
             if not job: return None
             job.status="processing"; job.attempts=int(job.attempts or 0)+1; job.retry_after=None
             job.worker_id=self.worker_id; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=10)
@@ -101,7 +120,9 @@ class HashWorker:
             job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
             if not job or not media: return
             path=media.path; expected_size=media.size; expected_mtime=media.mtime; perceptual_only=bool(job.perceptual_only)
-        self.current={"job_id":job_id,"file_id":file_id,"path":path}
+        with SessionLocal() as scope_db:
+            current_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, path)
+        self.current={"job_id":job_id,"file_id":file_id,"path":path,"catalog_id":current_catalog_id,"stage_index":1,"stage_total":7,"stage_label":"Хеширование"}
         try:
             stat=Path(path).stat()
             if stat.st_size != expected_size or stat.st_mtime != expected_mtime:
@@ -136,8 +157,11 @@ class HashWorker:
                 if phash: media.perceptual_hash=phash
                 canonical=db.scalar(select(MediaFile).where(MediaFile.fast_hash==fast, MediaFile.sha256==sha, MediaFile.id!=file_id).order_by(MediaFile.id).limit(1))
                 media.duplicate_of=canonical.id if canonical else None
+                was_cancelled = job.status == "cancelled"
                 job.status="done"; job.error=""; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                auto_ai=bool(job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at))
+                # A catalog cancel may mark the in-flight hash row while this
+                # file is being read. Preserve the hash result, but do not enqueue AI.
+                auto_ai=bool(not was_cancelled and (job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at)))
                 job.queue_ai=False
                 if auto_ai:
                     ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
@@ -173,6 +197,24 @@ class HashWorker:
             if auto_ai and self._loop and self._loop.is_running():
                 from app.workers.processor import processor
                 self._loop.call_soon_threadsafe(processor.start)
+        except HashYield:
+            # Catalog switching is not a failure: make this hash job claimable later.
+            with SessionLocal() as db:
+                job = db.get(HashJob, job_id)
+                media = db.get(MediaFile, file_id)
+                was_cancelled = bool(job and job.status == "cancelled")
+                if job:
+                    job.status = "cancelled" if was_cancelled else "pending"
+                    job.error = "Отменено пользователем" if was_cancelled else ""
+                    if not was_cancelled:
+                        job.attempts = max(0, int(job.attempts or 0) - 1)
+                    job.lease_until = None
+                    job.retry_after = None
+                    job.worker_id = ""
+                    job.heartbeat_at = datetime.utcnow()
+                if media and not perceptual_only:
+                    media.hash_status = "cancelled" if was_cancelled else "pending"
+                db.commit()
         except Exception as exc:
             with SessionLocal() as db:
                 job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)

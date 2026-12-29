@@ -1284,3 +1284,27 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .photo-scale-tabs{margin-left:4px}.photo-scale-tabs button{font-size:10px;padding:7px 9px}
 
 .transcript-segments{display:grid;gap:4px;margin-top:8px}.transcript-segments button{display:flex;align-items:flex-start;gap:9px;text-align:left;background:#ffffff06;border:1px solid #ffffff0c;border-radius:7px;padding:7px;color:#c5ccda;font-size:10px;line-height:1.45}.transcript-segments button:hover{background:#ffffff12;border-color:#ffffff25}.transcript-segments time{flex-shrink:0;color:var(--accent);font-variant-numeric:tabular-nums}.transcript-segments p{font-size:10px;color:var(--muted)}
+
+
+/* Processing queue: per-catalog controls and readable error details. */
+.catalog-row{flex-wrap:wrap}
+.catalog-current-stage{margin-top:11px;max-width:760px}
+.catalog-current-stage .progress-track{height:6px;margin-top:7px}
+.catalog-actions{flex:0 0 auto}
+.processing-error-modal{width:min(980px,100%);max-height:92vh;overflow:auto;display:block}
+.processing-error-modal .detail-body{padding:27px 25px}
+.processing-error-modal .detail-body>p{margin-bottom:14px}
+.processing-error-list{display:flex;flex-direction:column;gap:10px;margin-top:15px}
+.processing-error-item{background:#0d121b;border:1px solid #3c3039;border-radius:10px;padding:13px 15px}
+.processing-error-heading,.processing-error-footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.processing-error-heading b{font-size:11px;overflow-wrap:anywhere}
+.processing-error-path{display:block;color:#78859a;font-size:9px;overflow-wrap:anywhere;margin-top:7px}
+.processing-error-item pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;background:#17141b;border:1px solid #392e38;border-radius:7px;padding:10px;color:#edc4ca;font:10px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;margin:10px 0}
+.processing-error-footer small{color:#7d899d;font-size:9px}
+@media(max-width:760px){
+ .catalog-row{align-items:flex-start!important}
+ .catalog-actions{width:100%;justify-content:flex-start!important}
+ .catalog-row>.badge{margin-left:44px}
+ .processing-error-modal .detail-body{padding:23px 15px}
+ .processing-error-heading,.processing-error-footer{align-items:flex-start;flex-direction:column}
+}
