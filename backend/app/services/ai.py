@@ -15,10 +15,11 @@ class OllamaService:
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
         except Exception: pass
     @property
-    def keep_alive(self) -> str:
+    def keep_alive(self) -> str | int:
         # Keep models warm for a short interval between nearby stages, then let
         # Ollama release their VRAM automatically while the machine is idle.
-        return str(getattr(settings, "ollama_keep_alive", "30s") or "30s")
+        value = str(getattr(settings, "ollama_keep_alive", "30s") or "30s")
+        return 0 if value == "0" else value
 
     async def models(self):
         """List installed models, independent of whether they are loaded in VRAM."""
