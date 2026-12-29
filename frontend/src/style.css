@@ -1116,3 +1116,6 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 [data-theme="light"] .gpu-install-card.has-error{background:linear-gradient(145deg,#fff5f5,#fff)}
 [data-theme="light"] .gpu-install-state.success{background:#e5f7ef;color:#176b4b}[data-theme="light"] .gpu-install-state.error{background:#fff0f0;color:#a52d38}
 @media(max-width:640px){.gpu-install-head{align-items:flex-start;flex-wrap:wrap}.gpu-install-state{margin-left:50px}}
+
+.progress-track.paused-progress{background:color-mix(in srgb,var(--accent) 12%,var(--surface-2));overflow:hidden}
+.progress-track.paused-progress i{width:100%!important;animation:none!important;transform:none!important;opacity:.38;transition:none!important}
