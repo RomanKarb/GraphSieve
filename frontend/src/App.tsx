@@ -38,8 +38,10 @@ function AppShell(){
   const notify=(s:string)=>{setToast(s);window.setTimeout(()=>setToast(''),3200)};
   const finishDialog=(value:any)=>{dialog?.resolve(value);setDialog(null);setDialogValue('')};
   useEffect(()=>{const handler=(event:any)=>{setDialog(event.detail);setDialogValue('')};window.addEventListener('rosh:dialog-request',handler);return()=>window.removeEventListener('rosh:dialog-request',handler)},[]);
-  useEffect(()=>{const handler=(event:any)=>setUpdateNotice(event.detail||null);window.addEventListener('rosh:update-event',handler);return()=>window.removeEventListener('rosh:update-event',handler)},[]);
-  const startUpdate=async()=>{try{const result=await api.applyUpdate();setUpdateNotice({type:'update.installing',version:result.version,release_notes:result.message});notify(result.message||'Обновление запущено')}catch(e:any){notify(e.message||'Не удалось запустить обновление')}};
+  const waitForServiceRestart=async()=>{let wentOffline=false;for(let i=0;i<240;i++){await new Promise(r=>window.setTimeout(r,2500));try{await api.service();if(wentOffline){window.location.reload();return}}catch{wentOffline=true}}};
+  useEffect(()=>{const handler=(event:any)=>{const value=event.detail||null;setUpdateNotice(value);if(value?.type==='update.installing')void waitForServiceRestart()};window.addEventListener('rosh:update-event',handler);return()=>window.removeEventListener('rosh:update-event',handler)},[]);
+  useEffect(()=>{if(!user)return;api.updateSettings().then((value:any)=>{if(value.available_update){window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}))}}).catch(()=>{})},[user]);
+  const startUpdate=async()=>{try{const result=await api.applyUpdate();setUpdateNotice({type:'update.installing',version:result.version,release_notes:result.message});notify(result.message||'Обновление запущено');void waitForServiceRestart()}catch(e:any){notify(e.message||'Не удалось запустить обновление')}};
   useEffect(()=>{document.title=`${activePageTitle(page)} · RoSH Memory`},[page]);
 
   useEffect(()=>{
