@@ -12,11 +12,29 @@ from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
 from app.services.analysis import extract_ocr, detect_faces
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
+from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
 logger = logging.getLogger(__name__)
+
+class ProcessingYield(Exception):
+    """Raised when an operator switches the active catalog at a safe checkpoint."""
+
+
+_STAGE_PROGRESS = {
+    "metadata": (2, "Подготовка метаданных"),
+    "visual_analysis": (2, "AI-анализ изображения"),
+    "video_frames": (2, "Извлечение кадров видео"),
+    "ocr": (3, "OCR — распознавание текста"),
+    "transcription": (3, "Whisper — распознавание речи"),
+    "summarization": (4, "Сводка и структурирование"),
+    "grouping": (5, "Тематические группы"),
+    "embedding": (6, "Векторный индекс"),
+    "graph": (7, "Граф связей"),
+    "completed": (7, "Завершено"),
+}
 
 class Processor:
     def __init__(self):
@@ -73,11 +91,20 @@ class Processor:
         self.paused = False
 
     async def _pause_checkpoint(self):
-        """Cooperatively pause between non-interruptible inference stages."""
+        """Pause or yield a file at safe boundaries, never interrupt model inference."""
+        active_catalog_id = processing_scope.get_active_catalog_id()
+        current_catalog_id = (self.current or {}).get("catalog_id")
+        if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+            raise ProcessingYield("Оператор переключил активный каталог")
+
         while self.paused and not self.stop_requested:
             if self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
             await asyncio.sleep(0.25)
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            current_catalog_id = (self.current or {}).get("catalog_id")
+            if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+                raise ProcessingYield("Оператор переключил активный каталог")
         if self.current is not None and self.current.get("waiting_for_pause"):
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
 
@@ -94,15 +121,36 @@ class Processor:
                     await asyncio.sleep(wait_seconds); continue
                 with SessionLocal() as db:
                     now=datetime.utcnow()
-                    job = db.scalar(select(Job).where(Job.status == 'queued', or_(Job.retry_after.is_(None), Job.retry_after <= now)).order_by(Job.id).limit(1))
+                    query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
+                        Job.status == 'queued',
+                        or_(Job.retry_after.is_(None), Job.retry_after <= now)
+                    )
+                    scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
+                    if scope_filter is not None:
+                        query = query.where(scope_filter)
+                    job = db.scalar(query.order_by(Job.id).limit(1))
                     if not job:
                         await asyncio.sleep(1.0); continue
                     job.status='processing'; job.stage='starting'; job.attempts += 1; job.retry_after=None
                     job.worker_id=f'ai-{os.getpid()}'; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=15)
                     file_id=job.file_id; job_id=job.id; db.commit()
-                self.current = {"job_id":job_id,"file_id":file_id,"stage":"starting","progress":0}
+                with SessionLocal() as scope_db:
+                    queued_media = scope_db.get(MediaFile, file_id)
+                    queued_path = queued_media.path if queued_media else ""
+                    queued_catalog_id = catalog_id_for_path(scope_db, queued_path)
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":2,"stage_total":7,"stage_label":"Подготовка метаданных"}
                 try:
                     await self.process(file_id, job_id)
+                except ProcessingYield:
+                    # Put the partially processed file back without counting an error.
+                    with SessionLocal() as db:
+                        job = db.get(Job, job_id); media = db.get(MediaFile, file_id)
+                        if job:
+                            job.status = 'queued'; job.stage = 'queued'; job.error = ''
+                            job.lease_until = None; job.worker_id = ''; job.retry_after = None
+                        if media:
+                            media.status = 'queued'; media.stage = 'queued'; media.progress = 0; media.error = ''
+                        db.commit()
                 except Exception as exc:
                     with SessionLocal() as db:
                         job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
@@ -123,11 +171,29 @@ class Processor:
             self.running=False
 
     def _stage(self, db, job_id, media, stage, progress):
-        media.stage=stage; media.progress=progress
-        job=db.get(Job,job_id)
-        if job: job.stage=stage; job.updated_at=datetime.utcnow(); job.heartbeat_at=datetime.utcnow(); job.lease_until=datetime.utcnow()+timedelta(minutes=15)
+        media.stage = stage
+        media.progress = progress
+        job = db.get(Job, job_id)
+        if job:
+            job.stage = stage
+            job.updated_at = datetime.utcnow()
+            job.heartbeat_at = datetime.utcnow()
+            job.lease_until = datetime.utcnow() + timedelta(minutes=15)
         db.commit()
-        self.current={"job_id":job_id,"file_id":media.id,"stage":stage,"progress":progress,"name":media.name}
+        stage_index, stage_label = _STAGE_PROGRESS.get(stage, (2, stage))
+        previous = self.current or {}
+        self.current = {
+            **previous,
+            "job_id": job_id,
+            "file_id": media.id,
+            "path": media.path,
+            "name": media.name,
+            "stage": stage,
+            "progress": progress,
+            "stage_index": stage_index,
+            "stage_total": 7,
+            "stage_label": stage_label,
+        }
 
     def _thumbnail_image(self, path, file_id):
         thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
