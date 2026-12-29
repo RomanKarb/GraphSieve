@@ -507,6 +507,15 @@ function Processing({status,notify}:any){
    load();
   }catch(e:any){notify(e.message)}
  };
+ const restartCurrent=async()=>{
+  const currentFile=(status.current||catalogCurrent||{}).name||'текущий файл';
+  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/7? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
+  try{
+   const result=await api.restartCurrentAnalysis();
+   notify(result.message||'Текущий файл сброшен и возвращён в начало очереди');
+   load();
+  }catch(e:any){notify(e.message)}
+ };
  const catalogAction=async(id:number,action:'start'|'pause'|'cancel')=>{
   if(action==='cancel'&&!await askConfirm('Отменить все ожидающие задачи этого каталога? Уже выполняющийся файл завершится безопасно.'))return;
   try{
@@ -573,6 +582,7 @@ function Processing({status,notify}:any){
     </div>
     <div className="processing-buttons">
      {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
+     {running&&current.job_id&&<button className="subtle-btn" onClick={restartCurrent} disabled={stopping}><RefreshCw size={14}/> Перезапустить файл</button>}
      {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Остановить'}</button>}
     </div>
    </div>
