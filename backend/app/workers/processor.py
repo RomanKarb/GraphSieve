@@ -312,6 +312,9 @@ class Processor:
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":1,"stage_total":7,"stage_label":"Метаданные и дата съёмки"}
                 try:
                     await self.process(file_id, job_id)
+                except ProcessingStageReset as exc:
+                    self.queue_file_from_stage(job_id, file_id, exc.stage)
+                    logger.info("AI-анализ файла %s возвращён в очередь с этапа %s по запросу оператора", file_id, exc.stage)
                 except ProcessingReset:
                     self.reset_current_file(job_id, file_id)
                     logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
@@ -330,11 +333,19 @@ class Processor:
                     if self.reset_target_job_id == job_id:
                         self.reset_current_file(job_id, file_id)
                         logger.info("AI-анализ файла %s сброшен после безопасного выхода из неудачного этапа: %s", file_id, exc)
+                    elif self.reset_target_stage_job_id == job_id and self.reset_target_stage:
+                        requested_stage = str(self.reset_target_stage)
+                        self.queue_file_from_stage(job_id, file_id, requested_stage)
+                        logger.info("AI-анализ файла %s возвращён к этапу %s после безопасного выхода: %s", file_id, requested_stage, exc)
                     else:
+                        failed_stage = str((self.current or {}).get("stage") or "")
+                        if failed_stage in pipeline_stages("video" if Path((self.current or {}).get("path") or "").suffix.lower() in VIDEO else "image"):
+                            self._record_stage_error(job_id, failed_stage, str(exc))
                         with SessionLocal() as db:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
                             if job:
-                                retryable = int(job.attempts or 0) < 3
+                                model_missing = "модель ollama" in str(exc).casefold() and "не найдена" in str(exc).casefold()
+                                retryable = int(job.attempts or 0) < 3 and not model_missing
                                 job.status='queued' if retryable else 'error'
                                 job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
