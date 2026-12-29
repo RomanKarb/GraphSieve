@@ -161,13 +161,17 @@ def apply_project_update(manifest: dict, log) -> None:
             subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)],
                            cwd=str(ROOT / "backend"), check=True, timeout=1800,
                            stdout=log, stderr=subprocess.STDOUT)
-    npm = shutil.which("npm.cmd") or shutil.which("npm")
-    if npm:
-        log.write(f"[{utc_now()}] updating frontend dependencies and production build\\n"); log.flush()
-        subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=str(FRONTEND),
-                       check=True, timeout=1800, stdout=log, stderr=subprocess.STDOUT)
-        subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True, timeout=1800,
-                       stdout=log, stderr=subprocess.STDOUT)
+    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
+    if not npm:
+        raise RuntimeError("Node.js/npm не найден. Обновление остановлено: production-сайт не был пересобран.")
+    log.write(f"[{utc_now()}] installing frontend dependencies before rebuilding production site\\n"); log.flush()
+    subprocess.run([npm, "install", "--include=dev", "--no-audit", "--no-fund"], cwd=str(FRONTEND),
+                   check=True, timeout=1800, stdout=log, stderr=subprocess.STDOUT)
+    log.write(f"[{utc_now()}] building updated production frontend\\n"); log.flush()
+    subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True, timeout=1800,
+                   stdout=log, stderr=subprocess.STDOUT)
+    if not (FRONTEND / "dist" / "index.html").is_file():
+        raise RuntimeError("Frontend build completed without frontend/dist/index.html.")
     archive_path.unlink(missing_ok=True)
     shutil.rmtree(extract_dir, ignore_errors=True)
     log.write(f"[{utc_now()}] update installed: {manifest.get('version', 'unknown')}\\n"); log.flush()

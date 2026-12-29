@@ -216,30 +216,18 @@ if ($needNpm) {
     finally { Pop-Location }
 }
 
-# Build optimized static client so LAN users never receive Vite development source files.
+# Always rebuild the production client on every normal launch. This keeps the UI
+# synchronized with source edits without requiring the user to run УСТАНОВИТЬ.bat.
+# InstallOnly also performs a build, so a freshly installed copy is immediately ready.
 $buildMarker = Join-Path $runtimeRoot 'frontend-build.marker'
-$distIndex = Join-Path $frontend 'dist\index.html'
-$sourceFiles = Get-ChildItem -LiteralPath (Join-Path $frontend 'src') -File -Recurse -ErrorAction SilentlyContinue
-$sourceFiles += Get-Item -LiteralPath (Join-Path $frontend 'vite.config.ts')
-$sourceFiles += Get-Item -LiteralPath (Join-Path $frontend 'index.html')
-$sourceFiles += Get-Item -LiteralPath $packageJson
-$packageLock = Join-Path $frontend 'package-lock.json'
-if (Test-Path -LiteralPath $packageLock) { $sourceFiles += Get-Item -LiteralPath $packageLock }
-$latestSource = ($sourceFiles | Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
-$needBuild = -not (Test-Path -LiteralPath $distIndex) -or -not (Test-Path -LiteralPath $buildMarker)
-if (-not $needBuild -and $latestSource) {
-    $needBuild = $latestSource -gt (Get-Item -LiteralPath $buildMarker).LastWriteTimeUtc
+Write-Host 'Собираю production-админку перед запуском…' -ForegroundColor Yellow
+Push-Location $frontend
+try {
+    & $npmCommand.Source run build
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Production-сборка React завершилась с ошибкой. Проверь TypeScript выше в логе.' }
+    New-Item -ItemType File -Path $buildMarker -Force | Out-Null
 }
-if ($needBuild) {
-    Write-Host 'Собираю оптимизированную production-админку…' -ForegroundColor Yellow
-    Push-Location $frontend
-    try {
-        & $npmCommand.Source run build
-        if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Production-сборка React завершилась с ошибкой. Проверь TypeScript выше в логе.' }
-        New-Item -ItemType File -Path $buildMarker -Force | Out-Null
-    }
-    finally { Pop-Location }
-}
+finally { Pop-Location }
 
 # Backend packages are installed only into this project's venv.
 $requirements = Join-Path $backend 'requirements.txt'
@@ -288,6 +276,7 @@ $env:PYTHONUTF8 = '1'
 $env:ROSH_PROJECT_ROOT = $ProjectRoot
 $env:ROSH_SERVICE_DIR = $serviceDir
 $env:ROSH_NODE_EXE = $nodeCommand.Source
+$env:ROSH_NPM_EXE = $npmCommand.Source
 $serviceScript = Join-Path $ProjectRoot 'service.py'
 if (-not (Test-Path -LiteralPath $serviceScript)) { Stop-WithMessage "Не найден supervisor: $serviceScript" }
 
