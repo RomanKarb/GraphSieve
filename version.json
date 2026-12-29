@@ -1,8 +1,8 @@
 {
-  "version": "0.13.14",
+  "version": "0.13.15",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
   "published_at": "2026-12-29T00:00:00Z",
-  "release_notes": "Добавлена постраничная подгрузка журнала событий при прокрутке; API возвращает записи порциями.",
+  "release_notes": "Исправлена передача обновления новому диспетчеру, запуск скрытых фоновых процессов и системные уведомления Windows; усилена проверка архива обновления.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
