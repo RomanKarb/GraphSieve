@@ -2,6 +2,7 @@
 from pathlib import Path
 import asyncio
 import json
+import urllib.request
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,7 +52,7 @@ def migrate_existing_database():
 
 
 migrate_existing_database()
-app = FastAPI(title='RoSH Memory API', version='0.11.4', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='RoSH Memory API', version='0.12.0', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -111,9 +112,80 @@ def healthz():
     return {'ok': True, 'service': 'RoSH Memory'}
 
 
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+UPDATE_CHECK_URL = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+update_monitor_task = None
+
+
+def _version_tuple(value: str) -> tuple:
+    try:
+        return tuple(int(part) for part in str(value).split(".")[:3])
+    except Exception:
+        return (0, 0, 0)
+
+
+def _read_update_preferences() -> dict:
+    path = DATA_DIR / "update_settings.json"
+    defaults = {"enabled": True, "mode": "ask"}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update(raw)
+    except Exception:
+        pass
+    if defaults.get("mode") not in {"ask", "auto"}:
+        defaults["mode"] = "ask"
+    defaults["enabled"] = bool(defaults.get("enabled", True))
+    return defaults
+
+
+def _fetch_release_manifest() -> dict:
+    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict) or not payload.get("version"):
+        raise ValueError("Некорректный version.json на GitHub.")
+    return payload
+
+
+async def _update_monitor():
+    await asyncio.sleep(8)
+    notified_version = ""
+    while True:
+        try:
+            preferences = _read_update_preferences()
+            if preferences["enabled"]:
+                manifest = await asyncio.to_thread(_fetch_release_manifest)
+                current = json.loads((PROJECT_ROOT / "version.json").read_text(encoding="utf-8")).get("version", app.version)
+                latest = str(manifest["version"])
+                if _version_tuple(latest) > _version_tuple(current) and latest != notified_version:
+                    notified_version = latest
+                    if preferences["mode"] == "auto":
+                        await hub.publish({"type": "update.auto_scheduled", "version": latest,
+                                           "release_notes": manifest.get("release_notes", ""),
+                                           "restart_in_seconds": 300})
+                        await asyncio.sleep(300)
+                        current_preferences = _read_update_preferences()
+                        if current_preferences["enabled"] and current_preferences["mode"] == "auto":
+                            service_dir = Path(os.environ.get("ROSH_SERVICE_DIR", PROJECT_ROOT / ".runtime" / "service"))
+                            service_dir.mkdir(parents=True, exist_ok=True)
+                            (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                            (service_dir / "update.request").write_text("requested\\n", encoding="ascii")
+                            await hub.publish({"type": "update.installing", "version": latest})
+                    else:
+                        await hub.publish({"type": "update.available", "version": latest,
+                                           "release_notes": manifest.get("release_notes", "")})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[RoSH Memory] Update check failed: {exc}")
+        await asyncio.sleep(3600)
+
+
 @app.on_event('startup')
 async def startup():
-    hub.bind(asyncio.get_running_loop())
+    global update_monitor_task\n    hub.bind(asyncio.get_running_loop())
     processor.bind_loop(asyncio.get_running_loop())
     config_path = DATA_DIR / 'model_config.json'
     if config_path.exists():
@@ -140,6 +212,7 @@ async def startup():
         processor.start()
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
+    update_monitor_task = asyncio.create_task(_update_monitor())
     print(f'[RoSH Memory] Data directory: {DATA_DIR}')
     print(f'[RoSH Memory] Vector store: {processor.vectors.mode}')
     print(f'[RoSH Memory] Graph DB: {"connected" if processor.graph.conn else processor.graph.error}')
@@ -147,6 +220,8 @@ async def startup():
 
 @app.on_event('shutdown')
 async def shutdown():
+    if update_monitor_task:
+        update_monitor_task.cancel()
     hash_worker.stop()
     visual_worker.stop()
     nude_worker.stop()
