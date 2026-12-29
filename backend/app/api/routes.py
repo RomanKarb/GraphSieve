@@ -436,7 +436,7 @@ def _recovery_preferences_path() -> Path:
 
 
 def _recovery_preferences() -> dict:
-    defaults = {"auto_restart_after_crash": False, "max_restarts_per_hour": 5}
+    defaults = {"auto_restart_after_crash": False}
     try:
         raw = json.loads(_recovery_preferences_path().read_text(encoding="utf-8"))
         if isinstance(raw, dict):
@@ -444,7 +444,6 @@ def _recovery_preferences() -> dict:
     except Exception:
         pass
     defaults["auto_restart_after_crash"] = bool(defaults.get("auto_restart_after_crash", False))
-    defaults["max_restarts_per_hour"] = max(1, min(10, int(defaults.get("max_restarts_per_hour", 5))))
     return defaults
 
 
@@ -457,7 +456,6 @@ def get_recovery_settings():
 def save_recovery_settings(payload: dict):
     value = {
         "auto_restart_after_crash": bool(payload.get("auto_restart_after_crash", False)),
-        "max_restarts_per_hour": max(1, min(10, int(payload.get("max_restarts_per_hour", 5)))),
     }
     path = _recovery_preferences_path()
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
