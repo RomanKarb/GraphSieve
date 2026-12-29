@@ -1125,3 +1125,23 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .module-description{margin:0;color:var(--muted);font-size:11px;line-height:1.55;min-height:34px}.module-source{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:10px;min-width:0}.module-source code{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:6px 8px;border:1px solid var(--border);border-radius:7px;background:var(--surface-2);font-size:9px}.audio-model-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.audio-model-settings label{display:flex;flex-direction:column;gap:7px;font-size:11px;color:var(--muted)}.audio-model-settings select{width:100%;padding:10px 11px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:8px}.audio-model-settings small{font-size:10px;line-height:1.5;color:var(--muted)}
 [data-theme="light"] .module-source code{background:#f7f8fb;border-color:#e1e6ef}
 @media(max-width:760px){.audio-model-settings{grid-template-columns:1fr}.module-description{min-height:0}.module-category-head{padding-inline:3px}}
+
+
+/* Compute device settings: clear hierarchy and breathing room. */
+.compute-mode-panel{display:flex;flex-direction:column;gap:16px;min-width:0}
+.compute-panel-heading{display:flex;align-items:flex-start;gap:13px;min-width:0}
+.compute-heading-icon{width:42px;height:42px;flex:0 0 42px;display:grid;place-items:center;border-radius:13px;background:color-mix(in srgb,var(--accent) 14%,var(--panel2));color:var(--accent)}
+.compute-panel-heading>div:last-child{min-width:0;display:flex;flex-direction:column;gap:5px}
+.compute-panel-heading b{font-size:15px;line-height:1.35}
+.compute-panel-heading p{margin:0;color:var(--muted);font-size:12px;line-height:1.6}
+.compute-mode-control{display:grid;grid-template-columns:minmax(150px,.7fr) minmax(240px,1.3fr);align-items:center;gap:12px;padding:14px;border:1px solid var(--border);border-radius:13px;background:var(--surface-2)}
+.compute-mode-control label{font-size:12px;font-weight:700}
+.compute-mode-control select{width:100%;min-width:0;min-height:42px;padding:9px 12px;border:1px solid var(--border);border-radius:9px;background:var(--panel);color:var(--text);font:inherit;font-size:12px}
+.compute-mode-notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.compute-mode-notes>div{display:flex;flex-direction:column;gap:6px;min-width:0;padding:12px;border:1px solid var(--border);border-radius:11px;background:var(--panel)}
+.compute-mode-notes b{font-size:11px}
+.compute-mode-notes span{font-size:11px;line-height:1.55;color:var(--muted)}
+.compute-info{display:flex;align-items:flex-start;gap:10px;padding:12px 13px;border:1px solid color-mix(in srgb,var(--accent) 22%,var(--border));border-radius:11px;background:color-mix(in srgb,var(--accent) 5%,var(--panel));color:var(--muted);font-size:11px;line-height:1.6}
+.compute-info svg{flex:0 0 16px;margin-top:1px;color:var(--accent)}
+.compute-mode-panel .gpu-install-card{margin-top:0}
+@media(max-width:680px){.compute-mode-control{grid-template-columns:1fr;gap:8px}.compute-mode-notes{grid-template-columns:1fr}.compute-mode-notes>div{padding:11px}}

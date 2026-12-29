@@ -1,8 +1,8 @@
 {
-  "version": "0.13.2",
+  "version": "0.13.5",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-29T00:00:00Z",
-  "release_notes": "Единое название GraphSieve во фронтенде, установщике и документации.",
+  "published_at": "2026-12-29T09:18:00Z",
+  "release_notes": "Доработан автоматический подбор CPU/CUDA PyTorch: проверяется реальный CUDA-вычислительный запуск, при несовместимости выполняется безопасный откат на CPU.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
