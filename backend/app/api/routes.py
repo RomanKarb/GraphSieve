@@ -58,10 +58,18 @@ async def _map_tile_lock(key:str)->asyncio.Lock:
 
 def _map_tile_ttl(headers:dict)->int:
     cache_control=str(headers.get('cache-control') or '')
-    match=re.search(r'(?:^|,)\\s*max-age\\s*=\\s*(\\d+)',cache_control,re.I)
-    if match:
+    max_age=None
+    for directive in cache_control.split(','):
+        key,separator,value=directive.strip().partition('=')
+        if separator and key.strip().casefold()=='max-age':
+            try:
+                max_age=max(0,int(value.strip().strip('"')))
+            except (TypeError,ValueError):
+                max_age=None
+            break
+    if max_age is not None:
         age=int(headers.get('age') or 0) if str(headers.get('age') or '').isdigit() else 0
-        return max(0,int(match.group(1))-age)
+        return max(0,max_age-age)
     expires=headers.get('expires')
     if expires:
         try:
