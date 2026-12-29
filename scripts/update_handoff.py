@@ -146,21 +146,26 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
         source = (backup_dir / "files" / relative).resolve()
         if backup_dir not in source.parents:
             raise RuntimeError(f"Unsafe backup path: {relative}")
-        if source.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+        if not source.is_file():
+            raise FileNotFoundError(f"rollback copy is missing: {source}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
     dist_backup = backup_dir / "frontend-dist"
     dist_target = root / "frontend" / "dist"
-    if snapshot.get("dist_backed_up") and dist_backup.is_dir():
+    if snapshot.get("dist_backed_up"):
+        if not dist_backup.is_dir():
+            raise FileNotFoundError(f"frontend rollback build is missing: {dist_backup}")
         if dist_target.exists():
-            shutil.rmtree(dist_target, ignore_errors=True)
+            shutil.rmtree(dist_target)
         shutil.copytree(dist_backup, dist_target)
     python = root / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = root / "backend" / "requirements.txt"
     if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
         run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)], root / "backend", log)
-    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
-    if snapshot.get("frontend_dependencies_touched") and npm and (root / "frontend" / "package.json").is_file():
+    if snapshot.get("frontend_dependencies_touched"):
+        npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
+        if not npm or not (root / "frontend" / "package.json").is_file():
+            raise FileNotFoundError("npm or frontend/package.json is missing during rollback")
         run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"], root / "frontend", log)
     log_line(log, "previous application files and dependency manifests restored")
 
