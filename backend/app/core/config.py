@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-only
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    app_name: str = "RoSH Memory"
+    database_url: str = "sqlite:///./data/rosh_memory.db"
+    ollama_url: str = "http://127.0.0.1:11434"
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_collection: str = "media_memory"
+    qdrant_local: bool = True
+    qdrant_local_path: str = "./data/qdrant"
+    kuzu_path: str = "./data/graph"
+    data_dir: str = "./data"
+    scan_extensions: str = ".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff,.heic,.mp4,.mov,.mkv,.avi,.webm,.m4v,.3gp,.mts,.m2ts"
+    vision_model: str = "llava:7b"
+    text_model: str = "qwen2.5:7b"
+    embedding_model: str = "nomic-embed-text"
+    whisper_model: str = "small"
+    video_frame_interval: int = 12
+    video_max_frames: int = 20
+    max_concurrent_tasks: int = 1
+    enable_ocr: bool = True
+    enable_face_detection: bool = False
+    face_similarity_threshold: int = 8
+    auto_grouping: bool = False
+    # Background operation policies are independent; presets only provide defaults.
+    workload_preset: str = "media_server"
+    monitor_folders: bool = True
+    auto_discover_folders: bool = False
+    auto_ai_analysis: bool = False
+    auto_create_groups: bool = False
+    auto_fill_groups: bool = False
+    auto_classify_adult: bool = True
+    adult_classification_threshold: float = 0.86
+    adult_shield_enabled: bool = True
+    adult_password_required: bool = False
+    adult_vault_password_hash: str = ""
+    discovery_throttle_ms: int = 20
+    monitor_debounce_seconds: float = 2.0
+    low_resource_mode: bool = True
+    # Optional advanced local media intelligence. Disabled by default to keep installs lightweight.
+    enable_scene_detection: bool = True
+    scene_detection_threshold: float = 27.0
+    scene_min_seconds: float = 1.0
+    enable_perceptual_hash: bool = True
+    enable_nudenet: bool = False
+    nudenet_threshold: float = 0.78
+    enable_siglip: bool = False
+    siglip_model: str = "google/siglip-base-patch16-256-multilingual"
+    siglip_device: str = "auto"
+    resource_cpu_limit: int = 88
+    resource_memory_limit: int = 92
+    resource_gpu_free_mb: int = 700
+    pause_heavy_on_pressure: bool = True
+    full_scan_include_removable: bool = True
+    max_file_size_mb: int = 8192
+    tesseract_cmd: str = ""
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
+
+settings = Settings()
+
+
+def resolve_data_path(value: str) -> Path:
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path
+    # Relative runtime paths are anchored to backend/, never to the user's shell cwd.
+    return (Path(__file__).resolve().parents[2] / path).resolve()

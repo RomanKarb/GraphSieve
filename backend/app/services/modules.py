@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Local module discovery and safe project-environment management."""
+from __future__ import annotations
+import importlib.util, json, os, shutil, subprocess, sys, urllib.request, zipfile, tempfile, hashlib, threading
+from pathlib import Path
+from app.core.config import settings, resolve_data_path
+
+MODULES = {
+ 'ollama': {'title':'Ollama','kind':'service','binary':'ollama','imports':[],'url':'http://127.0.0.1:11434','install':'Install Ollama via winget or https://ollama.com/download','external_id':'Ollama.Ollama'},
+ 'tesseract': {'title':'Tesseract OCR','kind':'binary','binary':'tesseract','imports':[],'install':'winget install --id UB-Mannheim.TesseractOCR -e','external_id':'UB-Mannheim.TesseractOCR'},
+ 'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
+ 'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
+ 'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect[opencv]','removable':False},
+ 'faster_whisper': {'title':'Faster-Whisper','kind':'python','binary':'','imports':['faster_whisper'],'package':'faster-whisper','removable':False},
+ 'whisperx': {'title':'WhisperX','kind':'python','binary':'','imports':['whisperx'],'package':'whisperx'},
+ 'whisper_cpp': {'title':'whisper.cpp','kind':'binary','binary':'whisper-cli','imports':[],'install':'Загрузить официальный Windows x64 CPU архив в .runtime/tools/whisper.cpp; модель GGML скачивается отдельно.' ,'project_managed':True},
+ 'vosk': {'title':'Vosk','kind':'python','binary':'','imports':['vosk'],'package':'vosk'},
+ 'sherpa_onnx': {'title':'sherpa-onnx','kind':'python','binary':'','imports':['sherpa_onnx'],'package':'sherpa-onnx'},
+ 'kuzu': {'title':'Kuzu Graph DB','kind':'python','binary':'','imports':['kuzu'],'package':'kuzu','removable':False},
+ 'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':False},
+ 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['torch','transformers'],'install':'Install torch + transformers. For NVIDIA acceleration, install the CUDA-matched PyTorch wheel from pytorch.org.'},
+ 'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
+}
+PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[])}
+
+def _project_root() -> Path:
+ # modules.py -> services -> app -> backend -> project root
+ return Path(__file__).resolve().parents[3]
+
+def _uv_executable() -> str | None:
+ candidates = [
+  Path(os.environ.get('ROSH_UV_EXE', '')) if os.environ.get('ROSH_UV_EXE') else None,
+  _project_root()/'.runtime'/'tools'/'uv.exe',
+  _project_root()/'.runtime'/'tools'/'uv',
+ ]
+ for candidate in candidates:
+  if candidate and candidate.is_file(): return str(candidate)
+ return shutil.which('uv')
+
+def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None) -> subprocess.CompletedProcess:
+ """Manage packages in this exact venv without assuming that pip is bootstrapped."""
+ if not packages or any(pkg not in PIP_ALLOWLIST for pkg in packages):
+  raise ValueError('Пакет отсутствует в разрешённом списке модулей')
+ uv = _uv_executable()
+ if uv:
+  command = [uv, 'pip', action, '--python', sys.executable]
+  if action == 'uninstall': command.append('-y')
+  command.extend(packages)
+  result = _stream_process(command, timeout, log, cwd=str(_project_root())) if log else subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=str(_project_root()))
+ else:
+  # Fallback for manual/server installs where uv is not present. Bootstrap pip in the
+  # already-running venv; never install into the global Python interpreter.
+  bootstrap = subprocess.run([sys.executable, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
+  if bootstrap.returncode != 0:
+   detail = (bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2500:]
+   raise RuntimeError(f'Не найден uv и не удалось подготовить pip в проектном venv: {detail}. Запусти УСТАНОВИТЬ.bat для восстановления окружения.')
+  command = [sys.executable, '-m', 'pip', action]
+  if action == 'uninstall': command.append('-y')
+  command.extend(packages)
+  result = _stream_process(command, timeout, log, cwd=str(_project_root())) if log else subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=str(_project_root()))
+ return result
+
+def _stream_process(command, timeout, log=None, cwd=None):
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               encoding='utf-8', errors='replace', bufsize=1, cwd=cwd,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
+    lines=[]
+    watchdog=threading.Timer(timeout, lambda: process.kill() if process.poll() is None else None)
+    watchdog.daemon=True; watchdog.start()
+    try:
+        for line in process.stdout:
+            line=line.rstrip(); lines.append(line)
+            if log: log(line)
+        code=process.wait()
+        if code != 0 and process.poll() is not None and log:
+            log(f'Процесс завершился с кодом {code}.')
+    except Exception:
+        process.kill(); process.wait(); raise
+    finally:
+        watchdog.cancel()
+    output='\n'.join(lines)
+    return subprocess.CompletedProcess(command, code, output, '')
+
+
+class ModuleRegistry:
+ def __init__(self):
+  self.path=resolve_data_path(settings.data_dir)/'module-registry.json'
+  self.path.parent.mkdir(parents=True,exist_ok=True)
+  self.state=self._load()
+ def _load(self):
+  try:return json.loads(self.path.read_text(encoding='utf-8'))
+  except Exception:return {'paths':{},'disabled':[],'audio_engine':'faster_whisper','model_modes':{},'ollama_url':getattr(settings,'ollama_url','http://127.0.0.1:11434')}
+ def _save(self):
+  tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(self.state,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(self.path)
+ def _python_present(self, names):
+  return all(importlib.util.find_spec(n) is not None for n in names)
+ def _check(self,key,meta):
+  custom=self.state.get('paths',{}).get(key)
+  if meta['kind']=='python':
+   ok=self._python_present(meta.get('imports',[]))
+   if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
+   return ok,(sys.executable if ok else ''),'python'
+  if custom:
+   p=Path(custom).expanduser()
+   if p.exists():return True,str(p), 'custom'
+  binary=meta.get('binary')
+  found=shutil.which(binary) if binary else None
+  candidates=[]
+  if key == 'whisper_cpp':
+   candidates.append(_project_root()/'.runtime'/'tools'/'whisper.cpp'/'Release'/'whisper-cli.exe')
+   candidates.append(_project_root()/'.runtime'/'tools'/'whisper.cpp'/'whisper-cli.exe')
+  if os.name=='nt':
+   candidates += [Path(os.environ.get('ProgramFiles','C:/Program Files'))/ 'Tesseract-OCR'/'tesseract.exe',Path(os.environ.get('ProgramFiles','C:/Program Files'))/'ffmpeg'/'bin'/'ffmpeg.exe',Path('C:/ffmpeg/bin')/(binary+'.exe' if binary else '')]
+   local=Path(os.environ.get('LOCALAPPDATA',''))
+   candidates += [local/'Programs'/'Ollama'/'ollama.exe',local/'Microsoft'/'WinGet'/'Links'/(binary+'.exe' if binary else '')]
+  if key=='tesseract' and getattr(settings,'tesseract_cmd','') and Path(settings.tesseract_cmd).is_file():return True,settings.tesseract_cmd,'config'
+  if found:return True,found,'PATH'
+  for p in candidates:
+   if p.is_file() and p.name.lower().startswith(binary.lower()):return True,str(p),'common-path'
+  return False,'','missing'
+ def scan(self):
+  items=[]
+  for key,meta in MODULES.items():
+   ok,path,source=self._check(key,meta)
+   connected=False
+   if key=='ollama':
+    try:
+     req=urllib.request.Request(self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434')).rstrip('/')+'/api/tags')
+     with urllib.request.urlopen(req,timeout=1.5) as response: connected=response.status==200
+     if connected: ok=True;source='HTTP service';path=self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))
+    except Exception: pass
+   disabled=key in self.state.get('disabled',[])
+   items.append({'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))})
+  hw=self.hardware()
+  return {'modules':items,'hardware':hw,'audio_engines':[{'id':'faster_whisper','label':'Faster-Whisper','quality':'Высокое качество, хорошая скорость; рекомендуемый вариант','available':self._python_present(['faster_whisper'])},{'id':'whisperx','label':'WhisperX','quality':'Выравнивание слов и диаризация; тяжелее','available':self._python_present(['whisperx'])},{'id':'whisper_cpp','label':'whisper.cpp','quality':'Низкие требования, CPU/GPU сборки','available':self._check('whisper_cpp',MODULES['whisper_cpp'])[0]},{'id':'vosk','label':'Vosk','quality':'Лёгкий офлайн-движок, нужны языковые модели','available':self._python_present(['vosk'])},{'id':'sherpa_onnx','label':'sherpa-onnx','quality':'ONNX streaming; интеграция backend ещё не включена','available':False}],'audio_engine':self.state.get('audio_engine','faster_whisper'),'ollama_url':self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))}
+ def is_enabled(self,key):
+  if key not in MODULES or key in self.state.get('disabled',[]):return False
+  ok,_,_=self._check(key,MODULES[key])
+  return ok
+ def binary_path(self,key,fallback=None):
+  custom=self.state.get('paths',{}).get(key)
+  if custom and Path(custom).is_file():return str(Path(custom).resolve())
+  meta=MODULES.get(key,{})
+  ok,found,_=self._check(key,meta) if meta else (False,'','missing')
+  if ok and found and Path(found).is_file():return found
+  return shutil.which(meta.get('binary') or '') or fallback or meta.get('binary') or key
+ def hardware(self):
+  result={'cpu_count':os.cpu_count() or 2,'ram_gb':None,'gpu':'unknown','vram_mb':0}
+  try:
+   import psutil;result['ram_gb']=round(psutil.virtual_memory().total/1024**3,1)
+  except Exception:pass
+  try:
+   p=subprocess.run(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=2)
+   if p.returncode==0:
+    line=p.stdout.strip().splitlines()[0].split(',');result['gpu']=line[0].strip();result['vram_mb']=int(line[1].strip())
+  except Exception:pass
+  vram=result['vram_mb'];ram=result['ram_gb'] or 8
+  result['recommendations']={'vision':'qwen2.5vl:3b' if vram<8000 else 'qwen2.5vl:7b','text':'qwen2.5:3b' if ram<16 else 'qwen2.5:7b','siglip_device':'cuda' if vram>=4000 else 'cpu','whisper':'tiny' if ram<8 else 'small' if ram<16 or vram<6000 else 'medium'}
+  return result
+ def update(self,key, payload):
+  if key not in MODULES:raise ValueError('Unknown module')
+  if 'path' in payload:
+   value=str(payload['path'] or '').strip()
+   if value:
+    p=Path(value).expanduser()
+    if not p.exists():raise ValueError('Указанный путь не существует')
+    self.state.setdefault('paths',{})[key]=str(p.resolve())
+   else:self.state.setdefault('paths',{}).pop(key,None)
+  if 'enabled' in payload:
+   disabled=self.state.setdefault('disabled',[])
+   if payload['enabled']:
+    if key in disabled:disabled.remove(key)
+   elif key not in disabled:disabled.append(key)
+  if 'url' in payload and key=='ollama':
+   url=str(payload['url']).strip().rstrip('/')
+   if not url.startswith(('http://','https://')):raise ValueError('URL должен начинаться с http:// или https://')
+   self.state['ollama_url']=url
+  if 'audio_engine' in payload:
+   allowed={'faster_whisper','whisperx','whisper_cpp','vosk','sherpa_onnx'}
+   if payload['audio_engine'] not in allowed:raise ValueError('Unsupported audio engine')
+   self.state['audio_engine']=payload['audio_engine']
+  self._save();return self.scan()
+ def install(self,key,log=None):
+  meta=MODULES.get(key)
+  if not meta:raise ValueError('Unknown module')
+  def say(message):
+   if log: log(message)
+  if key == 'whisper_cpp':
+   if os.name != 'nt': raise ValueError('Автоматическая установка whisper.cpp сейчас поддерживается только в Windows x64.')
+   tools_dir=_project_root()/'.runtime'/'tools'/'whisper.cpp'; tools_dir.mkdir(parents=True,exist_ok=True)
+   say('Получаю список официальных Windows-сборок whisper.cpp с GitHub…')
+   req=urllib.request.Request('https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30',headers={'User-Agent':'RoSH-Memory'})
+   with urllib.request.urlopen(req,timeout=30) as response: releases=json.loads(response.read().decode('utf-8'))
+   asset=None
+   for release in releases:
+    for candidate in release.get('assets',[]):
+     if candidate.get('name')=='whisper-bin-x64.zip': asset=candidate; break
+    if asset: break
+   if not asset: raise RuntimeError('GitHub не вернул готовый архив whisper-bin-x64.zip. Установи вручную из официальных Releases.')
+   archive=_project_root()/'.runtime'/'downloads'/'whisper-bin-x64.zip'; archive.parent.mkdir(parents=True,exist_ok=True)
+   say(f"Найдена сборка {asset.get('name')} ({asset.get('size',0)//1024//1024} МБ). Скачиваю…")
+   url=asset.get('browser_download_url')
+   with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'RoSH-Memory'}),timeout=60) as response, archive.open('wb') as out:
+    total=int(response.headers.get('Content-Length') or asset.get('size') or 0); done=0
+    while True:
+     chunk=response.read(1024*1024)
+     if not chunk: break
+     out.write(chunk); done+=len(chunk)
+     if total and log: log(f'Загрузка whisper.cpp: {done*100//total}% ({done//1048576} / {total//1048576} МБ)')
+   digest=hashlib.sha256(archive.read_bytes()).hexdigest()
+   if asset.get('digest','').startswith('sha256:') and digest != asset['digest'].split(':',1)[1]:
+    archive.unlink(missing_ok=True); raise RuntimeError('SHA-256 архива не совпал с контрольной суммой GitHub.')
+   say('Проверяю и распаковываю архив в .runtime/tools/whisper.cpp…')
+   staging=tools_dir/'_extract'; shutil.rmtree(staging,ignore_errors=True); staging.mkdir(parents=True,exist_ok=True)
+   with zipfile.ZipFile(archive) as zf:
+    for item in zf.infolist():
+     target=(staging/item.filename).resolve()
+     if os.path.commonpath([str(staging.resolve()),str(target)]) != str(staging.resolve()): raise RuntimeError('Архив содержит небезопасный путь.')
+    zf.extractall(staging)
+   exe=next(staging.rglob('whisper-cli.exe'),None)
+   if not exe: raise RuntimeError('В архиве не найден whisper-cli.exe.')
+   payload=exe.parent
+   for child in payload.iterdir():
+    dest=tools_dir/child.name
+    if dest.is_dir(): shutil.rmtree(dest)
+    elif dest.exists(): dest.unlink()
+    if child.is_dir(): shutil.copytree(child,dest)
+    else: shutil.copy2(child,dest)
+   shutil.rmtree(staging,ignore_errors=True); archive.unlink(missing_ok=True)
+   self.state.setdefault('paths',{})['whisper_cpp']=str(tools_dir/'whisper-cli.exe')
+   self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
+   self._save(); say('whisper.cpp установлен локально в каталоге проекта. GGML-модель нужно выбрать отдельно.')
+   return self.scan()
+  if meta.get('external_id'):
+   if os.name!='nt' or not shutil.which('winget'):raise ValueError('Для установки внешнего приложения нужен Windows Package Manager (winget).')
+   say('Запускаю winget. Этот установщик приложения может использовать системный каталог Windows.')
+   p=_stream_process(['winget','install','--id',meta['external_id'],'-e','--silent','--accept-package-agreements','--accept-source-agreements'],1800,log,cwd=str(_project_root()))
+   if p.returncode != 0:raise RuntimeError((p.stdout or 'winget завершился с ошибкой')[-3000:])
+   self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
+   self._save();return self.scan()
+  if meta['kind']!='python' or meta.get('package') not in PIP_ALLOWLIST:raise ValueError('Этот модуль нельзя устанавливать через менеджер Python-пакетов')
+  packages=meta.get('packages') or [meta['package']]
+  say(f"Устанавливаю {', '.join(packages)} в виртуальное окружение проекта: {sys.executable}")
+  p=_run_python_package_manager('install',packages,3600,log)
+  if p.returncode:raise RuntimeError((p.stdout or 'Менеджер пакетов завершился с ошибкой')[-3000:])
+  self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
+  self._save();return self.scan()
+ def uninstall(self,key):
+  meta=MODULES.get(key)
+  if not meta:raise ValueError('Unknown module')
+  if key == 'whisper_cpp':
+   target=_project_root()/'.runtime'/'tools'/'whisper.cpp'
+   shutil.rmtree(target,ignore_errors=True)
+   self.state.setdefault('paths',{}).pop('whisper_cpp',None)
+   if key not in self.state.setdefault('disabled',[]): self.state['disabled'].append(key)
+   self._save(); return self.scan()
+  if meta.get('external_id'):
+   if os.name!='nt' or not shutil.which('winget'):raise ValueError('Для удаления внешнего приложения нужен winget.')
+   p=subprocess.run(['winget','uninstall','--id',meta['external_id'],'-e','--silent','--accept-source-agreements'],capture_output=True,text=True,timeout=900)
+   if p.returncode:raise RuntimeError((p.stderr or p.stdout)[-2000:])
+   return self.scan()
+  if meta['kind']!='python' or meta.get('package') not in PIP_ALLOWLIST or not meta.get('removable',True):raise ValueError('Этот модуль защищён от удаления; его можно отключить.')
+  packages=meta.get('packages') or [meta['package']]
+  p=_run_python_package_manager('uninstall',packages,900)
+  if p.returncode:raise RuntimeError((p.stderr or p.stdout or 'Менеджер пакетов завершился с ошибкой')[-2000:])
+  self.state.setdefault('disabled',[]).append(key);self._save();return self.scan()
+
+module_registry=ModuleRegistry()

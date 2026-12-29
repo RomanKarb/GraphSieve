@@ -1,0 +1,1821 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import json, os, re, asyncio, sys, time, subprocess
+from datetime import datetime
+from pathlib import Path
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+from sqlalchemy import select, func, or_, and_
+from sqlalchemy.exc import IntegrityError
+from app.db.database import get_db, SessionLocal
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.workers.processor import processor, IMAGE, VIDEO
+from app.services.ai import OllamaService
+from app.services.stores import GraphStore
+from app.core.config import settings, resolve_data_path
+from app.services.watcher import watcher
+from app.services.content_access import current_session_id, media_adult_state, group_adult_state, safe_media_payload, _has_adult_marker
+from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
+from app.services.discovery import discovery
+from app.services.modules import module_registry
+from app.services.backups import backup_service
+from app.workers.hash_worker import hash_worker
+from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
+
+router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+
+def _verify_unlock_password(db: Session, scope_key: str, stored_hash: str | None, supplied: str, invalid_message: str) -> None:
+    """Verify a protected-area password with persistent brute-force throttling."""
+    from datetime import timedelta
+    if not stored_hash:
+        raise HTTPException(409, 'Пароль для этой защищённой области ещё не установлен.')
+    now = datetime.utcnow()
+    attempt = db.get(UnlockAttempt, scope_key)
+    if attempt and attempt.locked_until and attempt.locked_until > now:
+        seconds = max(1, int((attempt.locked_until - now).total_seconds()))
+        raise HTTPException(429, f'Слишком много неверных попыток. Повтори через {seconds} сек.')
+    try:
+        password_hasher.verify(stored_hash, supplied)
+    except Exception:
+        if attempt is None:
+            attempt = UnlockAttempt(scope_key=scope_key, failed_attempts=0)
+            db.add(attempt)
+        attempt.failed_attempts = int(attempt.failed_attempts or 0) + 1
+        attempt.updated_at = now
+        if attempt.failed_attempts >= 5:
+            attempt.locked_until = now + timedelta(minutes=15)
+            db.commit()
+            raise HTTPException(429, 'Пять неверных попыток. Разблокировка пароля через 15 минут.')
+        db.commit()
+        raise HTTPException(401, invalid_message)
+    if attempt:
+        attempt.failed_attempts = 0
+        attempt.locked_until = None
+        attempt.updated_at = now
+        db.commit()
+
+
+def _service_dir() -> Path:
+    configured = os.environ.get('ROSH_SERVICE_DIR')
+    if configured:
+        return Path(configured).expanduser().resolve()
+    project_root = Path(os.environ.get('ROSH_PROJECT_ROOT') or Path(__file__).resolve().parents[3])
+    return project_root / '.runtime' / 'service'
+
+
+def _project_root() -> Path:
+    return Path(os.environ.get('ROSH_PROJECT_ROOT') or Path(__file__).resolve().parents[3]).resolve()
+
+
+def _verified_service_process(pid: object, role: str) -> bool:
+    """Only trust PIDs whose command line and working directory belong to this checkout."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        import psutil
+        process = psutil.Process(pid)
+        if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+            return False
+        command = ' '.join(process.cmdline()).casefold().replace('\\', '/')
+        cwd = Path(process.cwd()).resolve()
+        root = _project_root()
+        cwd_text = os.path.normcase(str(cwd))
+        root_text = os.path.normcase(str(root))
+        if os.path.commonpath([cwd_text, root_text]) != root_text:
+            return False
+        if role == 'manager':
+            return 'service.py' in command and 'serve' in command
+        if role == 'backend':
+            return Path(cwd).name.casefold() == 'backend' and ('uvicorn' in command or 'app.main:app' in command)
+        if role == 'frontend':
+            return Path(cwd).name.casefold() == 'frontend' and 'preview' in command and ('vite' in command or 'vite.js' in command)
+    except Exception:
+        return False
+    return False
+
+
+def _find_verified_service_pid(role: str) -> int | None:
+    """Find a process belonging to this checkout if state.json contains stale PIDs."""
+    try:
+        import psutil
+        for process in psutil.process_iter(['pid']):
+            pid = process.info.get('pid')
+            if _verified_service_process(pid, role):
+                return int(pid)
+    except Exception:
+        return None
+    return None
+
+
+def _terminate_verified_process(pid: object, role: str) -> bool:
+    if not _verified_service_process(pid, role):
+        return False
+    try:
+        if os.name == 'nt':
+            result = subprocess.run(
+                ['taskkill', '/PID', str(pid), '/T', '/F'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=12, check=False,
+            )
+            return result.returncode == 0
+        import psutil
+        process = psutil.Process(int(pid))
+        children = process.children(recursive=True)
+        for child in reversed(children):
+            try: child.terminate()
+            except psutil.Error: pass
+        try: process.terminate()
+        except psutil.Error: pass
+        _gone, alive = psutil.wait_procs([*children, process], timeout=4)
+        for item in alive:
+            try: item.kill()
+            except psutil.Error: pass
+        return True
+    except Exception:
+        return False
+
+
+def _cleanup_orphaned_stack(frontend_pid: object, backend_pid: object, backend_is_current: bool) -> None:
+    """Delayed cleanup so the HTTP response is delivered before killing its own proxy."""
+    _terminate_verified_process(frontend_pid, 'frontend')
+    if backend_is_current:
+        os._exit(0)
+    _terminate_verified_process(backend_pid, 'backend')
+
+
+def _read_service_state() -> dict:
+    path = _service_dir() / 'state.json'
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        state = {}
+    manager_pid = state.get('manager_pid')
+    manager_alive = _verified_service_process(manager_pid, 'manager')
+    if not manager_alive:
+        try:
+            manager_pid = int((_service_dir() / 'manager.pid').read_text(encoding='ascii').strip())
+            manager_alive = _verified_service_process(manager_pid, 'manager')
+        except Exception:
+            manager_pid = state.get('manager_pid')
+    backend_alive = _verified_service_process(state.get('backend_pid'), 'backend')
+    frontend_alive = _verified_service_process(state.get('frontend_pid'), 'frontend')
+    state['manager_pid'] = manager_pid
+    state['manager_alive'] = manager_alive
+    state['backend_alive'] = backend_alive
+    state['frontend_alive'] = frontend_alive
+    state['orphaned'] = bool((backend_alive or frontend_alive) and not manager_alive)
+    stop_file = _service_dir() / 'stop.request'
+    restart_file = _service_dir() / 'restart.request'
+    state['stopping'] = bool(state.get('stopping') or stop_file.exists())
+    state['restart_requested'] = restart_file.exists()
+    state['running'] = bool((state.get('running') and manager_alive) or backend_alive or frontend_alive)
+    return state
+
+
+def _context_menu_roots() -> list[str]:
+    return [
+        r'Software\Classes\Directory\shell\RoSHMemory',
+        r'Software\Classes\Directory\Background\shell\RoSHMemory',
+        r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory',
+        r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory',
+    ]
+
+
+def _context_menu_status() -> dict:
+    if os.name != 'nt':
+        return {'supported': False, 'installed': False, 'items': 0, 'message': 'Контекстное меню доступно только в Windows.'}
+    try:
+        import winreg
+        installed = 0
+        for root in _context_menu_roots():
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r'\command') as key:
+                    command, _ = winreg.QueryValueEx(key, None)
+                    if command:
+                        installed += 1
+            except OSError:
+                pass
+        return {'supported': True, 'installed': installed > 0, 'items': installed, 'total': len(_context_menu_roots())}
+    except Exception as exc:
+        return {'supported': True, 'installed': False, 'items': 0, 'error': str(exc)}
+
+
+def _install_context_menu() -> dict:
+    if os.name != 'nt':
+        raise HTTPException(400, 'Контекстное меню можно установить только в Windows.')
+    import winreg, secrets
+    project_root = _project_root()
+    pythonw = Path(sys.executable).with_name('pythonw.exe')
+    if not pythonw.exists(): pythonw = Path(sys.executable)
+    sender = project_root / 'desktop' / 'windows' / 'send_folder.py'
+    if not sender.is_file(): raise HTTPException(500, f'Не найден обработчик Проводника: {sender}')
+    service_dir = project_root / '.runtime' / 'service'
+    service_dir.mkdir(parents=True, exist_ok=True)
+    key_file = service_dir / 'context-menu.key'
+    secret = secrets.token_urlsafe(48)
+    key_file.write_text(secret, encoding='ascii')
+    try:
+        import subprocess
+        subprocess.run(['icacls', str(key_file), '/inheritance:r', '/grant:r', f'{os.environ.get("USERNAME", "%USERNAME%")}:(R)'], capture_output=True, timeout=10)
+    except Exception: pass
+    py = '"' + str(pythonw) + '"'; script = '"' + str(sender) + '"'
+    commands = [
+        (r'Software\Classes\Directory\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить папку в RoSH Memory'),
+        (r'Software\Classes\Directory\Background\shell\RoSHMemory', f'{py} {script} "%V"', 'Добавить текущую папку в RoSH Memory'),
+        (r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить фото в RoSH Memory'),
+        (r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить видео в RoSH Memory'),
+    ]
+    for root, command, label in commands:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, None, 0, winreg.REG_SZ, label)
+            winreg.SetValueEx(key, 'Icon', 0, winreg.REG_SZ, 'shell32.dll,3')
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root + r'\command', 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, None, 0, winreg.REG_SZ, command)
+    return _context_menu_status()
+
+def _uninstall_context_menu() -> dict:
+    if os.name != 'nt':
+        return _context_menu_status()
+    import winreg
+    for root in _context_menu_roots():
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root + r'\command')
+        except OSError:
+            pass
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
+        except OSError:
+            # If a subkey remains, remove the complete app-owned key tree.
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+                    while True:
+                        child = winreg.EnumKey(key, 0)
+                        winreg.DeleteKey(key, child)
+            except OSError:
+                pass
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
+            except OSError:
+                pass
+    try: (_project_root() / '.runtime' / 'service' / 'context-menu.key').unlink(missing_ok=True)
+    except OSError: pass
+    return _context_menu_status()
+
+
+def media_dict(f, adult_state: str = "safe"):
+    if adult_state == "locked":
+        return safe_media_payload(f, adult_state)
+    return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
+        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
+        "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
+        "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
+        "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
+        "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
+        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,
+        "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
+        "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
+
+def _visible_rows(db: Session, stmt, actor: User, request: Request, *, limit: int = 1000):
+    session_id = current_session_id(request)
+    rows = db.scalars(stmt.limit(limit)).unique().all()
+    result = []
+    for item in rows:
+        state = media_adult_state(db, item, actor, session_id)
+        if state == 'forbidden':
+            continue
+        result.append((item, state))
+    return result
+
+
+def _current_session(request: Request) -> str | None:
+    return current_session_id(request)
+
+
+@router.get('/health')
+def health():
+    return {"ok":True,"service":"RoSH Memory","version":"0.10.0"}
+
+@router.get('/dashboard')
+def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    count=lambda stmt: db.scalar(stmt) or 0
+    media_filters=[]
+    catalog_filters=[]
+    if actor.role!='owner':
+        # Do not leak protected-media counts through aggregate dashboard cards.
+        patterns=('%18+%','%18 plus%','%nsfw%','%adult%','%xxx%','%эротик%','%порно%','%для взрослых%')
+        group_marker=or_(Group.is_adult.is_(True), *[expr for pattern in patterns for expr in (
+            Group.name.ilike(pattern),Group.description.ilike(pattern),Group.rules.ilike(pattern),Group.auto_created_from.ilike(pattern))])
+        protected_ids=select(GroupFile.file_id).join(Group,GroupFile.group_id==Group.id).where(group_marker)
+        path_marker=or_(*[MediaFile.path.ilike(pattern) for pattern in patterns])
+        media_filters=[MediaFile.is_adult.is_(False),MediaFile.adult_classification!='suspected',
+                       ~MediaFile.id.in_(protected_ids),or_(MediaFile.adult_source=='reviewed',~path_marker)]
+        catalog_filters=[~or_(*[Catalog.path.ilike(pattern) for pattern in patterns])]
+
+    def media_count(*criteria):
+        stmt=select(func.count(MediaFile.id)).where(*media_filters,*criteria)
+        return count(stmt)
+    total=media_count()
+    completed=media_count(MediaFile.status=='completed')
+    pending=media_count(MediaFile.status.in_(['pending','queued']))
+    processing=media_count(MediaFile.status=='processing')
+    errors=media_count(MediaFile.status=='error')
+    photos=media_count(MediaFile.media_type=='image')
+    videos=media_count(MediaFile.media_type=='video')
+    size=count(select(func.sum(MediaFile.size)).where(*media_filters))
+    catalogs=count(select(func.count(Catalog.id)).where(*catalog_filters))
+    if actor.role=='owner':
+        groups=count(select(func.count(Group.id)))
+    else:
+        groups=sum(1 for g in db.scalars(select(Group)).all() if group_adult_state(db,g,actor,_current_session(request))=='safe')
+    safe_media_ids=select(MediaFile.id).where(*media_filters)
+    visible_event_ids=select(MediaEvent.event_id).where(MediaEvent.file_id.in_(safe_media_ids)).distinct()
+    events=count(select(func.count(Event.id)).where(Event.id.in_(visible_event_ids)))
+    faces=count(select(func.sum(MediaFile.face_count)).where(*media_filters))
+    duplicates=media_count(MediaFile.duplicate_of.is_not(None))
+    return {"total":total,"completed":completed,"pending":pending,"processing":processing,"errors":errors,"photos":photos,"videos":videos,
+        "size":size,"catalogs":catalogs,"groups":groups,"events":events,"faces":faces,"duplicates":duplicates,
+        "processor":{"running":processor.running,"paused":processor.paused,"stop_requested":processor.stop_requested,"current":processor.current}}
+
+@router.get('/system')
+def system_info():
+    import shutil
+    data=resolve_data_path(settings.data_dir)
+    total,used,free=shutil.disk_usage(data if data.exists() else data.parent)
+    hardware={"cpu_percent":None,"ram_total":None,"ram_available":None,"ram_percent":None,"gpu":None}
+    try:
+        import psutil
+        memory=psutil.virtual_memory()
+        hardware.update({"cpu_percent":psutil.cpu_percent(interval=None),"ram_total":memory.total,"ram_available":memory.available,"ram_percent":memory.percent})
+    except Exception: pass
+    try:
+        import subprocess,csv
+        probe=subprocess.run(['nvidia-smi','--query-gpu=name,utilization.gpu,memory.used,memory.total','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=2,check=False)
+        if probe.returncode==0 and probe.stdout.strip():
+            row=next(csv.reader([probe.stdout.strip()]))
+            hardware['gpu']={"name":row[0].strip(),"utilization_percent":int(row[1]),"memory_used_mb":int(row[2]),"memory_total_mb":int(row[3])}
+    except Exception: pass
+    return {"data_dir":str(data),"qdrant_mode":processor.vectors.mode,"qdrant_collection":processor.vectors.collection_name,"graph":processor.graph.overview(),"disk":{"total":total,"used":used,"free":free},
+        "hardware":hardware,"ollama_url":settings.ollama_url,"qdrant_local":settings.qdrant_local}
+
+@router.get('/system/service')
+def system_service():
+    state = _read_service_state()
+    # This request is served by this backend process: even when an old state.json
+    # cannot be matched to its PID, the backend is definitely alive right now.
+    current_backend_pid = os.getpid()
+    backend_alive = True
+    frontend_pid = state.get('frontend_pid')
+    frontend_alive = bool(state.get('frontend_alive'))
+    if not frontend_alive:
+        frontend_pid = _find_verified_service_pid('frontend')
+        frontend_alive = frontend_pid is not None
+    manager_alive = bool(state.get('manager_alive'))
+    return {
+        'running': True,
+        'stopping': bool(state.get('stopping')),
+        'restart_requested': bool(state.get('restart_requested')),
+        'manager_alive': manager_alive,
+        'backend_alive': backend_alive,
+        'frontend_alive': frontend_alive,
+        'orphaned': bool(not manager_alive and (backend_alive or frontend_alive)),
+        'manager_pid': state.get('manager_pid'),
+        'backend_pid': current_backend_pid,
+        'frontend_pid': frontend_pid,
+        'ollama_pid': state.get('ollama_pid'),
+        'started_at': state.get('started_at'),
+        'error': state.get('error'),
+        'logs': {
+            'service': str(_service_dir() / 'service.log'),
+            'backend': str(_service_dir() / 'backend.log'),
+            'frontend': str(_service_dir() / 'frontend.log'),
+        },
+    }
+
+
+@router.post('/system/shutdown', dependencies=[Depends(require_admin)])
+async def shutdown_background_service():
+    state = _read_service_state()
+    service_dir = _service_dir()
+    service_dir.mkdir(parents=True, exist_ok=True)
+
+    # Always signal the supervisor. Do not make shutdown depend on psutil being able
+    # to inspect a Windows pythonw.exe command line: the API route itself proves that
+    # this project backend is running and authorised this request.
+    (service_dir / 'stop.request').write_text('requested\n', encoding='ascii')
+    (service_dir / 'restart.request').unlink(missing_ok=True)
+    try:
+        processor.stop()
+    except Exception:
+        pass
+
+    backend_pid = os.getpid()
+    frontend_pid = state.get('frontend_pid')
+    if not state.get('frontend_alive'):
+        frontend_pid = _find_verified_service_pid('frontend') or frontend_pid
+
+    # The supervisor normally stops both children itself. This delayed backstop
+    # runs only if this backend is still alive after the supervisor's grace period;
+    # it terminates the matching Vite tree and then exits this backend process.
+    loop = asyncio.get_running_loop()
+    loop.call_later(6.0, _cleanup_orphaned_stack, frontend_pid, backend_pid, True)
+    return {
+        'ok': True,
+        'stopping': True,
+        'orphaned': not bool(state.get('manager_alive')),
+        'message': 'Команда остановки принята. Диспетчер завершает backend и frontend; включён резервный контроль остановки.',
+    }
+
+
+@router.get('/system/context-menu')
+def get_context_menu_status():
+    return _context_menu_status()
+
+
+@router.post('/system/context-menu', dependencies=[Depends(require_admin)])
+def install_context_menu():
+    try:
+        return _install_context_menu()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f'Не удалось добавить команды в Проводник: {exc}')
+
+
+@router.delete('/system/context-menu', dependencies=[Depends(require_admin)])
+def remove_context_menu():
+    try:
+        return _uninstall_context_menu()
+    except Exception as exc:
+        raise HTTPException(500, f'Не удалось удалить команды из Проводника: {exc}')
+
+
+def _network_file() -> Path:
+    path = _service_dir() / 'network.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(json.dumps({"client_port": 5173, "api_port": 8000, "lan_enabled": False}, indent=2), encoding='utf-8')
+    return path
+
+
+def _get_network_config() -> dict:
+    defaults = {"client_port": 5173, "api_port": 8000, "lan_enabled": False}
+    try:
+        raw = json.loads(_network_file().read_text(encoding='utf-8'))
+        defaults.update(raw if isinstance(raw, dict) else {})
+    except Exception:
+        pass
+    return defaults
+
+
+def _local_ipv4_addresses() -> list[str]:
+    import socket
+    result = set()
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            value = item[4][0]
+            if not value.startswith('127.'):
+                result.add(value)
+    except Exception:
+        pass
+    try:
+        import psutil
+        for entries in psutil.net_if_addrs().values():
+            for entry in entries:
+                if entry.family == socket.AF_INET and not entry.address.startswith('127.'):
+                    result.add(entry.address)
+    except Exception:
+        pass
+    return sorted(result)
+
+
+@router.get('/system/network')
+def get_network_settings():
+    config = _get_network_config()
+    addresses = _local_ipv4_addresses()
+    port = int(config['client_port'])
+    return {**config, "restart_required": False,
+            "local_url": f"http://127.0.0.1:{port}",
+            "lan_urls": [f"http://{address}:{port}" for address in addresses],
+            "addresses": addresses}
+
+
+@router.post('/system/network', dependencies=[Depends(require_admin)])
+def save_network_settings(payload: dict):
+    current = _get_network_config()
+    try:
+        client_port = int(payload.get('client_port', current['client_port']))
+        api_port = int(payload.get('api_port', current['api_port']))
+    except (TypeError, ValueError):
+        raise HTTPException(400, 'Порты должны быть целыми числами.')
+    if not (1024 <= client_port <= 65535) or not (1024 <= api_port <= 65535):
+        raise HTTPException(400, 'Используй порты от 1024 до 65535.')
+    if client_port == api_port:
+        raise HTTPException(400, 'Порт веб-клиента и API должен различаться.')
+    config = {"client_port": client_port, "api_port": api_port,
+              "lan_enabled": bool(payload.get('lan_enabled', current['lan_enabled']))}
+    path = _network_file()
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+    temp.replace(path)
+    return {**config, "restart_required": config != current,
+            "message": "Настройки сохранены. Для применения потребуется перезапуск RoSH Memory."}
+
+
+@router.post('/system/restart', dependencies=[Depends(require_admin)])
+def restart_background_service():
+    state = _read_service_state()
+    if not state.get('manager_alive'):
+        raise HTTPException(409, 'Фоновый диспетчер не найден. Запусти ЗАПУСТИТЬ.bat.')
+    service_dir = _service_dir()
+    service_dir.mkdir(parents=True, exist_ok=True)
+    (service_dir / 'restart.request').write_text('requested\n', encoding='ascii')
+    (service_dir / 'stop.request').unlink(missing_ok=True)
+    try:
+        processor.stop()
+    except Exception:
+        pass
+    return {"ok": True, "restarting": True, "message": "Перезапуск запрошен. Новые порты вступят в силу после старта."}
+
+
+@router.post('/system/firewall', dependencies=[Depends(require_admin)])
+def configure_lan_firewall(payload: dict):
+    action = str(payload.get('action', 'enable')).lower()
+    if action not in {'enable', 'disable'}:
+        raise HTTPException(400, 'Действие должно быть enable или disable.')
+    if os.name != 'nt':
+        raise HTTPException(400, 'Автоматическое правило Windows Firewall доступно только в Windows.')
+    import subprocess
+    rule_name = 'RoSH Memory LAN Client'
+    delete = subprocess.run(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'],
+                            capture_output=True, text=True, timeout=15, check=False)
+    if action == 'disable':
+        return {"ok": True, "enabled": False, "message": "Правило локальной сети удалено."}
+    config = _get_network_config()
+    if not config['lan_enabled']:
+        raise HTTPException(409, 'Сначала включи доступ по локальной сети и сохрани настройки.')
+    port = int(config['client_port'])
+    add = subprocess.run(['netsh', 'advfirewall', 'firewall', 'add', 'rule', f'name={rule_name}',
+                          'dir=in', 'action=allow', 'protocol=TCP', f'localport={port}', 'profile=private'],
+                         capture_output=True, text=True, timeout=15, check=False)
+    if add.returncode != 0:
+        raise HTTPException(500, 'Не удалось создать правило брандмауэра. Проверь запуск от имени администратора: ' + (add.stderr or add.stdout)[-500:])
+    return {"ok": True, "enabled": True, "port": port,
+            "message": f"Разрешён входящий TCP-порт {port} только для профиля Private."}
+
+
+@router.get('/thumbs/{filename}')
+def get_thumbnail(filename: str, request: Request, actor: User = Depends(require_user), db: Session = Depends(get_db)):
+    from fastapi.responses import FileResponse
+    folder = resolve_data_path(settings.data_dir) / 'thumbnails'
+    safe_name = Path(filename).name
+    # Thumbnails are named by media id. This check prevents a locked source from leaking
+    # through a direct URL even when its gallery card is redacted.
+    try:
+        media_id = int(Path(safe_name).stem)
+    except ValueError:
+        raise HTTPException(404, 'Миниатюра не найдена.')
+    media = db.get(MediaFile, media_id)
+    if not media:
+        raise HTTPException(404, 'Миниатюра не найдена.')
+    state = media_adult_state(db, media, actor, current_session_id(request))
+    if state != 'safe':
+        raise HTTPException(404, 'Миниатюра недоступна.')
+    path = folder / safe_name
+    if not path.is_file():
+        raise HTTPException(404, 'Миниатюра не найдена.')
+    return FileResponse(path, headers={'Cache-Control': 'private, no-store'})
+
+
+@router.get('/catalogs')
+def catalogs(actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    output=[]
+    for c in db.scalars(select(Catalog).order_by(Catalog.id.desc())).all():
+        # Do not expose private adult-marked folder names or absolute paths to shared accounts.
+        if actor.role != 'owner' and _has_adult_marker(c.path, c.name):
+            continue
+        count=db.scalar(select(func.count(MediaFile.id)).where(MediaFile.path.startswith(c.path.rstrip('/\\')+os.sep))) or 0
+        output.append({"id":c.id,"path":c.path,"name":c.name,"enabled":c.enabled,"recursive":c.recursive,"watch":c.watch,"exists":Path(c.path).is_dir(),"files":count,"scan_status":c.scan_status,"scan_seen":c.scan_seen,"scan_added":c.scan_added,"scan_errors":c.scan_errors,"scan_error":c.scan_error})
+    return output
+
+@router.post('/catalogs')
+def add_catalog(payload:dict,db:Session=Depends(get_db)):
+    raw=str(payload.get('path','')).strip().strip('"')
+    if not raw: raise HTTPException(400,'Укажи абсолютный путь к каталогу')
+    p=Path(raw).expanduser()
+    if not p.exists() or not p.is_dir(): raise HTTPException(400,'Каталог не существует или нет доступа. Проверь путь и права Windows.')
+    path=str(p.resolve())
+    existing=db.scalar(select(Catalog).where(Catalog.path==path))
+    if existing: return {"id":existing.id,"message":"Каталог уже добавлен","path":path}
+    c=Catalog(path=path,name=payload.get('name') or p.name,recursive=bool(payload.get('recursive',True)),watch=bool(payload.get('watch',False)))
+    db.add(c); db.commit(); db.refresh(c); watcher.refresh()
+    from app.services.realtime import hub
+    hub.publish_threadsafe({'type':'library.changed','reason':'catalog-added','catalogs':[{'id':c.id,'path':c.path,'name':c.name}],'files':[]})
+    return {"id":c.id,"path":path,"name":c.name}
+
+@router.patch('/catalogs/{catalog_id}')
+def update_catalog(catalog_id:int,payload:dict,db:Session=Depends(get_db)):
+    c=db.get(Catalog,catalog_id)
+    if not c: raise HTTPException(404,'Каталог не найден')
+    for key in ('name','enabled','recursive','watch'):
+        if key in payload: setattr(c,key,payload[key])
+    db.commit(); watcher.refresh(); return {"ok":True}
+
+_active_catalog_scans: dict[int, asyncio.Task] = {}
+_vector_reindex_task: asyncio.Task | None = None
+_vector_reindex_state = {"running": False, "processed": 0, "total": 0, "errors": 0, "last_error": "", "error": "", "model": ""}
+
+
+async def _run_vector_reindex():
+    _vector_reindex_state.update({"running": True, "processed": 0, "total": 0, "errors": 0, "last_error": "", "error": "", "model": settings.embedding_model})
+    try:
+        if not processor.vectors.client:
+            raise RuntimeError('Qdrant недоступен. Проверь установку qdrant-client и папку data/qdrant.')
+        with SessionLocal() as db:
+            ids=db.scalars(select(MediaFile.id).where(MediaFile.status=='completed').order_by(MediaFile.id)).all()
+        _vector_reindex_state['total']=len(ids)
+        ai=OllamaService()
+        for file_id in ids:
+            try:
+                with SessionLocal() as db:
+                    media=db.get(MediaFile,file_id)
+                    if not media:
+                        _vector_reindex_state['processed']+=1
+                        continue
+                    try: tags=json.loads(media.tags or '[]')
+                    except Exception: tags=[]
+                    try: objects=json.loads(media.objects or '[]')
+                    except Exception: objects=[]
+                    text='\n'.join(x for x in [media.name,media.path,media.description,media.ocr_text,media.transcript,media.scene,' '.join(map(str,tags)),' '.join(map(str,objects))] if x)
+                    payload={"path":media.path,"name":media.name,"type":media.media_type,"tags":tags}
+                vector=await ai.embed(text[:16000],model=_vector_reindex_state['model'])
+                processor.vectors.upsert(file_id,vector,payload)
+            except Exception as item_error:
+                _vector_reindex_state['errors']+=1
+                _vector_reindex_state['last_error']=f'Файл #{file_id}: {item_error}'
+            finally:
+                _vector_reindex_state['processed']+=1
+            await asyncio.sleep(0)
+    except Exception as exc:
+        _vector_reindex_state['error']=str(exc)
+    finally:
+        _vector_reindex_state['running']=False
+
+
+@router.get('/vectors/reindex')
+def vector_reindex_status():
+    return dict(_vector_reindex_state)
+
+
+@router.post('/vectors/reindex')
+async def vector_reindex_start():
+    global _vector_reindex_task
+    if _vector_reindex_task and not _vector_reindex_task.done():
+        return dict(_vector_reindex_state)
+    if not processor.vectors.client:
+        raise HTTPException(503,'Qdrant недоступен. Установи зависимости и перезапусти приложение.')
+    _vector_reindex_task=asyncio.create_task(_run_vector_reindex())
+    return {"started":True,"model":settings.embedding_model,"message":"Перестроение векторов запущено в фоне"}
+
+
+def _scan_catalog_sync(catalog_id: int):
+    """Reconcile a catalog without duplicate rows; apply current privacy/group policies to old files too."""
+    allowed = {x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
+    adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+    found = skipped = errors = seen = changed_count = 0
+    with SessionLocal() as db:
+        catalog = db.get(Catalog, catalog_id)
+        if not catalog:
+            raise RuntimeError('Каталог был удалён до начала сканирования')
+        root = Path(catalog.path)
+        if not root.is_dir():
+            raise RuntimeError('Каталог сейчас недоступен. Проверь диск и подключение.')
+        root_path = str(root.resolve())
+        prefix = root_path.rstrip('/\\') + os.sep
+        path_prefix = func.lower(MediaFile.path).startswith(prefix.lower()) if os.name == 'nt' else MediaFile.path.startswith(prefix)
+        existing_rows = db.execute(select(MediaFile.id, MediaFile.path, MediaFile.size, MediaFile.mtime, MediaFile.is_missing)
+                                   .where(path_prefix)).all()
+        path_key = lambda value: os.path.normcase(os.path.normpath(str(value)))
+        existing = {path_key(row.path): (row.id, row.size, row.mtime, row.is_missing) for row in existing_rows}
+        catalog.scan_status = 'scanning'; catalog.scan_seen = 0; catalog.scan_added = 0
+        catalog.scan_errors = 0; catalog.scan_error = ''; db.commit()
+        generated_count = db.scalar(select(func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'folder')) or 0
+        batch = 0
+        current = root_path
+        last_progress_publish = time.monotonic()
+
+        def publish_progress(force=False):
+            nonlocal last_progress_publish
+            now = time.monotonic()
+            if not force and now - last_progress_publish < 2.0:
+                return
+            last_progress_publish = now
+            from app.services.realtime import hub
+            payload = {'type':'catalog.progress','catalog_id':catalog_id,'seen':seen,'added':found,
+                       'updated':changed_count-found,'skipped':skipped,'errors':errors,
+                       'status':'scanning','current_path':current}
+            hub.publish_threadsafe(payload)
+            hub.publish_threadsafe({'type':'library.changed','source':'catalog-scan','batch':True,
+                                    'catalog_id':catalog_id,'files_checked':seen,'added':found})
+
+        publish_progress(force=True)
+
+        def onerror(exc):
+            nonlocal errors
+            errors += 1
+
+        def apply_privacy_and_folder_groups(media, media_path: str):
+            nonlocal generated_count
+            path_folded = media_path.casefold()
+            if any(token in path_folded for token in adult_markers) and media.adult_source != 'reviewed':
+                media.is_adult = True; media.adult_classification = 'confirmed'; media.adult_source = 'folder'
+                media.adult_confidence = 1.0; media.adult_reason = 'Обнаружен маркер 18+ в пути каталога.'
+            if not settings.auto_create_groups and not settings.auto_fill_groups:
+                return
+            for folder in Path(media_path).parents:
+                try:
+                    folder_resolved = str(folder.resolve())
+                    if os.path.normcase(folder_resolved) == os.path.normcase(root_path):
+                        break
+                    if os.path.normcase(os.path.commonpath([root_path, folder_resolved])) != os.path.normcase(root_path):
+                        continue
+                except (OSError, ValueError):
+                    continue
+                normalized = os.path.normcase(folder_resolved)
+                folder_group = db.scalar(select(Group).where(Group.kind == 'folder', Group.auto_created_from == normalized))
+                folder_adult = any(token in (folder.name + ' ' + folder_resolved).casefold() for token in adult_markers)
+                if not folder_group and settings.auto_create_groups and generated_count < 250:
+                    folder_group = Group(name=folder.name[:255], description=f'Материалы из каталога {folder}',
+                        kind='folder', rules=folder_resolved, auto_enabled=True, threshold=.95,
+                        is_auto_generated=True, auto_created_from=normalized, is_adult=folder_adult,
+                        adult_access_mode='owner_admin')
+                    db.add(folder_group); db.flush(); generated_count += 1
+                elif folder_group and folder_adult and not folder_group.is_adult:
+                    folder_group.is_adult = True; folder_group.adult_access_mode = 'owner_admin'
+                if folder_group and folder_group.auto_enabled and settings.auto_fill_groups:
+                    linked = db.scalar(select(GroupFile.id).where(GroupFile.group_id == folder_group.id, GroupFile.file_id == media.id))
+                    if not linked:
+                        db.add(GroupFile(group_id=folder_group.id, file_id=media.id, source='folder-scan'))
+                    if (folder_group.is_adult or any(token in (folder_group.name + ' ' + folder_group.description + ' ' + (folder_group.rules or '')).casefold() for token in adult_markers)) and not media.is_adult:
+                        media.is_adult = True; media.adult_classification = 'confirmed'; media.adult_source = 'group'
+                        media.adult_confidence = 1.0; media.adult_reason = 'Материал входит в защищённую группу 18+.'
+
+        for current, dirs, filenames in os.walk(root_path, topdown=True, onerror=onerror, followlinks=False):
+            if not catalog.recursive:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if not d.startswith('.') and d.casefold() not in {
+                    '$recycle.bin', 'system volume information', 'windows', 'program files',
+                    'program files (x86)', 'programdata', 'recovery', 'perflogs', 'appdata',
+                    'node_modules', '.git', '.venv', '__pycache__', '.runtime'
+                }]
+            for filename in filenames:
+                candidate = Path(current) / filename
+                if candidate.suffix.lower() not in allowed:
+                    continue
+                seen += 1
+                try:
+                    path = str(candidate.resolve())
+                    stat = candidate.stat()
+                    key_path = path_key(path)
+                    previous = existing.get(key_path)
+                    if previous:
+                        media_id, previous_size, previous_mtime, was_missing = previous
+                        unchanged = previous_size == stat.st_size and previous_mtime == stat.st_mtime and not was_missing
+                        if unchanged and not settings.auto_create_groups and not settings.auto_fill_groups and not any(token in path.casefold() for token in adult_markers):
+                            skipped += 1
+                            publish_progress()
+                            continue
+                        media = db.get(MediaFile, media_id)
+                        if not media:
+                            existing.pop(key_path, None)
+                            previous = None
+                        elif not unchanged:
+                            media.size = stat.st_size; media.mtime = stat.st_mtime; media.is_missing = False
+                            media.status = 'pending'; media.progress = 0; media.stage = 'hashing'; media.error = ''; media.sha256=None; media.fast_hash=None; media.content_fingerprint=''; media.hash_status='pending'; media.analysis_fingerprint=''; media.analyzed_at=None
+                            db.query(Job).filter(Job.file_id == media.id, Job.status.in_(['queued', 'error'])).delete(synchronize_session=False)
+                            hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+                            changed_count += 1
+                        else:
+                            skipped += 1
+                    if not previous:
+                        kind = 'video' if candidate.suffix.lower() in VIDEO else 'image'
+                        media = MediaFile(path=path, name=candidate.name, extension=candidate.suffix.lower(), media_type=kind,
+                            size=stat.st_size, mtime=stat.st_mtime, status='pending')
+                        try:
+                            # Isolate a concurrent duplicate insert to a SAVEPOINT. A watcher
+                            # may index this same path while this scan is in progress.
+                            with db.begin_nested():
+                                db.add(media)
+                                db.flush()
+                        except IntegrityError:
+                            media = db.scalar(select(MediaFile).where(MediaFile.path == path))
+                            if media is None and os.name == 'nt':
+                                media = db.scalar(select(MediaFile).where(func.lower(MediaFile.path) == path.lower()).limit(1))
+                            if media is None:
+                                raise
+                            unchanged_after_race = media.size == stat.st_size and media.mtime == stat.st_mtime and not media.is_missing
+                            if not unchanged_after_race:
+                                media.size=stat.st_size; media.mtime=stat.st_mtime; media.is_missing=False
+                                media.status='pending'; media.progress=0; media.stage='hashing'; media.error=''
+                                media.sha256=None; media.fast_hash=None; media.content_fingerprint=''; media.hash_status='pending'
+                                media.analysis_fingerprint=''; media.analyzed_at=None
+                                hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+                                changed_count += 1
+                            else:
+                                skipped += 1
+                        else:
+                            found += 1
+                            hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+                            changed_count += 1
+                        existing[key_path] = (media.id, stat.st_size, stat.st_mtime, False)
+                    else:
+                        existing[key_path] = (media.id, stat.st_size, stat.st_mtime, False)
+                    apply_privacy_and_folder_groups(media, path)
+                    batch += 1
+                except (OSError, PermissionError):
+                    errors += 1
+                except Exception as exc:
+                    import logging
+                    logging.getLogger('rosh.catalog_scan').exception('Ошибка индексации файла %s', candidate)
+                    errors += 1
+                if batch >= 400 or seen % 1000 == 0:
+                    catalog.scan_seen = seen; catalog.scan_added = found; catalog.scan_errors = errors
+                    db.commit(); batch = 0
+                publish_progress()
+        catalog.scan_seen = seen; catalog.scan_added = found; catalog.scan_errors = errors
+        catalog.scan_status = 'completed_with_errors' if errors else 'completed'
+        catalog.scan_error = f'Ошибок доступа: {errors}' if errors else ''
+        catalog.last_scanned_at = datetime.utcnow()
+        db.commit()
+    from app.services.realtime import hub
+    hub.publish_threadsafe({'type':'catalog.progress','catalog_id':catalog_id,'seen':seen,'added':found,
+                            'updated':changed_count-found,'skipped':skipped,'errors':errors,
+                            'status':catalog.scan_status,'current_path':''})
+    hub.publish_threadsafe({'type':'library.changed','reason':'catalog-scan-complete','catalogs':[{'id':catalog_id,'scan_status':catalog.scan_status,'files_added':found}],'files':[]})
+    return {"discovered": found, "updated": changed_count - found, "skipped": skipped,
+            "errors": errors, "total_seen": seen}
+
+
+async def _run_catalog_scan(catalog_id: int):
+    try:
+        result=await asyncio.to_thread(_scan_catalog_sync,catalog_id)
+        if result.get('discovered') or result.get('updated'):
+            hash_worker.wake()
+    except Exception as exc:
+        with SessionLocal() as db:
+            catalog=db.get(Catalog,catalog_id)
+            if catalog:
+                catalog.scan_status='error';catalog.scan_error=str(exc);db.commit()
+    finally:
+        _active_catalog_scans.pop(catalog_id,None)
+
+
+def _schedule_catalog_scan(catalog_id: int):
+    task=_active_catalog_scans.get(catalog_id)
+    if task and not task.done():
+        return False
+    _active_catalog_scans[catalog_id]=asyncio.create_task(_run_catalog_scan(catalog_id))
+    return True
+
+
+@router.post('/catalogs/{catalog_id}/scan')
+async def scan_catalog(catalog_id:int,db:Session=Depends(get_db)):
+    c=db.get(Catalog,catalog_id)
+    if not c: raise HTTPException(404,'Каталог не найден')
+    if not Path(c.path).is_dir(): raise HTTPException(400,'Каталог сейчас недоступен. Проверь диск E: и подключение.')
+    if not _schedule_catalog_scan(catalog_id):
+        return {"status":"scanning","message":"Сканирование этого каталога уже идёт"}
+    c.scan_status='scanning';c.scan_seen=0;c.scan_added=0;c.scan_errors=0;c.scan_error='';db.commit()
+    return {"status":"scanning","message":"Сканирование запущено в фоне. Можно закрыть это окно и следить за прогрессом в админке."}
+
+
+@router.post('/scan-all')
+async def scan_all(db:Session=Depends(get_db)):
+    ids=[c.id for c in db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()]
+    started=[catalog_id for catalog_id in ids if _schedule_catalog_scan(catalog_id)]
+    return {"catalogs":ids,"started":started,"message":"Сканирование подключённых каталогов запущено в фоне."}
+
+@router.delete('/catalogs/{catalog_id}')
+def delete_catalog(catalog_id:int,db:Session=Depends(get_db)):
+    c=db.get(Catalog,catalog_id)
+    if not c: raise HTTPException(404,'Не найден')
+    db.delete(c); db.commit(); watcher.refresh()
+    return {"ok":True,"note":"Каталог удалён только из индекса. Исходные файлы не затронуты."}
+
+@router.post('/import-files')
+def import_files(payload:dict,db:Session=Depends(get_db)):
+    paths=payload.get('paths') or []
+    if not isinstance(paths,list) or not paths: raise HTTPException(400,'Список путей пуст')
+    imported=0; skipped=0; errors=[]
+    allowed={x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
+    for raw in paths[:500]:
+        try:
+            path=Path(str(raw).strip().strip('"')).expanduser()
+            if not path.is_file() or path.suffix.lower() not in allowed:
+                errors.append({"path":str(raw),"error":"Файл не найден или формат не поддерживается"}); continue
+            resolved=str(path.resolve())
+            if db.scalar(select(MediaFile.id).where(MediaFile.path==resolved)):
+                skipped+=1; continue
+            stat=path.stat(); kind='video' if path.suffix.lower() in VIDEO else 'image'
+            media=MediaFile(path=resolved,name=path.name,extension=path.suffix.lower(),media_type=kind,size=stat.st_size,mtime=stat.st_mtime,status='queued')
+            db.add(media); db.flush()
+            hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+            imported+=1
+        except Exception as exc: errors.append({"path":str(raw),"error":str(exc)})
+    db.commit()
+    if imported: hash_worker.wake()
+    return {"imported":imported,"skipped":skipped,"errors":errors,"hashing_queued":bool(imported),"ai_analysis_queued":bool(imported and settings.auto_ai_analysis)}
+
+
+
+
+@router.get('/nudenet/status')
+def nudenet_status(actor:User=Depends(require_user)):
+    from app.workers.nude_worker import nude_worker
+    return nude_worker.status()
+
+
+@router.post('/nudenet/rebuild')
+def nudenet_rebuild(actor:User=Depends(require_admin)):
+    if not settings.enable_nudenet: raise HTTPException(409,'Сначала включи NudeNet в настройках.')
+    try: from nudenet import NudeDetector  # noqa: F401
+    except Exception: raise HTTPException(409,'NudeNet не установлен. Установи backend/requirements-advanced.txt.')
+    from app.workers.nude_worker import nude_worker
+    count=nude_worker.enqueue_all()
+    return {'queued':count,'message':f'В очередь NudeNet добавлено: {count}. Ollama Vision и Whisper повторно не запускаются.'}
+
+
+@router.get('/visual-index/status')
+def visual_index_status(actor:User=Depends(require_user)):
+    from app.workers.visual_worker import visual_worker
+    return visual_worker.status()
+
+
+@router.post('/visual-index/rebuild')
+def rebuild_visual_index(actor:User=Depends(require_admin)):
+    if not settings.enable_siglip:
+        raise HTTPException(409,'Сначала включи SigLIP в настройках.')
+    from app.workers.visual_worker import visual_worker
+    try:
+        import torch, transformers  # noqa: F401
+    except Exception:
+        raise HTTPException(409,'Не установлены PyTorch и Transformers. Установи backend/requirements-advanced.txt и подходящую CUDA-сборку PyTorch.')
+    try: count=visual_worker.enqueue_all()
+    except Exception as exc: raise HTTPException(503,f'Не удалось поставить визуальный индекс в очередь: {exc}')
+    return {'queued':count,'message':f'В очередь визуальных эмбеддингов добавлено: {count}'}
+
+
+@router.get('/processing/capabilities')
+def processing_capabilities(actor:User=Depends(require_user)):
+    from app.services.resource_scheduler import scheduler
+    from app.services.siglip import siglip_encoder
+    try: resources=scheduler.snapshot().__dict__
+    except Exception as exc: resources={'error':str(exc)}
+    optional={}
+    for module in ('scenedetect','imagehash','nudenet','transformers','torch'):
+        try:
+            __import__(module); optional[module]=True
+        except Exception: optional[module]=False
+    return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
+            'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
+                        'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
+                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure}}
+
+
+@router.post('/queue/hash/build-perceptual')
+def build_perceptual_hashes(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    if not settings.enable_perceptual_hash:
+        raise HTTPException(409,'Сначала включи perceptual hash в настройках.')
+    try: import imagehash  # noqa: F401
+    except Exception: raise HTTPException(409,'ImageHash не установлен. Обнови зависимости backend.')
+    rows=db.scalars(select(MediaFile).where(MediaFile.media_type=='image',MediaFile.is_missing.is_(False),MediaFile.sha256.is_not(None),MediaFile.hash_status=='done',or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''))).all()
+    count=0
+    for media in rows:
+        job=db.scalar(select(HashJob).where(HashJob.file_id==media.id))
+        if job and job.status=='processing': continue
+        if job:
+            job.status='pending'; job.perceptual_only=True; job.queue_ai=False; job.error=''; job.retry_after=None; job.lease_until=None; job.worker_id=''; job.attempts=0
+        else: db.add(HashJob(file_id=media.id,status='pending',perceptual_only=True,queue_ai=False))
+        count+=1
+    db.commit()
+    if count: hash_worker.wake()
+    return {'queued':count,'message':f'В очередь pHash поставлено: {count}. AI-анализ повторно не запускается.'}
+
+
+@router.post('/queue/hash/retry-failed')
+def retry_failed_hash_jobs(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    failed=db.scalars(select(HashJob).where(HashJob.status=='failed')).all()
+    count=0
+    for job in failed:
+        job.status='pending'; job.attempts=0; job.error=''; job.retry_after=None; job.lease_until=None; job.worker_id=''
+        media=db.get(MediaFile,job.file_id)
+        if media: media.hash_status='pending'
+        count+=1
+    db.commit()
+    if count: hash_worker.wake()
+    return {'requeued':count,'message':f'Повторно поставлено в очередь: {count}'}
+
+
+@router.get('/queue/hash-status')
+def hash_queue_status():
+    """Operational status for the persistent, lightweight hashing queue."""
+    return hash_worker.status()
+
+@router.get('/duplicates/visual')
+def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    threshold=max(0,min(16,int(threshold)))
+    source=db.get(MediaFile,media_id)
+    if not source or not source.perceptual_hash:
+        raise HTTPException(404,'У материала пока нет perceptual hash. Включи эту функцию и повторно проиндексируй материал.')
+    value=str(source.perceptual_hash).lower()
+    if len(value)!=16: raise HTTPException(422,'Некорректный perceptual hash.')
+    # Exact Hamming scan over compact 64-bit hashes avoids false negatives from
+    # approximate bucket prefilters. The query reads only two small columns and is capped.
+    hash_rows=db.execute(select(MediaFile.id,MediaFile.perceptual_hash).where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None)).limit(500000)).all()
+    scored=[]
+    source_value=int(value,16)
+    for candidate_id,candidate_hash in hash_rows:
+        try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
+        except Exception: continue
+        if distance<=threshold: scored.append((distance,int(candidate_id)))
+    scored.sort(key=lambda item:item[0])
+    ids=[item[1] for item in scored[:100]]
+    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
+    by_id={row.id:row for row in rows}; session_id=_current_session(request); matches=[]
+    for distance,candidate_id in scored[:100]:
+        item=by_id.get(candidate_id)
+        if item and media_adult_state(db,item,actor,session_id)!='forbidden':
+            matches.append({'distance':distance,'similarity':round(1-distance/64,4),'media':media_dict(item,media_adult_state(db,item,actor,session_id))})
+    return {'source':media_dict(source,media_adult_state(db,source,actor,session_id)),'matches':matches,'threshold':threshold,'candidate_count':len(hash_rows),'truncated':len(hash_rows)>=500000}
+
+
+@router.get('/duplicates')
+def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    page=max(1,page)
+    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
+    groups=[]
+    for digest in hashes:
+        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest).order_by(MediaFile.id)).all()
+        visible=[]
+        for item in files:
+            state=media_adult_state(db,item,actor,_current_session(request))
+            if state!='forbidden': visible.append(media_dict(item,state))
+        if len(visible)>1:
+            groups.append({"sha256":digest,"count":len(visible),"items":visible})
+    total=len(groups)
+    offset=(page-1)*30
+    return {"groups":groups[offset:offset+30],"total_groups":total,"page":page}
+
+@router.get('/media')
+def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,
+         request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
+    if status!='all': stmt=stmt.where(MediaFile.status==status)
+    if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
+    if date:
+        try: datetime.strptime(date,'%Y-%m-%d')
+        except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
+        stmt=stmt.where(func.date(MediaFile.taken_at)==date)
+    if q:
+        term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
+    if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
+    stmt=stmt.order_by(MediaFile.taken_at.desc().nullslast(),MediaFile.id.desc())
+    # Iterate in bounded batches so hidden collections are filtered server-side without loading an entire archive.
+    offset=0; batch_size=max(100,limit*3); visible=[]; total_visible=0; target_end=page*limit
+    while True:
+        batch=db.scalars(stmt.offset(offset).limit(batch_size)).unique().all()
+        if not batch: break
+        for item in batch:
+            state=media_adult_state(db,item,actor,_current_session(request))
+            if state=='forbidden': continue
+            total_visible+=1
+            if (page-1)*limit <= total_visible-1 < target_end:
+                visible.append(media_dict(item,state))
+        offset+=len(batch)
+        if len(batch)<batch_size: break
+    return {"items":visible,"total":total_visible,"page":page,"pages":(total_visible+limit-1)//limit}
+
+
+@router.get('/media/{file_id}')
+def get_media(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    f=db.get(MediaFile,file_id)
+    if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
+    state=media_adult_state(db,f,actor,_current_session(request))
+    if state=='forbidden': raise HTTPException(404,'Файл не найден')
+    payload=media_dict(f,state)
+    if state=='locked':
+        payload['groups']=[];payload['events']=[]
+        return payload
+    payload['groups']=[{'id':g.id,'name':g.name} for g in db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)).all() if group_adult_state(db,g,actor,_current_session(request))=='safe']
+    payload['events']=[{'id':e.id,'name':e.name,'date_start':e.date_start.isoformat() if e.date_start else None} for e in db.scalars(select(Event).join(MediaEvent,MediaEvent.event_id==Event.id).where(MediaEvent.file_id==file_id)).all()]
+    return payload
+
+
+@router.get('/media/{file_id}/content')
+def media_content(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    f=db.get(MediaFile,file_id)
+    if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
+    if media_adult_state(db,f,actor,_current_session(request))!='safe':
+        raise HTTPException(404,'Файл недоступен или заблокирован.')
+    path=Path(f.path)
+    if not path.is_file(): raise HTTPException(410,'Исходный файл недоступен. Возможно, диск отключён или файл перемещён.')
+    mime=None
+    try:
+        import mimetypes
+        mime=mimetypes.guess_type(path.name)[0]
+    except Exception: pass
+    return FileResponse(path,media_type=mime or 'application/octet-stream',filename=path.name,content_disposition_type='inline',headers={'Cache-Control':'private, no-store'})
+
+
+@router.post('/media/{file_id}/adult')
+def set_media_adult(file_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media: raise HTTPException(404,'Файл не найден')
+    next_value=bool(payload.get('is_adult',True))
+    if not next_value:
+        protected_groups=db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)).all()
+        protected_groups=[g for g in protected_groups if g.is_adult or _has_adult_marker(g.name,g.description,g.rules,g.auto_created_from)]
+        if protected_groups:
+            names=', '.join(g.name for g in protected_groups[:3])
+            raise HTTPException(409,f'Сначала удали материал из защищённых групп: {names}. Отметка файла не может отменить защиту группы.')
+    media.is_adult=next_value
+    media.adult_classification='confirmed' if media.is_adult else 'safe'
+    media.adult_source='manual' if media.is_adult else 'reviewed'
+    media.adult_reason='Отмечено пользователем' if media.is_adult else 'Снята отметка 18+ пользователем'
+    media.adult_confidence=1.0 if media.is_adult else 0.0
+    db.commit()
+    return {'ok':True,'is_adult':media.is_adult}
+
+
+
+@router.get('/groups')
+def groups(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    session_id=_current_session(request); items=[]
+    for g in db.scalars(select(Group).order_by(Group.name)).all():
+        state=group_adult_state(db,g,actor,session_id)
+        if state=='forbidden': continue
+        visible_count = None
+        if state != 'locked':
+            members = db.scalars(select(MediaFile).join(GroupFile, GroupFile.file_id == MediaFile.id).where(
+                GroupFile.group_id == g.id, MediaFile.is_missing.is_(False)
+            )).all()
+            visible_count = sum(1 for media in members if media_adult_state(db, media, actor, session_id) != 'forbidden')
+        items.append({"id":g.id,"name":"Закрытая группа 18+" if state=='locked' else g.name,
+            "description":"" if state=='locked' else g.description,"kind":g.kind,"rules":"" if state=='locked' else g.rules,
+            "auto_enabled":g.auto_enabled,"threshold":g.threshold,"count":visible_count,
+            "is_adult":bool(g.is_adult or any(token in (g.name + " " + g.description + " " + g.rules).casefold() for token in ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых"))),"adult_locked":state=='locked',"adult_access_mode":g.adult_access_mode,
+            "is_auto_generated":bool(g.is_auto_generated)})
+    return items
+
+
+@router.post('/groups')
+def create_group(payload:dict,request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    name=str(payload.get('name','')).strip()
+    if not name: raise HTTPException(400,'Название обязательно')
+    kind=payload.get('kind','semantic')
+    if kind not in ('semantic','folder'): raise HTTPException(400,'Тип группы должен быть semantic или folder')
+    is_adult=bool(payload.get('is_adult',False))
+    path_hint=any(token in (name+' '+str(payload.get('rules') or '')).casefold() for token in ('18+','18 plus','nsfw','adult','xxx','эротик','порно','для взрослых'))
+    is_adult = is_adult or path_hint
+    access_mode=str(payload.get('adult_access_mode','owner_admin'))
+    if access_mode not in ('owner_admin','selected_users','password'): raise HTTPException(400,'Неизвестный режим доступа 18+')
+    password_hash=None
+    if is_adult and access_mode=='password':
+        password=str(payload.get('password') or '')
+        if len(password)<12: raise HTTPException(400,'Пароль группы должен содержать минимум 12 символов.')
+        password_hash=password_hasher.hash(password)
+    if is_adult and actor.role!='owner' and access_mode!='owner_admin':
+        raise HTTPException(403,'Только владелец может создавать группы с расширенными правилами доступа.')
+    g=Group(name=name,description=payload.get('description',''),kind=kind,rules=payload.get('rules',''),
+        auto_enabled=bool(payload.get('auto_enabled',False)),threshold=max(.1,min(1,float(payload.get('threshold',.65)))),
+        is_adult=is_adult,adult_access_mode=access_mode,password_hash=password_hash)
+    db.add(g); db.commit(); db.refresh(g)
+    return {"id":g.id,"name":g.name,"is_adult":g.is_adult,"adult_access_mode":g.adult_access_mode}
+
+
+@router.patch('/groups/{group_id}')
+def update_group(group_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    g=db.get(Group,group_id)
+    if not g: raise HTTPException(404,'Группа не найдена')
+    for key in ('name','description','kind','rules','auto_enabled'):
+        if key in payload: setattr(g,key,payload[key])
+    if 'threshold' in payload: g.threshold=max(.1,min(1,float(payload['threshold'])))
+    if 'is_adult' in payload or 'adult_access_mode' in payload or 'password' in payload:
+        if actor.role!='owner': raise HTTPException(403,'Только владелец может изменять защиту группы 18+.')
+        if 'is_adult' in payload: g.is_adult=bool(payload['is_adult'])
+        if 'adult_access_mode' in payload:
+            mode=str(payload['adult_access_mode'])
+            if mode not in ('owner_admin','selected_users','password'): raise HTTPException(400,'Неизвестный режим доступа 18+')
+            if mode=='password' and not (payload.get('password') or g.password_hash):
+                raise HTTPException(400,'Для парольной группы задай пароль минимум из 12 символов.')
+            if mode != g.adult_access_mode:
+                db.query(GroupPermission).filter(GroupPermission.group_id==g.id).delete(synchronize_session=False)
+            g.adult_access_mode=mode
+        if 'password' in payload:
+            password=str(payload.get('password') or '')
+            if password and len(password)<12: raise HTTPException(400,'Пароль группы должен содержать минимум 12 символов.')
+            g.password_hash=password_hasher.hash(password) if password else None
+            if password: g.adult_access_mode='password'
+        db.query(GroupUnlock).filter(GroupUnlock.group_id==g.id).delete(synchronize_session=False)
+    db.commit(); processor.graph.rename_group(str(group_id),g.name)
+    return {"ok":True}
+
+
+@router.get('/groups/{group_id}/permissions')
+def group_permissions(group_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    group=db.get(Group,group_id)
+    if not group: raise HTTPException(404,'Группа не найдена')
+    if actor.role!='owner': raise HTTPException(403,'Список разрешённых пользователей виден только владельцу.')
+    return {'user_ids':db.scalars(select(GroupPermission.user_id).where(GroupPermission.group_id==group_id,GroupPermission.can_view.is_(True))).all()}
+
+
+@router.put('/groups/{group_id}/permissions')
+def set_group_permissions(group_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    group=db.get(Group,group_id)
+    if not group: raise HTTPException(404,'Группа не найдена')
+    if actor.role!='owner': raise HTTPException(403,'Только владелец может выдавать доступ к группе 18+.')
+    ids=payload.get('user_ids') or []
+    if not isinstance(ids,list) or len(ids)>500: raise HTTPException(400,'Некорректный список пользователей')
+    db.query(GroupPermission).filter(GroupPermission.group_id==group_id).delete(synchronize_session=False)
+    for raw_id in ids:
+        try: uid=int(raw_id)
+        except (TypeError,ValueError): continue
+        user=db.get(User,uid)
+        if user and user.is_active and user.can_view_adult:
+            db.add(GroupPermission(group_id=group_id,user_id=uid,can_view=True))
+    db.commit()
+    return {'ok':True,'granted':len(ids)}
+
+
+@router.post('/groups/{group_id}/unlock')
+def unlock_group(group_id:int,payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    group=db.get(Group,group_id)
+    if not group or not (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + group.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))): raise HTTPException(404,'Группа не найдена')
+    if actor.role!='owner' and not actor.can_view_adult: raise HTTPException(403,'У аккаунта нет доступа к материалам 18+.')
+    if group.adult_access_mode=='owner_admin' and actor.role not in ('owner','admin'):
+        raise HTTPException(403,'Группа доступна только владельцу и администраторам.')
+    if group.adult_access_mode=='selected_users' and actor.role!='owner':
+        if not db.scalar(select(GroupPermission.id).where(GroupPermission.group_id==group.id,GroupPermission.user_id==actor.id,GroupPermission.can_view.is_(True))):
+            raise HTTPException(403,'Владелец не предоставил доступ к этой группе.')
+    if group.adult_access_mode=='password' and actor.role!='owner':
+        _verify_unlock_password(db, f'group:{group.id}:{actor.id}', group.password_hash,
+                                str(payload.get('password') or ''), 'Неверный пароль группы.')
+    sid=_current_session(request)
+    if not sid: raise HTTPException(401,'Сессия не найдена.')
+    from datetime import timedelta
+    expires=datetime.utcnow()+timedelta(minutes=20)
+    item=db.scalar(select(GroupUnlock).where(GroupUnlock.group_id==group.id,GroupUnlock.session_id==sid))
+    if item: item.expires_at=expires; item.user_id=actor.id
+    else: db.add(GroupUnlock(group_id=group.id,session_id=sid,user_id=actor.id,expires_at=expires))
+    db.commit()
+    return {'ok':True,'expires_at':expires.isoformat(),'message':'Группа разблокирована на 20 минут для этой сессии.'}
+
+
+@router.post('/groups/{group_id}/populate')
+async def populate_group(group_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    group=db.get(Group,group_id)
+    if not group: raise HTTPException(404,'Группа не найдена')
+    if not group.auto_enabled: return {"added":0,"message":"Автодобавление выключено для этой группы"}
+    stmt=select(MediaFile).where(MediaFile.status=='completed',MediaFile.is_missing.is_(False))
+    if group.kind=='folder':
+        root=(group.rules or '').strip().strip('"')
+        if not root: raise HTTPException(400,'Для группы по каталогу укажи абсолютный путь в поле правил')
+        candidates=db.scalars(stmt.where(MediaFile.path.startswith(root.rstrip('/\\')+os.sep))).all()
+        selected=[f.id for f in candidates]
+    else:
+        prompt=f"{group.name}. {group.description}. Правила: {group.rules}. Подходящий материал для этой коллекции."
+        try:
+            vector=await OllamaService().embed(prompt)
+            points=processor.vectors.search(vector,limit=10000)
+            selected=[int(point.id) for point in points if float(getattr(point,'score',0) or 0)>=group.threshold]
+        except Exception as exc:
+            raise HTTPException(502,f'Семантическое наполнение недоступно: {exc}')
+    added=0
+    group_is_adult = bool(group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + group.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')))
+    for file_id in selected:
+        media = db.get(MediaFile,file_id)
+        if media and not db.scalar(select(GroupFile.id).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id)):
+            db.add(GroupFile(group_id=group_id,file_id=file_id,source='semantic-backfill' if group.kind=='semantic' else 'folder-backfill')); added+=1
+        if media and group_is_adult and not media.is_adult:
+            media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
+            media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
+    db.commit()
+    if processor.graph.conn:
+        for file_id in selected:
+            if db.scalar(select(GroupFile.id).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id)):
+                processor.graph.add_group_link(str(file_id),str(group.id),group.name)
+    return {"added":added,"checked":len(selected),"message":"Исторические материалы проверены"}
+
+
+@router.delete('/groups/{group_id}')
+def delete_group(group_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    g=db.get(Group,group_id)
+    if not g: raise HTTPException(404,'Группа не найдена')
+    processor.graph.delete_group_links(str(group_id))
+    if g.is_adult or any(token in (g.name + ' ' + g.description + ' ' + g.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')):
+        member_ids = db.scalars(select(GroupFile.file_id).where(GroupFile.group_id == group_id)).all()
+        for file_id in member_ids:
+            media = db.get(MediaFile, file_id)
+            if media and not media.is_adult:
+                media.is_adult = True; media.adult_classification = 'confirmed'; media.adult_source = 'group'
+                media.adult_confidence = 1.0; media.adult_reason = 'Защита сохранена после удаления группы 18+.'
+    db.query(GroupFile).filter(GroupFile.group_id==group_id).delete(synchronize_session=False)
+    db.delete(g); db.commit(); return {"ok":True}
+
+
+@router.get('/groups/{group_id}/files')
+def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    group=db.get(Group,group_id)
+    if not group: raise HTTPException(404,'Группа не найдена')
+    group_state=group_adult_state(db,group,actor,_current_session(request))
+    if group_state=='forbidden': raise HTTPException(404,'Группа не найдена')
+    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
+    rows=db.scalars(stmt.offset((max(1,page)-1)*48).limit(144)).all()
+    items=[]
+    for f in rows:
+        state=media_adult_state(db,f,actor,_current_session(request))
+        if state!='forbidden': items.append(media_dict(f,state))
+    return {"items":items[:48],"adult_locked":group_state=='locked'}
+
+
+@router.post('/groups/{group_id}/files/{file_id}')
+def add_to_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    if not db.get(Group,group_id) or not db.get(MediaFile,file_id): raise HTTPException(404,'Группа или файл не найдены')
+    if not db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id)):
+        db.add(GroupFile(group_id=group_id,file_id=file_id,source='manual')); db.commit()
+    group=db.get(Group,group_id)
+    if group and (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + group.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))):
+        media=db.get(MediaFile,file_id)
+        if media and not media.is_adult:
+            media.is_adult=True; media.adult_source='group'; media.adult_classification='confirmed'
+            media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
+            db.commit()
+    if group and processor.graph.conn:
+        processor.graph.add_group_link(str(file_id),str(group.id),group.name)
+    return {"ok":True}
+
+
+@router.delete('/groups/{group_id}/files/{file_id}')
+def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    row=db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id))
+    if row:
+        db.delete(row)
+        # File-level adult marking is persistent: removing group membership must
+        # never make the item public. Only an explicit unmark action may do that.
+        db.commit()
+        processor.graph.remove_group_link(str(file_id),str(group_id))
+    return {"ok":True}
+
+
+@router.get('/jobs')
+def jobs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    output=[]
+    for j in db.scalars(select(Job).order_by(Job.id.desc()).limit(500)).all():
+        f=db.get(MediaFile,j.file_id)
+        if not f: continue
+        state=media_adult_state(db,f,actor,_current_session(request))
+        if state=='forbidden': continue
+        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,"status":j.status,"stage":j.stage,"error":"" if state=='locked' else j.error,"attempts":j.attempts})
+        if len(output)>=200: break
+    return output
+
+@router.post('/jobs/{job_id}/retry')
+def retry_job(job_id:int,db:Session=Depends(get_db)):
+    job=db.get(Job,job_id)
+    if not job: raise HTTPException(404,'Задача не найдена')
+    job.status='queued'; job.stage='queued'; job.error=''; job.lease_until=None; job.worker_id=''
+    media=db.get(MediaFile,job.file_id)
+    if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
+    db.commit(); processor.start(); return {"ok":True}
+
+@router.post('/processing/{action}')
+def processing(action:str):
+    if action=='start': processor.start()
+    elif action=='pause': processor.pause()
+    elif action=='resume': processor.resume()
+    elif action=='stop': processor.stop()
+    else: raise HTTPException(400,'Неизвестное действие')
+    return {"running":processor.running,"paused":processor.paused,"stop_requested":processor.stop_requested,"current":processor.current}
+
+@router.get('/models')
+async def models():
+    try: return {"models":await OllamaService().models(),"connected":True}
+    except Exception as exc: return {"models":[],"connected":False,"error":str(exc)}
+
+@router.post('/models/pull')
+async def pull_model(payload:dict):
+    name=str(payload.get('name','')).strip()
+    if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}',name): raise HTTPException(400,'Некорректное имя модели')
+    try: return await OllamaService().pull(name)
+    except Exception as exc: raise HTTPException(502,f'Не удалось скачать модель: {exc}')
+
+@router.post('/models/unload')
+async def unload_model(payload:dict):
+    name=str(payload.get('name','')).strip()
+    try: return await OllamaService().unload(name)
+    except Exception as exc: raise HTTPException(502,f'Не удалось выгрузить модель: {exc}')
+
+@router.get('/model-config')
+def get_model_config():
+    return public_config()
+
+
+def _sync_generated_semantic_group_fill(enabled: bool) -> None:
+    """Apply the global auto-fill switch to AI-created groups; per-group edits remain authoritative afterwards."""
+    with SessionLocal() as db:
+        groups = db.scalars(select(Group).where(Group.kind == 'semantic', Group.is_auto_generated.is_(True))).all()
+        for group in groups:
+            group.auto_enabled = bool(enabled)
+        db.commit()
+
+
+@router.post('/model-config')
+def set_model_config(payload:dict, actor:User=Depends(require_admin)):
+    previous_auto_fill = bool(settings.auto_fill_groups)
+    bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure"}
+    int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000)}
+    float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
+    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device"}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet'}
+    for key,value in payload.items():
+        if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
+        if key in owner_only and actor.role!='owner':
+            raise HTTPException(403,'Настройки приватности 18+ доступны только владельцу.')
+        if key in bool_keys:
+            if key=='adult_password_required' and bool(value) and not settings.adult_vault_password_hash:
+                raise HTTPException(409,'Сначала установи пароль хранилища 18+ в разделе защиты.')
+            setattr(settings,key,bool(value))
+        elif key in int_ranges:
+            low,high=int_ranges[key]; setattr(settings,key,max(low,min(high,int(value))))
+        elif key in float_ranges:
+            low,high=float_ranges[key]; setattr(settings,key,max(low,min(high,float(value))))
+        elif key in string_keys and isinstance(value,str) and value.strip(): setattr(settings,key,value.strip()[:160])
+    # Keep the older UI field as a compatibility alias for automatic group filling.
+    settings.auto_grouping=bool(settings.auto_fill_groups)
+    if previous_auto_fill != bool(settings.auto_fill_groups):
+        _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
+    save_config()
+    watcher.refresh()
+    if settings.auto_ai_analysis:
+        processor.start()
+    return public_config()
+
+
+@router.post('/workload-preset', dependencies=[Depends(require_admin)])
+def set_workload_preset(payload:dict):
+    name=str(payload.get('name') or '')
+    try: result=apply_preset(name)
+    except ValueError as exc: raise HTTPException(400,str(exc))
+    _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
+    watcher.refresh()
+    if settings.auto_ai_analysis: processor.start()
+    return result
+
+
+@router.get('/adult/status')
+def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    sid=_current_session(request)
+    unlocked=bool(sid and db.scalar(select(AdultUnlock.id).where(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid,AdultUnlock.expires_at>datetime.utcnow())))
+    return {"can_view_adult":bool(actor.role=='owner' or actor.can_view_adult),"shield_enabled":bool(settings.adult_shield_enabled),
+            "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required),"password_required":bool(settings.adult_password_required),
+            "password_set":bool(settings.adult_vault_password_hash),"classification_enabled":bool(settings.auto_classify_adult),
+            "classification_threshold":float(settings.adult_classification_threshold)}
+
+
+@router.post('/adult/unlock')
+def adult_unlock(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!='owner' and not actor.can_view_adult:
+        raise HTTPException(403,'Для этого аккаунта владелец не разрешил просмотр 18+ материалов.')
+    if settings.adult_password_required:
+        _verify_unlock_password(db, f'adult:{actor.id}', settings.adult_vault_password_hash,
+                                str(payload.get('password') or ''), 'Неверный пароль хранилища 18+.')
+    sid=_current_session(request)
+    if not sid: raise HTTPException(401,'Не удалось определить текущую сессию.')
+    from datetime import timedelta
+    item=db.scalar(select(AdultUnlock).where(AdultUnlock.session_id==sid))
+    expires=datetime.utcnow()+timedelta(minutes=20)
+    if item: item.user_id=actor.id; item.expires_at=expires
+    else: db.add(AdultUnlock(user_id=actor.id,session_id=sid,expires_at=expires))
+    db.commit()
+    return {"ok":True,"unlocked":True,"expires_at":expires.isoformat(),"message":"Защита 18+ временно снята для этой сессии на 20 минут."}
+
+
+@router.post('/adult/lock')
+def adult_lock(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    sid=_current_session(request)
+    if sid:
+        db.query(AdultUnlock).filter(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid).delete(synchronize_session=False)
+        db.query(GroupUnlock).filter(GroupUnlock.user_id==actor.id,GroupUnlock.session_id==sid).delete(synchronize_session=False)
+        db.commit()
+    return {"ok":True,"locked":True}
+
+
+@router.post('/adult/password', dependencies=[Depends(require_admin)])
+def set_adult_password(payload:dict,actor:User=Depends(require_admin)):
+    if actor.role!='owner': raise HTTPException(403,'Установить главный пароль 18+ может только владелец.')
+    password=str(payload.get('password') or '')
+    if len(password)<12 or len(password)>256: raise HTTPException(400,'Пароль должен содержать от 12 до 256 символов.')
+    settings.adult_vault_password_hash=password_hasher.hash(password)
+    settings.adult_password_required=True
+    save_config()
+    return {"ok":True,"password_set":True,"password_required":True}
+
+
+@router.delete('/adult/password', dependencies=[Depends(require_admin)])
+def clear_adult_password(actor:User=Depends(require_admin)):
+    if actor.role!='owner': raise HTTPException(403,'Снять главный пароль 18+ может только владелец.')
+    settings.adult_vault_password_hash=''
+    settings.adult_password_required=False
+    save_config()
+    return {"ok":True,"password_set":False,"password_required":False}
+
+
+@router.get('/discovery/status')
+def discovery_status():
+    return discovery.status()
+
+
+@router.post('/discovery/start', dependencies=[Depends(require_admin)])
+def start_discovery(payload:dict|None=None):
+    roots=(payload or {}).get('roots')
+    try: return discovery.start(roots if isinstance(roots,list) and roots else None)
+    except (RuntimeError,ValueError) as exc: raise HTTPException(400,str(exc))
+
+
+@router.post('/discovery/pause', dependencies=[Depends(require_admin)])
+def pause_discovery(): return discovery.pause()
+
+
+@router.post('/discovery/resume', dependencies=[Depends(require_admin)])
+def resume_discovery(): return discovery.resume()
+
+
+@router.post('/discovery/stop', dependencies=[Depends(require_admin)])
+def stop_discovery(): return discovery.stop()
+
+
+@router.post('/analysis/queue-pending', dependencies=[Depends(require_admin)])
+def queue_pending_analysis(db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.status.in_(['pending','error']))).all()
+    queued=0
+    hashing=0
+    for media in rows:
+        active=db.scalar(select(Job.id).where(Job.file_id==media.id,Job.status.in_(['queued','processing'])).limit(1))
+        if active: continue
+        if not media.sha256:
+            hash_worker.enqueue(db, media, queue_ai=True)
+            media.status='pending'; media.stage='hashing'; media.progress=0; media.error=''
+            hashing+=1
+        else:
+            db.add(Job(file_id=media.id,status='queued',stage='queued'))
+            media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
+            queued+=1
+    db.commit()
+    if queued: processor.start()
+    if hashing: hash_worker.wake()
+    return {"queued":queued,"hashing":hashing,"message":f"AI: {queued}; сначала хеширование: {hashing}"}
+
+@router.get('/graph')
+def graph(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    catalogs=db.scalars(select(Catalog).limit(100)).all()
+    if actor.role != 'owner':
+        catalogs=[c for c in catalogs if not _has_adult_marker(c.path, c.name)]
+    all_media=db.scalars(select(MediaFile).where(MediaFile.status=='completed',MediaFile.is_missing.is_(False)).order_by(MediaFile.id.desc()).limit(800)).all()
+    media=[f for f in all_media if media_adult_state(db,f,actor,_current_session(request))=='safe']
+    visible_ids={f.id for f in media}
+    events=db.scalars(select(Event).order_by(Event.date_start.desc()).limit(100)).all()
+    nodes=[]; edges=[]
+    for c in catalogs: nodes.append({"id":f'catalog-{c.id}',"label":c.name,"type":"catalog","path":c.path})
+    topic_seen=set(); object_seen=set(); date_seen=set(); place_seen=set()
+    for f in media:
+        media_node=f'media-{f.id}'
+        nodes.append({"id":media_node,"label":f.name[:42],"type":f.media_type,"file_id":f.id})
+        c=next((x for x in catalogs if f.path.startswith(x.path.rstrip('/\\')+os.sep)),None)
+        if c: edges.append({"source":media_node,"target":f'catalog-{c.id}',"label":"IN_CATALOG"})
+        try: tags=json.loads(f.tags or '[]')
+        except Exception: tags=[]
+        try: objects=json.loads(f.objects or '[]')
+        except Exception: objects=[]
+        for tag in tags[:8]:
+            tag=str(tag).strip()
+            if not tag: continue
+            tid='topic-'+tag.casefold()
+            if tid not in topic_seen:
+                topic_seen.add(tid); nodes.append({"id":tid,"label":tag[:42],"type":"topic"})
+            edges.append({"source":media_node,"target":tid,"label":"ABOUT"})
+        for item in objects[:8]:
+            label=str(item).strip()
+            if not label: continue
+            oid='object-'+label.casefold()
+            if oid not in object_seen:
+                object_seen.add(oid); nodes.append({"id":oid,"label":label[:42],"type":"object"})
+            edges.append({"source":media_node,"target":oid,"label":"DEPICTS"})
+        if f.taken_at:
+            day=f.taken_at.strftime('%Y-%m-%d'); did='date-'+day
+            if did not in date_seen:
+                date_seen.add(did); nodes.append({"id":did,"label":day,"type":"date"})
+            edges.append({"source":media_node,"target":did,"label":"TAKEN_ON"})
+        if f.gps_lat is not None and f.gps_lon is not None:
+            pid=f'place-{round(f.gps_lat,3)},{round(f.gps_lon,3)}'
+            if pid not in place_seen:
+                place_seen.add(pid); nodes.append({"id":pid,"label":f'{f.gps_lat:.3f}, {f.gps_lon:.3f}',"type":"place"})
+            edges.append({"source":media_node,"target":pid,"label":"AT_PLACE"})
+    visible_event_ids=set()
+    for row in db.scalars(select(MediaEvent).limit(1000)).all():
+        if row.file_id not in visible_ids: continue
+        visible_event_ids.add(row.event_id)
+        edges.append({"source":f'media-{row.file_id}',"target":f'event-{row.event_id}',"label":"IN_EVENT"})
+    for e in events:
+        if e.id in visible_event_ids: nodes.append({"id":f'event-{e.id}',"label":e.name[:50],"type":"event"})
+    visible_groups=set()
+    for group in db.scalars(select(Group).limit(200)).all():
+        if group_adult_state(db,group,actor,_current_session(request))=='safe':
+            visible_groups.add(group.id); nodes.append({"id":f'group-{group.id}',"label":group.name[:42],"type":"group"})
+    for membership in db.scalars(select(GroupFile).limit(1000)).all():
+        if membership.file_id in visible_ids and membership.group_id in visible_groups:
+            edges.append({"source":f'media-{membership.file_id}',"target":f'group-{membership.group_id}',"label":"BELONGS_TO"})
+    store=processor.graph.overview()
+    return {"available":store.get('available',False),"nodes":nodes,"edges":edges,"media_nodes":len(visible_ids),"truncated":len(all_media)>=800}
+
+
+@router.get('/search/visual')
+async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    from app.services.siglip import siglip_encoder
+    if not settings.enable_siglip:
+        raise HTTPException(409,'Включи SigLIP в настройках и установи backend/requirements-advanced.txt вместе с совместимой сборкой PyTorch.')
+    try:
+        vector=await asyncio.to_thread(siglip_encoder.text_vector,q.strip())
+        points=processor.vectors.search_visual(vector,limit=100)
+    except Exception as exc:
+        raise HTTPException(503,f'Визуальный поиск недоступен: {exc}')
+    ids=[int(p.id) for p in points if str(p.id).isdigit()]
+    if not ids: return {'items':[],'query':q,'visual_enabled':True,'count':0}
+    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids),MediaFile.is_missing.is_(False))).all()
+    scores={int(p.id):float(getattr(p,'score',0) or 0) for p in points}
+    session_id=_current_session(request)
+    visible=[row for row in rows if media_adult_state(db,row,actor,session_id)!='forbidden']
+    visible.sort(key=lambda row:scores.get(row.id,0),reverse=True)
+    return {'items':[media_dict(row,media_adult_state(db,row,actor,session_id)) for row in visible[:100]],'query':q,'visual_enabled':True,'count':len(visible),'scores':{str(row.id):round(scores.get(row.id,0),4) for row in visible[:100]}}
+
+
+@router.get('/search')
+async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,group_id:int|None=None,
+                 request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    term=q.strip()
+    if len(term)<2: raise HTTPException(400,'Запрос должен содержать минимум два символа')
+    stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    if kind in ('image','video'): stmt=stmt.where(MediaFile.media_type==kind)
+    if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
+    if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
+    pattern=f'%{term}%'
+    lexical=db.scalars(stmt.where(or_(MediaFile.name.ilike(pattern),MediaFile.path.ilike(pattern),MediaFile.description.ilike(pattern),MediaFile.transcript.ilike(pattern),MediaFile.ocr_text.ilike(pattern),MediaFile.tags.ilike(pattern))).limit(150)).unique().all()
+    vector_scores={}
+    try:
+        vector=await OllamaService().embed(term)
+        points=processor.vectors.search(vector,80)
+        vector_scores={int(point.id):float(getattr(point,'score',0) or 0) for point in points}
+    except Exception: pass
+    found={f.id:f for f in lexical}
+    if vector_scores:
+        for f in db.scalars(stmt.where(MediaFile.id.in_(list(vector_scores)))).unique().all(): found[f.id]=f
+    seed_ids=list(found.keys())[:30]
+    graph_ids=processor.graph.related_media(seed_ids,limit=120) if seed_ids else []
+    graph_ids=[item_id for item_id in graph_ids if item_id not in found]
+    if graph_ids:
+        for f in db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all(): found[f.id]=f
+    graph_set=set(graph_ids); needle=term.casefold(); session_id=_current_session(request)
+    def rank(f):
+        name=f.name.casefold(); path=f.path.casefold(); description=(f.description or '').casefold()
+        transcript=(f.transcript or '').casefold(); ocr=(f.ocr_text or '').casefold(); tags=(f.tags or '').casefold()
+        direct_name=needle in name; direct_path=needle in path
+        direct_description=needle in description; direct_transcript=needle in transcript; direct_ocr=needle in ocr; direct_tags=needle in tags
+        lexical_score=(12 if direct_name else 0)+(9 if direct_path else 0)+(5 if direct_description else 0)+(4 if direct_transcript else 0)+(4 if direct_ocr else 0)+(3 if direct_tags else 0)
+        return (-lexical_score,-vector_scores.get(f.id,0.0),-(0.08 if f.id in graph_set else 0),-(f.taken_at.timestamp()/1e12 if f.taken_at else 0))
+    states={f.id:media_adult_state(db,f,actor,session_id) for f in found.values()}
+    visible=[f for f in found.values() if states[f.id]!='forbidden']
+    items=sorted(visible,key=rank); payload=[]
+    for f in items[:100]:
+        state=states[f.id]; row=media_dict(f,state)
+        if state=='safe':
+            row['graph_related']=f.id in graph_set; row['semantic_score']=round(vector_scores.get(f.id,0.0),4)
+        payload.append(row)
+    return {"items":payload,"query":term,"semantic_enabled":bool(vector_scores),"lexical_count":len(lexical),"vector_count":len(vector_scores),"graph_count":len(graph_ids)}
+
+@router.get('/calendar')
+def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.taken_at.is_not(None),MediaFile.is_missing.is_(False))).all()
+    counts={}; samples={}
+    for f in rows:
+        if f.taken_at and f.taken_at.year==year and media_adult_state(db,f,actor,_current_session(request))=='safe':
+            key=f.taken_at.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
+            if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
+    return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
+
+@router.get('/events')
+def events(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    result=[]
+    for event in db.scalars(select(Event).order_by(Event.date_start.desc()).limit(1000)).all():
+        links=db.scalars(select(MediaEvent).where(MediaEvent.event_id==event.id)).all()
+        visible_count=0
+        for link in links:
+            media=db.get(MediaFile,link.file_id)
+            if media and not media.is_missing and media_adult_state(db,media,actor,_current_session(request))=='safe': visible_count+=1
+        if visible_count:
+            result.append({"id":event.id,"name":event.name,"date_start":event.date_start.isoformat() if event.date_start else None,"date_end":event.date_end.isoformat() if event.date_end else None,
+                "description":event.description,"source":event.source,"count":visible_count})
+    return result
+
+@router.get('/places')
+def places(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.gps_lat.is_not(None),MediaFile.gps_lon.is_not(None),MediaFile.is_missing.is_(False)).limit(2000)).all()
+    visible=[f for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
+    return {"items":[{"id":f.id,"name":f.name,"lat":f.gps_lat,"lon":f.gps_lon,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None} for f in visible]}
+
+@router.get('/faces')
+def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
+    visible=[media_dict(f) for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
+    return {"enabled":settings.enable_face_detection,"items":visible}
+
+@router.post('/chat')
+async def memory_chat(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    question=str(payload.get('message','')).strip()
+    if len(question)<2: raise HTTPException(400,'Напиши вопрос')
+    # Retrieval first; the model only sees already indexed local metadata, never entire folders.
+    try:
+        result=await search(question,request=request,actor=actor,db=db)
+        snippets=[]
+        for item in result['items'][:18]:
+            snippets.append(f"ID {item['id']} | {item['name']} | дата {item['taken_at']} | {item['description']} | OCR {item['ocr_text'][:500]} | речь {item['transcript'][:700]}")
+        context='\n'.join(snippets) or 'По локальному индексу ничего не найдено.'
+        prompt=("Ты помощник по личной медиатеке. Отвечай строго по найденным материалам. "
+                "Не выдумывай факты и даты. Если данных мало, прямо скажи об этом. "
+                "Указывай ID файлов в квадратных скобках, например [ID 12].\n\n"+context+"\n\nВопрос: "+question)
+        answer=await OllamaService().generate(prompt)
+        return {"answer":answer,"items":result['items'][:18],"semantic_enabled":result['semantic_enabled']}
+    except Exception as exc:
+        raise HTTPException(502,f'Не удалось выполнить AI-запрос: {exc}')
+
+
+@router.get('/backups', dependencies=[Depends(require_admin)])
+def get_backup_status():
+    return backup_service.status()
+
+
+@router.post('/backups/config', dependencies=[Depends(require_admin)])
+def save_backup_config(payload: dict):
+    try:
+        return backup_service.save(payload)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post('/backups/create', dependencies=[Depends(require_admin)])
+def create_backup(payload: dict):
+    password = str(payload.get('password') or '') or None
+    try:
+        return backup_service.create(password=password)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.get('/modules')
+def modules_status():
+    return module_registry.scan()
+
+@router.post('/modules/scan', dependencies=[Depends(require_admin)])
+def modules_scan():
+    return module_registry.scan()
+
+@router.patch('/modules/{module_id}', dependencies=[Depends(require_admin)])
+def modules_update(module_id: str, payload: dict):
+    try:
+        result=module_registry.update(module_id, payload)
+        if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
+        return result
+    except ValueError as exc: raise HTTPException(400, str(exc))
+
+@router.post('/modules/{module_id}/install', dependencies=[Depends(require_admin)])
+async def modules_install(module_id: str):
+    from app.services.realtime import hub
+    def emit(line): hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
+    emit(f'Подготовка установки модуля {module_id}…')
+    try:
+        result = await asyncio.to_thread(module_registry.install, module_id, emit)
+        emit(f'Установка {module_id} завершена успешно.')
+        hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':True})
+        return result
+    except ValueError as exc:
+        emit(f'ОШИБКА: {exc}'); hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':False})
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        emit(f'ОШИБКА: {exc}'); hub.publish_threadsafe({'type':'module.install.done','module_id':module_id,'ok':False})
+        raise HTTPException(500, f'Не удалось установить модуль: {exc}')
+
+@router.delete('/modules/{module_id}', dependencies=[Depends(require_admin)])
+def modules_uninstall(module_id: str):
+    try: return module_registry.uninstall(module_id)
+    except ValueError as exc: raise HTTPException(400, str(exc))
+    except Exception as exc: raise HTTPException(500, f'Не удалось удалить модуль из окружения проекта: {exc}')

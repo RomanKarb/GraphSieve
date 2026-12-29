@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: GPL-3.0-only
+from pathlib import Path
+import asyncio
+import json
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect, text, select
+from app.db.database import Base, engine, SessionLocal
+from app.db import models
+from app.db.models import User, AuthSession
+from app.api.routes import router
+from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
+from app.workers.processor import processor
+from app.core.config import settings, resolve_data_path
+from app.services.watcher import watcher
+from app.services.backups import backup_service
+from app.workers.hash_worker import hash_worker
+from app.workers.visual_worker import visual_worker
+from app.workers.nude_worker import nude_worker
+from app.services.realtime import hub
+
+DATA_DIR = resolve_data_path(settings.data_dir)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+(DATA_DIR / 'thumbnails').mkdir(parents=True, exist_ok=True)
+(DATA_DIR / 'frames').mkdir(parents=True, exist_ok=True)
+Base.metadata.create_all(bind=engine)
+
+
+def migrate_existing_database():
+    """Small additive SQLite migrations for databases created by earlier RoSH builds."""
+    if not str(engine.url).startswith('sqlite'):
+        return
+    inspector = inspect(engine)
+    additions = {
+        'catalogs': {'watch': "BOOLEAN DEFAULT 0", 'scan_status': "VARCHAR(30) DEFAULT 'idle'", 'scan_seen': 'INTEGER DEFAULT 0', 'scan_added': 'INTEGER DEFAULT 0', 'scan_errors': 'INTEGER DEFAULT 0', 'scan_error': "TEXT DEFAULT ''", 'auto_discovered': 'BOOLEAN DEFAULT 0', 'parent_catalog_id': 'INTEGER', 'last_scanned_at': 'DATETIME'},
+        'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0', 'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0'},
+        'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
+        'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
+        'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
+        'hash_jobs': {'queue_ai': 'BOOLEAN DEFAULT 0', 'perceptual_only': 'BOOLEAN DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
+    }
+    with engine.begin() as conn:
+        for table, columns in additions.items():
+            if table not in inspector.get_table_names():
+                continue
+            existing = {column['name'] for column in inspect(conn).get_columns(table)}
+            for name, declaration in columns.items():
+                if name not in existing:
+                    conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
+
+
+migrate_existing_database()
+app = FastAPI(title='RoSH Memory API', version='0.11.4', docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
+    allow_credentials=True,
+    allow_methods=['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allow_headers=['Authorization', 'Content-Type'],
+)
+app.include_router(auth_router)
+app.include_router(router)
+
+
+@app.middleware('http')
+async def security_headers_and_write_roles(request: Request, call_next):
+    path = request.url.path
+    method = request.method.upper()
+    rejection = None
+    public_auth_mutations = {'/api/auth/bootstrap', '/api/auth/login', '/api/auth/refresh', '/api/auth/logout'}
+    is_context_import = path == '/api/system/context-import'
+    is_public_auth = path == '/api/auth/status' or path in public_auth_mutations
+    if path.startswith('/api/') and not is_public_auth and not is_context_import and method not in {'GET', 'HEAD', 'OPTIONS'}:
+        # Password change and revoking a session are self-service operations for every role.
+        # The endpoint itself verifies current password / session ownership. All other writes
+        # additionally require owner/admin privileges. Cookies alone never authorize writes.
+        segments = path.split('/')
+        self_service_mutation = (
+            path == '/api/auth/change-password'
+            or (method == 'DELETE' and len(segments) == 5 and segments[:4] == ['', 'api', 'auth', 'sessions'])
+        )
+        token = token_from_request(request, allow_cookie=False)
+        if not token:
+            rejection = JSONResponse({'detail': 'Для изменения данных нужен авторизованный запрос.'}, status_code=401)
+        else:
+            try:
+                with SessionLocal() as db:
+                    resolved = _resolve_token_user(token, db)
+                    if not resolved:
+                        rejection = JSONResponse({'detail': 'Сессия истекла или отозвана.'}, status_code=401)
+                    else:
+                        user, _session = resolved
+                        if not self_service_mutation and user.role not in {'owner', 'admin'}:
+                            rejection = JSONResponse({'detail': 'Это действие доступно только администратору.'}, status_code=403)
+            except Exception:
+                rejection = JSONResponse({'detail': 'Ошибка проверки прав доступа.'}, status_code=401)
+    response = rejection if rejection is not None else await call_next(request)
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    response.headers.setdefault('Cross-Origin-Resource-Policy', 'same-origin')
+    if path.startswith('/api/'):
+        response.headers['Cache-Control'] = 'private, no-store, max-age=0'
+    return response
+
+
+@app.get('/healthz')
+def healthz():
+    return {'ok': True, 'service': 'RoSH Memory'}
+
+
+@app.on_event('startup')
+async def startup():
+    hub.bind(asyncio.get_running_loop())
+    processor.bind_loop(asyncio.get_running_loop())
+    config_path = DATA_DIR / 'model_config.json'
+    if config_path.exists():
+        try:
+            for key, value in json.loads(config_path.read_text(encoding='utf-8')).items():
+                if hasattr(settings, key):
+                    setattr(settings, key, value)
+        except Exception as exc:
+            print(f'[RoSH Memory] Не удалось прочитать model_config.json: {exc}')
+    with SessionLocal() as db:
+        db.execute(text("UPDATE jobs SET status='queued', stage='queued', worker_id='', lease_until=NULL WHERE status='processing'"))
+        db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
+        db.execute(text("UPDATE visual_embedding_jobs SET status='pending' WHERE status='processing'"))
+        db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
+        db.execute(text("INSERT OR IGNORE INTO hash_jobs (file_id, status, attempts, queue_ai, error, worker_id, created_at, updated_at) SELECT id, 'pending', 0, 0, '', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM media_files WHERE is_missing = 0 AND (sha256 IS NULL OR sha256 = '')"))
+        db.execute(text("UPDATE media_files SET status='queued', stage='queued', progress=0 WHERE status='processing'"))
+        db.execute(text("UPDATE catalogs SET scan_status='interrupted', scan_error='Сканирование было прервано перезапуском приложения' WHERE scan_status='scanning'"))
+        has_jobs = db.scalar(select(models.Job.id).where(models.Job.status == 'queued').limit(1))
+        db.commit()
+    hash_worker.start(asyncio.get_running_loop())
+    visual_worker.start()
+    nude_worker.start()
+    if has_jobs:
+        processor.start()
+    watcher.start(asyncio.get_running_loop())
+    backup_service.start()
+    print(f'[RoSH Memory] Data directory: {DATA_DIR}')
+    print(f'[RoSH Memory] Vector store: {processor.vectors.mode}')
+    print(f'[RoSH Memory] Graph DB: {"connected" if processor.graph.conn else processor.graph.error}')
+
+
+@app.on_event('shutdown')
+async def shutdown():
+    hash_worker.stop()
+    visual_worker.stop()
+    nude_worker.stop()
+    watcher.stop()
+    if processor.running:
+        processor.stop()
+
+
+@app.websocket('/ws/status')
+async def status_socket(ws: WebSocket):
+    token = ws.query_params.get('token', '')
+    try:
+        with SessionLocal() as db:
+            if not token or not _resolve_token_user(token, db):
+                await ws.close(code=4401)
+                return
+    except Exception:
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+    try:
+        while True:
+            await ws.send_json({'running': processor.running, 'paused': processor.paused,
+                                'stop_requested': processor.stop_requested, 'current': processor.current})
+            await asyncio.sleep(1)
+    except WebSocketDisconnect:
+        pass
+
+
+@app.websocket('/ws/live')
+async def live_socket(ws: WebSocket):
+    token = ws.query_params.get('token', '')
+    try:
+        with SessionLocal() as db:
+            if not token or not _resolve_token_user(token, db):
+                await ws.close(code=4401); return
+    except Exception:
+        await ws.close(code=4401); return
+    await ws.accept(); await hub.add(ws)
+    try:
+        await ws.send_json({'type': 'connected'})
+        while True:
+            await asyncio.sleep(30)
+            await hub.send(ws, {'type': 'heartbeat'})
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        hub.remove(ws)
+
+@app.post('/api/system/context-import')
+async def context_import(request: Request):
+    import hmac, ipaddress
+    client_host = request.client.host if request.client else ''
+    try:
+        if not ipaddress.ip_address(client_host).is_loopback:
+            raise HTTPException(403, 'Интеграция Проводника доступна только с этого компьютера.')
+    except ValueError:
+        raise HTTPException(403, 'Интеграция Проводника доступна только с этого компьютера.')
+    key_path = Path(__file__).resolve().parents[2] / '.runtime' / 'service' / 'context-menu.key'
+    try: expected = key_path.read_text(encoding='ascii').strip()
+    except OSError: raise HTTPException(503, 'Интеграция Проводника не настроена. Переустанови контекстное меню в настройках.')
+    if not expected or not hmac.compare_digest(expected, request.headers.get('x-rosh-context-key', '')):
+        raise HTTPException(401, 'Ключ интеграции Проводника недействителен.')
+    payload = await request.json(); paths = payload.get('paths') if isinstance(payload, dict) else None
+    if not isinstance(paths, list) or not paths: raise HTTPException(400, 'Проводник не передал выбранные файлы или каталоги.')
+    from sqlalchemy import select
+    from app.db.models import Catalog, MediaFile
+    from app.services.watcher import watcher
+    from app.workers.hash_worker import hash_worker
+    from app.api.routes import _schedule_catalog_scan
+    allowed = {x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
+    dirs, files, errors = [], [], []
+    with SessionLocal() as db:
+        for raw in paths[:500]:
+            try:
+                path = Path(str(raw).strip().strip('"')).expanduser()
+                if path.is_dir():
+                    resolved = str(path.resolve()); item = db.scalar(select(Catalog).where(Catalog.path == resolved))
+                    if item is None:
+                        item = Catalog(path=resolved, name=path.name, recursive=True, watch=False); db.add(item); db.flush()
+                    item.scan_status = 'scanning'
+                    dirs.append({'id': item.id, 'path': resolved, 'name': item.name})
+                elif path.is_file() and path.suffix.lower() in allowed:
+                    resolved = str(path.resolve())
+                    if db.scalar(select(MediaFile.id).where(MediaFile.path == resolved)): continue
+                    stat = path.stat(); kind = 'video' if path.suffix.lower() in {'.mp4','.mov','.mkv','.avi','.webm','.m4v','.3gp','.mts','.m2ts'} else 'image'
+                    media = MediaFile(path=resolved, name=path.name, extension=path.suffix.lower(), media_type=kind, size=stat.st_size, mtime=stat.st_mtime, status='queued')
+                    db.add(media); db.flush(); hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+                    files.append({'id': media.id, 'path': resolved, 'name': media.name, 'media_type': kind})
+                else: errors.append({'path': str(raw), 'error': 'Путь недоступен или формат не поддерживается'})
+            except Exception as exc: errors.append({'path': str(raw), 'error': str(exc)})
+        db.commit()
+    if files: hash_worker.wake()
+    for catalog in dirs: _schedule_catalog_scan(catalog['id'])
+    watcher.refresh()
+    await hub.publish({'type':'library.changed','reason':'explorer-import','catalogs':dirs,'files':files})
+    return {'ok': True, 'catalogs': dirs, 'files': files, 'errors': errors}

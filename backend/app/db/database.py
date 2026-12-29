@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-only
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from app.core.config import settings, resolve_data_path
+
+# SQLite lives under backend/data by default, independent of the drive used to launch the BAT.
+url = settings.database_url
+if url.startswith("sqlite:///") and not url.startswith("sqlite:////"):
+    db_path = resolve_data_path(url.replace("sqlite:///", ""))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    url = "sqlite:///" + db_path.as_posix()
+connect_args = {"check_same_thread": False, "timeout": 30} if url.startswith("sqlite") else {}
+engine = create_engine(url, connect_args=connect_args, future=True, pool_pre_ping=True)
+
+if url.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite(dbapi_connection, _connection_record):
+        """Use durable, concurrent-reader-friendly SQLite settings on local disks."""
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            # WAL is persistent for the database; tolerate another process setting it first.
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+            except Exception:
+                pass
+        finally:
+            cursor.close()
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+class Base(DeclarativeBase): pass
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()

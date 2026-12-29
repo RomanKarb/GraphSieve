@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Bug report
+description: Report a reproducible problem in RoSH Memory.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach personal photos/videos, database dumps, `.env`, passwords, tokens, GPS coordinates, or private logs. Use synthetic media and redact paths/usernames.
+  - type: input
+    id: version
+    attributes:
+      label: RoSH Memory version / commit
+      placeholder: "0.7.0 or commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (manual setup)
+        - macOS (manual setup)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Python, Node.js, Ollama, model names, GPU and optional tool versions.
+      placeholder: "Python 3.12, Node 22, Ollama ..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Remove secrets, tokens, private paths, filenames, and personal data.

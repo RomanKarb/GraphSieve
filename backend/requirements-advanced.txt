@@ -1,0 +1,6 @@
+# Optional heavy models. Install only when enabling the corresponding features.
+# SigLIP: GPU-enabled PyTorch build should be installed separately for the user's CUDA version.
+transformers>=4.45,<5
+# Install a compatible torch build from https://pytorch.org/get-started/locally/
+# NudeNet has additional runtime/model requirements and downloads its detector weights on first use.
+nudenet>=3.4,<4

@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Persistent low-priority hashing queue, separate from AI inference."""
+from __future__ import annotations
+import hashlib, os, threading, time, uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from sqlalchemy import select, or_
+from app.db.database import SessionLocal
+from app.db.models import HashJob, MediaFile, Job, NudeDetectionJob
+from app.core.config import settings
+
+try:
+    import xxhash
+except Exception:  # graceful fallback; XXH3 is an optional acceleration
+    xxhash = None
+
+class HashWorker:
+    def __init__(self):
+        self._thread = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._loop = None
+        self.worker_id = f"hash-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self.current = None
+
+    def start(self, loop=None):
+        self._loop = loop or self._loop
+        if self._thread and self._thread.is_alive():
+            self._wake.set(); return
+        self._stop.clear(); self._wake.set()
+        self._thread = threading.Thread(target=self._run, name="rosh-hash-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set(); self._wake.set()
+        if self._thread and self._thread.is_alive(): self._thread.join(timeout=5)
+
+    def wake(self): self._wake.set()
+
+    def enqueue(self, db, media: MediaFile, queue_ai: bool = False):
+        job = db.scalar(select(HashJob).where(HashJob.file_id == media.id))
+        if job is None:
+            job=HashJob(file_id=media.id, status="pending", queue_ai=bool(queue_ai), perceptual_only=False)
+            db.add(job)
+        else:
+            job.status="pending"; job.error=""; job.lease_until=None; job.retry_after=None; job.worker_id=""; job.queue_ai=bool(queue_ai or job.queue_ai)
+            job.perceptual_only=False; job.updated_at=datetime.utcnow()
+        media.hash_status="pending"
+
+    def status(self):
+        with SessionLocal() as db:
+            from sqlalchemy import func
+            counts = {row[0]: int(row[1]) for row in db.query(HashJob.status, func.count(HashJob.id)).group_by(HashJob.status).all()}
+        return {"running": bool(self._thread and self._thread.is_alive()), "current": self.current, "counts": counts}
+
+    def _claim(self):
+        now=datetime.utcnow()
+        with SessionLocal() as db:
+            job=db.scalar(select(HashJob).where(or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now), (HashJob.status == "processing") & (HashJob.lease_until < now))).order_by(HashJob.id).limit(1))
+            if not job: return None
+            job.status="processing"; job.attempts=int(job.attempts or 0)+1; job.retry_after=None
+            job.worker_id=self.worker_id; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=10)
+            db.commit(); return job.id, job.file_id
+
+    @staticmethod
+    def _hash(path: str):
+        sha=hashlib.sha256()
+        fast=xxhash.xxh3_128() if xxhash else hashlib.blake2b(digest_size=16)
+        with open(path,"rb",buffering=1024*1024) as stream:
+            for chunk in iter(lambda: stream.read(4*1024*1024), b""):
+                sha.update(chunk); fast.update(chunk)
+        return fast.hexdigest(), sha.hexdigest()
+
+    def _process(self, job_id: int, file_id: int):
+        with SessionLocal() as db:
+            job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+            if not job or not media: return
+            path=media.path; expected_size=media.size; expected_mtime=media.mtime; perceptual_only=bool(job.perceptual_only)
+        self.current={"job_id":job_id,"file_id":file_id,"path":path}
+        try:
+            stat=Path(path).stat()
+            if stat.st_size != expected_size or stat.st_mtime != expected_mtime:
+                raise RuntimeError("Файл изменился после индексации; требуется повторная индексация")
+            if perceptual_only:
+                from app.services.advanced_media import perceptual_hash
+                phash=perceptual_hash(path)
+                if not phash: raise RuntimeError('Не удалось вычислить perceptual hash. Проверь ImageHash и формат изображения.')
+                with SessionLocal() as db:
+                    job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+                    if job and media:
+                        media.perceptual_hash=phash; job.status='done'; job.error=''; job.lease_until=None; job.heartbeat_at=datetime.utcnow(); job.perceptual_only=False
+                        db.commit()
+                return
+            fast,sha=self._hash(path)
+            phash=None
+            if settings.enable_perceptual_hash and Path(path).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}:
+                from app.services.advanced_media import perceptual_hash
+                phash=perceptual_hash(path)
+            stat_after=Path(path).stat()
+            if stat_after.st_size != stat.st_size or stat_after.st_mtime != stat.st_mtime:
+                raise RuntimeError("Файл изменился во время хеширования; задание будет повторено")
+            fingerprint=f"{stat.st_size}:{stat.st_mtime_ns}:{sha}"
+            with SessionLocal() as db:
+                job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+                if not job or not media: return
+                media.fast_hash=fast; media.sha256=sha; media.content_fingerprint=fingerprint; media.hash_status="done"
+                if phash: media.perceptual_hash=phash
+                canonical=db.scalar(select(MediaFile).where(MediaFile.fast_hash==fast, MediaFile.sha256==sha, MediaFile.id!=file_id).order_by(MediaFile.id).limit(1))
+                media.duplicate_of=canonical.id if canonical else None
+                job.status="done"; job.error=""; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                auto_ai=bool(job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at))
+                job.queue_ai=False
+                if auto_ai:
+                    ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
+                    if not ai_job:
+                        db.add(Job(file_id=file_id,status="queued",stage="queued"))
+                if settings.enable_nudenet:
+                    nude_fingerprint=hashlib.sha256(f'{fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
+                    nude_job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==file_id))
+                    if nude_job is None:
+                        db.add(NudeDetectionJob(file_id=file_id,status='pending',model_fingerprint=nude_fingerprint))
+                    elif nude_job.status!='done' or nude_job.model_fingerprint!=nude_fingerprint:
+                        nude_job.status='pending'; nude_job.attempts=0; nude_job.error=''; nude_job.retry_after=None; nude_job.model_fingerprint=nude_fingerprint
+                if settings.enable_siglip and media.media_type in ('image','video'):
+                    from app.db.models import VisualEmbeddingJob
+                    visual_fingerprint=hashlib.sha256(f'{fingerprint}|{settings.siglip_model}'.encode()).hexdigest()
+                    visual_job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id==file_id))
+                    if visual_job is None:
+                        db.add(VisualEmbeddingJob(file_id=file_id,status='pending',model_fingerprint=visual_fingerprint))
+                    elif visual_job.status!='done' or visual_job.model_fingerprint!=visual_fingerprint:
+                        visual_job.status='pending'; visual_job.attempts=0; visual_job.error=''; visual_job.retry_after=None; visual_job.model_fingerprint=visual_fingerprint
+                    media.visual_embedding_status='pending'
+                db.commit()
+            if settings.enable_nudenet:
+                try:
+                    from app.workers.nude_worker import nude_worker
+                    nude_worker.wake()
+                except Exception: pass
+            if settings.enable_siglip:
+                try:
+                    from app.workers.visual_worker import visual_worker
+                    visual_worker.wake()
+                except Exception: pass
+            if auto_ai and self._loop and self._loop.is_running():
+                from app.workers.processor import processor
+                self._loop.call_soon_threadsafe(processor.start)
+        except Exception as exc:
+            with SessionLocal() as db:
+                job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+                if job:
+                    job.status="pending" if job.attempts < 3 else "failed"
+                    job.error=str(exc); job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                    job.retry_after=datetime.utcnow()+timedelta(seconds=min(60, 5 * max(1, job.attempts))) if job.status=="pending" else None
+                if media and not perceptual_only: media.hash_status="pending" if job and job.status=="pending" else "error"
+                db.commit()
+        finally:
+            self.current=None
+
+    def _run(self):
+        # Recover leases left behind by a crash. Only expired processing leases are reclaimed.
+        with SessionLocal() as db:
+            db.query(HashJob).filter(HashJob.status=="processing", HashJob.lease_until < datetime.utcnow()).update({"status":"pending","worker_id":"","lease_until":None}, synchronize_session=False)
+            db.commit()
+        while not self._stop.is_set():
+            claimed=self._claim()
+            if claimed:
+                self._process(*claimed)
+                time.sleep(0.03 if not settings.low_resource_mode else 0.15)
+                continue
+            self._wake.wait(1.0); self._wake.clear()
+
+hash_worker=HashWorker()

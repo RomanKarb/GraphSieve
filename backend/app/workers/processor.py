@@ -1,0 +1,522 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import asyncio, hashlib, json, os, shutil, subprocess
+from datetime import datetime, timedelta
+from pathlib import Path
+from PIL import Image, ImageOps
+from sqlalchemy import select, or_
+from app.db.database import SessionLocal
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion
+from app.services.ai import OllamaService
+from app.services.stores import VectorStore, GraphStore
+from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
+from app.services.analysis import extract_ocr, detect_faces
+from app.core.config import settings, resolve_data_path
+from app.services.resource_scheduler import scheduler
+from app.services.advanced_media import scene_frames
+
+IMAGE = IMAGE_EXT
+VIDEO = VIDEO_EXT
+
+class Processor:
+    def __init__(self):
+        self.paused = False
+        self.stop_requested = False
+        self.running = False
+        self.current = None
+        self.task = None
+        self.ai = OllamaService()
+        self.vectors = VectorStore(); self.vectors.connect()
+        self.graph = GraphStore(); self.graph.connect()
+        self._group_vectors = {}
+        self._whisper_model = None
+        self._whisper_name = None
+        self._event_loop = None
+
+    def bind_loop(self, loop):
+        """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
+        self._event_loop = loop
+
+    def start(self):
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        loop = running_loop or self._event_loop
+        if loop is None or not loop.is_running():
+            raise RuntimeError('Очередь ещё не привязана к event loop приложения')
+        if running_loop is loop:
+            self._start_on_loop()
+        else:
+            loop.call_soon_threadsafe(self._start_on_loop)
+
+    def _start_on_loop(self):
+        if self.task and not self.task.done():
+            self.paused = False
+            return
+        self.stop_requested = False
+        self.paused = False
+        self.task = asyncio.create_task(self.loop())
+
+    def pause(self): self.paused = True
+    def resume(self): self.paused = False; self.start()
+    def stop(self): self.stop_requested = True; self.paused = False
+
+    async def loop(self):
+        self.running = True
+        try:
+            while not self.stop_requested:
+                if self.paused:
+                    await asyncio.sleep(.4); continue
+                allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+                if not allowed and settings.pause_heavy_on_pressure:
+                    self.current={"stage":"waiting_for_resources","progress":0,"resources":resource_state}
+                    await asyncio.sleep(wait_seconds); continue
+                with SessionLocal() as db:
+                    now=datetime.utcnow()
+                    job = db.scalar(select(Job).where(Job.status == 'queued', or_(Job.retry_after.is_(None), Job.retry_after <= now)).order_by(Job.id).limit(1))
+                    if not job:
+                        await asyncio.sleep(1.0); continue
+                    job.status='processing'; job.stage='starting'; job.attempts += 1; job.retry_after=None
+                    job.worker_id=f'ai-{os.getpid()}'; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=15)
+                    file_id=job.file_id; job_id=job.id; db.commit()
+                self.current = {"job_id":job_id,"file_id":file_id,"stage":"starting","progress":0}
+                try:
+                    await self.process(file_id, job_id)
+                except Exception as exc:
+                    with SessionLocal() as db:
+                        job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
+                        if job:
+                            retryable = int(job.attempts or 0) < 3
+                            job.status='queued' if retryable else 'error'
+                            job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
+                            job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                            job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
+                        if media:
+                            media.status='queued' if job and job.status=='queued' else 'error'
+                            media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
+                        db.commit()
+                self.current=None
+                # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
+                await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
+        finally:
+            self.running=False
+
+    def _stage(self, db, job_id, media, stage, progress):
+        media.stage=stage; media.progress=progress
+        job=db.get(Job,job_id)
+        if job: job.stage=stage; job.updated_at=datetime.utcnow(); job.heartbeat_at=datetime.utcnow(); job.lease_until=datetime.utcnow()+timedelta(minutes=15)
+        db.commit()
+        self.current={"job_id":job_id,"file_id":media.id,"stage":stage,"progress":progress,"name":media.name}
+
+    def _thumbnail_image(self, path, file_id):
+        thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
+        target=thumb_dir/f'{file_id}.jpg'
+        with Image.open(path) as im:
+            im=ImageOps.exif_transpose(im); im.thumbnail((720,720))
+            if im.mode not in ('RGB','L'): im=im.convert('RGB')
+            im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+        return target.name
+
+    async def process(self, file_id, job_id):
+        with SessionLocal() as db:
+            media=db.get(MediaFile,file_id)
+            if not media: raise FileNotFoundError(f'Media id {file_id} not found')
+            path=media.path; name=media.name; ext=media.extension
+            video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
+            model_fingerprint=hashlib.sha256((
+                f"{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
+                f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
+                f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}"
+            ).encode('utf-8')).hexdigest()
+            if media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
+                job=db.get(Job,job_id)
+                if job:
+                    job.status='completed'; job.stage='skipped_cached'; job.error=''; job.lease_until=None
+                db.commit()
+                return
+            if not Path(path).is_file(): raise FileNotFoundError(path)
+            self._stage(db,job_id,media,'metadata',5)
+            size=Path(path).stat().st_size
+            if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
+            meta=await asyncio.to_thread(extract_metadata,path)
+            if not meta.get('taken_at'):
+                # Preserve a usable timeline while explicitly marking the weaker filesystem timestamp.
+                meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
+                meta['date_source']='filesystem_mtime'
+            media.taken_at=meta.get('taken_at')
+            media.date_source=meta.get('date_source','unknown')
+            media.duration=float(meta.get('duration') or 0)
+            media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
+            media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+            # Hashing is a separate durable stage. Keep a compatibility fallback for
+            # files imported manually by older API paths that have no hash record yet.
+            if not media.sha256:
+                digest=hashlib.sha256()
+                with open(path,'rb') as stream:
+                    for chunk in iter(lambda:stream.read(1024*1024),b''): digest.update(chunk)
+                media.sha256=digest.hexdigest()
+                canonical=db.scalar(select(MediaFile).where(MediaFile.sha256==media.sha256,MediaFile.id!=media.id).order_by(MediaFile.id).limit(1))
+                media.duplicate_of=canonical.id if canonical else None
+            catalogs=db.scalars(select(Catalog)).all()
+            catalog=max((c for c in catalogs if path==c.path or path.startswith(c.path.rstrip('/\\')+os.sep)),key=lambda c:len(c.path),default=None)
+            catalog_path=catalog.path if catalog else str(Path(path).parent)
+            catalog_name=catalog.name if catalog else Path(catalog_path).name
+            catalog_id=catalog.id if catalog else None
+            adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+            linked_groups = db.scalars(select(Group).join(GroupFile, GroupFile.group_id == Group.id).where(GroupFile.file_id == media.id)).all()
+            protected_group = any(g.is_adult or any(marker in (g.name + ' ' + g.description + ' ' + g.rules + ' ' + g.auto_created_from).casefold() for marker in adult_markers) for g in linked_groups)
+            path_adult_hint = any(marker in path.casefold() for marker in adult_markers) and media.adult_source != 'reviewed'
+            if (protected_group or path_adult_hint) and not media.is_adult:
+                media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='folder' if path_adult_hint else 'group'
+                media.adult_confidence=1.0; media.adult_reason='Материал находится в защищённом каталоге или группе 18+.'
+            context=(f"Имя файла: {name}. Путь: {path}. Каталог: {catalog_name}. "
+                     "Имя каталога является подсказкой контекста, а не доказательством содержания.")
+            self._stage(db,job_id,media,'visual_analysis',15)
+
+        result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
+        transcript=''; thumbnail=''; ocr=''; faces=[]
+        if ext in IMAGE:
+            # Keep GPU-heavy inference serialized; optional local detectors are lazy-loaded.
+            with scheduler.inference_lock():
+                result=await self.ai.describe_image(path, context=context)
+            thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
+            ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
+            faces=await asyncio.to_thread(detect_faces,path)
+            if settings.enable_perceptual_hash:
+                phash=await asyncio.to_thread(perceptual_hash,path)
+                with SessionLocal() as hash_db:
+                    item=hash_db.get(MediaFile,file_id)
+                    if item: item.perceptual_hash=phash; hash_db.commit()
+        elif ext in VIDEO:
+            result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0))
+            transcript=result.pop('transcript','')
+            thumbnail=result.pop('thumbnail','')
+            ocr=result.pop('ocr_text','')
+        else:
+            raise ValueError(f'Неподдерживаемый тип файла: {ext}')
+
+        description=(result.get('description') or '').strip()
+        all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
+        self._check_stop_boundary()
+        with SessionLocal() as db:
+            media=db.get(MediaFile,file_id)
+            self._stage(db,job_id,media,'embedding',78)
+            media.description=description
+            media.transcript=transcript
+            media.ocr_text=ocr
+            media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
+            media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
+            media.scene=result.get('scene') or ''
+            media.thumbnail=thumbnail
+            media.face_count=len(faces)
+            adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
+            adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
+            adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+            path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
+            if path_hint:
+                adult_flag = True
+            if adult_flag:
+                media.is_adult = True
+                media.adult_classification = 'confirmed'
+                media.adult_confidence = 1.0 if path_hint else adult_confidence
+                media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
+                media.adult_source = 'folder' if path_hint else 'ai'
+            elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
+                # Conservative privacy policy: an uncertain positive result stays hidden
+                # until a human reviews it. It is not silently treated as safe.
+                media.is_adult = True
+                media.adult_classification = "suspected"
+                media.adult_confidence = adult_confidence
+                media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
+                media.adult_source = "ai_suspected"
+            media.status='completed'; media.progress=100; media.stage='completed'; media.error=''
+            media.analysis_fingerprint=model_fingerprint
+            media.analyzed_at=datetime.utcnow()
+            job=db.get(Job,job_id)
+            if job: job.status='completed'; job.stage='completed'; job.error=''; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+            if faces:
+                db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
+                for idx,face in enumerate(faces[:50]):
+                    db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
+            event_id=None; event_name=''; event_date=''
+            if media.taken_at:
+                day=media.taken_at.strftime('%Y-%m-%d')
+                event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
+                event=db.scalar(select(Event).where(Event.event_key==event_key))
+                if not event:
+                    event=Event(event_key=event_key,name=f"{catalog_name} · {day}",date_start=media.taken_at,date_end=media.taken_at,description='Автоматически сгруппировано по каталогу и дате съёмки.',source='folder-date')
+                    db.add(event); db.flush()
+                else:
+                    event.date_start=min(event.date_start or media.taken_at,media.taken_at)
+                    event.date_end=max(event.date_end or media.taken_at,media.taken_at)
+                if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
+                    db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
+                event_id=event.id; event_name=event.name; event_date=day
+            tags=result.get('tags') or []
+            self._apply_rule_groups(db,media,all_text,tags)
+            self._apply_folder_group_membership(db, media)
+            group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
+            db.commit()
+
+        try:
+            vector=await self.ai.embed(all_text[:16000])
+            self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
+            await self._apply_semantic_groups(file_id,vector)
+            if not media.is_adult:
+                await self._create_ai_groups(file_id,context,description,result.get('tags') or [])
+        except Exception as exc:
+            self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
+
+        try:
+            self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
+            for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
+        except Exception: pass
+
+    def _check_stop_boundary(self):
+        # Stop means: finish the current stage safely and then stop before starting another file.
+        return
+
+    def _apply_folder_group_membership(self, db, media):
+        if not settings.auto_fill_groups:
+            return
+        path = Path(media.path)
+        catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        for catalog in catalogs:
+            try:
+                root = Path(catalog.path).resolve()
+                if path.resolve() == root:
+                    continue
+                if root not in path.resolve().parents:
+                    continue
+            except Exception:
+                continue
+            for folder in path.resolve().parents:
+                if folder == root:
+                    break
+                normalized = os.path.normcase(str(folder))
+                group = db.scalar(select(Group).where(Group.kind == 'folder', Group.auto_created_from == normalized))
+                if group and group.auto_enabled:
+                    if not db.scalar(select(GroupFile.id).where(GroupFile.group_id == group.id, GroupFile.file_id == media.id)):
+                        db.add(GroupFile(group_id=group.id, file_id=media.id, source='folder-auto'))
+                    if (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + (group.rules or '')).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))) and not media.is_adult:
+                        media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
+                        media.adult_confidence=1.0; media.adult_reason='Материал входит в защищённую группу 18+.'
+
+    async def _create_ai_groups(self, file_id, context, description, tags):
+        """Ask the local text model for at most two reusable topics; avoid one group per file."""
+        if not settings.auto_create_groups:
+            return
+        prompt = (
+            'Ты классификатор личной медиатеки. Предложи не более двух устойчивых тематических групп, '
+            'в которые логично включить этот материал. Не создавай группы по единичным случайным объектам, '
+            'датам или именам людей. Не создавай группу 18+: приватность обрабатывается отдельно. '
+            'Верни строго JSON: {"groups":[{"name":"...","description":"...","confidence":0.0}]}. '
+            'Если подходящей группы нет, верни пустой массив.\n'
+            f'Контекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
+        )
+        try:
+            raw = await self.ai.generate(prompt)
+            start, end = raw.find('{'), raw.rfind('}') + 1
+            data = json.loads(raw[start:end]) if start >= 0 and end > start else {}
+            suggestions = data.get('groups', []) if isinstance(data, dict) else []
+        except Exception:
+            return
+        if not isinstance(suggestions, list):
+            return
+        with SessionLocal() as db:
+            auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
+            for suggestion in suggestions[:2]:
+                if auto_count >= 120 or not isinstance(suggestion, dict):
+                    break
+                name = str(suggestion.get('name') or '').strip()[:100]
+                desc = str(suggestion.get('description') or '').strip()[:700]
+                confidence = max(0.0, min(1.0, float(suggestion.get('confidence') or 0)))
+                if len(name) < 3 or confidence < 0.78:
+                    continue
+                adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+                if any(marker in (name + ' ' + desc).casefold() for marker in adult_markers):
+                    continue
+                folded = ' '.join(name.casefold().split())
+                groups = db.scalars(select(Group).where(Group.kind == 'semantic')).all()
+                existing = next((g for g in groups if ' '.join(g.name.casefold().split()) == folded), None)
+                if existing:
+                    group = existing
+                else:
+                    group = Group(name=name, description=desc or f'Автоматическая тематическая группа: {name}',
+                                  kind='semantic', rules='', auto_enabled=bool(settings.auto_fill_groups), threshold=0.82,
+                                  is_auto_generated=True, auto_created_from='ai')
+                    db.add(group); db.flush(); auto_count += 1
+                if settings.auto_fill_groups and group.auto_enabled and not db.scalar(select(GroupFile.id).where(GroupFile.group_id == group.id, GroupFile.file_id == file_id)):
+                    db.add(GroupFile(group_id=group.id, file_id=file_id, source='ai-group'))
+            db.commit()
+
+    def _apply_rule_groups(self,db,media,text,tags):
+        from app.db.models import Group, GroupFile
+        if not settings.auto_fill_groups: return
+        normalized=(text+' '+' '.join(tags)).casefold()
+        for group in db.scalars(select(Group).where(Group.auto_enabled.is_(True))).all():
+            if group.kind == 'folder':
+                folder_root=(group.rules or '').strip().strip('\"')
+                matches=bool(folder_root) and (os.path.normcase(media.path)==os.path.normcase(folder_root) or os.path.normcase(media.path).startswith(os.path.normcase(folder_root.rstrip('/\\')+os.sep)))
+                if matches and not db.scalar(select(GroupFile.id).where(GroupFile.group_id==group.id,GroupFile.file_id==media.id)):
+                    db.add(GroupFile(group_id=group.id,file_id=media.id,source='folder-rule'))
+                continue
+            rule_text=' '.join([group.name,group.description,group.rules or '']).casefold()
+            tokens=[x.strip('.,:;!?()[]{}"\'') for x in rule_text.split() if len(x.strip())>=4]
+            hits=sum(1 for token in set(tokens) if token in normalized)
+            score=hits/max(1,min(8,len(set(tokens))))
+            if score >= max(0.1,min(1.0,group.threshold)):
+                if not db.scalar(select(GroupFile.id).where(GroupFile.group_id==group.id,GroupFile.file_id==media.id)):
+                    db.add(GroupFile(group_id=group.id,file_id=media.id,source='rules'))
+                if (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + (group.rules or '')).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))) and not media.is_adult:
+                    media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
+                    media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
+
+    async def _apply_semantic_groups(self,file_id,vector):
+        # Optional semantic group auto-assignment; group vectors are cached for this run.
+        if not settings.auto_fill_groups: return
+        import math
+        from app.db.models import Group, GroupFile
+        with SessionLocal() as db:
+            groups=db.scalars(select(Group).where(Group.auto_enabled.is_(True),Group.kind=='semantic')).all()
+            for group in groups:
+                prompt=f"{group.name}. {group.description}. Правила: {group.rules}. Примеры содержания этой группы."
+                key=(settings.embedding_model,group.id,group.name,group.description,group.rules)
+                if key not in self._group_vectors:
+                    try: self._group_vectors[key]=await self.ai.embed(prompt)
+                    except Exception: continue
+                gv=self._group_vectors[key]
+                if len(gv)!=len(vector): continue
+                dot=sum(a*b for a,b in zip(gv,vector)); na=math.sqrt(sum(a*a for a in gv)); nb=math.sqrt(sum(b*b for b in vector))
+                score=dot/(na*nb) if na and nb else 0
+                if score >= group.threshold:
+                    if not db.scalar(select(GroupFile.id).where(GroupFile.group_id==group.id,GroupFile.file_id==file_id)):
+                        db.add(GroupFile(group_id=group.id,file_id=file_id,source='semantic'))
+                    if group.is_adult:
+                        media = db.get(MediaFile, file_id)
+                        if media and not media.is_adult:
+                            media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
+                            media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
+            db.commit()
+
+    async def _analyze_video(self,path,context,file_id,duration=0.0):
+        frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
+        frame_dir.mkdir(parents=True,exist_ok=True)
+        for old in frame_dir.glob('*.jpg'):
+            try: old.unlink()
+            except OSError: pass
+        frames=await asyncio.to_thread(
+            scene_frames, path, str(frame_dir),
+            interval_seconds=max(1,int(settings.video_frame_interval)),
+            max_frames=max(1,min(100,int(settings.video_max_frames))),
+            min_scene_seconds=float(settings.scene_min_seconds),
+            threshold=float(settings.scene_detection_threshold), use_scenes=bool(settings.enable_scene_detection), duration_seconds=float(duration or 0),
+        )
+        # Drop visually redundant samples (near-identical consecutive frames).
+        unique=[]; hashes=[]
+        try:
+            import imagehash
+            from PIL import Image
+            for frame_path,stamp in frames:
+                try:
+                    with Image.open(frame_path) as image: current=imagehash.phash(image)
+                    if any((current-old) <= 5 for old in hashes):
+                        Path(frame_path).unlink(missing_ok=True); continue
+                    hashes.append(current); unique.append((frame_path,stamp))
+                except Exception: unique.append((frame_path,stamp))
+        except Exception:
+            unique=frames
+        descriptions=[]; ocr_parts=[]
+        for frame_path,stamp in unique:
+            try:
+                with scheduler.inference_lock():
+                    description=await self.ai.describe_image(frame_path,context=context+f' Видеокадр примерно на {int(stamp)} секунде.')
+                descriptions.append(f"[{int(stamp)}s] {description.get('description','')}")
+                text=await asyncio.to_thread(extract_ocr,frame_path)
+                if text: ocr_parts.append(f"[{int(stamp)}s] {text}")
+            except Exception: continue
+        transcript=await self._transcribe(path)
+        prompt=("Суммируй видео по описаниям кадров и речи. Верни JSON: description, tags, objects, scene, "
+                "adult_content (true только при явной наготе/сексуальном контенте для взрослых), adult_confidence (0..1), adult_reason. "
+                "Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
+                "Не выдумывай место, личности или события. Отмечай неопределённость.\n"+context+
+                "\nКадры:\n"+'\n'.join(descriptions)+"\nРечь:\n"+transcript[:18000])
+        raw=await self.ai.generate(prompt)
+        summary=self.ai.parse_json(raw)
+        thumb=''
+        if unique:
+            thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
+            target=thumb_dir/f'{file_id}.jpg'
+            with Image.open(unique[0][0]) as im:
+                im.thumbnail((720,720)); im.convert('RGB').save(target,'JPEG',quality=84)
+            thumb=target.name
+        summary['transcript']=transcript; summary['thumbnail']=thumb
+        summary['ocr_text']='\n'.join(ocr_parts)
+        summary['scene_frames']=[int(stamp) for _,stamp in unique]
+        for frame_path,_stamp in frames:
+            try: Path(frame_path).unlink(missing_ok=True)
+            except OSError: pass
+        try: frame_dir.rmdir()
+        except OSError: pass
+        return summary
+
+    async def _transcribe(self,path):
+        try:
+            from app.services.modules import module_registry
+            registry=module_registry.state
+            engine=registry.get('audio_engine','faster_whisper')
+            model_name=settings.whisper_model
+            if not module_registry.is_enabled(engine if engine in {'faster_whisper','whisperx','vosk','whisper_cpp'} else 'faster_whisper'):return ''
+            if engine=='whisperx':
+                import whisperx
+                cache_key=f'whisperx:{model_name}'
+                if self._whisper_model is None or self._whisper_name!=cache_key:
+                    self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,'cpu',compute_type='int8')
+                    self._whisper_name=cache_key
+                def run_whisperx():
+                    result=self._whisper_model.transcribe(path,batch_size=2)
+                    return '\n'.join(f"{s.get('start',0):.2f}-{s.get('end',0):.2f}: {s.get('text','').strip()}" for s in result.get('segments',[])),result.get('language','unknown')
+                text,language=await asyncio.to_thread(run_whisperx)
+                return f"[language: {language}]\n{text}" if text else ''
+            if engine=='vosk':
+                import wave, tempfile
+                from vosk import Model, KaldiRecognizer
+                model_dir=registry.get('paths',{}).get('vosk')
+                if not model_dir or not Path(model_dir).is_dir():return ''
+                def run_vosk():
+                    with tempfile.NamedTemporaryFile(suffix='.wav',delete=False) as tmp: wav=tmp.name
+                    try:
+                        subprocess.run([module_registry.binary_path('ffmpeg','ffmpeg'),'-y','-i',str(path),'-ac','1','-ar','16000','-f','wav',wav],capture_output=True,timeout=900,check=True)
+                        model=Model(str(model_dir));wf=wave.open(wav,'rb');rec=KaldiRecognizer(model,wf.getframerate());parts=[]
+                        while True:
+                            data=wf.readframes(4000)
+                            if not data:break
+                            if rec.AcceptWaveform(data):parts.append(json.loads(rec.Result()).get('text',''))
+                        parts.append(json.loads(rec.FinalResult()).get('text',''));wf.close()
+                        return ' '.join(x for x in parts if x)
+                    finally:Path(wav).unlink(missing_ok=True)
+                text=await asyncio.to_thread(run_vosk)
+                return text
+            if engine=='whisper_cpp':
+                binary=registry.get('paths',{}).get('whisper_cpp') or shutil.which('whisper-cli')
+                runtime=Path(os.environ.get('ROSH_PROJECT_ROOT') or Path(__file__).resolve().parents[3]) / '.runtime' / 'models'
+                model=runtime/f'ggml-{model_name}.bin'
+                if not binary or not Path(binary).is_file() or not model.is_file():return ''
+                def run_cpp():
+                    p=subprocess.run([str(binary),'-m',str(model),'-f',str(path),'-nt','-np'],capture_output=True,text=True,timeout=1800,check=False)
+                    return (p.stdout or '').strip() if p.returncode==0 else ''
+                return await asyncio.to_thread(run_cpp)
+            from faster_whisper import WhisperModel
+            cache_key=f'faster-whisper:{model_name}'
+            if self._whisper_model is None or self._whisper_name!=cache_key:
+                self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
+                self._whisper_name=cache_key
+            def run():
+                segments,info=self._whisper_model.transcribe(path,language=None,vad_filter=True,beam_size=3)
+                return '\n'.join(f"{s.start:.2f}-{s.end:.2f}: {s.text.strip()}" for s in segments),info.language
+            text,language=await asyncio.to_thread(run)
+            return f"[language: {language}]\n{text}" if text else ''
+        except Exception:
+            return ''
+
+processor=Processor()

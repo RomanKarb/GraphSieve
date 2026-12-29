@@ -1,0 +1,278 @@
+"""Background supervisor for RoSH Memory on Windows and other local hosts."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent
+BACKEND = ROOT / "backend"
+FRONTEND = ROOT / "frontend"
+RUNTIME = ROOT / ".runtime"
+SERVICE_DIR = Path(os.environ.get("ROSH_SERVICE_DIR", RUNTIME / "service")).resolve()
+NETWORK_FILE = SERVICE_DIR / "network.json"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def read_network() -> dict:
+    cfg = {"client_port": 5173, "api_port": 8000, "lan_enabled": False}
+    try:
+        raw = json.loads(NETWORK_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            cfg.update(raw)
+    except Exception:
+        pass
+    cfg["client_port"] = max(1024, min(65535, int(cfg.get("client_port", 5173))))
+    cfg["api_port"] = max(1024, min(65535, int(cfg.get("api_port", 8000))))
+    if cfg["client_port"] == cfg["api_port"]:
+        cfg["api_port"] = 8000 if cfg["client_port"] != 8000 else 8001
+    cfg["lan_enabled"] = bool(cfg.get("lan_enabled", False))
+    return cfg
+
+
+def local_addresses() -> list[str]:
+    found = set()
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = item[4][0]
+            if not ip.startswith("127."):
+                found.add(ip)
+    except OSError:
+        pass
+    try:
+        import psutil
+        for entries in psutil.net_if_addrs().values():
+            for entry in entries:
+                if entry.family == socket.AF_INET and not entry.address.startswith("127."):
+                    found.add(entry.address)
+    except Exception:
+        pass
+    return sorted(found)
+
+
+def health_ok(url: str) -> bool:
+    try:
+        with urlopen(url, timeout=1.0) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def stop_child(proc: subprocess.Popen | None, name: str, log) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    log.write(f"[{utc_now()}] stopping {name} pid={proc.pid}\n")
+    log.flush()
+    try:
+        if os.name == "nt":
+            # Kill the complete process tree, not only node/python.exe: FFmpeg and other
+            # media helpers can be children of the backend and must not remain orphaned.
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                           check=False, timeout=12)
+            proc.wait(timeout=4)
+            return
+        proc.terminate()
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        log.write(f"[{utc_now()}] force-killing {name} pid={proc.pid}\n")
+        log.flush()
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                               check=False, timeout=8)
+            else:
+                proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    except Exception as exc:
+        log.write(f"[{utc_now()}] failed to stop {name}: {exc}\n")
+        log.flush()
+
+
+def serve() -> int:
+    SERVICE_DIR.mkdir(parents=True, exist_ok=True)
+    stop_file = SERVICE_DIR / "stop.request"
+    restart_file = SERVICE_DIR / "restart.request"
+    pid_file = SERVICE_DIR / "manager.pid"
+    state_file = SERVICE_DIR / "state.json"
+    manager_log = (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1)
+    backend_log = (SERVICE_DIR / "backend.log").open("a", encoding="utf-8", buffering=1)
+    frontend_log = (SERVICE_DIR / "frontend.log").open("a", encoding="utf-8", buffering=1)
+    ollama_log = None
+    managed_ollama: subprocess.Popen | None = None
+    pid_file.write_text(str(os.getpid()), encoding="ascii")
+    base_env = os.environ.copy()
+    base_env["ROSH_PROJECT_ROOT"] = str(ROOT)
+    base_env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
+    base_env["PYTHONPATH"] = str(BACKEND)
+    base_env.setdefault("PYTHONUTF8", "1")
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        matching = python.with_name("python.exe")
+        if matching.is_file():
+            python = matching
+    node_exe = base_env.get("ROSH_NODE_EXE") or shutil.which("node") or shutil.which("node.exe")
+    vite = FRONTEND / "node_modules" / "vite" / "bin" / "vite.js"
+    if not node_exe or not vite.is_file() or not (FRONTEND / "dist" / "index.html").is_file():
+        write_json(state_file, {"running": False, "error": "Не найдены Node.js или production-сборка frontend. Запусти УСТАНОВИТЬ.bat.", "updated_at": utc_now()})
+        pid_file.unlink(missing_ok=True)
+        manager_log.close(); backend_log.close(); frontend_log.close()
+        return 2
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        if not health_ok("http://127.0.0.1:11434/api/tags"):
+            ollama_exe = shutil.which("ollama") or shutil.which("ollama.exe")
+            if ollama_exe:
+                ollama_log = (SERVICE_DIR / "ollama.log").open("a", encoding="utf-8", buffering=1)
+                managed_ollama = subprocess.Popen([ollama_exe, "serve"], cwd=str(ROOT), env=base_env,
+                    stdin=subprocess.DEVNULL, stdout=ollama_log, stderr=subprocess.STDOUT,
+                    creationflags=flags)
+                manager_log.write(f"[{utc_now()}] started managed Ollama pid={managed_ollama.pid}\n")
+                manager_log.flush()
+
+        while True:
+            stop_file.unlink(missing_ok=True)
+            restart_file.unlink(missing_ok=True)
+            cfg = read_network()
+            client_port = cfg["client_port"]
+            api_port = cfg["api_port"]
+            api_bind_host = "127.0.0.1"  # Never expose the API port directly to LAN clients.
+            client_bind_host = "0.0.0.0" if cfg["lan_enabled"] else "127.0.0.1"
+            addresses = local_addresses() if cfg["lan_enabled"] else []
+            allowed = sorted(set(["localhost", "127.0.0.1", socket.gethostname(), *addresses]))
+            env = base_env.copy()
+            env.update({
+                "ROSH_API_PORT": str(api_port),
+                "ROSH_CLIENT_PORT": str(client_port),
+                "ROSH_API_TARGET": f"http://127.0.0.1:{api_port}",
+                "ROSH_ALLOWED_HOSTS": ",".join(allowed),
+                "ROSH_PREVIEW_HOST": client_bind_host,
+            })
+            backend_cmd = [str(python), "-m", "uvicorn", "app.main:app", "--host", api_bind_host,
+                           "--port", str(api_port), "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
+            frontend_cmd = [str(node_exe), str(vite), "preview", "--host", client_bind_host, "--port", str(client_port), "--strictPort"]
+            children: dict[str, subprocess.Popen] = {}
+            manager_log.write(f"[{utc_now()}] starting stack: client_host={client_bind_host} client={client_port} api_host={api_bind_host} api={api_port} lan={cfg['lan_enabled']}\n")
+            manager_log.flush()
+            try:
+                children["backend"] = subprocess.Popen(backend_cmd, cwd=str(BACKEND), env=env,
+                    stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, creationflags=flags)
+                children["frontend"] = subprocess.Popen(frontend_cmd, cwd=str(FRONTEND), env=env,
+                    stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, creationflags=flags)
+                state = {
+                    "running": True, "manager_pid": os.getpid(),
+                    "backend_pid": children["backend"].pid, "frontend_pid": children["frontend"].pid,
+                    "ollama_pid": managed_ollama.pid if managed_ollama else None,
+                    "started_at": utc_now(), "updated_at": utc_now(), "lan_enabled": cfg["lan_enabled"],
+                    "stopping": False, "restart_requested": False,
+                    "client_port": client_port, "api_port": api_port,
+                    "urls": {"admin": f"http://127.0.0.1:{client_port}",
+                             "lan": [f"http://{ip}:{client_port}" for ip in addresses]},
+                }
+                write_json(state_file, state)
+                should_restart = False
+                failure = None
+                while True:
+                    if stop_file.exists():
+                        manager_log.write(f"[{utc_now()}] stop request received\n")
+                        state["stopping"] = True
+                        state["updated_at"] = utc_now()
+                        write_json(state_file, state)
+                        break
+                    if restart_file.exists():
+                        manager_log.write(f"[{utc_now()}] restart request received\n")
+                        state["stopping"] = True
+                        state["restart_requested"] = True
+                        state["updated_at"] = utc_now()
+                        write_json(state_file, state)
+                        should_restart = True
+                        break
+                    dead = [(name, proc.returncode) for name, proc in children.items() if proc.poll() is not None]
+                    if dead:
+                        failure = f"Child process exited unexpectedly: {dead}"
+                        manager_log.write(f"[{utc_now()}] {failure}\n")
+                        break
+                    state["updated_at"] = utc_now()
+                    write_json(state_file, state)
+                    time.sleep(0.7)
+                # The supervisor owns both child processes. The API only writes a control
+                # marker and returns its HTTP response; after a short grace period the manager
+                # closes Vite and Uvicorn itself. This avoids self-signalling Uvicorn, which can
+                # leave the detached stack orphaned on some Windows/PowerShell combinations.
+                if stop_file.exists() or restart_file.exists():
+                    time.sleep(1.8)  # Let the API response reach the browser and pending DB commits settle.
+                stop_child(children.get("frontend"), "frontend", manager_log)
+                stop_child(children.get("backend"), "backend", manager_log)
+                if failure:
+                    state.update({"running": False, "error": failure, "stopped_at": utc_now(), "updated_at": utc_now()})
+                    write_json(state_file, state)
+                    break
+                if should_restart:
+                    restart_file.unlink(missing_ok=True)
+                    stop_file.unlink(missing_ok=True)
+                    manager_log.write(f"[{utc_now()}] restarting with updated network settings\n")
+                    manager_log.flush()
+                    time.sleep(1.0)
+                    continue
+                state.update({"running": False, "stopped_at": utc_now(), "updated_at": utc_now()})
+                write_json(state_file, state)
+                break
+            except Exception as exc:
+                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\n")
+                manager_log.flush()
+                for name, proc in locals().get("children", {}).items():
+                    stop_child(proc, name, manager_log)
+                write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
+                break
+    finally:
+        if managed_ollama is not None:
+            stop_child(managed_ollama, "Ollama (started by RoSH Memory)", manager_log)
+        pid_file.unlink(missing_ok=True)
+        state = {}
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        state.update({"running": False, "updated_at": utc_now()})
+        write_json(state_file, state)
+        manager_log.write(f"[{utc_now()}] RoSH Memory supervisor stopped\n")
+        manager_log.flush()
+        backend_log.close(); frontend_log.close()
+        if ollama_log is not None:
+            ollama_log.close()
+        manager_log.close()
+    return 0
+
+
+if __name__ == "__main__":
+    command = sys.argv[1].lower() if len(sys.argv) > 1 else "serve"
+    if command == "serve":
+        raise SystemExit(serve())
+    if command == "health":
+        raise SystemExit(0 if health_ok("http://127.0.0.1:8000/api/auth/status") else 1)
+    raise SystemExit("Usage: service.py [serve|health]")

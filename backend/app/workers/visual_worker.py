@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Durable optional SigLIP backfill worker, independent from Ollama analysis."""
+from __future__ import annotations
+import os, threading, time, hashlib
+from datetime import datetime, timedelta
+from pathlib import Path
+from sqlalchemy import select, or_, func
+from app.db.database import SessionLocal
+from app.db.models import VisualEmbeddingJob, MediaFile
+from app.core.config import settings, resolve_data_path
+from app.services.siglip import siglip_encoder
+from app.services.resource_scheduler import scheduler
+
+class VisualEmbeddingWorker:
+    def __init__(self):
+        self._stop=threading.Event(); self._wake=threading.Event(); self._thread=None
+        self.current=None; self.vectors=None
+
+    def start(self):
+        if self._thread and self._thread.is_alive(): self._wake.set(); return
+        self._stop.clear(); self._wake.set()
+        self._thread=threading.Thread(target=self._run,name='rosh-siglip-worker',daemon=True); self._thread.start()
+
+    def stop(self):
+        self._stop.set(); self._wake.set()
+        if self._thread and self._thread.is_alive(): self._thread.join(timeout=5)
+
+    def wake(self): self._wake.set()
+
+    def enqueue_all(self):
+        with SessionLocal() as db:
+            rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done')).all()
+            count=0
+            for media in rows:
+                model_fingerprint=hashlib.sha256(f"{media.content_fingerprint}|{settings.siglip_model}".encode()).hexdigest()
+                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id==media.id))
+                if job and job.status=='done' and job.model_fingerprint==model_fingerprint: continue
+                if job:
+                    job.status='pending'; job.error=''; job.retry_after=None; job.attempts=0; job.model_fingerprint=model_fingerprint
+                else: db.add(VisualEmbeddingJob(file_id=media.id,status='pending',model_fingerprint=model_fingerprint))
+                media.visual_embedding_status='pending'; count+=1
+            db.commit()
+        self.wake(); return count
+
+    def status(self):
+        with SessionLocal() as db:
+            counts={row[0]:int(row[1]) for row in db.query(VisualEmbeddingJob.status,func.count(VisualEmbeddingJob.id)).group_by(VisualEmbeddingJob.status).all()}
+        return {'running':bool(self._thread and self._thread.is_alive()),'current':self.current,'counts':counts,'encoder':siglip_encoder.status()}
+
+    def _run(self):
+        while not self._stop.is_set():
+            if not settings.enable_siglip:
+                self._wake.wait(2.0); self._wake.clear(); continue
+            try:
+                import torch, transformers  # noqa: F401
+            except Exception:
+                self._wake.wait(10.0); self._wake.clear(); continue
+            allowed,delay,resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+            if not allowed and settings.pause_heavy_on_pressure:
+                self._wake.wait(delay); self._wake.clear(); continue
+            with SessionLocal() as db:
+                now=datetime.utcnow()
+                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.status=='pending',or_(VisualEmbeddingJob.retry_after.is_(None),VisualEmbeddingJob.retry_after<=now)).order_by(VisualEmbeddingJob.id).limit(1))
+                if not job:
+                    self._wake.wait(1.0); self._wake.clear(); continue
+                job.status='processing'; job.attempts+=1; file_id=job.file_id; job_id=job.id; db.commit()
+            try:
+                self.current={'job_id':job_id,'file_id':file_id,'stage':'embedding'}
+                with SessionLocal() as db:
+                    media=db.get(MediaFile,file_id)
+                    if not media: raise FileNotFoundError(f'Media {file_id} not found')
+                    path=media.path; expected=(media.size,media.mtime); duration=float(media.duration or 0); content_fingerprint=media.content_fingerprint
+                stat=Path(path).stat()
+                if (stat.st_size,stat.st_mtime)!=(expected[0],expected[1]): raise RuntimeError('Файл изменился после индексации; обнови индекс каталога.')
+                from app.workers.processor import processor
+                self.vectors=processor.vectors
+                if Path(path).suffix.lower() in {'.mp4','.mov','.mkv','.avi','.webm','.m4v','.3gp','.mts','.m2ts'}:
+                    from app.services.advanced_media import scene_frames
+                    import math
+                    frame_dir=resolve_data_path(settings.data_dir)/'frames'/'siglip'/str(file_id)
+                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(settings.video_frame_interval)),max_frames=max(1,min(24,int(settings.video_max_frames))),min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
+                    vectors=[]
+                    try:
+                        for frame_path,_stamp in frames:
+                            with scheduler.inference_lock(): vectors.append(siglip_encoder.image_vector(frame_path))
+                    finally:
+                        for frame_path,_stamp in frames:
+                            try: Path(frame_path).unlink(missing_ok=True)
+                            except OSError: pass
+                        try: frame_dir.rmdir()
+                        except OSError: pass
+                    if not vectors: raise RuntimeError('FFmpeg не смог извлечь кадры для SigLIP.')
+                    vector=[sum(row[i] for row in vectors)/len(vectors) for i in range(len(vectors[0]))]
+                    norm=math.sqrt(sum(x*x for x in vector)) or 1.0; vector=[x/norm for x in vector]
+                    media_kind='video'
+                else:
+                    with scheduler.inference_lock(): vector=siglip_encoder.image_vector(path)
+                    media_kind='image'
+                self.vectors.upsert_visual(file_id,vector,{'path':path,'name':Path(path).name,'type':media_kind})
+                with SessionLocal() as db:
+                    job=db.get(VisualEmbeddingJob,job_id); media=db.get(MediaFile,file_id)
+                    if job: job.status='done'; job.error=''; job.retry_after=None; job.model_fingerprint=hashlib.sha256(f'{content_fingerprint}|{settings.siglip_model}'.encode()).hexdigest()
+                    if media: media.visual_embedding_status='done'
+                    db.commit()
+            except Exception as exc:
+                with SessionLocal() as db:
+                    job=db.get(VisualEmbeddingJob,job_id); media=db.get(MediaFile,file_id)
+                    if job:
+                        retry=int(job.attempts or 0)<3
+                        job.status='pending' if retry else 'failed'; job.error=str(exc)[:3000]
+                        job.retry_after=datetime.utcnow()+timedelta(seconds=30*max(1,int(job.attempts or 1))) if retry else None
+                    if media: media.visual_embedding_status='pending' if job and job.status=='pending' else 'error'
+                    db.commit()
+            self.current=None
+            time.sleep(.2 if settings.low_resource_mode else .03)
+
+visual_worker=VisualEmbeddingWorker()

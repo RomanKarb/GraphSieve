@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Server-side access checks for sensitive adult media and collections."""
+from datetime import datetime
+from sqlalchemy import select
+from app.core.config import settings
+
+ADULT_MARKERS = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+
+def _has_adult_marker(*values) -> bool:
+    text = ' '.join(str(value or '') for value in values).casefold()
+    return any(marker in text for marker in ADULT_MARKERS)
+from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock
+from app.security.auth import decode_access_token, token_from_request
+
+
+def current_session_id(request) -> str | None:
+    token = token_from_request(request)
+    if not token:
+        return None
+    try:
+        return str(decode_access_token(token).get("sid") or "") or None
+    except Exception:
+        return None
+
+
+def _active_global_unlock(db, user, session_id: str | None) -> bool:
+    if not session_id:
+        return False
+    item = db.scalar(select(AdultUnlock).where(
+        AdultUnlock.user_id == user.id,
+        AdultUnlock.session_id == session_id,
+        AdultUnlock.expires_at > datetime.utcnow(),
+    ))
+    return item is not None
+
+
+def _group_permission(db, group_id: int, user_id: int) -> bool:
+    item = db.scalar(select(GroupPermission.id).where(
+        GroupPermission.group_id == group_id,
+        GroupPermission.user_id == user_id,
+        GroupPermission.can_view.is_(True),
+    ))
+    return item is not None
+
+
+def _group_unlocked(db, group_id: int, user_id: int, session_id: str | None) -> bool:
+    if not session_id:
+        return False
+    item = db.scalar(select(GroupUnlock.id).where(
+        GroupUnlock.group_id == group_id,
+        GroupUnlock.user_id == user_id,
+        GroupUnlock.session_id == session_id,
+        GroupUnlock.expires_at > datetime.utcnow(),
+    ))
+    return item is not None
+
+
+def media_adult_state(db, media, user, session_id: str | None) -> str:
+    """Return safe | locked | forbidden. Never infer authorization from a frontend toggle."""
+    linked_groups = db.scalars(select(Group).join(GroupFile, GroupFile.group_id == Group.id).where(
+        GroupFile.file_id == media.id
+    )).all()
+    adult_groups = [group for group in linked_groups if group.is_adult or _has_adult_marker(
+        group.name, group.description, group.rules, group.auto_created_from
+    )]
+    path_hint = _has_adult_marker(getattr(media, 'path', '')) and getattr(media, 'adult_source', '') != 'reviewed'
+    is_adult = bool(getattr(media, "is_adult", False) or adult_groups or path_hint or
+                    getattr(media, "adult_classification", "") == "suspected")
+    # Used only while serializing this already-authorized response; no DB state is
+    # mutated. This also protects media indexed by an older RoSH release.
+    setattr(media, '_adult_guard', is_adult)
+    if not is_adult:
+        return "safe"
+
+    is_owner = user.role == "owner"
+    can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
+    if not can_adult:
+        return "forbidden"
+
+    for group in adult_groups:
+        mode = group.adult_access_mode or "owner_admin"
+        if is_owner:
+            continue
+        if mode == "owner_admin":
+            if user.role != "admin":
+                return "forbidden"
+            if not can_adult:
+                return "forbidden"
+        elif mode == "selected_users":
+            if not _group_permission(db, group.id, user.id):
+                return "forbidden"
+        elif mode == "password":
+            if not _group_unlocked(db, group.id, user.id, session_id):
+                return "locked"
+        else:
+            return "forbidden"
+
+    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+        return "locked"
+    return "safe"
+
+
+def safe_media_payload(media, state: str) -> dict:
+    """Return a redacted placeholder for locked content; never leak filenames or thumbnail URLs."""
+    if state == "locked":
+        return {
+            "id": media.id, "name": "Контент 18+", "path": "", "extension": media.extension,
+            "media_type": media.media_type, "size": 0, "status": "locked", "stage": "locked",
+            "progress": 0, "description": "", "transcript": "", "ocr_text": "", "tags": [],
+            "objects": [], "scene": "", "thumbnail": "", "taken_at": None, "date_source": "",
+            "duration": 0, "width": 0, "height": 0, "gps_lat": None, "gps_lon": None,
+            "face_count": 0, "duplicate_of": None, "sha256": None, "error": "",
+            "content_url": None, "thumbnail_url": None, "is_adult": True, "adult_locked": True,
+            "adult_classification": "hidden",
+        }
+    return None
+
+
+def group_adult_state(db, group, user, session_id: str | None) -> str:
+    is_adult_group = bool(group.is_adult or _has_adult_marker(group.name, group.description, group.rules, group.auto_created_from))
+    if not is_adult_group:
+        return "safe"
+    is_owner = user.role == "owner"
+    can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
+    if not can_adult:
+        return "forbidden"
+    mode = group.adult_access_mode or "owner_admin"
+    if not is_owner:
+        if mode == "owner_admin" and user.role != "admin":
+            return "forbidden"
+        if mode == "selected_users" and not _group_permission(db, group.id, user.id):
+            return "forbidden"
+        if mode == "password" and not _group_unlocked(db, group.id, user.id, session_id):
+            return "locked"
+    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+        return "locked"
+    return "safe"

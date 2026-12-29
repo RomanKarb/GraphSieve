@@ -1,0 +1,28 @@
+{
+  "code": "ru",
+  "messages": {
+    "app.name": "RoSH Memory",
+    "nav.overview": "Обзор",
+    "nav.gallery": "Галерея",
+    "nav.catalogs": "Каталоги",
+    "nav.groups": "Группы",
+    "nav.search": "Умный поиск",
+    "nav.calendar": "Хронология",
+    "nav.processing": "Обработка",
+    "nav.models": "AI-модели",
+    "nav.graph": "Граф знаний",
+    "nav.settings": "Настройки",
+    "nav.accounts": "Аккаунты и сессии",
+    "common.save": "Сохранить",
+    "common.cancel": "Отмена",
+    "common.loading": "Загрузка…",
+    "settings.appearance": "Внешний вид",
+    "settings.language": "Язык интерфейса",
+    "settings.theme": "Тема оформления",
+    "settings.accent": "Акцентный цвет",
+    "settings.backups": "Резервное копирование",
+    "nav.chat": "AI Memory Chat",
+    "nav.faces": "Лица (локально)",
+    "nav.duplicates": "Дубликаты"
+  }
+}

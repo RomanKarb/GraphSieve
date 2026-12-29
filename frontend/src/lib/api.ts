@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const base = '/api';
+let accessToken: string | null = null;
+let refreshInFlight: Promise<string | null> | null = null;
+
+export function setAccessToken(value: string | null) {
+  accessToken = value;
+}
+export function getAccessToken() {
+  return accessToken;
+}
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const response = await fetch(`${base}/auth/refresh`, {
+          method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        });
+        if (!response.ok) return null;
+        const data = await response.json();
+        accessToken = data.access_token || null;
+        return accessToken;
+      } catch {
+        return null;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+  }
+  return refreshInFlight;
+}
+
+async function request<T>(url: string, options: RequestInit = {}, canRefresh = true): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
+  const response = await fetch(base + url, {
+    ...options, headers, credentials: 'include',
+  });
+  if (response.status === 401 && canRefresh && !url.startsWith('/auth/')) {
+    const token = await refreshAccessToken();
+    if (token) return request<T>(url, options, false);
+    accessToken = null;
+    window.dispatchEvent(new CustomEvent('rosh:auth-expired'));
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(body.detail || 'Ошибка запроса');
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json();
+}
+
+export const api = {
+  authStatus: () => request<any>('/auth/status', {}, false),
+  authBootstrap: async (payload: any) => {
+    const result = await request<any>('/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) }, false);
+    setAccessToken(result.access_token);
+    return result;
+  },
+  authLogin: async (username: string, password: string) => {
+    const result = await request<any>('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }, false);
+    setAccessToken(result.access_token);
+    return result;
+  },
+  authRefresh: () => refreshAccessToken(),
+  authMe: () => request<any>('/auth/me'),
+  changePassword: async (current_password: string, new_password: string) => {
+    const result = await request<any>('/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password, new_password }) });
+    if (result.access_token) setAccessToken(result.access_token);
+    return result;
+  },
+  authLogout: async () => {
+    try { await request<any>('/auth/logout', { method: 'POST' }, false); }
+    finally { setAccessToken(null); }
+  },
+  users: () => request<any[]>('/auth/users'),
+  createUser: (payload: any) => request<any>('/auth/users', { method: 'POST', body: JSON.stringify(payload) }),
+  updateUser: (id: number, payload: any) => request<any>(`/auth/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteUser: (id: number) => request<any>(`/auth/users/${id}`, { method: 'DELETE' }),
+  sessions: () => request<any[]>('/auth/sessions'),
+  revokeSession: (id: string) => request<any>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dashboard: () => request<any>('/dashboard'),
+  system: () => request<any>('/system'),
+  service: () => request<any>('/system/service'),
+  network: () => request<any>('/system/network'),
+  saveNetwork: (payload: any) => request<any>('/system/network', { method: 'POST', body: JSON.stringify(payload) }),
+  restartService: () => request<any>('/system/restart', { method: 'POST' }),
+  firewall: (action: 'enable' | 'disable') => request<any>('/system/firewall', { method: 'POST', body: JSON.stringify({ action }) }),
+  stopService: () => request<any>('/system/shutdown', { method: 'POST' }),
+  contextMenu: () => request<any>('/system/context-menu'),
+  installContextMenu: () => request<any>('/system/context-menu', { method: 'POST' }),
+  uninstallContextMenu: () => request<any>('/system/context-menu', { method: 'DELETE' }),
+  catalogs: () => request<any[]>('/catalogs'),
+  addCatalog: (path: string, watch = false) => request<any>('/catalogs', { method: 'POST', body: JSON.stringify({ path, watch, recursive: true }) }),
+  scan: (id: number) => request<any>(`/catalogs/${id}/scan`, { method: 'POST' }),
+  scanAll: () => request<any>('/scan-all', { method: 'POST' }),
+  discoveryStatus: () => request<any>('/discovery/status'),
+  startDiscovery: (roots?: string[]) => request<any>('/discovery/start', { method: 'POST', body: JSON.stringify({ roots: roots || [] }) }),
+  pauseDiscovery: () => request<any>('/discovery/pause', { method: 'POST' }),
+  resumeDiscovery: () => request<any>('/discovery/resume', { method: 'POST' }),
+  stopDiscovery: () => request<any>('/discovery/stop', { method: 'POST' }),
+  queuePendingAnalysis: () => request<any>('/analysis/queue-pending', { method: 'POST' }),
+  updateCatalog: (id: number, payload: any) => request<any>(`/catalogs/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteCatalog: (id: number) => request<any>(`/catalogs/${id}`, { method: 'DELETE' }),
+  importFiles: (paths: string[]) => request<any>('/import-files', { method: 'POST', body: JSON.stringify({ paths }) }),
+  media: (page = 1, type = 'all', q = '') => request<any>(`/media?page=${page}&limit=48&type=${type}&q=${encodeURIComponent(q)}`),
+  mediaForDate: (date: string) => request<any>(`/media?date=${encodeURIComponent(date)}&limit=100`),
+  duplicates: (page = 1) => request<any>(`/duplicates?page=${page}`),
+  visualDuplicates: (mediaId: number, threshold = 8) => request<any>(`/duplicates/visual?media_id=${mediaId}&threshold=${threshold}`),
+  groups: () => request<any[]>('/groups'),
+  createGroup: (name: string, description: string, kind: string, rules = '', auto_enabled = false, threshold = .65, privacy: any = {}) => request<any>('/groups', { method: 'POST', body: JSON.stringify({ name, description, kind, rules, auto_enabled, threshold, ...privacy }) }),
+  updateGroup: (id: number, payload: any) => request<any>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteGroup: (id: number) => request<any>(`/groups/${id}`, { method: 'DELETE' }),
+  groupFiles: (id: number) => request<any>(`/groups/${id}/files`),
+  unlockGroup: (id: number, password: string) => request<any>(`/groups/${id}/unlock`, { method: 'POST', body: JSON.stringify({ password }) }),
+  groupPermissions: (id: number) => request<any>(`/groups/${id}/permissions`),
+  setGroupPermissions: (id: number, user_ids: number[]) => request<any>(`/groups/${id}/permissions`, { method: 'PUT', body: JSON.stringify({ user_ids }) }),
+  populateGroup: (id: number) => request<any>(`/groups/${id}/populate`, { method: 'POST' }),
+  addToGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'POST' }),
+  removeFromGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'DELETE' }),
+  jobs: () => request<any[]>('/jobs'),
+  hashQueue: () => request<any>('/queue/hash-status'),
+  retryFailedHashes: () => request<any>('/queue/hash/retry-failed', { method: 'POST' }),
+  buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
+  processingCapabilities: () => request<any>('/processing/capabilities'),
+  visualIndexStatus: () => request<any>('/visual-index/status'),
+  nudenetStatus: () => request<any>('/nudenet/status'),
+  rebuildNudenet: () => request<any>('/nudenet/rebuild', { method: 'POST' }),
+  rebuildVisualIndex: () => request<any>('/visual-index/rebuild', { method: 'POST' }),
+  visualSearch: (q: string) => request<any>(`/search/visual?q=${encodeURIComponent(q)}`),
+  retryJob: (id: number) => request<any>(`/jobs/${id}/retry`, { method: 'POST' }),
+  action: (action: string) => request<any>(`/processing/${action}`, { method: 'POST' }),
+  modules: () => request<any>('/modules'),
+  scanModules: () => request<any>('/modules/scan',{method:'POST'}),
+  updateModule: (id:string,payload:any) => request<any>(`/modules/${id}`,{method:'PATCH',body:JSON.stringify(payload)}),
+  installModule: (id:string) => request<any>(`/modules/${id}/install`,{method:'POST'}),
+  uninstallModule: (id:string) => request<any>(`/modules/${id}`,{method:'DELETE'}),
+  models: () => request<any>('/models'),
+  pullModel: (name: string) => request<any>('/models/pull', { method: 'POST', body: JSON.stringify({ name }) }),
+  unloadModel: (name: string) => request<any>('/models/unload', { method: 'POST', body: JSON.stringify({ name }) }),
+  modelConfig: () => request<any>('/model-config'),
+  setWorkloadPreset: (name: string) => request<any>('/workload-preset', { method: 'POST', body: JSON.stringify({ name }) }),
+  adultStatus: () => request<any>('/adult/status'),
+  unlockAdult: (password = '') => request<any>('/adult/unlock', { method: 'POST', body: JSON.stringify({ password }) }),
+  lockAdult: () => request<any>('/adult/lock', { method: 'POST' }),
+  setAdultPassword: (password: string) => request<any>('/adult/password', { method: 'POST', body: JSON.stringify({ password }) }),
+  clearAdultPassword: () => request<any>('/adult/password', { method: 'DELETE' }),
+  setMediaAdult: (id: number, is_adult: boolean) => request<any>(`/media/${id}/adult`, { method: 'POST', body: JSON.stringify({ is_adult }) }),
+  saveModelConfig: (config: any) => request<any>('/model-config', { method: 'POST', body: JSON.stringify(config) }),
+  vectorReindex: () => request<any>('/vectors/reindex', { method: 'POST' }),
+  vectorReindexStatus: () => request<any>('/vectors/reindex'),
+  search: (q: string) => request<any>(`/search?q=${encodeURIComponent(q)}`),
+  calendar: (year: number) => request<any>(`/calendar?year=${year}`),
+  graph: () => request<any>('/graph'),
+  chat: (message: string) => request<any>('/chat', { method: 'POST', body: JSON.stringify({ message }) }),
+  events: () => request<any[]>('/events'),
+  faces: () => request<any>('/faces'),
+  backupStatus: () => request<any>('/backups'),
+  saveBackupConfig: (payload:any) => request<any>('/backups/config',{method:'POST',body:JSON.stringify(payload)}),
+  createBackup: (password='') => request<any>('/backups/create',{method:'POST',body:JSON.stringify({password})}),
+};
