@@ -202,16 +202,18 @@ class HashWorker:
             with SessionLocal() as db:
                 job = db.get(HashJob, job_id)
                 media = db.get(MediaFile, file_id)
+                was_cancelled = bool(job and job.status == "cancelled")
                 if job:
-                    job.status = "pending"
-                    job.error = ""
-                    job.attempts = max(0, int(job.attempts or 0) - 1)
+                    job.status = "cancelled" if was_cancelled else "pending"
+                    job.error = "Отменено пользователем" if was_cancelled else ""
+                    if not was_cancelled:
+                        job.attempts = max(0, int(job.attempts or 0) - 1)
                     job.lease_until = None
                     job.retry_after = None
                     job.worker_id = ""
                     job.heartbeat_at = datetime.utcnow()
                 if media and not perceptual_only:
-                    media.hash_status = "pending"
+                    media.hash_status = "cancelled" if was_cancelled else "pending"
                 db.commit()
         except Exception as exc:
             with SessionLocal() as db:
