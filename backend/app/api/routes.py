@@ -1948,8 +1948,22 @@ def _ollama_has_model(models: list[dict], requested: str) -> bool:
 
 @router.get('/models')
 async def models():
-    try: return {"models":await OllamaService().models(),"connected":True}
-    except Exception as exc: return {"models":[],"connected":False,"error":str(exc)}
+    service=OllamaService()
+    try:
+        installed=await service.models()
+        return {"models":installed,"connected":True,"source":getattr(service,'models_source','/api/tags'),
+                "warning":getattr(service,'models_warning','')}
+    except Exception as exc:
+        return {"models":[],"connected":False,"error":str(exc),"source":"/api/tags"}
+
+
+@router.get('/models/running')
+async def running_models():
+    try:
+        models=await OllamaService().running_models()
+        return {"models":models,"connected":True}
+    except Exception as exc:
+        return {"models":[],"connected":False,"error":str(exc)}
 
 @router.post('/models/pull')
 async def pull_model(payload:dict):
