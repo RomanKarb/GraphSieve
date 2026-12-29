@@ -421,7 +421,7 @@ class ModuleRegistry:
    if not gpu_info:
     say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Оставляю существующий PyTorch без изменений; если PyTorch отсутствует, установлю CPU-сборку.')
     if runtime and runtime.get('cuda') is None:
-     say(f"Уже установлена CPU-сборка PyTorch {runtime.get('version')}; переустановка не нужна.")
+     say(f"Уже установлена CPU-сборка PyTorch {runtime.get('version')} + TorchVision {runtime.get('torchvision')}; переустановка не нужна.")
     else:
      p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=bool(runtime),python_executable=target_python)
      if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось подготовить CPU-сборку PyTorch')[-3000:])
@@ -441,7 +441,7 @@ class ModuleRegistry:
    p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=False,python_executable=target_python)
    if p.returncode:
     say('CUDA wheel установить не удалось. Возвращаю/устанавливаю CPU-сборку PyTorch, чтобы AI-модули продолжили работать.')
-    cpu=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
+    cpu=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
     if cpu.returncode: raise RuntimeError('Не удалось установить ни CUDA, ни CPU PyTorch. CUDA: '+(p.stdout or p.stderr or '')[-1200:]+'; CPU: '+(cpu.stdout or cpu.stderr or '')[-1200:])
     self.state['compute_backend']={'kind':'cpu','reason':'CUDA wheel installation failed'}
     self._save(); say('CPU PyTorch восстановлен. CUDA недоступна для этой конфигурации.')
