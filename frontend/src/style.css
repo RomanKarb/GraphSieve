@@ -1067,3 +1067,8 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 [data-theme="light"] .graph-edges line{stroke:#aab4c4}
 [data-theme="light"] .menu-btn,[data-theme="light"] .mobile-close{color:var(--text)}
 @media(min-width:761px){.menu-btn,.mobile-close{display:none!important}.sidebar{transform:translateX(0)!important}.sidebar-backdrop{display:none!important}}
+
+.model-pull-log{padding:16px;margin:12px 0;display:grid;gap:12px}
+.module-log-lines{max-height:180px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);font:10px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--muted)}
+.model-config>button{align-self:flex-start}
+[data-theme="light"] .module-log-lines{background:#f5f7fb;color:#475467;border-color:#e1e6ef}
