@@ -156,6 +156,7 @@ export const api = {
   installModule: (id:string) => request<any>(`/modules/${id}/install`,{method:'POST'}),
   uninstallModule: (id:string) => request<any>(`/modules/${id}`,{method:'DELETE'}),
   models: () => request<any>('/models'),
+  runningModels: () => request<any>('/models/running'),
   pullModel: (name: string) => request<any>('/models/pull', { method: 'POST', body: JSON.stringify({ name }) }),
   unloadModel: (name: string) => request<any>('/models/unload', { method: 'POST', body: JSON.stringify({ name }) }),
   modelConfig: () => request<any>('/model-config'),
