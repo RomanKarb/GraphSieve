@@ -1,5 +1,6 @@
 # Optional heavy models. Install only when enabling the corresponding features.
-# SigLIP: GPU-enabled PyTorch build should be installed separately for the user's CUDA version.
+# SigLIP: use Settings → Compute device → GPU/Balanced to install the official CUDA-enabled PyTorch wheel into the project venv.
+# Manual equivalent for NVIDIA: uv pip install --python .venv/Scripts/python.exe torch --index-url https://download.pytorch.org/whl/cu126
 transformers>=4.45,<5
 # Install a compatible torch build from https://pytorch.org/get-started/locally/
 # NudeNet has additional runtime/model requirements and downloads its detector weights on first use.

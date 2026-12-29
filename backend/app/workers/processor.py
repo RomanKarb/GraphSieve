@@ -522,7 +522,9 @@ class Processor:
                 if self._whisper_model is None or self._whisper_name!=cache_key:
                     try:
                         self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,whisper_device,compute_type=whisper_compute)
-                    except Exception:
+                    except Exception as exc:
+                        if getattr(settings,'compute_device_mode','auto')=='gpu':
+                            raise RuntimeError(f'GPU WhisperX недоступен: нужна CUDA-сборка CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. CPU fallback отключён в режиме GPU. Причина: {exc}') from exc
                         whisper_device='cpu'; whisper_compute='int8'; cache_key=f'whisperx:{model_name}:cpu:int8'
                         self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,'cpu',compute_type='int8')
                     self._whisper_name=cache_key
@@ -564,7 +566,9 @@ class Processor:
             if self._whisper_model is None or self._whisper_name!=cache_key:
                 try:
                     self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device=whisper_device,compute_type=whisper_compute)
-                except Exception:
+                except Exception as exc:
+                    if getattr(settings,'compute_device_mode','auto')=='gpu':
+                        raise RuntimeError(f'GPU Whisper недоступен: нужна CUDA-сборка CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. CPU fallback отключён в режиме GPU. Причина: {exc}') from exc
                     whisper_device='cpu'; whisper_compute='int8'; cache_key=f'faster-whisper:{model_name}:cpu:int8'
                     self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
                 self._whisper_name=cache_key

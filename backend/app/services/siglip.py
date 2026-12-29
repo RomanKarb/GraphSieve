@@ -27,30 +27,33 @@ class SigLIPEncoder:
         compute_mode=getattr(settings,'compute_device_mode','auto')
         if compute_mode=='cpu':
             device='cpu'
-        elif compute_mode=='gpu':
-            device='cuda'
-        elif requested=='auto':
-            device='cuda' if torch.cuda.is_available() else 'cpu'
+        else:
+            cuda_ready=bool(torch.cuda.is_available())
+            if compute_mode=='gpu' and not cuda_ready:
+                raise RuntimeError('GPU-режим включён, но CUDA PyTorch не готов. Установи модуль «PyTorch CUDA» в Настройки → Модули и проверь драйвер NVIDIA.')
+            device='cuda' if cuda_ready else 'cpu'
             if device=='cuda':
                 try:
                     from app.services.resource_scheduler import scheduler
                     snap=scheduler.snapshot()
                     free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
-                    if free_vram < max(settings.resource_gpu_free_mb,1200):
+                    required=max(settings.resource_gpu_free_mb,1200)
+                    if free_vram < required:
+                        if compute_mode=='gpu':
+                            raise RuntimeError(f'Недостаточно свободной VRAM для GPU-режима SigLIP: {free_vram} МБ, требуется минимум {required} МБ.')
                         device='cpu'
+                except RuntimeError:
+                    raise
                 except Exception:
-                    pass
-        else:
-            device=requested
-        if device=='cuda' and not torch.cuda.is_available(): device='cpu'
+                    if compute_mode=='gpu': raise RuntimeError('Не удалось проверить свободную VRAM для обязательного GPU-режима.')
+                    device='cpu'
         self._processor=AutoProcessor.from_pretrained(settings.siglip_model)
         model=AutoModel.from_pretrained(settings.siglip_model)
         try:
             self._model=model.to(device).eval()
-        except Exception:
-            if device!='cuda': raise
-            # A 6 GB card may be occupied by Ollama or another desktop workload.
-            # Keep the optional visual index functional on CPU instead of failing the queue.
+        except Exception as exc:
+            if device!='cuda' or compute_mode=='gpu':
+                raise RuntimeError(f'Не удалось запустить SigLIP на {device}: {exc}') from exc
             try: torch.cuda.empty_cache()
             except Exception: pass
             self._model=model.to('cpu').eval(); device='cpu'

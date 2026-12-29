@@ -18,7 +18,8 @@ MODULES = {
  'sherpa_onnx': {'title':'sherpa-onnx','kind':'python','binary':'','imports':['sherpa_onnx'],'package':'sherpa-onnx'},
  'kuzu': {'title':'Kuzu Graph DB','kind':'python','binary':'','imports':['kuzu'],'package':'kuzu','removable':False},
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':False},
- 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['torch','transformers'],'install':'Install torch + transformers. For NVIDIA acceleration, install the CUDA-matched PyTorch wheel from pytorch.org.'},
+ 'pytorch_cuda': {'title':'PyTorch CUDA (NVIDIA)','kind':'python','binary':'','imports':['torch'],'package':'torch','packages':['torch'],'install':'CUDA-сборка PyTorch для NVIDIA (CUDA 12.6, RTX 20/30/40/50 series compatible).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126'},
+ 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
 }
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[])}
@@ -37,13 +38,14 @@ def _uv_executable() -> str | None:
   if candidate and candidate.is_file(): return str(candidate)
  return shutil.which('uv')
 
-def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None) -> subprocess.CompletedProcess:
+def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None, index_url: str | None = None) -> subprocess.CompletedProcess:
  """Manage packages in this exact venv without assuming that pip is bootstrapped."""
  if not packages or any(pkg not in PIP_ALLOWLIST for pkg in packages):
   raise ValueError('Пакет отсутствует в разрешённом списке модулей')
  uv = _uv_executable()
  if uv:
   command = [uv, 'pip', action, '--python', sys.executable]
+  if index_url: command.extend(['--index-url', index_url])
   if action == 'uninstall': command.append('-y')
   command.extend(packages)
   result = _stream_process(command, timeout, log, cwd=str(_project_root())) if log else subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=str(_project_root()))
@@ -55,6 +57,7 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
    detail = (bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2500:]
    raise RuntimeError(f'Не найден uv и не удалось подготовить pip в проектном venv: {detail}. Запусти УСТАНОВИТЬ.bat для восстановления окружения.')
   command = [sys.executable, '-m', 'pip', action]
+  if index_url: command.extend(['--index-url', index_url])
   if action == 'uninstall': command.append('-y')
   command.extend(packages)
   result = _stream_process(command, timeout, log, cwd=str(_project_root())) if log else subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=str(_project_root()))
@@ -98,6 +101,15 @@ class ModuleRegistry:
   custom=self.state.get('paths',{}).get(key)
   if meta['kind']=='python':
    ok=self._python_present(meta.get('imports',[]))
+   if key=='pytorch_cuda':
+    try:
+     import torch
+     cuda_ok=bool(torch.cuda.is_available())
+     detail=f"PyTorch {torch.__version__}; CUDA {torch.version.cuda or 'недоступна'}"
+     if cuda_ok: detail+=f"; {torch.cuda.get_device_name(0)}"
+     return cuda_ok,(sys.executable if cuda_ok else ''),detail
+    except Exception as exc:
+     return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
    return ok,(sys.executable if ok else ''),'python'
   if custom:
@@ -132,6 +144,11 @@ class ModuleRegistry:
    disabled=key in self.state.get('disabled',[])
    items.append({'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))})
   hw=self.hardware()
+  try:
+   import ctranslate2
+   ctranslate2_cuda=int(ctranslate2.get_cuda_device_count())
+  except Exception: ctranslate2_cuda=0
+  hw['cuda_runtime']={'pytorch_available':bool(next((m['installed'] for m in items if m['id']=='pytorch_cuda'),False)),'ctranslate2_cuda_devices':ctranslate2_cuda,'whisper_cuda_ready':ctranslate2_cuda>0}
   return {'modules':items,'hardware':hw,'audio_engines':[{'id':'faster_whisper','label':'Faster-Whisper','quality':'Высокое качество, хорошая скорость; рекомендуемый вариант','available':self._python_present(['faster_whisper'])},{'id':'whisperx','label':'WhisperX','quality':'Выравнивание слов и диаризация; тяжелее','available':self._python_present(['whisperx'])},{'id':'whisper_cpp','label':'whisper.cpp','quality':'Низкие требования, CPU/GPU сборки','available':self._check('whisper_cpp',MODULES['whisper_cpp'])[0]},{'id':'vosk','label':'Vosk','quality':'Лёгкий офлайн-движок, нужны языковые модели','available':self._python_present(['vosk'])},{'id':'sherpa_onnx','label':'sherpa-onnx','quality':'ONNX streaming; интеграция backend ещё не включена','available':False}],'audio_engine':self.state.get('audio_engine','faster_whisper'),'ollama_url':self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))}
  def is_enabled(self,key):
   if key not in MODULES or key in self.state.get('disabled',[]):return False
@@ -154,6 +171,10 @@ class ModuleRegistry:
    if p.returncode==0:
     line=p.stdout.strip().splitlines()[0].split(',');result['gpu']=line[0].strip();result['vram_mb']=int(line[1].strip())
   except Exception:pass
+  try:
+   import torch
+   result['pytorch']={'installed':True,'version':torch.__version__,'cuda_available':bool(torch.cuda.is_available()),'cuda_version':torch.version.cuda,'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}
+  except Exception: result['pytorch']={'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
   vram=result['vram_mb'];ram=result['ram_gb'] or 8
   result['recommendations']={'vision':'qwen2.5vl:3b' if vram<8000 else 'qwen2.5vl:7b','text':'qwen2.5:3b' if ram<16 else 'qwen2.5:7b','siglip_device':'cuda' if vram>=4000 else 'cpu','whisper':'tiny' if ram<8 else 'small' if ram<16 or vram<6000 else 'medium'}
   return result
@@ -231,6 +252,33 @@ class ModuleRegistry:
    self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
    self._save(); say('whisper.cpp установлен локально в каталоге проекта. GGML-модель нужно выбрать отдельно.')
    return self.scan()
+  if key == 'pytorch_cuda':
+   say('Устанавливаю CUDA-сборку PyTorch из официального индекса PyTorch cu126. Это может скачать несколько гигабайт.')
+   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'])
+   if p.returncode: raise RuntimeError((p.stdout or 'Установка CUDA PyTorch завершилась с ошибкой')[-3000:])
+   check=subprocess.run([sys.executable,'-c',"import torch,sys; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=60,cwd=str(_project_root()))
+   say((check.stdout or check.stderr or '').strip())
+   if check.returncode or 'True' not in (check.stdout or '').splitlines():
+    raise RuntimeError('PyTorch установлен, но CUDA не обнаружена. Проверь NVIDIA-драйвер и совместимость CUDA. CPU fallback не будет выдаваться за GPU-режим.')
+   if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
+   self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти RoSH Memory.')
+   return self.scan()
+  if key == 'siglip':
+   try:
+    import torch  # noqa: F401
+   except Exception:
+    if settings.compute_device_mode in {'gpu','balanced'}:
+     say('Сначала устанавливаю обязательный CUDA PyTorch…')
+     self.install('pytorch_cuda',log)
+    else:
+     say('Устанавливаю PyTorch и Transformers в окружение проекта…')
+     p=_run_python_package_manager('install',['torch'],3600,log)
+     if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить PyTorch')[-3000:])
+   say('Устанавливаю Transformers для SigLIP…')
+   p=_run_python_package_manager('install',['transformers'],3600,log)
+   if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить Transformers')[-3000:])
+   self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
+   self._save(); return self.scan()
   if meta.get('external_id'):
    if os.name!='nt' or not shutil.which('winget'):raise ValueError('Для установки внешнего приложения нужен Windows Package Manager (winget).')
    say('Запускаю winget. Этот установщик приложения может использовать системный каталог Windows.')
