@@ -266,7 +266,7 @@ class HashWorker:
             # them responsive to the same pressure governor as AI inference.
             try:
                 from app.services.resource_scheduler import scheduler
-                allowed, wait_seconds, _ = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+                allowed, wait_seconds, _ = scheduler.allow_cpu_hash_task(low_resource_mode=settings.low_resource_mode)
                 if not allowed:
                     self._wake.wait(max(0.5, wait_seconds)); self._wake.clear()
                     continue
