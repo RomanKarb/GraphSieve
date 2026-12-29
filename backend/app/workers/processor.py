@@ -94,7 +94,7 @@ class Processor:
         """Pause or yield a file at safe boundaries, never interrupt model inference."""
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
-        if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+        if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
             raise ProcessingYield("Оператор переключил активный каталог")
 
         while self.paused and not self.stop_requested:
@@ -103,7 +103,7 @@ class Processor:
             await asyncio.sleep(0.25)
             active_catalog_id = processing_scope.get_active_catalog_id()
             current_catalog_id = (self.current or {}).get("catalog_id")
-            if active_catalog_id is not None and current_catalog_id is not None and current_catalog_id != active_catalog_id:
+            if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
                 raise ProcessingYield("Оператор переключил активный каталог")
         if self.current is not None and self.current.get("waiting_for_pause"):
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
