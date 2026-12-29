@@ -23,14 +23,14 @@ class Settings(BaseSettings):
     enable_ocr: bool = True
     enable_face_detection: bool = False
     face_similarity_threshold: int = 8
-    auto_grouping: bool = False
+    auto_grouping: bool = True
     # Background operation policies are independent; presets only provide defaults.
     workload_preset: str = "media_server"
     monitor_folders: bool = True
     auto_discover_folders: bool = False
     auto_ai_analysis: bool = False
-    auto_create_groups: bool = False
-    auto_fill_groups: bool = False
+    auto_create_groups: bool = True
+    auto_fill_groups: bool = True
     auto_classify_adult: bool = True
     adult_classification_threshold: float = 0.86
     adult_shield_enabled: bool = True

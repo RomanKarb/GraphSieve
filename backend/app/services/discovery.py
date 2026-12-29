@@ -155,7 +155,7 @@ class DiscoveryManager:
                 group.adult_access_mode = 'owner_admin'
             return group
         generated_count = db.scalar(select(__import__("sqlalchemy").func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'folder')) or 0
-        if generated_count >= 250:
+        if generated_count >= 100:
             return None
         name = path.name.strip() or str(path)
         group = Group(name=name[:255], description=f"Материалы из каталога {folder_path}", kind="folder",
@@ -203,11 +203,13 @@ class DiscoveryManager:
                                 continue
                         except (OSError, ValueError):
                             continue
-                        if settings.auto_create_groups:
+                        normalized_folder = os.path.normcase(os.path.abspath(str(folder)))
+                        group = db.scalar(select(Group).where(Group.kind == 'folder', Group.auto_created_from == normalized_folder)) if settings.auto_fill_groups or settings.auto_create_groups else None
+                        # Automatically create folder collections only for direct
+                        # children of the connected catalog. Deep directory trees
+                        # must not turn into hundreds of tiny groups.
+                        if group is None and settings.auto_create_groups and os.path.dirname(folder_text) == catalog_root:
                             group = self._ensure_folder_group(db, str(folder))
-                        else:
-                            normalized_folder = os.path.normcase(os.path.abspath(str(folder)))
-                            group = db.scalar(select(Group).where(Group.kind == 'folder', Group.auto_created_from == normalized_folder)) if settings.auto_fill_groups else None
                         if group and group.auto_enabled and settings.auto_fill_groups:
                             if not db.scalar(select(GroupFile.id).where(GroupFile.group_id == group.id, GroupFile.file_id == media.id)):
                                 db.add(GroupFile(group_id=group.id, file_id=media.id, source='discovery-folder'))

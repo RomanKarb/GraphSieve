@@ -31,7 +31,7 @@ PRESETS = {
         "label": "Медиа-сервер",
         "description": "Быстро отдаёт уже добавленные материалы, фиксирует новые файлы без тяжёлого AI-анализа.",
         "monitor_folders": True, "auto_discover_folders": False, "auto_ai_analysis": False,
-        "auto_create_groups": False, "auto_fill_groups": False, "discovery_throttle_ms": 150,
+        "auto_create_groups": True, "auto_fill_groups": True, "discovery_throttle_ms": 150,
         "low_resource_mode": True, "auto_grouping": False,
     },
     "manual": {

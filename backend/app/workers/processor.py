@@ -306,13 +306,32 @@ class Processor:
         """Ask the local text model for at most two reusable topics; avoid one group per file."""
         if not settings.auto_create_groups:
             return
+        # A fixed, broad taxonomy prevents the model from inventing hundreds of
+        # near-duplicate micro-groups (for example "grass", "trees", "leaves").
+        taxonomy = {
+            'Природа': 'Пейзажи, растения, леса, вода, погода и природные явления.',
+            'Люди и портреты': 'Люди, портреты, семейные и групповые фотографии.',
+            'Животные': 'Домашние и дикие животные, птицы и насекомые.',
+            'Город и архитектура': 'Улицы, здания, интерьеры общественных мест и городские виды.',
+            'Транспорт': 'Автомобили, мотоциклы, поезда, самолёты и другой транспорт.',
+            'Путешествия': 'Поездки, достопримечательности, отдых и туристические места.',
+            'Еда': 'Блюда, продукты, напитки и приготовление пищи.',
+            'Документы': 'Сканы, чеки, удостоверения, записи и рабочие документы.',
+            'Искусство': 'Картины, дизайн, музыка, сцена, творчество и визуальные работы.',
+            'Технологии': 'Компьютеры, гаджеты, техника и цифровые устройства.',
+            'Спорт': 'Спортивные занятия, соревнования, тренировки и инвентарь.',
+            'События': 'Праздники, встречи, концерты и значимые мероприятия.',
+            'Дом и интерьер': 'Домашняя обстановка, мебель, декор и бытовые пространства.',
+            'Работа и учёба': 'Рабочие процессы, занятия, лекции и учебные материалы.',
+        }
         prompt = (
-            'Ты классификатор личной медиатеки. Предложи не более двух устойчивых тематических групп, '
-            'в которые логично включить этот материал. Не создавай группы по единичным случайным объектам, '
-            'датам или именам людей. Не создавай группу 18+: приватность обрабатывается отдельно. '
-            'Верни строго JSON: {"groups":[{"name":"...","description":"...","confidence":0.0}]}. '
-            'Если подходящей группы нет, верни пустой массив.\n'
-            f'Контекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
+            'Ты классификатор личной медиатеки. Выбери не более двух групп ТОЛЬКО из списка ниже. '
+            'Не создавай новые названия, подкатегории, группы по отдельным предметам, датам или именам. '
+            'Не создавай группу 18+: приватность обрабатывается отдельно. '
+            'Если ни одна группа не подходит, верни пустой массив. Верни строго JSON: '
+            '{"groups":[{"name":"точное название из списка","confidence":0.0}]}.\n'
+            + '\n'.join(f'- {name}: {description}' for name, description in taxonomy.items())
+            + f'\nКонтекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
         )
         try:
             raw = await self.ai.generate(prompt)
@@ -326,12 +345,14 @@ class Processor:
         with SessionLocal() as db:
             auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
             for suggestion in suggestions[:2]:
-                if auto_count >= 120 or not isinstance(suggestion, dict):
+                if auto_count >= len(taxonomy) or not isinstance(suggestion, dict):
                     break
-                name = str(suggestion.get('name') or '').strip()[:100]
-                desc = str(suggestion.get('description') or '').strip()[:700]
+                name = str(suggestion.get('name') or '').strip()
+                if name not in taxonomy:
+                    continue
+                desc = taxonomy[name]
                 confidence = max(0.0, min(1.0, float(suggestion.get('confidence') or 0)))
-                if len(name) < 3 or confidence < 0.78:
+                if confidence < 0.78:
                     continue
                 adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
                 if any(marker in (name + ' ' + desc).casefold() for marker in adult_markers):
