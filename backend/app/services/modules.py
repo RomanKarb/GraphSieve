@@ -124,7 +124,7 @@ class ModuleRegistry:
   self.path.parent.mkdir(parents=True,exist_ok=True)
   self.install_state_path=self.path.parent/'module-install-state.json'
   self.install_state=self._load_install_state()
-  self.install_lock=threading.Lock()
+  self.install_lock=threading.RLock()
   self.state=self._load()
  def _load_install_state(self):
   try:return json.loads(self.install_state_path.read_text(encoding='utf-8'))
@@ -291,10 +291,10 @@ class ModuleRegistry:
     logs=(current.get('logs') or [])[-119:]+[line]
     import re, time
     updates={'logs':logs,'status':'running','phase':line[:160]}
-    match=re.search(r'(\\d+(?:\\.\\d+)?)%',line)
+    match=re.search(r'(\d+(?:\.\d+)?)%',line)
     if match:
      updates['progress']=max(1,min(99,float(match.group(1))))
-     eta=re.search(r'eta\\s+([0-9:]+)',line,re.I)
+     eta=re.search(r'eta\s+([0-9:]+)',line,re.I)
      if eta:
       seconds=0
       for part in eta.group(1).split(':'): seconds=seconds*60+int(part)
