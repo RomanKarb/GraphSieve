@@ -267,13 +267,24 @@ def _uninstall_context_menu() -> dict:
 def media_dict(f, adult_state: str = "safe"):
     if adult_state == "locked":
         return safe_media_payload(f, adult_state)
+    timeline_date=f.taken_at
+    timeline_source=f.date_source or 'unknown'
+    if timeline_date is None and f.mtime:
+        try:
+            timeline_date=datetime.fromtimestamp(float(f.mtime))
+            timeline_source='filesystem_mtime'
+        except (TypeError, ValueError, OSError):
+            timeline_date=None
+    if timeline_date is None:
+        timeline_date=f.created_at
+        if timeline_date is not None: timeline_source='imported_at'
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
         "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
         "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,
+        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -300,7 +311,7 @@ def health():
 @router.get('/dashboard')
 def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     count=lambda stmt: db.scalar(stmt) or 0
-    media_filters=[]
+    media_filters=[MediaFile.is_hidden.is_(False)]
     catalog_filters=[]
     if actor.role!='owner':
         # Do not leak protected-media counts through aggregate dashboard cards.
@@ -1111,7 +1122,7 @@ def delete_catalog(catalog_id:int,db:Session=Depends(get_db)):
 def import_files(payload:dict,db:Session=Depends(get_db)):
     paths=payload.get('paths') or []
     if not isinstance(paths,list) or not paths: raise HTTPException(400,'Список путей пуст')
-    imported=0; skipped=0; errors=[]
+    imported=0; skipped=0; errors=[]; changed_items=[]
     allowed={x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
     for raw in paths[:500]:
         try:
@@ -1119,16 +1130,21 @@ def import_files(payload:dict,db:Session=Depends(get_db)):
             if not path.is_file() or path.suffix.lower() not in allowed:
                 errors.append({"path":str(raw),"error":"Файл не найден или формат не поддерживается"}); continue
             resolved=str(path.resolve())
-            if db.scalar(select(MediaFile.id).where(MediaFile.path==resolved)):
-                skipped+=1; continue
+            existing=db.scalar(select(MediaFile).where(MediaFile.path==resolved))
+            if existing:
+                skipped+=1; changed_items.append({'id':existing.id,'path':existing.path,'name':existing.name,'media_type':existing.media_type}); continue
             stat=path.stat(); kind='video' if path.suffix.lower() in VIDEO else 'image'
             media=MediaFile(path=resolved,name=path.name,extension=path.suffix.lower(),media_type=kind,size=stat.st_size,mtime=stat.st_mtime,status='queued')
             db.add(media); db.flush()
             hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+            changed_items.append({'id':media.id,'path':media.path,'name':media.name,'media_type':media.media_type})
             imported+=1
         except Exception as exc: errors.append({"path":str(raw),"error":str(exc)})
     db.commit()
     if imported: hash_worker.wake()
+    if changed_items:
+        from app.services.realtime import hub
+        hub.publish_threadsafe({'type':'library.changed','reason':'external-media-import','catalogs':[],'files':changed_items,'imported':imported,'skipped':skipped})
     return {"imported":imported,"skipped":skipped,"errors":errors,"hashing_queued":bool(imported),"ai_analysis_queued":bool(imported and settings.auto_ai_analysis)}
 
 
@@ -1257,10 +1273,10 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
 @router.get('/duplicates')
 def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     page=max(1,page)
-    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
+    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None),MediaFile.is_hidden.is_(False)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
     groups=[]
     for digest in hashes:
-        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest).order_by(MediaFile.id)).all()
+        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest,MediaFile.is_hidden.is_(False)).order_by(MediaFile.id)).all()
         visible=[]
         for item in files:
             state=media_adult_state(db,item,actor,_current_session(request))
@@ -1272,20 +1288,29 @@ def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),
     return {"groups":groups[offset:offset+30],"total_groups":total,"page":page}
 
 @router.get('/media')
-def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,
+def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,favorite:bool=False,
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
+    if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
     if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
-    if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
+    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
     if date:
         try: datetime.strptime(date,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
-        stmt=stmt.where(func.date(MediaFile.taken_at)==date)
+        stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(func.nullif(MediaFile.mtime,0), 'unixepoch'), MediaFile.created_at))==date)
+    if date_from or date_to:
+        try:
+            if date_from: datetime.strptime(date_from,'%Y-%m-%d')
+            if date_to: datetime.strptime(date_to,'%Y-%m-%d')
+        except ValueError: raise HTTPException(400,'Диапазон дат должен быть в формате YYYY-MM-DD')
+        effective=func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))
+        if date_from: stmt=stmt.where(effective>=date_from)
+        if date_to: stmt=stmt.where(effective<=date_to)
     if q:
         term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
-    stmt=stmt.order_by(MediaFile.taken_at.desc().nullslast(),MediaFile.id.desc())
+    stmt=stmt.order_by(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at).desc(),MediaFile.id.desc())
     # Iterate in bounded batches so hidden collections are filtered server-side without loading an entire archive.
     offset=0; batch_size=max(100,limit*3); visible=[]; total_visible=0; target_end=page*limit
     while True:
@@ -1300,6 +1325,30 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
         offset+=len(batch)
         if len(batch)<batch_size: break
     return {"items":visible,"total":total_visible,"page":page,"pages":(total_visible+limit-1)//limit}
+
+
+@router.post('/media/{file_id}/favorite')
+def set_media_favorite(file_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing: raise HTTPException(404,'Файл не найден')
+    media.is_favorite=bool(payload.get('favorite',True))
+    db.commit()
+    return {'ok':True,'is_favorite':media.is_favorite}
+
+
+@router.get('/hidden/count')
+def hidden_count(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    rows=db.scalars(select(MediaFile).where(MediaFile.is_hidden.is_(True),MediaFile.is_missing.is_(False))).all()
+    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request))=='safe')
+    return {'count':count}
+
+@router.post('/media/{file_id}/hidden')
+def set_media_hidden(file_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing: raise HTTPException(404,'Файл не найден')
+    media.is_hidden=bool(payload.get('hidden',True))
+    db.commit()
+    return {'ok':True,'is_hidden':media.is_hidden}
 
 
 @router.get('/media/{file_id}')
@@ -1535,7 +1584,7 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
     if not group: raise HTTPException(404,'Группа не найдена')
     group_state=group_adult_state(db,group,actor,_current_session(request))
     if group_state=='forbidden': raise HTTPException(404,'Группа не найдена')
-    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
+    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
     rows=db.scalars(stmt.offset((max(1,page)-1)*48).limit(144)).all()
     items=[]
     for f in rows:
@@ -1976,9 +2025,9 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                  request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     term=q.strip()
     if len(term)<2: raise HTTPException(400,'Запрос должен содержать минимум два символа')
-    stmt=select(MediaFile).where(MediaFile.is_missing.is_(False))
+    stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False))
     if kind in ('image','video'): stmt=stmt.where(MediaFile.media_type==kind)
-    if year: stmt=stmt.where(func.strftime('%Y',MediaFile.taken_at)==str(year))
+    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(MediaFile.mtime,'unixepoch'),MediaFile.created_at))==str(year))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
     pattern=f'%{term}%'
     lexical=db.scalars(stmt.where(or_(MediaFile.name.ilike(pattern),MediaFile.path.ilike(pattern),MediaFile.description.ilike(pattern),MediaFile.transcript.ilike(pattern),MediaFile.ocr_text.ilike(pattern),MediaFile.tags.ilike(pattern))).limit(150)).unique().all()
@@ -2016,11 +2065,18 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
 
 @router.get('/calendar')
 def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    rows=db.scalars(select(MediaFile).where(MediaFile.taken_at.is_not(None),MediaFile.is_missing.is_(False))).all()
+    rows=db.scalars(select(MediaFile).where(MediaFile.is_missing.is_(False))).all()
     counts={}; samples={}
     for f in rows:
-        if f.taken_at and f.taken_at.year==year and media_adult_state(db,f,actor,_current_session(request))=='safe':
-            key=f.taken_at.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
+        # Legacy imports may predate EXIF extraction. Keep the original taken_at untouched;
+        # use filesystem mtime, then database import time, only as a timeline fallback.
+        effective_date=f.taken_at
+        if effective_date is None and f.mtime:
+            try: effective_date=datetime.fromtimestamp(float(f.mtime))
+            except (TypeError, ValueError, OSError): effective_date=None
+        if effective_date is None: effective_date=f.created_at
+        if effective_date and effective_date.year==year and not f.is_hidden and media_adult_state(db,f,actor,_current_session(request))=='safe':
+            key=effective_date.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
             if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
     return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
 
@@ -2046,7 +2102,7 @@ def places(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
 
 @router.get('/faces')
 def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
+    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
     visible=[media_dict(f) for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
     return {"enabled":settings.enable_face_detection,"items":visible}
 

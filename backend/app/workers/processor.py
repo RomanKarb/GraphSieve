@@ -301,6 +301,11 @@ class Processor:
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
         except Exception: pass
+        try:
+            from app.services.realtime import hub
+            hub.publish_threadsafe({'type':'library.changed','reason':'media-analysis-complete','catalogs':[],'files':[{'id':file_id,'path':path,'name':name,'media_type':'video' if ext in VIDEO else 'image'}]})
+        except Exception:
+            pass
 
     def _check_stop_boundary(self):
         # Stop means: finish the current stage safely and then stop before starting another file.
@@ -568,7 +573,29 @@ class Processor:
                     self._whisper_name=cache_key
                 def run_whisperx():
                     result=self._whisper_model.transcribe(path,batch_size=2)
-                    return '\n'.join(f"{s.get('start',0):.2f}-{s.get('end',0):.2f}: {s.get('text','').strip()}" for s in result.get('segments',[])),result.get('language','unknown')
+                    language=result.get('language','unknown')
+                    hf_token=os.environ.get('HF_TOKEN') or os.environ.get('HUGGINGFACE_TOKEN')
+                    # WhisperX diarization is optional and requires Hugging Face model access.
+                    if hf_token and result.get('segments'):
+                        try:
+                            audio=whisperx.load_audio(path)
+                            align_model,metadata=whisperx.load_align_model(language_code=language,device=whisper_device)
+                            aligned=whisperx.align(result['segments'],align_model,metadata,audio,whisper_device,return_char_alignments=False)
+                            diarization_model=whisperx.DiarizationPipeline(use_auth_token=hf_token,device=whisper_device)
+                            diarized=diarization_model(audio)
+                            result=whisperx.assign_word_speakers(diarized,aligned)
+                        except Exception as diarization_error:
+                            logger.warning('WhisperX diarization недоступна для %s: %s. Сохраняю транскрипцию без speaker labels.',path,diarization_error)
+                    lines=[]
+                    for segment in result.get('segments',[]):
+                        start=float(segment.get('start') or 0)
+                        end=float(segment.get('end') or start)
+                        spoken=str(segment.get('text') or '').strip()
+                        speaker=str(segment.get('speaker') or '').strip()
+                        if spoken:
+                            label=f"[{speaker}] " if speaker else ""
+                            lines.append(f"{start:.2f}-{end:.2f}: {label}{spoken}")
+                    return '\n'.join(lines),language
                 text,language=await asyncio.to_thread(run_whisperx)
                 return f"[language: {language}]\n{text}" if text else ''
             if engine=='vosk':
