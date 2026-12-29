@@ -153,6 +153,7 @@ def _fetch_release_manifest() -> dict:
 async def _update_monitor():
     await asyncio.sleep(8)
     notified_version = ""
+    scheduled_version = ""
     while True:
         try:
             preferences = _read_update_preferences()
@@ -160,10 +161,9 @@ async def _update_monitor():
                 manifest = await asyncio.to_thread(_fetch_release_manifest)
                 current = json.loads((PROJECT_ROOT / "version.json").read_text(encoding="utf-8")).get("version", app.version)
                 latest = str(manifest["version"])
-                if _version_tuple(latest) > _version_tuple(current) and latest != notified_version:
-                    notified_version = latest
+                if _version_tuple(latest) > _version_tuple(current):
                     (DATA_DIR / "update_available.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-                    if preferences["mode"] == "auto":
+                    if preferences["mode"] == "auto" and latest != scheduled_version:
                         await hub.publish({"type": "update.auto_scheduled", "version": latest,
                                            "release_notes": manifest.get("release_notes", ""),
                                            "restart_in_seconds": 300})
@@ -174,8 +174,10 @@ async def _update_monitor():
                             service_dir.mkdir(parents=True, exist_ok=True)
                             (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
                             (service_dir / "update.request").write_text("requested\\n", encoding="ascii")
+                            scheduled_version = latest
                             await hub.publish({"type": "update.installing", "version": latest})
-                    else:
+                    elif preferences["mode"] == "ask" and latest != notified_version:
+                        notified_version = latest
                         await hub.publish({"type": "update.available", "version": latest,
                                            "release_notes": manifest.get("release_notes", "")})
         except asyncio.CancelledError:
@@ -183,7 +185,6 @@ async def _update_monitor():
         except Exception as exc:
             print(f"[RoSH Memory] Update check failed: {exc}")
         await asyncio.sleep(3600)
-
 
 @app.on_event('startup')
 async def startup():
