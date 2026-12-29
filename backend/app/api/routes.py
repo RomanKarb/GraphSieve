@@ -1265,11 +1265,11 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
     if date:
         try: datetime.strptime(date,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
-        stmt=stmt.where(func.date(MediaFile.taken_at)==date)
+        stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))==date)
     if q:
         term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
-    stmt=stmt.order_by(MediaFile.taken_at.desc().nullslast(),MediaFile.id.desc())
+    stmt=stmt.order_by(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at).desc(),MediaFile.id.desc())
     # Iterate in bounded batches so hidden collections are filtered server-side without loading an entire archive.
     offset=0; batch_size=max(100,limit*3); visible=[]; total_visible=0; target_end=page*limit
     while True:
@@ -2000,11 +2000,18 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
 
 @router.get('/calendar')
 def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    rows=db.scalars(select(MediaFile).where(MediaFile.taken_at.is_not(None),MediaFile.is_missing.is_(False))).all()
+    rows=db.scalars(select(MediaFile).where(MediaFile.is_missing.is_(False))).all()
     counts={}; samples={}
     for f in rows:
-        if f.taken_at and f.taken_at.year==year and media_adult_state(db,f,actor,_current_session(request))=='safe':
-            key=f.taken_at.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
+        # Legacy imports may predate EXIF extraction. Keep the original taken_at untouched;
+        # use filesystem mtime, then database import time, only as a timeline fallback.
+        effective_date=f.taken_at
+        if effective_date is None and f.mtime:
+            try: effective_date=datetime.fromtimestamp(float(f.mtime))
+            except (TypeError, ValueError, OSError): effective_date=None
+        if effective_date is None: effective_date=f.created_at
+        if effective_date and effective_date.year==year and media_adult_state(db,f,actor,_current_session(request))=='safe':
+            key=effective_date.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
             if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
     return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
 
