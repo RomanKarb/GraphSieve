@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from pathlib import Path
+import os
 import asyncio
 import json
 import urllib.request
