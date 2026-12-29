@@ -1,8 +1,8 @@
 {
-  "version": "0.13.3",
+  "version": "0.13.4",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-29T08:50:00Z",
-  "release_notes": "Исправлено поведение сбалансированного режима: переключение вычислительного устройства больше не переустанавливает PyTorch; обновлена карточка распределения вычислений.",
+  "published_at": "2026-12-29T09:10:00Z",
+  "release_notes": "Исправлен автоматический подбор PyTorch backend: CUDA для совместимой NVIDIA, безопасный CPU fallback при отсутствии/несовместимости CUDA; обновлён сценарий SigLIP.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
