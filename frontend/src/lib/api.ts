@@ -142,6 +142,7 @@ export const api = {
   buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
   processingCapabilities: () => request<any>('/processing/capabilities'),
   processingCatalogs: () => request<any>('/processing/catalogs'),
+  restartCurrentAnalysis: (job_id: number) => request<any>('/processing/restart-current', { method: 'POST', body: JSON.stringify({ job_id }) }),
   catalogProcessingAction: (id: number, action: 'start'|'pause'|'cancel') => request<any>(`/processing/catalogs/${id}/${action}`, { method: 'POST' }),
   visualIndexStatus: () => request<any>('/visual-index/status'),
   nudenetStatus: () => request<any>('/nudenet/status'),

@@ -14,6 +14,7 @@ from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
+from app.services.modules import module_registry
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -23,15 +24,20 @@ class ProcessingYield(Exception):
     """Raised when an operator switches the active catalog at a safe checkpoint."""
 
 
+class ProcessingReset(Exception):
+    """Raised when the operator asks to restart the currently active AI file."""
+
+
 _STAGE_PROGRESS = {
-    "metadata": (2, "Подготовка метаданных"),
-    "visual_analysis": (2, "AI-анализ изображения"),
-    "video_frames": (2, "Извлечение кадров видео"),
+    "metadata": (1, "Метаданные и дата съёмки"),
+    "preprocessing": (2, "Локальная подготовка изображения"),
+    "transcription": (2, "Whisper — субтитры с таймкодами"),
+    "video_frames": (3, "Извлечение кадров видео"),
     "ocr": (3, "OCR — распознавание текста"),
-    "transcription": (3, "Whisper — распознавание речи"),
-    "summarization": (4, "Сводка и структурирование"),
-    "grouping": (5, "Тематические группы"),
-    "embedding": (6, "Векторный индекс"),
+    "visual_analysis": (4, "Ollama Vision — визуальный анализ"),
+    "summarization": (4, "Ollama — итоговая сводка"),
+    "grouping": (5, "Правила и тематические группы"),
+    "embedding": (6, "Embeddings и семантический индекс"),
     "graph": (7, "Граф связей"),
     "completed": (7, "Завершено"),
 }
@@ -42,6 +48,7 @@ class Processor:
         self.stop_requested = False
         self.running = False
         self.current = None
+        self.reset_target_job_id = None
         self.task = None
         self.ai = OllamaService()
         self.vectors = VectorStore(); self.vectors.connect()
@@ -90,23 +97,81 @@ class Processor:
         self.stop_requested = True
         self.paused = False
 
+    def _check_reset_request(self):
+        current_job_id = (self.current or {}).get("job_id")
+        if self.reset_target_job_id is not None and current_job_id == self.reset_target_job_id:
+            raise ProcessingReset("Оператор запросил полный перезапуск текущего AI-файла")
+
     async def _pause_checkpoint(self):
-        """Pause or yield a file at safe boundaries, never interrupt model inference."""
+        """Pause, reset or yield a file only at safe boundaries."""
+        self._check_reset_request()
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
         if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
             raise ProcessingYield("Оператор переключил активный каталог")
 
         while self.paused and not self.stop_requested:
+            self._check_reset_request()
             if self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
             await asyncio.sleep(0.25)
+            self._check_reset_request()
             active_catalog_id = processing_scope.get_active_catalog_id()
             current_catalog_id = (self.current or {}).get("catalog_id")
             if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
                 raise ProcessingYield("Оператор переключил активный каталог")
         if self.current is not None and self.current.get("waiting_for_pause"):
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
+
+    def reset_current_file(self, job_id: int, file_id: int) -> None:
+        """Clear partial AI products and put this exact file back at queue start."""
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            media = db.get(MediaFile, file_id)
+            if job:
+                job.status = "queued"
+                job.stage = "queued"
+                job.error = ""
+                job.attempts = max(0, int(job.attempts or 0) - 1)
+                job.retry_after = None
+                job.lease_until = None
+                job.worker_id = ""
+                job.heartbeat_at = datetime.utcnow()
+            if media:
+                media.status = "queued"
+                media.stage = "queued"
+                media.progress = 0
+                media.error = ""
+                media.description = ""
+                media.transcript = ""
+                media.ocr_text = ""
+                media.tags = "[]"
+                media.objects = "[]"
+                media.scene = ""
+                media.face_count = 0
+                media.analysis_fingerprint = ""
+                media.analyzed_at = None
+                db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
+            db.commit()
+        try:
+            self.vectors.delete(file_id)
+        except Exception as exc:
+            logger.warning("Не удалось удалить старые векторы файла %s перед повторным анализом: %s", file_id, exc)
+        if self.reset_target_job_id == job_id:
+            self.reset_target_job_id = None
+
+    def request_reset_current(self, expected_job_id: int | None = None) -> dict:
+        current = self.current or {}
+        job_id = current.get("job_id")
+        file_id = current.get("file_id")
+        if not job_id or not file_id:
+            raise RuntimeError("Сейчас нет активного AI-файла, который можно перезапустить.")
+        if expected_job_id is not None and int(job_id) != int(expected_job_id):
+            raise RuntimeError("Активный файл уже сменился. Обнови страницу и проверь текущую задачу.")
+        if self.reset_target_job_id is not None:
+            raise RuntimeError("Перезапуск текущего файла уже запрошен.")
+        self.reset_target_job_id = int(job_id)
+        return {"job_id": int(job_id), "file_id": int(file_id), "name": current.get("name") or Path(current.get("path") or "").name}
 
 
     async def loop(self):
@@ -138,9 +203,12 @@ class Processor:
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":2,"stage_total":7,"stage_label":"Подготовка метаданных"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":1,"stage_total":7,"stage_label":"Метаданные и дата съёмки"}
                 try:
                     await self.process(file_id, job_id)
+                except ProcessingReset:
+                    self.reset_current_file(job_id, file_id)
+                    logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
                 except ProcessingYield:
                     # Put the partially processed file back without counting an error.
                     with SessionLocal() as db:
@@ -153,25 +221,29 @@ class Processor:
                             media.status = 'queued'; media.stage = 'queued'; media.progress = 0; media.error = ''
                         db.commit()
                 except Exception as exc:
-                    with SessionLocal() as db:
-                        job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
-                        if job:
-                            retryable = int(job.attempts or 0) < 3
-                            job.status='queued' if retryable else 'error'
-                            job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
-                            job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                            job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
-                        if media:
-                            media.status='queued' if job and job.status=='queued' else 'error'
-                            media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
-                        db.commit()
+                    if self.reset_target_job_id == job_id:
+                        self.reset_current_file(job_id, file_id)
+                        logger.info("AI-анализ файла %s сброшен после безопасного выхода из неудачного этапа: %s", file_id, exc)
+                    else:
+                        with SessionLocal() as db:
+                            job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
+                            if job:
+                                retryable = int(job.attempts or 0) < 3
+                                job.status='queued' if retryable else 'error'
+                                job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
+                                job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                                job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
+                            if media:
+                                media.status='queued' if job and job.status=='queued' else 'error'
+                                media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
+                            db.commit()
                 self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
         finally:
             self.running=False
 
-    def _stage(self, db, job_id, media, stage, progress):
+    def _stage(self, db, job_id, media, stage, progress, stage_label=None):
         media.stage = stage
         media.progress = progress
         job = db.get(Job, job_id)
@@ -181,7 +253,7 @@ class Processor:
             job.heartbeat_at = datetime.utcnow()
             job.lease_until = datetime.utcnow() + timedelta(minutes=15)
         db.commit()
-        stage_index, stage_label = _STAGE_PROGRESS.get(stage, (2, stage))
+        stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         previous = self.current or {}
         self.current = {
             **previous,
@@ -193,8 +265,46 @@ class Processor:
             "progress": progress,
             "stage_index": stage_index,
             "stage_total": 7,
-            "stage_label": stage_label,
+            "stage_label": stage_label or default_label,
         }
+
+    @staticmethod
+    def _ocr_is_enabled():
+        if not settings.enable_ocr:
+            return False
+        try:
+            from app.services.modules import module_registry
+            return module_registry.is_enabled('tesseract')
+        except Exception:
+            return False
+
+    @staticmethod
+    def _whisper_is_enabled():
+        try:
+            from app.services.modules import module_registry
+            engine = module_registry.state.get('audio_engine', 'faster_whisper')
+            if engine not in {'faster_whisper', 'whisperx', 'vosk', 'whisper_cpp'}:
+                return False
+            return module_registry.is_enabled(engine)
+        except Exception:
+            return False
+
+    def _release_whisper_model(self):
+        # CTranslate2/Whisper can hold a CUDA context after transcription. Drop
+        # the cached model before loading Ollama Vision so GPU memory is available.
+        self._whisper_model = None
+        self._whisper_name = None
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def _thumbnail_image(self, path, file_id):
         thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
@@ -211,10 +321,14 @@ class Processor:
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
             path=media.path; name=media.name; ext=media.extension
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
+            # Bump this whenever the order or semantics of the analysis pipeline changes.
+            # Older "completed" records must not be skipped under the new evidence-first flow.
+            pipeline_version = "whisper-ocr-before-ollama-v2"
             model_fingerprint=hashlib.sha256((
-                f"{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
+                f"{pipeline_version}|{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
                 f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
-                f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}"
+                f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}|"
+                f"audio_engine={module_registry.state.get('audio_engine','faster_whisper') if module_registry else 'unknown'}"
             ).encode('utf-8')).hexdigest()
             if media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
                 job=db.get(Job,job_id)
@@ -260,13 +374,13 @@ class Processor:
                 media.adult_confidence=1.0; media.adult_reason='Материал находится в защищённом каталоге или группе 18+.'
             context=(f"Имя файла: {name}. Путь: {path}. Каталог: {catalog_name}. "
                      "Имя каталога является подсказкой контекста, а не доказательством содержания.")
-            self._stage(db,job_id,media,'visual_analysis',15)
-
         await self._pause_checkpoint()
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
-            # Make the preview available before the slow Vision model call.
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
             thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
@@ -274,14 +388,13 @@ class Processor:
                     preview_media.thumbnail=thumbnail
                     preview_db.commit()
 
-            # Keep GPU-heavy inference serialized; optional local detectors are lazy-loaded.
-            with scheduler.inference_lock():
-                result=await self.ai.describe_image(path, context=context)
-            await self._pause_checkpoint()
+            # Run inexpensive local extractors before loading an Ollama Vision model.
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',38)
-            ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
+                if stage_media:
+                    ocr_label="OCR — распознавание текста" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                    self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
+            ocr=await asyncio.to_thread(extract_ocr,path)
             await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
             await self._pause_checkpoint()
@@ -291,8 +404,35 @@ class Processor:
                 with SessionLocal() as hash_db:
                     item=hash_db.get(MediaFile,file_id)
                     if item: item.perceptual_hash=phash; hash_db.commit()
+
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
+            image_context=context
+            if ocr:
+                image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
+            with scheduler.inference_lock():
+                result=await self.ai.describe_image(path, context=image_context)
+            await self._pause_checkpoint()
+            if not ocr:
+                ocr=str(result.get('visible_text') or '')
         elif ext in VIDEO:
-            result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0),job_id=job_id)
+            # Speech is transcribed first, so the frame model receives time-coded
+            # dialogue instead of analysing the video without its audio context.
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media:
+                    whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                    self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+            try:
+                transcript=await self._transcribe(path)
+            finally:
+                await asyncio.to_thread(self._release_whisper_model)
+            await self._pause_checkpoint()
+            result=await self._analyze_video(
+                path,context,file_id,duration=float(meta.get('duration') or 0),
+                transcript=transcript,job_id=job_id
+            )
             await self._pause_checkpoint()
             transcript=result.pop('transcript','')
             thumbnail=result.pop('thumbnail','')
@@ -362,7 +502,13 @@ class Processor:
             group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
             db.commit()
 
+        # AI-based topic assignment consumes the completed OCR/transcript/Vision
+        # context. It belongs before vector indexing, not hidden inside that step.
         await self._pause_checkpoint()
+        if settings.auto_create_groups and not media.is_adult:
+            await self._create_ai_groups(file_id,context,description,tags)
+            await self._pause_checkpoint()
+
         with SessionLocal() as stage_db:
             stage_media=stage_db.get(MediaFile,file_id)
             if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
@@ -372,9 +518,6 @@ class Processor:
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
             await self._apply_semantic_groups(file_id,vector)
             await self._pause_checkpoint()
-            if not media.is_adult:
-                await self._create_ai_groups(file_id,context,description,result.get('tags') or [])
-                await self._pause_checkpoint()
         except ProcessingYield:
             raise
         except Exception as exc:
@@ -562,49 +705,63 @@ class Processor:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,job_id=None):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None):
+        """Video pipeline: extract timed speech, then frames/OCR, then Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
         for old in frame_dir.glob('*.jpg'):
             try: old.unlink()
             except OSError: pass
-        # Scene extraction is not interruptible while FFmpeg is running; pause immediately after it.
-        await self._pause_checkpoint()
-        frames=await asyncio.to_thread(
-            scene_frames, path, str(frame_dir),
-            interval_seconds=max(1,int(settings.video_frame_interval)),
-            max_frames=max(1,min(100,int(settings.video_max_frames))),
-            min_scene_seconds=float(settings.scene_min_seconds),
-            threshold=float(settings.scene_detection_threshold), use_scenes=bool(settings.enable_scene_detection), duration_seconds=float(duration or 0),
-        )
-        await self._pause_checkpoint()
-        if job_id is not None:
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'video_frames',24)
-        # Drop visually redundant samples (near-identical consecutive frames).
-        unique=[]; hashes=[]
+        frames=[]
         try:
-            import imagehash
-            from PIL import Image
-            for frame_path,stamp in frames:
-                try:
-                    with Image.open(frame_path) as image: current=imagehash.phash(image)
-                    if any((current-old) <= 5 for old in hashes):
-                        Path(frame_path).unlink(missing_ok=True); continue
-                    hashes.append(current); unique.append((frame_path,stamp))
-                except Exception: unique.append((frame_path,stamp))
-        except Exception:
-            unique=frames
-        # Save a video poster as soon as the first frame is available.
-        thumb=''
-        if unique:
+            await self._pause_checkpoint()
+            frames=await asyncio.to_thread(
+                scene_frames, path, str(frame_dir),
+                interval_seconds=max(1,int(settings.video_frame_interval)),
+                max_frames=max(1,min(100,int(settings.video_max_frames))),
+                min_scene_seconds=float(settings.scene_min_seconds),
+                threshold=float(settings.scene_detection_threshold),
+                use_scenes=bool(settings.enable_scene_detection),
+                duration_seconds=float(duration or 0),
+            )
+            await self._pause_checkpoint()
+            if not frames:
+                raise RuntimeError("FFmpeg не смог извлечь кадры. Проверь модуль FFmpeg и доступность исходного видео.")
+
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'video_frames',30)
+
+            # Remove nearly identical frames before expensive OCR/Vision calls.
+            unique=[]; hashes=[]
+            try:
+                import imagehash
+                for frame_path,stamp in frames:
+                    try:
+                        with Image.open(frame_path) as image:
+                            current=imagehash.phash(image)
+                        if any((current-old) <= 5 for old in hashes):
+                            Path(frame_path).unlink(missing_ok=True)
+                            continue
+                        hashes.append(current)
+                        unique.append((frame_path,stamp))
+                    except Exception:
+                        unique.append((frame_path,stamp))
+            except Exception:
+                unique=frames
+
+            if not unique:
+                raise RuntimeError("После удаления повторяющихся кадров не осталось кадров для анализа.")
+
+            # Generate the poster immediately; gallery/timeline do not wait for AI.
             thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'
             thumb_dir.mkdir(parents=True,exist_ok=True)
             target=thumb_dir/f'{file_id}.jpg'
-            with Image.open(unique[0][0]) as im:
-                im.thumbnail((720,720))
-                im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+            with Image.open(unique[0][0]) as image:
+                image.thumbnail((720,720))
+                image.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
             thumb=target.name
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
@@ -612,57 +769,90 @@ class Processor:
                     preview_media.thumbnail=thumb
                     preview_db.commit()
 
-        descriptions=[]; ocr_parts=[]
-        for frame_path,stamp in unique:
-            await self._pause_checkpoint()
-            try:
+            # OCR comes before Vision. The visual model receives on-screen text
+            # alongside the timestamped Whisper transcript.
+            ocr_parts=[]
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                        self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
+            if self._ocr_is_enabled():
+                for frame_path,stamp in unique:
+                    await self._pause_checkpoint()
+                    text=await asyncio.to_thread(extract_ocr,frame_path)
+                    await self._pause_checkpoint()
+                    if text:
+                        ocr_parts.append(f"[{int(stamp)}s] {text}")
+
+            # Only now load the Ollama Vision model. Whisper was explicitly
+            # released before entering this method.
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
+            descriptions=[]
+            speech_context=transcript[:10000] if transcript else "Whisper отключён или речь не обнаружена."
+            ocr_context='\\n'.join(ocr_parts)
+            for frame_path,stamp in unique:
+                await self._pause_checkpoint()
+                nearby_context=""
+                if ocr_context:
+                    nearby_context="\\nТекст OCR из кадров с таймкодами:\\n"+ocr_context[:7000]
+                frame_context=(
+                    context
+                    + f"\\nТаймкод кадра: {int(stamp)} секунд."
+                    + "\\nПредварительная транскрипция речи с таймкодами:\\n"
+                    + speech_context
+                    + nearby_context
+                )
                 with scheduler.inference_lock():
-                    description=await self.ai.describe_image(frame_path,context=context+f' Видеокадр примерно на {int(stamp)} секунде.')
-                descriptions.append(f"[{int(stamp)}s] {description.get('description','')}")
+                    description=await self.ai.describe_image(frame_path,context=frame_context)
+                visual_text=(description.get('description') or '').strip()
+                if visual_text:
+                    descriptions.append(f"[{int(stamp)}s] {visual_text}")
                 await self._pause_checkpoint()
-                if job_id is not None:
-                    with SessionLocal() as stage_db:
-                        stage_media=stage_db.get(MediaFile,file_id)
-                        if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',42)
-                text=await asyncio.to_thread(extract_ocr,frame_path)
-                await self._pause_checkpoint()
-                if text: ocr_parts.append(f"[{int(stamp)}s] {text}")
-            except ProcessingYield:
-                raise
-            except Exception as exc:
-                logger.warning("Не удалось проанализировать видеокадр %s: %s", frame_path, exc)
-                continue
-        if not descriptions:
-            raise RuntimeError("Не удалось проанализировать ни одного видеокадра. Проверь FFmpeg и Ollama Vision.")
-        await self._pause_checkpoint()
-        if job_id is not None:
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',50)
-        transcript=await self._transcribe(path)
-        await self._pause_checkpoint()
-        if job_id is not None:
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'summarization',60)
-        prompt=("Суммируй видео по описаниям кадров и речи. Верни JSON: description, tags, objects, scene, "
-                "adult_content (true только при явной наготе/сексуальном контенте для взрослых), adult_confidence (0..1), adult_reason. "
-                "Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
-                "Не выдумывай место, личности или события. Отмечай неопределённость.\n"+context+
-                "\nКадры:\n"+'\n'.join(descriptions)+"\nРечь:\n"+transcript[:18000])
-        await self._pause_checkpoint()
-        raw=await self.ai.generate(prompt)
-        await self._pause_checkpoint()
-        summary=self.ai.parse_json(raw)
-        summary['transcript']=transcript; summary['thumbnail']=thumb
-        summary['ocr_text']='\n'.join(ocr_parts)
-        summary['scene_frames']=[int(stamp) for _,stamp in unique]
-        for frame_path,_stamp in frames:
-            try: Path(frame_path).unlink(missing_ok=True)
+
+            if not descriptions:
+                raise RuntimeError("Ollama Vision не вернула описание ни одного кадра. Проверь адрес Ollama и назначенную Vision-модель.")
+
+            # The final text-model pass now has the complete evidence set:
+            # timestamps, speech, on-screen OCR and per-frame visual descriptions.
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'summarization',60)
+            prompt=(
+                "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
+                "description, tags, objects, scene, adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
+                "adult_confidence (0..1), adult_reason. Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
+                "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
+                +context
+                +"\\nКадры с таймкодами:\\n"+'\\n'.join(descriptions)
+                +"\\nРечь Whisper с таймкодами:\\n"+(transcript[:18000] or "[транскрипция не получена]")
+                +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:12000] or "[текст на кадрах не обнаружен]")
+            )
+            await self._pause_checkpoint()
+            with scheduler.inference_lock():
+                raw=await self.ai.generate(prompt)
+            await self._pause_checkpoint()
+            summary=self.ai.parse_json(raw)
+            summary['transcript']=transcript
+            summary['thumbnail']=thumb
+            summary['ocr_text']=ocr_context
+            summary['scene_frames']=[int(stamp) for _,stamp in unique]
+            return summary
+        finally:
+            # Temporary frame files are disposable. Do not retain hundreds of
+            # extracted images when a user resets or a model call fails.
+            for frame_path,_stamp in frames:
+                try: Path(frame_path).unlink(missing_ok=True)
+                except OSError: pass
+            try: frame_dir.rmdir()
             except OSError: pass
-        try: frame_dir.rmdir()
-        except OSError: pass
-        return summary
 
     async def _transcribe(self,path):
         engine = "Whisper"
@@ -676,8 +866,7 @@ class Processor:
             # mode must never silently select CPU or use a CPU-only audio engine.
             compute_mode=getattr(settings,'compute_device_mode','auto')
             if compute_mode=='gpu' and engine in {'whisper_cpp','vosk'}:
-                logger.error('GPU mode: выбранный движок %s не поддерживает CUDA в текущей конфигурации.',engine)
-                return ''
+                raise RuntimeError(f'В режиме GPU выбранный Whisper движок {engine} не использует CUDA в текущей конфигурации. Выбери faster-whisper/WhisperX с CUDA либо режим CPU/авто.')
             whisper_device='cpu'
             whisper_compute='int8'
             if compute_mode in {'auto','gpu','balanced'} and engine in {'faster_whisper','whisperx'}:

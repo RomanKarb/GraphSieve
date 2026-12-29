@@ -1308,3 +1308,48 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
  .processing-error-modal .detail-body{padding:23px 15px}
  .processing-error-heading,.processing-error-footer{align-items:flex-start;flex-direction:column}
 }
+
+
+/* Error inspector is portalled to document.body so transformed route containers
+   cannot clip or reposition a fixed overlay. Only the error list scrolls. */
+body:has(.processing-error-backdrop){overflow:hidden!important}
+.processing-error-backdrop{
+ position:fixed!important;inset:0!important;width:100vw!important;height:100dvh!important;
+ min-height:100dvh!important;max-width:none!important;margin:0!important;padding:clamp(12px,2.4vw,28px)!important;
+ box-sizing:border-box!important;display:flex!important;align-items:center!important;justify-content:center!important;
+ overflow:hidden!important;background:rgba(3,5,11,.86)!important;backdrop-filter:blur(7px);
+ z-index:10000!important;
+}
+.processing-error-modal{
+ width:min(940px,100%)!important;height:min(82dvh,900px)!important;max-height:calc(100dvh - 40px)!important;
+ min-height:0!important;margin:0!important;padding:0!important;display:flex!important;flex-direction:column!important;
+ overflow:hidden!important;position:relative!important;flex:0 1 940px!important;
+ background:#111823!important;border:1px solid #354258!important;border-radius:16px!important;
+ box-shadow:0 26px 90px rgba(0,0,0,.62)!important;
+}
+.processing-error-header{
+ flex:0 0 auto;display:flex;align-items:flex-start;justify-content:space-between;gap:22px;
+ padding:25px 26px 17px;border-bottom:1px solid #283346;background:#121a27;
+}
+.processing-error-header h2{margin:6px 0 5px;font:750 19px/1.25 ui-sans-serif,system-ui,sans-serif;color:#eef2fa}
+.processing-error-header p{margin:0;color:#9aa7ba;font-size:11px;line-height:1.55}
+.processing-error-close{flex:0 0 auto;min-width:40px;width:40px;height:40px;padding:0!important}
+.processing-error-toolbar{flex:0 0 auto;padding:10px 24px;border-bottom:1px solid #263247}
+.processing-error-scroll{
+ flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+ scrollbar-gutter:stable;padding:16px 24px 22px;display:flex;flex-direction:column;gap:12px;
+}
+.processing-error-list{display:flex;flex-direction:column;gap:10px;min-height:0;margin:0}
+.processing-error-item{flex:0 0 auto;background:#0d131e;border:1px solid #374255;border-radius:11px;padding:14px 15px}
+.processing-error-item pre{max-height:none!important;overflow:visible!important;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.processing-error-more{align-self:flex-start;flex:0 0 auto}
+.processing-error-footer{flex-wrap:wrap}
+@media(max-width:700px){
+ .processing-error-backdrop{padding:10px!important}
+ .processing-error-modal{width:100%!important;height:calc(100dvh - 20px)!important;max-height:calc(100dvh - 20px)!important}
+ .processing-error-header{padding:18px 16px 13px}
+ .processing-error-scroll{padding:12px 12px 16px}
+ .processing-error-toolbar{padding:9px 14px}
+ .processing-error-header h2{font-size:16px}
+ .processing-error-item{padding:11px}
+}

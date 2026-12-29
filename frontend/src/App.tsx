@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {useEffect,useMemo,useRef,useState,type FormEvent} from 'react';
+import {createPortal} from 'react-dom';
 import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react-router-dom';
 import {AnimatePresence,motion} from 'framer-motion';
 import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, X, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart} from 'lucide-react';
@@ -414,6 +415,18 @@ function Processing({status,notify}:any){
  const [errorLoading,setErrorLoading]=useState(false);
  const [errorMore,setErrorMore]=useState(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
+ useEffect(()=>{
+  if(!errorOpen)return;
+  const previousOverflow=document.body.style.overflow;
+  const previousPadding=document.body.style.paddingRight;
+  const scrollbarWidth=Math.max(0,window.innerWidth-document.documentElement.clientWidth);
+  document.body.style.overflow='hidden';
+  if(scrollbarWidth)document.body.style.paddingRight=scrollbarWidth+'px';
+  return()=>{
+   document.body.style.overflow=previousOverflow;
+   document.body.style.paddingRight=previousPadding;
+  };
+ },[errorOpen]);
 
  const load=async()=>{
   try{
@@ -494,6 +507,18 @@ function Processing({status,notify}:any){
    load();
   }catch(e:any){notify(e.message)}
  };
+ const restartCurrent=async()=>{
+  const snapshot=status.current||catalogCurrent||{};
+  const currentFile=snapshot.name||'текущий файл';
+  const expectedJobId=Number(snapshot.job_id||0);
+  if(!expectedJobId){notify('Не удалось определить ID текущей AI-задачи. Обнови страницу.');return}
+  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/7? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
+  try{
+   const result=await api.restartCurrentAnalysis(expectedJobId);
+   notify(result.message||'Текущий файл сброшен и возвращён в начало очереди');
+   load();
+  }catch(e:any){notify(e.message)}
+ };
  const catalogAction=async(id:number,action:'start'|'pause'|'cancel')=>{
   if(action==='cancel'&&!await askConfirm('Отменить все ожидающие задачи этого каталога? Уже выполняющийся файл завершится безопасно.'))return;
   try{
@@ -560,6 +585,7 @@ function Processing({status,notify}:any){
     </div>
     <div className="processing-buttons">
      {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
+     {running&&current.job_id&&<button className="subtle-btn" onClick={restartCurrent} disabled={stopping}><RefreshCw size={14}/> Перезапустить файл</button>}
      {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Остановить'}</button>}
     </div>
    </div>
@@ -631,14 +657,18 @@ function Processing({status,notify}:any){
   </div>
   {hasMore&&<div id="jobs-sentinel" className="jobs-sentinel">{loadingMore?'Загружаю следующие задачи…':'Прокрути ниже для загрузки следующих задач'}</div>}
 
-  {errorOpen&&<div className="modal-backdrop" onClick={()=>setErrorOpen(false)}>
-   <div className="detail-modal processing-error-modal" onClick={(e:any)=>e.stopPropagation()}>
-    <button className="subtle-btn modal-close" onClick={()=>setErrorOpen(false)}><X size={16}/></button>
-    <div className="detail-body">
-     <div className="eyebrow">{errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
-     <h2>{errorKind==='ai'?'Ошибки AI-анализа':'Ошибки хеширования'}</h2>
-     <p>Всего ошибок: {errorTotal}. Здесь показаны реальные сообщения worker, а не только счётчик.</p>
-     {errorKind==='hash'&&errorTotal>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить все ошибки хеширования</button>}
+  {errorOpen&&createPortal(<div className="modal-backdrop processing-error-backdrop" onClick={()=>setErrorOpen(false)}>
+   <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="processing-error-title" onClick={(e:any)=>e.stopPropagation()}>
+    <header className="processing-error-header">
+     <div>
+      <div className="eyebrow">{errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
+      <h2 id="processing-error-title">{errorKind==='ai'?'Ошибки AI-анализа':'Ошибки хеширования'}</h2>
+      <p>Всего ошибок: {errorTotal}. Здесь показаны реальные сообщения worker, а не только счётчик.</p>
+     </div>
+     <button className="subtle-btn processing-error-close" onClick={()=>setErrorOpen(false)} aria-label="Закрыть окно ошибок"><X size={16}/></button>
+    </header>
+    {errorKind==='hash'&&errorTotal>0&&<div className="processing-error-toolbar"><button className="subtle-btn" onClick={retryAllHashes}>Повторить все ошибки хеширования</button></div>}
+    <div className="processing-error-scroll">
      {errorLoading&&!errorItems.length?<div className="photos-loading">Загружаю список…</div>:!errorItems.length?<Empty icon={CheckCircle2} title="Ошибок нет" desc="В выбранной очереди нет задач со статусом error/failed."/>:
       <div className="processing-error-list">
        {errorItems.map((item:any)=><article className="processing-error-item" key={item.id}>
@@ -650,10 +680,10 @@ function Processing({status,notify}:any){
         </div>
        </article>)}
       </div>}
-     {errorMore&&<button className="subtle-btn" disabled={errorLoading} onClick={loadMoreErrors}>{errorLoading?'Загружаю…':'Показать следующие ошибки'}</button>}
+     {errorMore&&<button className="subtle-btn processing-error-more" disabled={errorLoading} onClick={loadMoreErrors}>{errorLoading?'Загружаю…':'Показать следующие ошибки'}</button>}
     </div>
-   </div>
-  </div>}
+   </section>
+  </div>,document.body)}
  </>;
 }
 

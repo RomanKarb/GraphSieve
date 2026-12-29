@@ -14,6 +14,16 @@ class OllamaService:
             from app.services.modules import module_registry
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
         except Exception: pass
+    @staticmethod
+    def _is_missing_endpoint(exc: httpx.HTTPStatusError) -> bool:
+        """Distinguish a missing API route from Ollama's 'model not found' 404."""
+        if exc.response.status_code != 404:
+            return False
+        body = (exc.response.text or "").casefold()
+        if "not found" in body and ("model" in body or "pull" in body):
+            return False
+        return True
+
     @property
     def keep_alive(self) -> str | int:
         # Keep models warm for a short interval between nearby stages, then let
@@ -92,11 +102,67 @@ class OllamaService:
             return models
 
     async def generate(self,prompt:str,model:str|None=None,images:list[str]|None=None,options:dict|None=None):
-        payload={'model':model or settings.text_model,'prompt':prompt,'stream':False,'keep_alive':self.keep_alive,'options':options or {'temperature':0.15}}
+        selected_model=model or settings.text_model
+        options=options or {'temperature':0.15}
+        payload={'model':selected_model,'prompt':prompt,'stream':False,'keep_alive':self.keep_alive,'options':options}
         if images: payload['images']=images
         async with httpx.AsyncClient(timeout=600) as client:
-            response=await client.post(f'{self.base}/api/generate',json=payload); response.raise_for_status()
-            return response.json().get('response','')
+            native_status = None
+            try:
+                response=await client.post(f'{self.base}/api/generate',json=payload)
+                response.raise_for_status()
+                self.api_compatibility='native-generate'
+                return response.json().get('response','')
+            except httpx.HTTPStatusError as exc:
+                if not self._is_missing_endpoint(exc):
+                    raise
+                native_status = exc.response.status_code
+
+            # Native /api/chat supports both text and base64 images and is the
+            # preferred fallback when a local proxy omits /api/generate.
+            chat_payload={
+                'model':selected_model,
+                'messages':[{'role':'user','content':prompt,'images':images or []}],
+                'stream':False,
+                'keep_alive':self.keep_alive,
+                'options':options,
+            }
+            chat_status = None
+            try:
+                response=await client.post(f'{self.base}/api/chat',json=chat_payload)
+                response.raise_for_status()
+                self.api_compatibility='native-chat-fallback'
+                return response.json().get('message',{}).get('content','')
+            except httpx.HTTPStatusError as exc:
+                if not self._is_missing_endpoint(exc):
+                    raise
+                chat_status = exc.response.status_code
+
+            # Last resort for OpenAI-compatible Ollama gateways. The standard
+            # API route above remains first because it carries Ollama keep_alive
+            # and native image payloads without translation.
+            content=[{'type':'text','text':prompt}]
+            for encoded in images or []:
+                content.append({'type':'image_url','image_url':{'url':f'data:image/jpeg;base64,{encoded}'}})
+            openai_payload={
+                'model':selected_model,
+                'messages':[{'role':'user','content':content if images else prompt}],
+                'stream':False,
+                'temperature':float(options.get('temperature',0.15)),
+            }
+            try:
+                response=await client.post(f'{self.base}/v1/chat/completions',json=openai_payload)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise RuntimeError(
+                    f'Ollama не предоставляет рабочий endpoint генерации. '
+                    f'/api/generate вернул HTTP {native_status}; '
+                    f'/api/chat вернул HTTP {chat_status}; '
+                    f'/v1/chat/completions вернул HTTP {exc.response.status_code}. '
+                    f'Проверь URL Ollama: {self.base}'
+                ) from exc
+            self.api_compatibility='openai-chat-fallback'
+            return response.json().get('choices',[{}])[0].get('message',{}).get('content','')
     async def describe_image(self,path:str,context:str=''):
         # Resize/compress before sending to Ollama: original archives may contain 40-100 MP images.
         from PIL import Image, ImageOps
@@ -136,12 +202,28 @@ class OllamaService:
         except Exception: pass
         return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
     async def embed(self,text:str,model:str|None=None):
+        selected_model=model or settings.embedding_model
         async with httpx.AsyncClient(timeout=180) as client:
-            response=await client.post(f'{self.base}/api/embed',json={'model':model or settings.embedding_model,'input':text,'keep_alive':self.keep_alive})
-            response.raise_for_status(); data=response.json()
-            embeddings=data.get('embeddings') or []
-            if not embeddings: raise RuntimeError('Ollama не вернул embedding. Проверь embedding-модель.')
-            return embeddings[0]
+            try:
+                response=await client.post(f'{self.base}/api/embed',json={'model':selected_model,'input':text,'keep_alive':self.keep_alive})
+                response.raise_for_status()
+                data=response.json()
+                embeddings=data.get('embeddings') or []
+                if not embeddings: raise RuntimeError('Ollama не вернула embedding. Проверь embedding-модель.')
+                self.api_compatibility=getattr(self,'api_compatibility','native-api')
+                return embeddings[0]
+            except httpx.HTTPStatusError as native_error:
+                if not self._is_missing_endpoint(native_error):
+                    raise
+            response=await client.post(f'{self.base}/v1/embeddings',json={'model':selected_model,'input':text})
+            response.raise_for_status()
+            data=response.json()
+            items=data.get('data') or []
+            vector=items[0].get('embedding') if items and isinstance(items[0],dict) else None
+            if not vector:
+                raise RuntimeError('Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.')
+            self.api_compatibility='openai-embeddings-fallback'
+            return vector
     async def pull(self,name:str):
         async with httpx.AsyncClient(timeout=None) as client:
             response=await client.post(f'{self.base}/api/pull',json={'name':name,'stream':False},timeout=None)
@@ -149,8 +231,25 @@ class OllamaService:
     async def unload(self,name:str):
         async with httpx.AsyncClient(timeout=30) as client:
             response=await client.post(f'{self.base}/api/generate',json={'model':name,'keep_alive':0,'prompt':'','stream':False})
-            response.raise_for_status(); return response.json()
+            if response.status_code == 404:
+                response=await client.post(f'{self.base}/api/chat',json={
+                    'model':name,'messages':[{'role':'user','content':''}],
+                    'keep_alive':0,'stream':False
+                })
+            response.raise_for_status()
+            return response.json()
     async def chat(self,messages:list[dict],model:str|None=None):
+        selected_model=model or settings.text_model
         async with httpx.AsyncClient(timeout=300) as client:
-            response=await client.post(f'{self.base}/api/chat',json={'model':model or settings.text_model,'messages':messages,'stream':False,'keep_alive':self.keep_alive,'options':{'temperature':0.2}})
-            response.raise_for_status(); return response.json().get('message',{}).get('content','')
+            try:
+                response=await client.post(f'{self.base}/api/chat',json={'model':selected_model,'messages':messages,'stream':False,'keep_alive':self.keep_alive,'options':{'temperature':0.2}})
+                response.raise_for_status()
+                return response.json().get('message',{}).get('content','')
+            except httpx.HTTPStatusError as native_error:
+                if not self._is_missing_endpoint(native_error):
+                    raise
+            response=await client.post(f'{self.base}/v1/chat/completions',json={
+                'model':selected_model,'messages':messages,'stream':False,'temperature':0.2
+            })
+            response.raise_for_status()
+            return response.json().get('choices',[{}])[0].get('message',{}).get('content','')

@@ -1749,6 +1749,31 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
     if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
     db.commit(); processor.start(); return {"ok":True}
 
+@router.post('/processing/restart-current')
+def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
+    """Safely reset only the expected active AI file and restart it from metadata."""
+    expected_job_id=payload.get('job_id')
+    try:
+        expected_job_id=int(expected_job_id) if expected_job_id is not None else None
+    except (TypeError,ValueError):
+        raise HTTPException(400,'Некорректный ID AI-задачи.')
+    try:
+        current=processor.request_reset_current(expected_job_id=expected_job_id)
+    except RuntimeError as exc:
+        raise HTTPException(409,str(exc)) from exc
+    # The processor exits the current model/FFmpeg/OCR operation at its next
+    # safe checkpoint, clears only this file's partial AI results, and queues it
+    # from stage 1. Resume so the requested reset actually starts over.
+    processor.resume()
+    return {
+        'ok':True,
+        'job_id':current['job_id'],
+        'file_id':current['file_id'],
+        'file':current['name'],
+        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/7."
+    }
+
+
 @router.get('/processing/catalogs')
 def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     """Per-catalog queue state for the processing dashboard."""
