@@ -38,13 +38,16 @@ def _uv_executable() -> str | None:
   if candidate and candidate.is_file(): return str(candidate)
  return shutil.which('uv')
 
-def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None, index_url: str | None = None) -> subprocess.CompletedProcess:
+def _run_python_package_manager(action: str, packages: list[str], timeout: int, log=None, index_url: str | None = None, force_reinstall: bool = False) -> subprocess.CompletedProcess:
  """Manage packages in this exact venv without assuming that pip is bootstrapped."""
  if not packages or any(pkg not in PIP_ALLOWLIST for pkg in packages):
   raise ValueError('Пакет отсутствует в разрешённом списке модулей')
  uv = _uv_executable()
  if uv:
   command = [uv, 'pip', action, '--python', sys.executable]
+  if force_reinstall and action == 'install':
+   # uv otherwise considers torch 2.8.0+cpu already satisfied and leaves the CPU wheel in place.
+   command.extend(['--reinstall', '--no-cache'])
   if index_url: command.extend(['--index-url', index_url])
   if action == 'uninstall': command.append('-y')
   command.extend(packages)
@@ -57,6 +60,8 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
    detail = (bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2500:]
    raise RuntimeError(f'Не найден uv и не удалось подготовить pip в проектном venv: {detail}. Запусти УСТАНОВИТЬ.bat для восстановления окружения.')
   command = [sys.executable, '-m', 'pip', action]
+  if force_reinstall and action == 'install':
+   command.extend(['--force-reinstall', '--no-cache-dir'])
   if index_url: command.extend(['--index-url', index_url])
   if action == 'uninstall': command.append('-y')
   command.extend(packages)
@@ -108,6 +113,8 @@ class ModuleRegistry:
      runtime=json.loads(probe.stdout.strip().splitlines()[-1])
      detail=f"PyTorch {runtime['version']}; CUDA {runtime['cuda'] or 'недоступна'}"
      if runtime['available']: detail+=f"; {runtime['device']}"
+     elif runtime['cuda'] is None: detail+='; установлена CPU-сборка PyTorch (GPU wheel требуется переустановить)'
+     elif runtime['cuda']: detail+='; CUDA wheel есть, но драйвер/runtime не смог открыть устройство'
      return bool(runtime['available']),(sys.executable if runtime['available'] else ''),detail
     except Exception as exc:
      return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
@@ -255,13 +262,28 @@ class ModuleRegistry:
    self._save(); say('whisper.cpp установлен локально в каталоге проекта. GGML-модель нужно выбрать отдельно.')
    return self.scan()
   if key == 'pytorch_cuda':
-   say('Устанавливаю CUDA-сборку PyTorch из официального индекса PyTorch cu126. Это может скачать несколько гигабайт.')
-   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'])
+   say('Проверяю NVIDIA-драйвер и видеокарту через nvidia-smi…')
+   nvidia_smi = shutil.which('nvidia-smi')
+   if not nvidia_smi:
+    for candidate in [Path(os.environ.get('ProgramFiles', r'C:\\Program Files'))/'NVIDIA Corporation'/'NVSMI'/'nvidia-smi.exe', Path(r'C:\\Windows\\System32\\nvidia-smi.exe')]:
+     if candidate.is_file():
+      nvidia_smi = str(candidate); break
+   if not nvidia_smi:
+    raise RuntimeError('Windows не нашла nvidia-smi. Установи/обнови официальный драйвер NVIDIA и повтори проверку. PyTorch пока не переустанавливался.')
+   driver = subprocess.run([nvidia_smi, '--query-gpu=name,driver_version,memory.total', '--format=csv,noheader'],capture_output=True,text=True,timeout=15)
+   if driver.returncode != 0 or not driver.stdout.strip():
+    raise RuntimeError('Драйвер NVIDIA найден, но nvidia-smi не смог получить видеокарту. Проверь установку драйвера.')
+   say('Обнаружена NVIDIA: ' + driver.stdout.strip().splitlines()[0])
+   say('Удаляю CPU-wheel PyTorch и принудительно устанавливаю CUDA 12.6 wheel из официального индекса. Повторная загрузка может занять несколько гигабайт.')
+   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=True)
    if p.returncode: raise RuntimeError((p.stdout or 'Установка CUDA PyTorch завершилась с ошибкой')[-3000:])
-   check=subprocess.run([sys.executable,'-c',"import torch,sys; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=60,cwd=str(_project_root()))
-   say((check.stdout or check.stderr or '').strip())
-   if check.returncode or 'True' not in (check.stdout or '').splitlines():
-    raise RuntimeError('PyTorch установлен, но CUDA не обнаружена. Проверь NVIDIA-драйвер и совместимость CUDA. CPU fallback не будет выдаваться за GPU-режим.')
+   check=subprocess.run([sys.executable,'-c',"import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO_CUDA_DEVICE')"],capture_output=True,text=True,timeout=90,cwd=str(_project_root()))
+   output=(check.stdout or check.stderr or '').strip()
+   say(output)
+   lines=output.splitlines()
+   cuda_ready=(check.returncode==0 and len(lines)>=4 and lines[1] not in {'None',''} and lines[2].strip().lower()=='true')
+   if not cuda_ready:
+    raise RuntimeError('CUDA-wheel установлен, но CUDA runtime не запустился. NVIDIA: '+driver.stdout.strip().splitlines()[0]+'. PyTorch: '+(lines[0] if lines else 'не импортируется')+'; CUDA runtime: '+(lines[1] if len(lines)>1 else 'неизвестно')+'; is_available: '+(lines[2] if len(lines)>2 else 'ошибка')+'. Проверь версию драйвера NVIDIA и перезапусти приложение после обновления драйвера.')
    if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
    self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти GraphSieve.')
    return self.scan()
