@@ -147,6 +147,7 @@ class Processor:
                         job = db.get(Job, job_id); media = db.get(MediaFile, file_id)
                         if job:
                             job.status = 'queued'; job.stage = 'queued'; job.error = ''
+                            job.attempts = max(0, int(job.attempts or 0) - 1)
                             job.lease_until = None; job.worker_id = ''; job.retry_after = None
                         if media:
                             media.status = 'queued'; media.stage = 'queued'; media.progress = 0; media.error = ''
