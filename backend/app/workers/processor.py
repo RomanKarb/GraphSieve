@@ -940,7 +940,7 @@ class Processor:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,run_ocr=True,run_visual=True):
         """Video pipeline: extract timed speech, then frames/OCR, then Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
@@ -1004,25 +1004,32 @@ class Processor:
                     preview_media.thumbnail=thumb
                     preview_db.commit()
 
-            # OCR comes before Vision. The visual model receives on-screen text
-            # alongside the timestamped Whisper transcript.
+            # OCR comes before Vision unless the operator explicitly resumes at Vision.
+            # In that case reuse the saved OCR text instead of repeating an earlier step.
             ocr_parts=[]
-            if job_id is not None:
-                with SessionLocal() as stage_db:
-                    stage_media=stage_db.get(MediaFile,file_id)
-                    if stage_media:
-                        label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "OCR отключён — пропуск"
-                        self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
-            if self._ocr_is_enabled():
-                for frame_path,stamp in unique:
-                    await self._pause_checkpoint()
-                    text=await asyncio.to_thread(extract_ocr,frame_path)
-                    await self._pause_checkpoint()
-                    if text:
-                        ocr_parts.append(f"[{int(stamp)}s] {text}")
+            if run_ocr:
+                if job_id is not None:
+                    with SessionLocal() as stage_db:
+                        stage_media=stage_db.get(MediaFile,file_id)
+                        if stage_media:
+                            label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                            self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
+                if self._ocr_is_enabled():
+                    for frame_path,stamp in unique:
+                        await self._pause_checkpoint()
+                        text=await asyncio.to_thread(extract_ocr,frame_path)
+                        await self._pause_checkpoint()
+                        if text:
+                            ocr_parts.append(f"[{int(stamp)}s] {text}")
+            else:
+                with SessionLocal() as reuse_db:
+                    reused_media=reuse_db.get(MediaFile,file_id)
+                    saved_ocr=(reused_media.ocr_text or '') if reused_media else ''
+                ocr_parts=[part for part in saved_ocr.splitlines() if part.strip()]
 
-            # Only now load the Ollama Vision model. Whisper was explicitly
-            # released before entering this method.
+            # Only load Ollama Vision when the selected resume point includes it.
+            if not run_visual:
+                raise RuntimeError("Для продолжения видео со сводки не сохранены промежуточные описания кадров. Выбери этап «Ollama Vision».")
             if job_id is not None:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
