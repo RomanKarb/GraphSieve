@@ -196,16 +196,23 @@ def main() -> int:
                 raise RuntimeError("Old supervisor did not exit within 90 seconds; refusing to start a duplicate.")
             state_file = service_dir / "state.json"
             log_line(log, f"starting updated supervisor for version {version}")
-            proc = start_manager(root, service_dir, log)
-            if wait_for_ready(proc, state_file):
+            proc = None
+            try:
+                proc = start_manager(root, service_dir, log)
+                updated_ready = wait_for_ready(proc, state_file)
+            except Exception as start_error:
+                updated_ready = False
+                log_line(log, f"updated supervisor launch/readiness raised an error: {start_error!r}")
+            if updated_ready and proc is not None:
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 handoff_file.unlink(missing_ok=True)
                 log_line(log, f"updated supervisor is healthy pid={proc.pid}; rollback snapshot committed")
                 show_notification(root, service_dir, version, log)
                 return 0
 
-            log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping and rolling back")
-            kill_tree(proc, log)
+            if proc is not None:
+                log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping and rolling back")
+                kill_tree(proc, log)
             restore_snapshot(snapshot, root, log)
             log_line(log, "starting restored previous supervisor")
             restored = start_manager(root, service_dir, log)
