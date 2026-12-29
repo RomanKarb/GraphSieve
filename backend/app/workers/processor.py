@@ -148,7 +148,9 @@ class Processor:
             if job:
                 job.status = "queued"
                 job.stage = "queued"
+                job.resume_from_stage = "metadata"
                 job.error = ""
+                db.query(JobStage).filter(JobStage.job_id == job_id).delete(synchronize_session=False)
                 job.attempts = max(0, int(job.attempts or 0) - 1)
                 job.retry_after = None
                 job.lease_until = None
@@ -308,8 +310,15 @@ class Processor:
                 with SessionLocal() as scope_db:
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
+                    queued_media_type = queued_media.media_type if queued_media else "image"
+                    queued_job = scope_db.get(Job, job_id)
+                    resume_stage = str(queued_job.resume_from_stage or "metadata") if queued_job else "metadata"
+                    queued_plan = pipeline_stages(queued_media_type)
+                    if resume_stage not in queued_plan:
+                        resume_stage = "metadata"
+                    queued_stage_index = queued_plan.index(resume_stage) + 1
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":1,"stage_total":7,"stage_label":"Метаданные и дата съёмки"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":resume_stage,"progress":0,"stage_index":queued_stage_index,"stage_total":len(queued_plan),"stage_label":STAGE_LABELS.get(resume_stage,resume_stage)}
                 try:
                     await self.process(file_id, job_id)
                 except ProcessingStageReset as exc:
