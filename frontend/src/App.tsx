@@ -751,7 +751,7 @@ function Processing({status,notify}:any){
  };
  const rebuildMissingHashes=async()=>{
   const core=Number(hashAudit.missing_core_hashes||0);
-  const phash=hashAudit.perceptual_enabled?Number(hashAudit.missing_perceptual_hashes||0):0;
+  const phash=hashAudit.perceptual_enabled&&hashAudit.perceptual_available?Number(hashAudit.missing_perceptual_hashes||0):0;
   if(!core&&!phash){notify('По проверке все обязательные хеши уже рассчитаны.');return}
   if(!await askConfirm(`Поставить в очередь недостающие хеши? Основные SHA-256/XXH3: ${core}; perceptual pHash: ${phash}. Уже обрабатываемые файлы будут пропущены. Старые AI-задачи, упавшие именно из-за ошибки perceptual_hash, будут восстановлены после готовности основных хешей.`))return;
   setHashBackfillBusy(true);
@@ -864,7 +864,7 @@ function Processing({status,notify}:any){
      </small>
      <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
     </div>
-    <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!Number(hashAudit.missing_perceptual_hashes||0)))}>
+    <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!hashAudit.perceptual_available||!Number(hashAudit.missing_perceptual_hashes||0)))}>
      <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
     </button>
    </div>
