@@ -545,6 +545,36 @@ def get_update_settings():
             "source": "github.com/RomanKarb/GraphSieve"}
 
 
+@router.post('/system/updates/check', dependencies=[Depends(require_admin)])
+def check_updates_now():
+    try:
+        import urllib.request
+        url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+        request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            manifest = json.loads(response.read().decode("utf-8"))
+        if not isinstance(manifest, dict) or not manifest.get("version"):
+            raise ValueError("GitHub вернул некорректный version.json.")
+        current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+        def version_tuple(value):
+            parts = [int(part) for part in str(value).split(".")[:3]]
+            return tuple((parts + [0, 0, 0])[:3])
+        latest = str(manifest["version"])
+        installed = str(current.get("version", "0.0.0"))
+        available = version_tuple(latest) > version_tuple(installed)
+        target = resolve_data_path(settings.data_dir) / "update_available.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if available:
+            target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+        return {"ok": True, "available": available, "current_version": installed,
+                "latest_version": latest, "manifest": manifest if available else None,
+                "message": f"Доступно обновление {latest}." if available else f"Установлена последняя версия ({installed})."}
+    except Exception as exc:
+        raise HTTPException(502, f"Не удалось проверить обновления GitHub: {exc}")
+
+
 @router.post('/system/updates', dependencies=[Depends(require_admin)])
 def save_update_settings(payload: dict):
     mode = str(payload.get("mode", "ask"))
