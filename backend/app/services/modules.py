@@ -266,16 +266,18 @@ class ModuleRegistry:
    self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти RoSH Memory.')
    return self.scan()
   if key == 'siglip':
+   torch_installed=False; cuda_ready=False
    try:
-    import torch  # noqa: F401
-   except Exception:
-    if settings.compute_device_mode in {'gpu','balanced'}:
-     say('Сначала устанавливаю обязательный CUDA PyTorch…')
-     self.install('pytorch_cuda',log)
-    else:
-     say('Устанавливаю PyTorch и Transformers в окружение проекта…')
-     p=_run_python_package_manager('install',['torch'],3600,log)
-     if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить PyTorch')[-3000:])
+    import torch
+    torch_installed=True; cuda_ready=bool(torch.cuda.is_available())
+   except Exception: pass
+   if settings.compute_device_mode in {'gpu','balanced'} and not cuda_ready:
+    say('Сначала устанавливаю или обновляю PyTorch до официальной CUDA-сборки…')
+    self.install('pytorch_cuda',log)
+   elif not torch_installed:
+    say('Устанавливаю PyTorch в окружение проекта…')
+    p=_run_python_package_manager('install',['torch'],3600,log)
+    if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить PyTorch')[-3000:])
    say('Устанавливаю Transformers для SigLIP…')
    p=_run_python_package_manager('install',['transformers'],3600,log)
    if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить Transformers')[-3000:])
