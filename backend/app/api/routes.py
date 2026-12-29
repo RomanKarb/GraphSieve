@@ -1787,10 +1787,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа') if is_current else (
             'Хеширование' if stage_index==1 else 'Ожидание AI-анализа' if stage_index==2 else 'Очередь завершена'
         )
-        has_queue=bool(
-            hash_counts.get('pending',0) or hash_counts.get('processing',0) or
-            ai_counts.get('queued',0) or ai_counts.get('processing',0)
-        )
+        # The lower list is strictly for waiting catalogs. Active files are
+        # represented once, in the AI TASK CONTROLLER above.
+        has_queue=bool(hash_counts.get('pending',0) or ai_counts.get('queued',0))
         paused=bool(is_selected and (processor.paused or hash_worker.paused))
         if is_current:
             state='processing'
