@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import service
@@ -22,6 +24,31 @@ class HandoffProcessTests(unittest.TestCase):
 
     def test_zero_pid_is_detected_as_exited(self):
         self.assertFalse(update_handoff.process_alive(0))
+
+    def test_legacy_bootstrap_waits_for_old_manager_and_starts_new_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service_dir = root / ".runtime" / "service"
+            service_dir.mkdir(parents=True)
+            fake_process = mock.Mock(pid=1234)
+            with mock.patch.object(update_handoff, "wait_for_exit", return_value=True) as wait_exit, \
+                 mock.patch.object(update_handoff, "start_manager", return_value=fake_process) as start_manager, \
+                 mock.patch.object(update_handoff, "wait_for_ready", return_value=True):
+                result = update_handoff.legacy_bootstrap(root, service_dir, 4321, StringIO())
+            self.assertEqual(result, 0)
+            wait_exit.assert_any_call(4321, timeout=120.0)
+            start_manager.assert_called_once()
+
+    def test_legacy_bootstrap_refuses_to_start_while_old_manager_is_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service_dir = root / ".runtime" / "service"
+            service_dir.mkdir(parents=True)
+            with mock.patch.object(update_handoff, "wait_for_exit", return_value=False), \
+                 mock.patch.object(update_handoff, "start_manager") as start_manager:
+                with self.assertRaises(RuntimeError):
+                    update_handoff.legacy_bootstrap(root, service_dir, 4321, StringIO())
+            start_manager.assert_not_called()
 
 
 class SafeUpdateArchiveTests(unittest.TestCase):
