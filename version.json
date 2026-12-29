@@ -1,8 +1,8 @@
 {
-  "version": "0.13.13",
+  "version": "0.13.14",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
   "published_at": "2026-12-29T00:00:00Z",
-  "release_notes": "Исправлен фоновый установщик обновлений: скрытые процессы, проверка запуска, автоматический откат и уведомление Windows.",
+  "release_notes": "Добавлена постраничная подгрузка журнала событий при прокрутке; API возвращает записи порциями.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
