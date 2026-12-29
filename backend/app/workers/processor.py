@@ -51,16 +51,26 @@ class Processor:
             loop.call_soon_threadsafe(self._start_on_loop)
 
     def _start_on_loop(self):
+        # Enqueue/wake calls must never resume a queue that an operator paused.
         if self.task and not self.task.done():
-            self.paused = False
+            return
+        if self.paused:
             return
         self.stop_requested = False
-        self.paused = False
         self.task = asyncio.create_task(self.loop())
 
-    def pause(self): self.paused = True
-    def resume(self): self.paused = False; self.start()
-    def stop(self): self.stop_requested = True; self.paused = False
+    def pause(self):
+        self.paused = True
+
+    def resume(self):
+        self.stop_requested = False
+        self.paused = False
+        if not self.task or self.task.done():
+            self.start()
+
+    def stop(self):
+        self.stop_requested = True
+        self.paused = False
 
     async def _pause_checkpoint(self):
         """Cooperatively pause between non-interruptible inference stages."""
@@ -159,6 +169,7 @@ class Processor:
             media.duration=float(meta.get('duration') or 0)
             media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
             media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+            await self._pause_checkpoint()
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
@@ -194,9 +205,12 @@ class Processor:
             await self._pause_checkpoint()
             thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
             ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
+            await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
+            await self._pause_checkpoint()
             if settings.enable_perceptual_hash:
                 phash=await asyncio.to_thread(perceptual_hash,path)
+                await self._pause_checkpoint()
                 with SessionLocal() as hash_db:
                     item=hash_db.get(MediaFile,file_id)
                     if item: item.perceptual_hash=phash; hash_db.commit()
@@ -273,6 +287,7 @@ class Processor:
             group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
             db.commit()
 
+        await self._pause_checkpoint()
         try:
             vector=await self.ai.embed(all_text[:16000])
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
@@ -441,6 +456,8 @@ class Processor:
         for old in frame_dir.glob('*.jpg'):
             try: old.unlink()
             except OSError: pass
+        # Scene extraction is not interruptible while FFmpeg is running; pause immediately after it.
+        await self._pause_checkpoint()
         frames=await asyncio.to_thread(
             scene_frames, path, str(frame_dir),
             interval_seconds=max(1,int(settings.video_frame_interval)),
@@ -448,6 +465,7 @@ class Processor:
             min_scene_seconds=float(settings.scene_min_seconds),
             threshold=float(settings.scene_detection_threshold), use_scenes=bool(settings.enable_scene_detection), duration_seconds=float(duration or 0),
         )
+        await self._pause_checkpoint()
         # Drop visually redundant samples (near-identical consecutive frames).
         unique=[]; hashes=[]
         try:
@@ -464,20 +482,27 @@ class Processor:
             unique=frames
         descriptions=[]; ocr_parts=[]
         for frame_path,stamp in unique:
+            await self._pause_checkpoint()
             try:
                 with scheduler.inference_lock():
                     description=await self.ai.describe_image(frame_path,context=context+f' Видеокадр примерно на {int(stamp)} секунде.')
                 descriptions.append(f"[{int(stamp)}s] {description.get('description','')}")
+                await self._pause_checkpoint()
                 text=await asyncio.to_thread(extract_ocr,frame_path)
+                await self._pause_checkpoint()
                 if text: ocr_parts.append(f"[{int(stamp)}s] {text}")
             except Exception: continue
+        await self._pause_checkpoint()
         transcript=await self._transcribe(path)
+        await self._pause_checkpoint()
         prompt=("Суммируй видео по описаниям кадров и речи. Верни JSON: description, tags, objects, scene, "
                 "adult_content (true только при явной наготе/сексуальном контенте для взрослых), adult_confidence (0..1), adult_reason. "
                 "Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"+context+
                 "\nКадры:\n"+'\n'.join(descriptions)+"\nРечь:\n"+transcript[:18000])
+        await self._pause_checkpoint()
         raw=await self.ai.generate(prompt)
+        await self._pause_checkpoint()
         summary=self.ai.parse_json(raw)
         thumb=''
         if unique:

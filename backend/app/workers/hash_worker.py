@@ -19,6 +19,9 @@ class HashWorker:
         self._thread = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._resume_gate = threading.Event()
+        self._resume_gate.set()
+        self.paused = False
         self._loop = None
         self.worker_id = f"hash-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.current = None
@@ -31,8 +34,27 @@ class HashWorker:
         self._thread = threading.Thread(target=self._run, name="rosh-hash-worker", daemon=True)
         self._thread.start()
 
+    def pause(self):
+        self.paused = True
+        self._resume_gate.clear()
+        self._wake.set()
+
+    def resume(self):
+        self.paused = False
+        self._resume_gate.set()
+        self._wake.set()
+
+    def _pause_checkpoint(self):
+        waiting = False
+        while not self._stop.is_set() and not self._resume_gate.wait(0.25):
+            if not waiting and self.current is not None:
+                self.current = {**self.current, "waiting_for_pause": True}
+                waiting = True
+        if waiting and self.current is not None:
+            self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
+
     def stop(self):
-        self._stop.set(); self._wake.set()
+        self._stop.set(); self._resume_gate.set(); self._wake.set()
         if self._thread and self._thread.is_alive(): self._thread.join(timeout=5)
 
     def wake(self): self._wake.set()
@@ -51,7 +73,7 @@ class HashWorker:
         with SessionLocal() as db:
             from sqlalchemy import func
             counts = {row[0]: int(row[1]) for row in db.query(HashJob.status, func.count(HashJob.id)).group_by(HashJob.status).all()}
-        return {"running": bool(self._thread and self._thread.is_alive()), "current": self.current, "counts": counts}
+        return {"running": bool(self._thread and self._thread.is_alive()), "paused": self.paused, "current": self.current, "counts": counts}
 
     def _claim(self):
         now=datetime.utcnow()
@@ -62,13 +84,16 @@ class HashWorker:
             job.worker_id=self.worker_id; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=10)
             db.commit(); return job.id, job.file_id
 
-    @staticmethod
-    def _hash(path: str):
+    def _hash(self, path: str):
         sha=hashlib.sha256()
         fast=xxhash.xxh3_128() if xxhash else hashlib.blake2b(digest_size=16)
         with open(path,"rb",buffering=1024*1024) as stream:
             for chunk in iter(lambda: stream.read(4*1024*1024), b""):
+                self._pause_checkpoint()
+                if self._stop.is_set():
+                    raise RuntimeError("Хеширование остановлено оператором")
                 sha.update(chunk); fast.update(chunk)
+        self._pause_checkpoint()
         return fast.hexdigest(), sha.hexdigest()
 
     def _process(self, job_id: int, file_id: int):
@@ -82,8 +107,10 @@ class HashWorker:
             if stat.st_size != expected_size or stat.st_mtime != expected_mtime:
                 raise RuntimeError("Файл изменился после индексации; требуется повторная индексация")
             if perceptual_only:
+                self._pause_checkpoint()
                 from app.services.advanced_media import perceptual_hash
                 phash=perceptual_hash(path)
+                self._pause_checkpoint()
                 if not phash: raise RuntimeError('Не удалось вычислить perceptual hash. Проверь ImageHash и формат изображения.')
                 with SessionLocal() as db:
                     job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
@@ -93,9 +120,11 @@ class HashWorker:
                 return
             fast,sha=self._hash(path)
             phash=None
+            self._pause_checkpoint()
             if settings.enable_perceptual_hash and Path(path).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}:
                 from app.services.advanced_media import perceptual_hash
                 phash=perceptual_hash(path)
+                self._pause_checkpoint()
             stat_after=Path(path).stat()
             if stat_after.st_size != stat.st_size or stat_after.st_mtime != stat.st_mtime:
                 raise RuntimeError("Файл изменился во время хеширования; задание будет повторено")
@@ -162,6 +191,9 @@ class HashWorker:
             db.query(HashJob).filter(HashJob.status=="processing", HashJob.lease_until < datetime.utcnow()).update({"status":"pending","worker_id":"","lease_until":None}, synchronize_session=False)
             db.commit()
         while not self._stop.is_set():
+            self._pause_checkpoint()
+            if self._stop.is_set():
+                break
             # SHA-256 and XXH3 are CPU/disk workloads, not CUDA kernels. Keep
             # them responsive to the same pressure governor as AI inference.
             try:

@@ -1100,3 +1100,22 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .toast{min-height:48px;max-width:min(430px,calc(100vw - 32px));font-size:11px!important}
 .notification-card{bottom:82px}
 @media(max-width:760px){.notification-card{bottom:calc(72px + env(safe-area-inset-bottom))}}
+
+
+/* Clear, compact CUDA setup card: diagnostics are visually separated from settings. */
+.gpu-install-card{display:flex;flex-direction:column;gap:14px;margin-top:14px;padding:17px;border:1px solid color-mix(in srgb,var(--accent) 32%,var(--border));border-radius:14px;background:linear-gradient(145deg,color-mix(in srgb,var(--accent) 9%,var(--panel)),var(--panel));min-width:0}
+.gpu-install-card.has-error{border-color:color-mix(in srgb,#e16b70 55%,var(--border));background:linear-gradient(145deg,color-mix(in srgb,#e16b70 9%,var(--panel)),var(--panel))}
+.gpu-install-head{display:flex;align-items:center;gap:12px;min-width:0}
+.gpu-install-icon{width:38px;height:38px;flex:0 0 38px;border-radius:11px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 17%,var(--panel2));color:var(--accent)}
+.gpu-install-title{display:flex;flex:1;min-width:0;flex-direction:column;gap:4px}.gpu-install-title b{font-size:13px}.gpu-install-title small{font-size:11px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.gpu-install-state{flex:0 0 auto;padding:6px 9px;border-radius:999px;font-size:10px;font-weight:750;background:var(--surface-2);color:var(--muted)}
+.gpu-install-state.success{background:#153a30;color:#8ce0bd}.gpu-install-state.error{background:#48252a;color:#ffb1b5}.gpu-install-state.pending{background:color-mix(in srgb,var(--accent) 13%,var(--panel2));color:var(--accent)}
+.gpu-install-explainer{display:flex;flex-direction:column;gap:5px;padding:11px 13px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border)}.gpu-install-explainer b{font-size:11px}.gpu-install-explainer span{font-size:11px;line-height:1.6;color:var(--muted)}
+.gpu-install-card .module-install-log{margin:0;max-height:230px}
+[data-theme="light"] .gpu-install-card{background:linear-gradient(145deg,color-mix(in srgb,var(--accent) 7%,#fff),#fff);border-color:color-mix(in srgb,var(--accent) 28%,var(--border))}
+[data-theme="light"] .gpu-install-card.has-error{background:linear-gradient(145deg,#fff5f5,#fff)}
+[data-theme="light"] .gpu-install-state.success{background:#e5f7ef;color:#176b4b}[data-theme="light"] .gpu-install-state.error{background:#fff0f0;color:#a52d38}
+@media(max-width:640px){.gpu-install-head{align-items:flex-start;flex-wrap:wrap}.gpu-install-state{margin-left:50px}}
+
+.progress-track.paused-progress{background:color-mix(in srgb,var(--accent) 12%,var(--surface-2));overflow:hidden}
+.progress-track.paused-progress i{width:100%!important;animation:none!important;transform:none!important;opacity:.38;transition:none!important}
