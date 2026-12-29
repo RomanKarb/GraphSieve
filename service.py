@@ -82,6 +82,14 @@ def recovery_enabled() -> bool:
 def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
     if not recovery_enabled():
         return None
+    watchdog_pid_file = SERVICE_DIR / "watchdog.pid"
+    try:
+        existing_pid = int(watchdog_pid_file.read_text(encoding="ascii").strip())
+        if existing_pid != os.getpid():
+            os.kill(existing_pid, 0)
+            return None
+    except Exception:
+        pass
     watchdog_script = ROOT / "watchdog.py"
     if not watchdog_script.is_file():
         log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\\n")
