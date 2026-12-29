@@ -207,14 +207,14 @@ def restore_project_update(snapshot: dict, log) -> None:
     # Reconcile package sets against the restored manifests after a failed update.
     python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = ROOT / "backend" / "requirements.txt"
-    if python.is_file() and requirements.is_file():
+    if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
         try:
             _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                         cwd=ROOT / "backend", log=log, timeout=1800)
         except Exception as exc:
             log.write(f"[{utc_now()}] dependency rollback warning (Python): {exc!r}\n")
     npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
-    if npm and (FRONTEND / "package.json").is_file():
+    if snapshot.get("frontend_dependencies_touched") and npm and (FRONTEND / "package.json").is_file():
         try:
             _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                         cwd=FRONTEND, log=log, timeout=1800)
@@ -281,7 +281,7 @@ def apply_project_update(manifest: dict, log) -> dict:
     if backup_dir.exists():
         shutil.rmtree(backup_dir, ignore_errors=True)
     backup_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": [], "dist_backed_up": False}
+    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": [], "dist_backed_up": False, "python_dependencies_touched": False, "frontend_dependencies_touched": False}
     try:
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
@@ -325,6 +325,7 @@ def apply_project_update(manifest: dict, log) -> dict:
             requirements = ROOT / "backend" / "requirements.txt"
             if requirements.is_file():
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
+                snapshot["python_dependencies_touched"] = True
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
                 _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                             cwd=ROOT / "backend", log=log, timeout=1800)
@@ -332,6 +333,7 @@ def apply_project_update(manifest: dict, log) -> dict:
         if not npm:
             raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
         log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
+        snapshot["frontend_dependencies_touched"] = True
         _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                     cwd=FRONTEND, log=log, timeout=1800)
         log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
