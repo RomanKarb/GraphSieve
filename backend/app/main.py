@@ -104,7 +104,7 @@ async def security_headers_and_write_roles(request: Request, call_next):
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
     response.headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
     response.headers.setdefault('Cross-Origin-Resource-Policy', 'same-origin')
-    if path.startswith('/api/'):
+    if path.startswith('/api/') and not path.startswith('/api/map/tiles/'):
         response.headers['Cache-Control'] = 'private, no-store, max-age=0'
     return response
 
