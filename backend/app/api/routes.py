@@ -429,6 +429,81 @@ async def shutdown_background_service():
 
 
 
+def _recovery_preferences_path() -> Path:
+    path = _service_dir() / "recovery.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _recovery_preferences() -> dict:
+    defaults = {"auto_restart_after_crash": False, "max_restarts_per_hour": 5}
+    try:
+        raw = json.loads(_recovery_preferences_path().read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update(raw)
+    except Exception:
+        pass
+    defaults["auto_restart_after_crash"] = bool(defaults.get("auto_restart_after_crash", False))
+    defaults["max_restarts_per_hour"] = max(1, min(10, int(defaults.get("max_restarts_per_hour", 5))))
+    return defaults
+
+
+@router.get('/system/recovery')
+def get_recovery_settings():
+    return _recovery_preferences()
+
+
+@router.post('/system/recovery', dependencies=[Depends(require_admin)])
+def save_recovery_settings(payload: dict):
+    value = {
+        "auto_restart_after_crash": bool(payload.get("auto_restart_after_crash", False)),
+        "max_restarts_per_hour": max(1, min(10, int(payload.get("max_restarts_per_hour", 5)))),
+    }
+    path = _recovery_preferences_path()
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"saved": True, **value}
+
+
+@router.get('/system/logs', dependencies=[Depends(require_admin)])
+def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(300, ge=1, le=2000)):
+    allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
+    allowed_levels = {"all", "critical", "error", "warning", "info", "debug", "crash"}
+    if source not in allowed_sources or level not in allowed_levels:
+        raise HTTPException(400, "Неизвестный фильтр журнала.")
+    paths = {
+        "service": _service_dir() / "service.log",
+        "backend": _service_dir() / "backend.log",
+        "frontend": _service_dir() / "frontend.log",
+        "watchdog": _service_dir() / "watchdog.log",
+        "ollama": _service_dir() / "ollama.log",
+    }
+    selected = paths if source == "all" else {source: paths[source]}
+    rows = []
+    markers = {
+        "critical": ("CRITICAL", "FATAL", "PANIC"),
+        "error": ("ERROR", "EXCEPTION", "TRACEBACK", "FAILED", "FAILURE"),
+        "warning": ("WARNING", "WARN"),
+        "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "EXITED UNEXPECTEDLY"),
+        "debug": ("DEBUG",),
+    }
+    for name, path in selected.items():
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
+            continue
+        for line in lines:
+            upper = line.upper()
+            detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
+            if level == "all" or detected == level:
+                rows.append({"source": name, "level": detected, "message": line})
+    rows = rows[-limit:]
+    return {"items": rows, "sources": {name: str(path) for name, path in paths.items()},
+            "count": len(rows), "updated_at": time.time()}
+
+
 def _update_preferences_path() -> Path:
     path = resolve_data_path(settings.data_dir) / "update_settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
