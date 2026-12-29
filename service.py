@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import zipfile
+import urllib.request
 import shutil
 import socket
 import subprocess
@@ -18,6 +20,8 @@ FRONTEND = ROOT / "frontend"
 RUNTIME = ROOT / ".runtime"
 SERVICE_DIR = Path(os.environ.get("ROSH_SERVICE_DIR", RUNTIME / "service")).resolve()
 NETWORK_FILE = SERVICE_DIR / "network.json"
+UPDATE_REQUEST = SERVICE_DIR / "update.request"
+UPDATE_MANIFEST = SERVICE_DIR / "update.json"
 
 
 def utc_now() -> str:
@@ -113,10 +117,66 @@ def stop_child(proc: subprocess.Popen | None, name: str, log) -> None:
         log.flush()
 
 
+
+def apply_project_update(manifest: dict, log) -> None:
+    """Download and install the published source archive, preserving local data/runtime."""
+    url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
+    updates_dir = RUNTIME / "updates"
+    updates_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = updates_dir / "release.zip"
+    extract_dir = updates_dir / "extracted"
+    if extract_dir.exists():
+        shutil.rmtree(extract_dir, ignore_errors=True)
+    log.write(f"[{utc_now()}] downloading update archive: {url}\\n"); log.flush()
+    request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
+    with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
+        shutil.copyfileobj(response, target)
+    with zipfile.ZipFile(archive_path) as archive:
+        archive.extractall(extract_dir)
+    roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+    if len(roots) != 1:
+        raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
+    source_root = roots[0]
+    protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
+    for current, dirs, files in os.walk(source_root):
+        current_path = Path(current)
+        relative = current_path.relative_to(source_root)
+        dirs[:] = [d for d in dirs if d not in protected and not d.startswith(".pytest_cache")]
+        destination = ROOT / relative
+        destination.mkdir(parents=True, exist_ok=True)
+        for filename in files:
+            if filename in {".env", ".env.local"}:
+                continue
+            src = current_path / filename
+            dst = destination / filename
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if python.is_file():
+        requirements = ROOT / "backend" / "requirements.txt"
+        if requirements.is_file():
+            log.write(f"[{utc_now()}] ensuring pip and updating backend dependencies\\n"); log.flush()
+            subprocess.run([str(python), "-m", "ensurepip", "--upgrade"], cwd=str(ROOT / "backend"),
+                           check=True, timeout=300, stdout=log, stderr=subprocess.STDOUT)
+            subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)],
+                           cwd=str(ROOT / "backend"), check=True, timeout=1800,
+                           stdout=log, stderr=subprocess.STDOUT)
+    npm = shutil.which("npm.cmd") or shutil.which("npm")
+    if npm:
+        log.write(f"[{utc_now()}] updating frontend dependencies and production build\\n"); log.flush()
+        subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=str(FRONTEND),
+                       check=True, timeout=1800, stdout=log, stderr=subprocess.STDOUT)
+        subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True, timeout=1800,
+                       stdout=log, stderr=subprocess.STDOUT)
+    archive_path.unlink(missing_ok=True)
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    log.write(f"[{utc_now()}] update installed: {manifest.get('version', 'unknown')}\\n"); log.flush()
+
 def serve() -> int:
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     stop_file = SERVICE_DIR / "stop.request"
     restart_file = SERVICE_DIR / "restart.request"
+    update_file = UPDATE_REQUEST
     pid_file = SERVICE_DIR / "manager.pid"
     state_file = SERVICE_DIR / "state.json"
     manager_log = (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1)
@@ -196,6 +256,7 @@ def serve() -> int:
                 }
                 write_json(state_file, state)
                 should_restart = False
+                should_update = False
                 failure = None
                 while True:
                     if stop_file.exists():
@@ -204,10 +265,12 @@ def serve() -> int:
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
                         break
-                    if restart_file.exists():
-                        manager_log.write(f"[{utc_now()}] restart request received\n")
+                    if restart_file.exists() or update_file.exists():
+                        should_update = update_file.exists()
+                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
+                        state["updating"] = should_update
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
                         should_restart = True
@@ -224,7 +287,7 @@ def serve() -> int:
                 # marker and returns its HTTP response; after a short grace period the manager
                 # closes Vite and Uvicorn itself. This avoids self-signalling Uvicorn, which can
                 # leave the detached stack orphaned on some Windows/PowerShell combinations.
-                if stop_file.exists() or restart_file.exists():
+                if stop_file.exists() or restart_file.exists() or update_file.exists():
                     time.sleep(1.8)  # Let the API response reach the browser and pending DB commits settle.
                 stop_child(children.get("frontend"), "frontend", manager_log)
                 stop_child(children.get("backend"), "backend", manager_log)
@@ -235,7 +298,18 @@ def serve() -> int:
                 if should_restart:
                     restart_file.unlink(missing_ok=True)
                     stop_file.unlink(missing_ok=True)
-                    manager_log.write(f"[{utc_now()}] restarting with updated network settings\n")
+                    if should_update:
+                        try:
+                            manifest = json.loads(UPDATE_MANIFEST.read_text(encoding="utf-8"))
+                            apply_project_update(manifest, manager_log)
+                            update_file.unlink(missing_ok=True)
+                            UPDATE_MANIFEST.unlink(missing_ok=True)
+                        except Exception as exc:
+                            manager_log.write(f"[{utc_now()}] update failed: {exc!r}\\n")
+                            manager_log.flush()
+                            write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}", "updated_at": utc_now()})
+                            break
+                    manager_log.write(f"[{utc_now()}] restarting service stack\\n")
                     manager_log.flush()
                     time.sleep(1.0)
                     continue

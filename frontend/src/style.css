@@ -1078,3 +1078,25 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 
 /* Default fallback; the user's browser preference overrides this value at runtime. */
 :root{--accent:#8794ff;--blue:var(--accent)}
+
+
+/* Unified notification and form surfaces */
+.notification-card{position:fixed;right:24px;bottom:24px;z-index:90;width:min(430px,calc(100vw - 32px));display:grid;grid-template-columns:38px 1fr auto;gap:11px;align-items:start;padding:15px;background:var(--rm-surface,#151b28);border:1px solid var(--rm-border,#344057);border-radius:14px;box-shadow:0 18px 55px #0009;backdrop-filter:blur(18px);animation:rm-toast-in .24s ease both}
+.notification-icon,.dialog-mark{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}
+.notification-copy{min-width:0}.notification-copy b{font-size:12px;color:var(--rm-text,#eef1f7)}.notification-copy p{font-size:10px;line-height:1.55;color:var(--rm-muted,#929db0);margin:5px 0 0;overflow-wrap:anywhere}
+.notification-close{border:0;background:transparent;color:var(--rm-muted,#929db0);font-size:20px;line-height:1;padding:0 3px}.notification-action{grid-column:2/4;justify-self:start;margin-top:3px}
+.dialog-backdrop{position:fixed;inset:0;z-index:120;background:#02040bd9;backdrop-filter:blur(8px);display:grid;place-items:center;padding:18px}
+.dialog-card{width:min(440px,100%);padding:24px;background:var(--rm-surface,#151b28);border:1px solid var(--rm-border,#344057);border-radius:17px;box-shadow:0 24px 80px #000b}
+.dialog-card h3{font-size:16px;margin:14px 0 7px;color:var(--rm-text,#eef1f7)}.dialog-card p{font-size:12px;line-height:1.65;color:var(--rm-muted,#929db0);margin:0 0 18px;white-space:pre-wrap}
+.dialog-input{width:100%;padding:12px 13px;border:1px solid var(--rm-border,#344057);border-radius:9px;background:var(--rm-input,#0d121c);color:var(--rm-text,#eef1f7);outline:none;margin:0 0 16px}
+.dialog-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 17%,transparent)}
+.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:5px}
+.update-settings-card{align-items:flex-start!important;gap:18px}.update-controls{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;justify-content:flex-end}.update-controls label:not(.check-line){display:flex;flex-direction:column;gap:6px;font-size:10px;color:var(--rm-muted,#929db0)}.update-controls select{min-width:210px;padding:9px 10px;border:1px solid var(--rm-border,#344057);border-radius:8px;background:var(--rm-input,#0d121c);color:var(--rm-text,#eef1f7);font-size:10px}
+@media(max-width:760px){.notification-card{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:auto}.update-settings-card{flex-direction:column;align-items:stretch!important}.update-controls{justify-content:flex-start;align-items:stretch;flex-direction:column}.update-controls select{width:100%}.dialog-card{padding:20px}}
+
+
+/* Toasts and actionable notices share one notification visual language. */
+.toast,.notification-card{background:var(--rm-surface,#151b28)!important;border:1px solid var(--rm-border,#344057)!important;color:var(--rm-text,#eef1f7)!important;border-radius:14px!important;box-shadow:0 18px 55px #0009!important;backdrop-filter:blur(18px)}
+.toast{min-height:48px;max-width:min(430px,calc(100vw - 32px));font-size:11px!important}
+.notification-card{bottom:82px}
+@media(max-width:760px){.notification-card{bottom:calc(72px + env(safe-area-inset-bottom))}}

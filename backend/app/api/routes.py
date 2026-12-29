@@ -427,6 +427,87 @@ async def shutdown_background_service():
     }
 
 
+
+def _update_preferences_path() -> Path:
+    path = resolve_data_path(settings.data_dir) / "update_settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _update_preferences() -> dict:
+    defaults = {"enabled": True, "mode": "ask"}
+    try:
+        raw = json.loads(_update_preferences_path().read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            defaults.update(raw)
+    except Exception:
+        pass
+    defaults["enabled"] = bool(defaults.get("enabled", True))
+    if defaults.get("mode") not in {"ask", "auto"}:
+        defaults["mode"] = "ask"
+    return defaults
+
+
+@router.get('/system/updates')
+def get_update_settings():
+    try:
+        current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+    except Exception:
+        current = {"version": "0.11.4"}
+    preferences = _update_preferences()
+    available = None
+    try:
+        candidate = json.loads((resolve_data_path(settings.data_dir) / "update_available.json").read_text(encoding="utf-8"))
+        installed_parts = tuple(int(x) for x in str(current.get("version", "0")).split(".")[:3])
+        candidate_parts = tuple(int(x) for x in str(candidate.get("version", "0")).split(".")[:3])
+        if preferences["enabled"] and candidate_parts > installed_parts:
+            available = candidate
+    except Exception:
+        pass
+    return {"settings": preferences, "current_version": current.get("version", "unknown"),
+            "available_update": available, "check_interval_hours": 1,
+            "source": "github.com/RomanKarb/GraphSieve"}
+
+
+@router.post('/system/updates', dependencies=[Depends(require_admin)])
+def save_update_settings(payload: dict):
+    mode = str(payload.get("mode", "ask"))
+    if mode not in {"ask", "auto"}:
+        raise HTTPException(400, "Неизвестный режим обновлений.")
+    value = {"enabled": bool(payload.get("enabled", True)), "mode": mode}
+    _update_preferences_path().write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"settings": value, "saved": True}
+
+
+@router.post('/system/updates/apply', dependencies=[Depends(require_admin)])
+def apply_available_update():
+    state = _read_service_state()
+    if not state.get("manager_alive"):
+        raise HTTPException(409, "Фоновый диспетчер не найден. Запусти ЗАПУСТИТЬ.bat.")
+    try:
+        import urllib.request
+        url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+        request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            manifest = json.loads(response.read().decode("utf-8"))
+        if not isinstance(manifest, dict) or not manifest.get("version"):
+            raise ValueError("Некорректный version.json.")
+        service_dir = _service_dir()
+        service_dir.mkdir(parents=True, exist_ok=True)
+        (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        (service_dir / "update.request").write_text("requested\\n", encoding="ascii")
+        try:
+            processor.stop()
+        except Exception:
+            pass
+        return {"ok": True, "updating": True, "version": manifest["version"],
+                "message": f"Обновление до {manifest['version']} подготовлено. Служба перезапустится после установки."}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Не удалось получить обновление с GitHub: {exc}")
+
+
 @router.get('/system/context-menu')
 def get_context_menu_status():
     return _context_menu_status()
