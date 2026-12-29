@@ -1455,3 +1455,35 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
  .hash-backfill-row{align-items:flex-start;flex-direction:column}
  .hash-backfill-row button{width:100%;justify-content:center}
 }
+
+
+.processing-stage-summary-modal{width:min(980px,calc(100vw - 32px));max-width:980px;max-height:min(88vh,920px);display:flex;flex-direction:column;overflow:hidden}
+.processing-stage-summary-scroll{padding:16px 20px 20px;overflow-y:auto;min-height:0;overscroll-behavior:contain}
+.processing-stage-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.processing-stage-summary-group{min-width:0;border:1px solid var(--border,#2a3548);border-radius:12px;padding:13px;background:rgba(9,15,25,.35)}
+.processing-stage-summary-group h3{margin:0 0 11px;font-size:13px}
+.processing-stage-table{display:flex;flex-direction:column;gap:12px}
+.processing-stage-summary-row{display:flex;flex-direction:column;gap:5px}
+.processing-stage-summary-name{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.processing-stage-summary-name b{font-size:10px;color:#e3eaf5;line-height:1.4}
+.processing-stage-summary-name small{font-size:9px;color:#97a5bb;white-space:nowrap}
+.processing-stage-summary-numbers{display:flex;flex-wrap:wrap;gap:8px;font-size:9px;color:#9aa8bd}
+.processing-stage-summary-numbers .done{color:#8ed6b0}
+.processing-stage-summary-numbers .skip{color:#9eabc0}
+.processing-stage-summary-numbers .wait{color:#e8bc83}
+.processing-stage-summary-numbers .error{color:#ef9292}
+.processing-stage-summary-row .progress-track{height:5px}
+.processing-stage-resume-panel{display:flex;flex-direction:column;gap:10px;margin-top:16px;padding:16px;border:1px solid rgba(218,133,61,.38);border-radius:12px;background:rgba(180,103,34,.075)}
+.processing-stage-resume-panel h3{margin:0;font-size:14px}
+.processing-stage-resume-panel>p{margin:0;color:#9eabc0;font-size:10px;line-height:1.55}
+.processing-stage-resume-controls{display:grid;grid-template-columns:1fr 1.4fr;gap:12px}
+.processing-stage-resume-controls label{display:flex;flex-direction:column;gap:5px;min-width:0}
+.processing-stage-resume-controls label span{font-size:10px;color:#9caac0}
+.processing-stage-resume-controls select{width:100%;min-width:0}
+.processing-stage-resume-panel>.primary-btn{align-self:flex-end}
+@media(max-width:720px){
+ .processing-stage-summary-grid{grid-template-columns:1fr}
+ .processing-stage-resume-controls{grid-template-columns:1fr}
+ .processing-stage-resume-panel>.primary-btn{width:100%;justify-content:center}
+ .processing-stage-summary-name{flex-direction:column;gap:2px}
+}
