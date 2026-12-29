@@ -21,7 +21,7 @@
   "devDependencies": {
     "@types/react": "^18.3.18",
     "@types/react-dom": "^19.3.0",
-    "typescript": "~5.7.2",
+    "typescript": "~7.1.2",
     "vite": "^8.4.6"
   },
   "description": "RoSH Memory local-first personal media archive web interface",
