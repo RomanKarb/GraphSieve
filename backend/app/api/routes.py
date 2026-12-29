@@ -1953,7 +1953,7 @@ def modules_status():
 
 @router.post('/modules/scan', dependencies=[Depends(require_admin)])
 def modules_scan():
-    return module_registry.scan()
+    return module_registry.scan(deep=True)
 
 @router.patch('/modules/{module_id}', dependencies=[Depends(require_admin)])
 def modules_update(module_id: str, payload: dict):
