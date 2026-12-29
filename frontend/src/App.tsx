@@ -518,7 +518,8 @@ function Processing({status,notify}:any){
  const policy=capabilities?.settings||{};
  const freeGpuMb=resources.gpu_total_mb!=null&&resources.gpu_used_mb!=null?Math.max(0,Number(resources.gpu_total_mb)-Number(resources.gpu_used_mb)):null;
  const gpuReserveMb=Number(policy.resource_gpu_free_mb??700);
- const current=status.current||catalogCurrent||{};
+ const current={...(catalogCurrent||{}),...(status.current||{})};
+ const queuedCatalogs=catalogs.filter((c:any)=>c.has_queue&&!c.is_current&&!c.is_ai_current&&!c.is_hash_current);
  const currentStageIndex=Number(current.stage_index||0);
  const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/7*100)):0;
 
@@ -555,7 +556,7 @@ function Processing({status,notify}:any){
     <div>
      <div className="eyebrow">AI TASK CONTROLLER</div>
      <h2>{running?(stopping?'Остановка после текущего этапа':paused?(current.waiting_for_pause||hash.current?.waiting_for_pause?'Обработка приостановлена':'Пауза запрошена · завершается текущая операция'):'Система обрабатывает файлы'):'Очередь AI ожидает задач'}</h2>
-     <p>{current.name||current.path||'Индексация и AI-анализ выполняются отдельными очередями.'}</p>
+     <p>{current.catalog_name&&<><b>Каталог: {current.catalog_name}</b> · </>}{current.name||current.path||'Индексация и AI-анализ выполняются отдельными очередями.'}</p>
     </div>
     <div className="processing-buttons">
      {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
@@ -578,13 +579,12 @@ function Processing({status,notify}:any){
     <button className="subtle-btn" onClick={load}><RefreshCw size={14}/> Обновить</button>
    </div>
    <div className="catalog-list" style={{marginTop:14}}>
-    {catalogs.length===0?<Empty icon={FolderOpen} title="Каталоги не найдены" desc="Сначала добавь папки в разделе «Каталоги»."/>:catalogs.map((c:any)=>{
+    {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Активный каталог отображается выше в AI TASK CONTROLLER. Здесь появятся только остальные каталоги, ожидающие запуска."/>:queuedCatalogs.map((c:any)=>{
      const queueCount=Number(c.hash_pending||0)+Number(c.ai_queued||0);
      const done=Number(c.ai_completed||0);
      const stageIndex=Math.max(1,Math.min(7,Number(c.stage_index||1)));
      const barWidth=stageIndex/7*100;
-     const stateLabel=c.is_current?(c.is_selected?'Сейчас обрабатывается':'Передаёт очередь другому каталогу'):c.paused?'На паузе':c.state==='error'?'Есть ошибки':queueCount?'Ожидает запуска':'Нет ожидающих задач';
-     const isBusy=c.is_current&&c.is_selected&&!c.paused;
+     const stateLabel=c.paused?'На паузе':'Ожидает запуска';
      return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
       <div className="catalog-icon"><FolderOpen size={18}/></div>
       <div className="catalog-info" style={{minWidth:0}}>
@@ -594,22 +594,16 @@ function Processing({status,notify}:any){
         <span>Хеши: {c.hash_done||0} готово · {c.hash_pending||0} в очереди · {c.hash_processing||0} сейчас</span>
         <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_error||0} ошибок</span>
        </div>
-       {c.is_current&&<div className="catalog-current-stage">
-        <div className="progress-meta"><span>{c.current_file||'Текущий файл'} · {c.stage_label||statusLabel(c.current_stage)}</span><b>{c.stage_index||1}/7</b></div>
-        <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
-        {c.is_ai_current&&c.is_hash_current&&<small style={{display:'block',marginTop:6,color:'#8995a8'}}>Параллельно хешируется: {c.hash_current_file||'ещё один файл'}</small>}
-       </div>}
-       {!c.is_current&&queueCount>0&&<div className="catalog-current-stage">
+       {queueCount>0&&<div className="catalog-current-stage">
         <div className="progress-meta"><span>{c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>{c.stage_index||1}/7</b></div>
         <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
        </div>}
       </div>
       <div className="catalog-actions" style={{display:'flex',gap:6,flexWrap:'wrap',justifyContent:'flex-end'}}>
-       {isBusy?<button className="subtle-btn" onClick={()=>catalogAction(c.id,'pause')}><Pause size={13}/> Пауза</button>:
-        c.paused||c.is_current||c.has_queue?<button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>:null}
-       {(c.has_queue||c.is_current||c.ai_error>0||c.hash_failed>0)&&<button className="subtle-btn danger-hover" onClick={()=>catalogAction(c.id,'cancel')}><X size={13}/> Отменить</button>}
+       <button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>
+       <button className="subtle-btn danger-hover" onClick={()=>catalogAction(c.id,'cancel')}><X size={13}/> Отменить</button>
       </div>
-      <span className={`badge ${c.state==='processing'?'completed':c.state==='error'?'error':'queued'}`}>{stateLabel}</span>
+      <span className="badge queued">{stateLabel}</span>
      </div>
     })}
    </div>
