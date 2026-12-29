@@ -349,11 +349,11 @@ def system_info():
         hardware.update({"cpu_percent":psutil.cpu_percent(interval=None),"ram_total":memory.total,"ram_available":memory.available,"ram_percent":memory.percent})
     except Exception: pass
     try:
-        import subprocess,csv
-        probe=subprocess.run(['nvidia-smi','--query-gpu=name,utilization.gpu,memory.used,memory.total','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=2,check=False)
-        if probe.returncode==0 and probe.stdout.strip():
-            row=next(csv.reader([probe.stdout.strip()]))
-            hardware['gpu']={"name":row[0].strip(),"utilization_percent":int(row[1]),"memory_used_mb":int(row[2]),"memory_total_mb":int(row[3])}
+        from app.services.resource_scheduler import scheduler
+        snapshot=scheduler.snapshot(force=True)
+        if snapshot.gpu_name:
+            hardware['gpu']={"name":snapshot.gpu_name,"utilization_percent":snapshot.gpu_utilization_percent,
+                             "memory_used_mb":snapshot.gpu_used_mb,"memory_total_mb":snapshot.gpu_total_mb}
     except Exception: pass
     return {"data_dir":str(data),"qdrant_mode":processor.vectors.mode,"qdrant_collection":processor.vectors.collection_name,"graph":processor.graph.overview(),"disk":{"total":total,"used":used,"free":free},
         "hardware":hardware,"ollama_url":settings.ollama_url,"qdrant_local":settings.qdrant_local}
