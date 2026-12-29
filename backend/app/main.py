@@ -238,7 +238,7 @@ async def startup():
     def publish_install_recovery(module_id, line):
         hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
         state=module_registry.install_state.get(module_id,{})
-        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':state})
+        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':{k:v for k,v in state.items() if k in {'status','progress','eta_seconds','phase','error','updated_at'}}})
     asyncio.create_task(asyncio.to_thread(module_registry.resume_interrupted_install,publish_install_recovery))
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
