@@ -323,10 +323,11 @@ class Processor:
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
             # Bump this whenever the order or semantics of the analysis pipeline changes.
             # Older "completed" records must not be skipped under the new evidence-first flow.
-            pipeline_version = "whisper-ocr-before-ollama-v2"
+            pipeline_version = "whisper-ocr-before-ollama-v3-location-aware"
             model_fingerprint=hashlib.sha256((
                 f"{pipeline_version}|{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
                 f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
+                f"gps={media.gps_lat},{media.gps_lon}|"
                 f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}|"
                 f"audio_engine={module_registry.state.get('audio_engine','faster_whisper') if module_registry else 'unknown'}"
             ).encode('utf-8')).hexdigest()
@@ -372,8 +373,22 @@ class Processor:
             if (protected_group or path_adult_hint) and not media.is_adult:
                 media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='folder' if path_adult_hint else 'group'
                 media.adult_confidence=1.0; media.adult_reason='Материал находится в защищённом каталоге или группе 18+.'
+            if media.gps_lat is not None and media.gps_lon is not None:
+                location_context=(
+                    f"GPS-локация из EXIF: широта {float(media.gps_lat):.6f}, долгота {float(media.gps_lon):.6f}. "
+                    "Учитывай координаты как достоверный пространственный контекст при интерпретации пейзажа, "
+                    "архитектуры, погоды и окружающей среды. Не выдумывай адрес или название места; "
+                    "называй город/регион только если он однозначно подтверждается визуальными признаками. "
+                    "Не выводи сами точные координаты в текстовое описание."
+                )
+            else:
+                location_context=(
+                    "GPS-координаты в метаданных отсутствуют. Не угадывай город или точное место "
+                    "по имени файла или каталога."
+                )
             context=(f"Имя файла: {name}. Путь: {path}. Каталог: {catalog_name}. "
-                     "Имя каталога является подсказкой контекста, а не доказательством содержания.")
+                     "Имя каталога является подсказкой контекста, а не доказательством содержания. "
+                     +location_context)
         await self._pause_checkpoint()
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]

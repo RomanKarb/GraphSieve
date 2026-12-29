@@ -3,19 +3,19 @@ import {useEffect,useMemo,useRef,useState,type FormEvent} from 'react';
 import {createPortal} from 'react-dom';
 import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react-router-dom';
 import {AnimatePresence,motion} from 'framer-motion';
-import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, X, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart} from 'lucide-react';
+import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, X, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart} from 'lucide-react';
 import {api, getAccessToken} from './lib/api';
 import {I18nProvider,useI18n} from './i18n';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
 function askConfirm(message:string):Promise<boolean>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'confirm',message,resolve}})));}
 function askInput(message:string):Promise<string|null>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'input',message,resolve}})));}
 
-type Page='overview'|'gallery'|'hidden'|'favorites'|'catalogs'|'groups'|'search'|'calendar'|'processing'|'models'|'graph'|'settings'|'chat'|'faces'|'duplicates'|'accounts';
-const PAGE_PATHS:Record<Page,string>={overview:'/overview',gallery:'/gallery',hidden:'/hidden',favorites:'/favorites',catalogs:'/catalogs',groups:'/groups',search:'/search',calendar:'/timeline',processing:'/processing',models:'/models',graph:'/knowledge-graph',settings:'/settings',chat:'/memory-chat',faces:'/faces',duplicates:'/duplicates',accounts:'/accounts'};
+type Page='overview'|'gallery'|'hidden'|'favorites'|'catalogs'|'groups'|'search'|'calendar'|'map'|'processing'|'models'|'graph'|'settings'|'chat'|'faces'|'duplicates'|'accounts';
+const PAGE_PATHS:Record<Page,string>={overview:'/overview',gallery:'/gallery',hidden:'/hidden',favorites:'/favorites',catalogs:'/catalogs',groups:'/groups',search:'/search',calendar:'/timeline',map:'/map',processing:'/processing',models:'/models',graph:'/knowledge-graph',settings:'/settings',chat:'/memory-chat',faces:'/faces',duplicates:'/duplicates',accounts:'/accounts'};
 const ROUTE_ALIASES:Record<string,Page>={'/calendar':'calendar','/graph':'graph','/chat':'chat'};
 const LEGACY_PATHS=Object.keys(ROUTE_ALIASES);
 const pageFromPath=(pathname:string):Page=>pathname.startsWith('/settings/')?'settings':ROUTE_ALIASES[pathname]||(Object.entries(PAGE_PATHS).find(([,path])=>path===pathname)?.[0] as Page)||'overview';
-const nav:{id:Page;label:string;icon:any;section:string}[]=[{id:'overview',label:'Обзор',icon:LayoutDashboard,section:'БИБЛИОТЕКА'},{id:'gallery',label:'Галерея',icon:Images,section:'БИБЛИОТЕКА'},{id:'hidden',label:'Скрытый альбом',icon:EyeOff,section:'БИБЛИОТЕКА'},{id:'favorites',label:'Избранное',icon:Heart,section:'БИБЛИОТЕКА'},{id:'duplicates',label:'Дубликаты',icon:Copy,section:'БИБЛИОТЕКА'},{id:'search',label:'Умный поиск',icon:Search,section:'БИБЛИОТЕКА'},{id:'chat',label:'AI Memory Chat',icon:MessageSquare,section:'БИБЛИОТЕКА'},{id:'calendar',label:'Хронология',icon:CalendarDays,section:'БИБЛИОТЕКА'},{id:'catalogs',label:'Каталоги',icon:FolderOpen,section:'УПРАВЛЕНИЕ'},{id:'groups',label:'Группы',icon:Tags,section:'УПРАВЛЕНИЕ'},{id:'graph',label:'Граф знаний',icon:Network,section:'ИНТЕЛЛЕКТ'},{id:'faces',label:'Лица (локально)',icon:UserRound,section:'ИНТЕЛЛЕКТ'},{id:'processing',label:'Обработка',icon:Activity,section:'СИСТЕМА'},{id:'models',label:'AI-модели',icon:Sparkles,section:'СИСТЕМА'},{id:'settings',label:'Настройки',icon:Settings,section:'СИСТЕМА'},{id:'accounts',label:'Аккаунты и сессии',icon:Users,section:'ДОСТУП'}];
+const nav:{id:Page;label:string;icon:any;section:string}[]=[{id:'overview',label:'Обзор',icon:LayoutDashboard,section:'БИБЛИОТЕКА'},{id:'gallery',label:'Галерея',icon:Images,section:'БИБЛИОТЕКА'},{id:'hidden',label:'Скрытый альбом',icon:EyeOff,section:'БИБЛИОТЕКА'},{id:'favorites',label:'Избранное',icon:Heart,section:'БИБЛИОТЕКА'},{id:'duplicates',label:'Дубликаты',icon:Copy,section:'БИБЛИОТЕКА'},{id:'search',label:'Умный поиск',icon:Search,section:'БИБЛИОТЕКА'},{id:'chat',label:'AI Memory Chat',icon:MessageSquare,section:'БИБЛИОТЕКА'},{id:'calendar',label:'Хронология',icon:CalendarDays,section:'БИБЛИОТЕКА'},{id:'map',label:'Карта',icon:MapPinned,section:'БИБЛИОТЕКА'},{id:'catalogs',label:'Каталоги',icon:FolderOpen,section:'УПРАВЛЕНИЕ'},{id:'groups',label:'Группы',icon:Tags,section:'УПРАВЛЕНИЕ'},{id:'graph',label:'Граф знаний',icon:Network,section:'ИНТЕЛЛЕКТ'},{id:'faces',label:'Лица (локально)',icon:UserRound,section:'ИНТЕЛЛЕКТ'},{id:'processing',label:'Обработка',icon:Activity,section:'СИСТЕМА'},{id:'models',label:'AI-модели',icon:Sparkles,section:'СИСТЕМА'},{id:'settings',label:'Настройки',icon:Settings,section:'СИСТЕМА'},{id:'accounts',label:'Аккаунты и сессии',icon:Users,section:'ДОСТУП'}];
 const activePageTitle=(page:Page)=>nav.find(item=>item.id===page)?.label||'Обзор';
 function AppShell(){
   const navigate=useNavigate();
@@ -140,6 +140,7 @@ function AppShell(){
               <Route path="/groups" element={<Groups notify={notify} currentUser={user}/>}/>
               <Route path="/search" element={<SearchPage query={query} setQuery={setQuery}/>}/>
               <Route path="/timeline" element={<CalendarPage currentUser={user}/>}/>
+              <Route path="/map" element={<MapPage/>}/>
               <Route path="/calendar" element={<Navigate to="/timeline" replace/>}/>
               <Route path="/graph" element={<Navigate to="/knowledge-graph" replace/>}/>
               <Route path="/chat" element={<Navigate to="/memory-chat" replace/>}/>
@@ -243,7 +244,7 @@ function AccountsPage({currentUser,notify}:any){
   </div>;
 }
 function formatBytes(n:number){if(!n)return '0 Б';let i=0,u=['Б','КБ','МБ','ГБ','ТБ'];while(n>=1024&&i<u.length-1){n/=1024;i++}return `${n.toFixed(1)} ${u[i]}`}
-function pageSubtitle(p:Page){return ({overview:'Всё, что происходит с твоими воспоминаниями, — в одном месте.',gallery:'Фотографии и видео, собранные в единую интеллектуальную библиотеку.',hidden:'Скрытые фотографии и видео. Оригиналы и AI-данные остаются на месте.',favorites:'Материалы, которые ты отметил сердечком.',catalogs:'Подключай папки с диска — система сама разберёт их содержимое.',groups:'Объединяй материалы по смыслу, даже если они лежат в разных папках.',search:'Ищи по названиям, описаниям, транскрипциям и визуальному смыслу.',chat:'Задавай вопросы по локально проиндексированным воспоминаниям.',faces:'Локальное обнаружение лиц без установления личности.',duplicates:'Одинаковые файлы, найденные по SHA-256. Оригиналы не удаляются.',calendar:'Хронология твоих фотографий и видео по датам съёмки.',processing:'Управляй очередью анализа и следи за каждым этапом.',models:'Настрой локальные AI-модели для разных задач.',graph:'Связи между файлами, каталогами, темами и событиями.',settings:'Параметры локальной библиотеки, сети и безопасности.',accounts:'Управление пользователями, ролями и устройствами с активными сессиями.'} as any)[p]}
+function pageSubtitle(p:Page){return ({overview:'Всё, что происходит с твоими воспоминаниями, — в одном месте.',gallery:'Фотографии и видео, собранные в единую интеллектуальную библиотеку.',hidden:'Скрытые фотографии и видео. Оригиналы и AI-данные остаются на месте.',favorites:'Материалы, которые ты отметил сердечком.',catalogs:'Подключай папки с диска — система сама разберёт их содержимое.',groups:'Объединяй материалы по смыслу, даже если они лежат в разных папках.',search:'Ищи по названиям, описаниям, транскрипциям и визуальному смыслу.',chat:'Задавай вопросы по локально проиндексированным воспоминаниям.',faces:'Локальное обнаружение лиц без установления личности.',duplicates:'Одинаковые файлы, найденные по SHA-256. Оригиналы не удаляются.',calendar:'Хронология твоих фотографий и видео по датам съёмки.',map:'География твоих фотографий и видео. Приближай карту, чтобы раскрывать группы снимков.',processing:'Управляй очередью анализа и следи за каждым этапом.',models:'Настрой локальные AI-модели для разных задач.',graph:'Связи между файлами, каталогами, темами и событиями.',settings:'Параметры локальной библиотеки, сети и безопасности.',accounts:'Управление пользователями, ролями и устройствами с активными сессиями.'} as any)[p]}
 function Stat({label,value,sub,icon:Icon,color='blue',onClick}:any){return <div className="stat-card" role={onClick?'button':undefined} tabIndex={onClick?0:undefined} onClick={onClick} onKeyDown={onClick?(e:any)=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();onClick()}}:undefined} style={onClick?{cursor:'pointer'}:undefined}><div className={`stat-icon ${color}`}><Icon size={18}/></div><div className="stat-label">{label}</div><div className="stat-value">{value??'—'}</div><div className="stat-sub">{sub}</div></div>}
 function Overview({data,status,setPage}:any){return <><div className="stats-grid"><Stat label="Всего материалов" value={data?.total??'—'} sub="В личной библиотеке" icon={GalleryHorizontal}/><Stat label="Фотографии" value={data?.photos??'—'} sub="Изображения и скриншоты" icon={ImageIcon} color="violet"/><Stat label="Видеозаписи" value={data?.videos??'—'} sub="Видеоархив" icon={Video} color="orange"/><Stat label="Проиндексировано" value={data?.completed??'—'} sub={`${data?.pending??0} ожидают анализа`} icon={CheckCircle2} color="green"/></div><div className="overview-grid"><div className="panel welcome-panel"><div className="welcome-art"><div className="orb orb-one"/><div className="orb orb-two"/><div className="memory-symbol"><Sparkles size={31}/></div><div className="float-chip chip-a"><Images size={15}/> Фото</div><div className="float-chip chip-b"><Video size={15}/> Видео</div><div className="float-chip chip-c"><Network size={15}/> Контекст</div></div><div className="welcome-copy"><div className="eyebrow">ТВОЯ ИСТОРИЯ, НАКОНЕЦ-ТО ПОИСКОВАЯ</div><h2>Воспоминания обретают смысл.</h2><p>GraphSieve анализирует содержимое файлов, понимает контекст каталогов и связывает похожие события. Всё работает локально на твоём компьютере.</p><button className="primary-btn" onClick={()=>setPage('catalogs')}>Начать с папки <ChevronRight size={16}/></button></div></div><div className="panel activity-panel"><div className="panel-title"><div><h3>Состояние системы</h3><p>Текущая активность</p></div><span className="live-dot">LIVE</span></div><div className="activity-state"><div className="activity-icon"><Cpu size={20}/></div><div><b>{status.running?(status.paused?'Обработка приостановлена':'Идёт анализ файлов'):'Ожидание задач'}</b><small>{status.current?.name||'Добавь каталог, чтобы начать'}</small></div></div>{status.current&&<><div className="progress-meta"><span>{status.current.stage||'Обработка'}</span><b>{status.current.progress||0}%</b></div><div className="progress-track"><i style={{width:`${status.current.progress||0}%`}}/></div></>}<div className="activity-footer"><span><i className="green-dot"/> Ollama API</span><span><i className="green-dot"/> Локальная БД</span></div><button className="text-btn" onClick={()=>setPage('processing')}>Открыть центр обработки <ChevronRight size={15}/></button></div></div><div className="section-row"><div><h3>Быстрый доступ</h3><p>Основные разделы библиотеки</p></div></div><div className="quick-grid">{[{icon:FolderOpen,title:'Каталоги',desc:'Источники файлов',id:'catalogs',tone:'blue'},{icon:Tags,title:'Умные группы',desc:'Подборки по смыслу',id:'groups',tone:'violet'},{icon:Network,title:'Граф знаний',desc:'Связи и контекст',id:'graph',tone:'orange'},{icon:Search,title:'Семантический поиск',desc:'Найди по описанию',id:'search',tone:'green'}].map(x=><button className="quick-card" key={x.id} onClick={()=>setPage(x.id)}><div className={`quick-icon ${x.tone}`}><x.icon size={19}/></div><div><b>{x.title}</b><small>{x.desc}</small></div><ChevronRight size={16}/></button>)}</div></>}
 function Empty({icon:Icon,title,desc,action,click}:any){return <div className="empty"><div className="empty-icon"><Icon size={25}/></div><h3>{title}</h3><p>{desc}</p>{action&&<button className="primary-btn" onClick={click}><Plus size={16}/>{action}</button>}</div>}
@@ -380,6 +381,252 @@ function SearchPage({query,setQuery}:any){
   const [items,setItems]=useState<any[]>([]);const [busy,setBusy]=useState(false);const [semantic,setSemantic]=useState(false);const [visual,setVisual]=useState(false);
   const run=async()=>{if(query.trim().length<2)return;setBusy(true);try{const r=visual?await api.visualSearch(query):await api.search(query);setItems(r.items||[]);setSemantic(!!r.semantic_enabled||!!r.visual_enabled)}catch(e:any){setItems([])}finally{setBusy(false)}};
   return <><div className="search-hero"><div className="search-hero-icon"><Sparkles size={23}/></div><h2>Что будем вспоминать?</h2><p>Опиши сцену, событие, предмет или фразу из видео — система найдёт совпадения.</p><div className="big-search"><Search size={19}/><input value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>e.key==='Enter'&&run()} placeholder="Например: поезд, лето 2023, разговор о поездке…"/><button onClick={run} disabled={busy}>{busy?'Ищу…':'Найти'}</button></div><label className="check-line" style={{marginTop:12}}><input type="checkbox" checked={visual} onChange={e=>setVisual(e.target.checked)}/> Визуальный поиск SigLIP (требует включённой модели)</label><div className="suggestions">{['Фотографии поездов','Скриншоты переписок','Видео с разговорами'].map(s=><button key={s} onClick={()=>setQuery(s)}>{s}</button>)}</div></div>{items.length>0&&<><div className="section-row"><div><h3>Результаты поиска</h3><p>{items.length} материалов · {semantic?'с семантическим поиском':'текстовый поиск'}</p></div></div><div className="media-grid">{items.map(f=><a className="media-card search-result-card" href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><div className="media-thumb">{f.thumbnail_url?<img src={f.thumbnail_url} loading="lazy"/>:<div className="thumb-placeholder">{f.media_type==='video'?<Video/>:<ImageIcon/>}</div>}{f.media_type==='video'&&<span className="video-label">VIDEO</span>}</div><div className="media-meta"><b>{f.name}</b><small>{f.description||f.path}</small></div></a>)}</div></>}{!items.length&&!busy&&query.trim().length>=2&&<Empty icon={Search} title="Ничего не найдено" desc="Попробуй изменить формулировку или дождись завершения индексации."/>}</>
+}
+
+
+const MAP_TILE_SIZE=256;
+function mapWorldPoint(lat:number,lon:number,zoom:number){
+ const scale=MAP_TILE_SIZE*Math.pow(2,zoom);
+ const safeLat=Math.max(-85.05112878,Math.min(85.05112878,lat));
+ const sin=Math.sin(safeLat*Math.PI/180);
+ return {
+  x:(lon+180)/360*scale,
+  y:(0.5-Math.log((1+sin)/(1-sin))/(4*Math.PI))*scale
+ };
+}
+function mapGeoPoint(x:number,y:number,zoom:number){
+ const scale=MAP_TILE_SIZE*Math.pow(2,zoom);
+ const n=Math.PI-2*Math.PI*y/scale;
+ let lon=x/scale*360-180;
+ lon=((lon+540)%360)-180;
+ const lat=180/Math.PI*Math.atan(Math.sinh(n));
+ return {lat,lon};
+}
+function clampMapZoom(value:number){return Math.max(2,Math.min(19,Math.round(value)))}
+
+function MapPage(){
+ const mapRef=useRef<HTMLDivElement|null>(null);
+ const dragRef=useRef<any>(null);
+ const [view,setView]=useState({lat:20,lon:0,zoom:2});
+ const [size,setSize]=useState({width:1100,height:620});
+ const [mapData,setMapData]=useState<any>({items:[],visible_total:0,scale_label:'Регион / край'});
+ const [selected,setSelected]=useState<any>(null);
+ const [mediaType,setMediaType]=useState('all');
+ const [loading,setLoading]=useState(false);
+ const [dragging,setDragging]=useState(false);
+ const [tileError,setTileError]=useState(false);
+
+ useEffect(()=>{
+  const element=mapRef.current;
+  if(!element)return;
+  const observer=new ResizeObserver(entries=>{
+   const rect=entries[0]?.contentRect;
+   if(rect)setSize({width:Math.max(1,rect.width),height:Math.max(1,rect.height)});
+  });
+  observer.observe(element);
+  return()=>observer.disconnect();
+ },[]);
+
+ const centerWorld=useMemo(()=>mapWorldPoint(view.lat,view.lon,view.zoom),[view.lat,view.lon,view.zoom]);
+ const topLeft={x:centerWorld.x-size.width/2,y:centerWorld.y-size.height/2};
+ const firstTileX=Math.floor(topLeft.x/MAP_TILE_SIZE);
+ const lastTileX=Math.floor((topLeft.x+size.width)/MAP_TILE_SIZE);
+ const firstTileY=Math.floor(topLeft.y/MAP_TILE_SIZE);
+ const lastTileY=Math.floor((topLeft.y+size.height)/MAP_TILE_SIZE);
+ const tiles:any[]=[];
+ const tileCount=Math.pow(2,view.zoom);
+ for(let y=firstTileY;y<=lastTileY;y++){
+  if(y<0||y>=tileCount)continue;
+  for(let x=firstTileX;x<=lastTileX;x++){
+   const wrappedX=((x%tileCount)+tileCount)%tileCount;
+   tiles.push({
+    key:view.zoom+':'+x+':'+y,
+    url:`https://tile.openstreetmap.org/${view.zoom}/${wrappedX}/${y}.png`,
+    left:x*MAP_TILE_SIZE-topLeft.x,
+    top:y*MAP_TILE_SIZE-topLeft.y
+   });
+  }
+ }
+
+ useEffect(()=>{
+  if(size.width<2||size.height<2)return;
+  const top=mapGeoPoint(centerWorld.x,centerWorld.y-size.height/2,view.zoom);
+  const bottom=mapGeoPoint(centerWorld.x,centerWorld.y+size.height/2,view.zoom);
+  const left=mapGeoPoint(centerWorld.x-size.width/2,centerWorld.y,view.zoom);
+  const right=mapGeoPoint(centerWorld.x+size.width/2,centerWorld.y,view.zoom);
+  const bounds={
+   north:Math.min(85.05112878,Math.max(top.lat,bottom.lat)),
+   south:Math.max(-85.05112878,Math.min(top.lat,bottom.lat)),
+   west:Math.max(-180,left.lon),
+   east:Math.min(180,right.lon),
+   zoom:view.zoom,
+   media_type:mediaType
+  };
+  // When the viewport spans the whole world, don't let the antimeridian
+  // produce a zero-width bbox.
+  if(size.width>=MAP_TILE_SIZE*Math.pow(2,view.zoom)-4){bounds.west=-180;bounds.east=180}
+  let cancelled=false;
+  const timer=window.setTimeout(()=>{
+   setLoading(true);
+   api.mapPlaces(bounds).then((result:any)=>{
+    if(cancelled)return;
+    setMapData(result||{items:[],visible_total:0});
+    setTileError(false);
+   }).catch((error:any)=>{
+    if(!cancelled)console.warn('Не удалось загрузить GPS-точки карты:',error);
+   }).finally(()=>{if(!cancelled)setLoading(false)});
+  },260);
+  return()=>{cancelled=true;window.clearTimeout(timer)};
+ },[centerWorld.x,centerWorld.y,view.zoom,size.width,size.height,mediaType]);
+
+ const changeZoom=(delta:number)=>{
+  setSelected(null);
+  setView(v=>({...v,zoom:clampMapZoom(v.zoom+delta)}));
+ };
+ const zoomAt=(clientX:number,clientY:number,nextZoom:number)=>{
+  const rect=mapRef.current?.getBoundingClientRect();
+  if(!rect)return;
+  const offsetX=clientX-rect.left-size.width/2;
+  const offsetY=clientY-rect.top-size.height/2;
+  const oldCenter=mapWorldPoint(view.lat,view.lon,view.zoom);
+  const anchorOld={x:oldCenter.x+offsetX,y:oldCenter.y+offsetY};
+  const anchorGeo=mapGeoPoint(anchorOld.x,anchorOld.y,view.zoom);
+  const anchorNew=mapWorldPoint(anchorGeo.lat,anchorGeo.lon,nextZoom);
+  const nextCenter=mapGeoPoint(anchorNew.x-offsetX,anchorNew.y-offsetY,nextZoom);
+  setSelected(null);
+  setView({lat:nextCenter.lat,lon:nextCenter.lon,zoom:nextZoom});
+ };
+ const onPointerDown=(event:any)=>{
+  if(event.button!==0)return;
+  dragRef.current={x:event.clientX,y:event.clientY,center:mapWorldPoint(view.lat,view.lon,view.zoom),moved:false};
+  event.currentTarget.setPointerCapture?.(event.pointerId);
+  setDragging(true);
+ };
+ const onPointerMove=(event:any)=>{
+  const drag=dragRef.current;
+  if(!drag)return;
+  const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
+  if(Math.abs(dx)+Math.abs(dy)>4)drag.moved=true;
+  const next=mapGeoPoint(drag.center.x-dx,drag.center.y-dy,view.zoom);
+  setView(v=>({...v,lat:next.lat,lon:next.lon}));
+ };
+ const onPointerUp=()=>{
+  dragRef.current=null;
+  setDragging(false);
+ };
+ const onWheel=(event:any)=>{
+  event.preventDefault();
+  const next=clampMapZoom(view.zoom+(event.deltaY<0?1:-1));
+  if(next!==view.zoom)zoomAt(event.clientX,event.clientY,next);
+ };
+ const markerPosition=(item:any)=>{
+  const p=mapWorldPoint(item.lat,item.lon,view.zoom);
+  const world=MAP_TILE_SIZE*Math.pow(2,view.zoom);
+  let dx=p.x-centerWorld.x;
+  if(dx>world/2)dx-=world;
+  if(dx< -world/2)dx+=world;
+  return {left:size.width/2+dx,top:size.height/2+(p.y-centerWorld.y)};
+ };
+ const openMarker=(item:any)=>{
+  if(item.count>1&&view.zoom<16){
+   setSelected(null);
+   setView(v=>({lat:item.lat,lon:item.lon,zoom:clampMapZoom(v.zoom+2)}));
+  }else{
+   setSelected(item);
+  }
+ };
+ const goToAll=()=>{
+  setSelected(null);
+  setView({lat:20,lon:0,zoom:2});
+ };
+ const total=Number(mapData.visible_total||0);
+ const points=Array.isArray(mapData.items)?mapData.items:[];
+ const inViewPoints=points.map((item:any)=>({...item,screen:markerPosition(item)})).filter((item:any)=>
+  item.screen.left>-70&&item.screen.left<size.width+70&&item.screen.top>-70&&item.screen.top<size.height+70
+ );
+
+ return <div className="map-page">
+  <div className="map-toolbar">
+   <div className="map-toolbar-copy">
+    <div className="map-toolbar-title"><MapPinned size={17}/><b>География медиатеки</b></div>
+    <span>{loading?'Обновляю точки…':`${total.toLocaleString('ru-RU')} медиа в этой области`} · {mapData.scale_label||'Карта'}</span>
+   </div>
+   <div className="map-toolbar-actions">
+    <div className="map-type-switch">
+     <button className={mediaType==='all'?'active':''} onClick={()=>setMediaType('all')}>Все</button>
+     <button className={mediaType==='image'?'active':''} onClick={()=>setMediaType('image')}>Фото</button>
+     <button className={mediaType==='video'?'active':''} onClick={()=>setMediaType('video')}>Видео</button>
+    </div>
+    <button className="subtle-btn" onClick={goToAll}><Globe2 size={14}/> Вся карта</button>
+   </div>
+  </div>
+  <div
+   ref={mapRef}
+   className={`photo-map-canvas ${dragging?'is-dragging':''}`}
+   onPointerDown={onPointerDown}
+   onPointerMove={onPointerMove}
+   onPointerUp={onPointerUp}
+   onPointerCancel={onPointerUp}
+   onLostPointerCapture={onPointerUp}
+   onWheel={onWheel}
+   onDoubleClick={(event:any)=>{event.preventDefault();zoomAt(event.clientX,event.clientY,clampMapZoom(view.zoom+1))}}
+  >
+   <div className="photo-map-tiles">
+    {tiles.map(tile=><img key={tile.key} className="photo-map-tile" src={tile.url} alt="" draggable={false}
+      style={{left:tile.left,top:tile.top,width:MAP_TILE_SIZE,height:MAP_TILE_SIZE}}
+      onError={()=>setTileError(true)}/>)}
+   </div>
+   <div className="photo-map-markers">
+    {inViewPoints.map((item:any)=><button
+      key={item.key}
+      className={`photo-map-marker ${item.count>1?'is-cluster':'is-photo'}`}
+      style={{left:item.screen.left,top:item.screen.top}}
+      title={item.count>1?`${item.count} объектов · ${item.label}`:item.samples?.[0]?.name||'Открыть фотографию'}
+      onPointerDown={(event:any)=>event.stopPropagation()}
+      onClick={(event:any)=>{event.stopPropagation();openMarker(item)}}
+    >
+      {item.thumbnail_url?<img src={item.thumbnail_url} alt="" draggable={false}/>:<ImageIcon size={18}/>}
+      {item.count>1&&<span className="photo-map-marker-count">{item.count.toLocaleString('ru-RU')}</span>}
+    </button>)}
+   </div>
+   <div className="photo-map-zoom">
+    <button onPointerDown={(e:any)=>e.stopPropagation()} onClick={()=>changeZoom(1)} title="Приблизить"><Plus size={18}/></button>
+    <button onPointerDown={(e:any)=>e.stopPropagation()} onClick={()=>changeZoom(-1)} title="Отдалить"><span className="map-minus">−</span></button>
+   </div>
+   <div className="photo-map-scale"><span>Масштаб {view.zoom}/19</span><i/><span>{mapData.scale_label||'Группы'}</span></div>
+
+   {selected&&<div className="photo-map-selection" onPointerDown={(e:any)=>e.stopPropagation()}>
+    <div className="photo-map-selection-head">
+     <div><small>ПОДБОРКА НА КАРТЕ</small><b>{selected.count.toLocaleString('ru-RU')} {selected.count===1?'медиа':'медиа'} · {selected.label}</b></div>
+     <button className="icon-btn" onClick={()=>setSelected(null)} title="Закрыть"><X size={16}/></button>
+    </div>
+    <div className="photo-map-selection-grid">
+     {(selected.samples||[]).map((photo:any)=><a key={photo.id} href={photo.content_url||`/api/media/${photo.id}/content`} target="_blank" rel="noreferrer" className="photo-map-selection-item" title={photo.name} onClick={(e:any)=>e.stopPropagation()}>
+      {photo.thumbnail_url?<img src={photo.thumbnail_url} alt="" loading="lazy"/>:<div className="photo-map-selection-placeholder"><ImageIcon size={18}/></div>}
+      <span>{photo.name}</span>
+      <small>{photo.taken_at?new Date(photo.taken_at).toLocaleDateString('ru-RU'):'Дата неизвестна'} · {photo.media_type==='video'?'Видео':'Фото'}</small>
+     </a>)}
+    </div>
+    {selected.count>(selected.samples||[]).length&&<p className="photo-map-selection-note">Показаны последние {selected.samples.length} из {selected.count} объектов в этой точке/группе. Приблизь карту, чтобы разделить её на более мелкие группы.</p>}
+    <div className="photo-map-selection-coords">{selected.lat.toFixed(5)}, {selected.lon.toFixed(5)}</div>
+   </div>}
+
+   {tileError&&<div className="photo-map-tile-warning">Не удалось загрузить часть картографических тайлов. Проверь подключение к интернету.</div>}
+   {mapData.truncated&&<div className="photo-map-truncated">Показана часть точек для этой области. Приблизь карту, чтобы загрузить остальные.</div>}
+   <div className="photo-map-attribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div>
+   {!loading&&total===0&&<div className="photo-map-empty">
+    <div className="photo-map-empty-icon"><MapPinned size={23}/></div>
+    <b>В этой области нет медиа с GPS</b>
+    <p>Перемести карту или нажми «Вся карта». Здесь отображаются фото и видео, у которых GPS удалось прочитать из EXIF; новые AI-анализы также получают координаты как контекст.</p>
+   </div>}
+  </div>
+  <div className="map-footer">
+   <span><MapPinned size={13}/>
+    При отдалении отдельные снимки объединяются в региональные, городские и районные группы. Приблизь карту, чтобы раскрыть их.
+   </span>
+   <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noreferrer">Сообщить об ошибке карты</a>
+  </div>
+ </div>;
 }
 
 function CalendarPage({currentUser}:any){
