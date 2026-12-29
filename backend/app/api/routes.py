@@ -1632,6 +1632,7 @@ async def pull_model(payload:dict):
     last_publish=0.0
     latest={'status':'starting','completed':0,'total':0,'model':name}
     last_error='Неизвестная ошибка Ollama'
+    pull_succeeded=False
     try:
         # Warm up the local daemon before a large pull. A newly started Ollama
         # process can accept its TCP port slightly before its API is ready.
