@@ -1729,6 +1729,144 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
     if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
     db.commit(); processor.start(); return {"ok":True}
 
+@router.get('/processing/catalogs')
+def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Per-catalog queue state for the processing dashboard."""
+    active_catalog_id=processing_scope.get_active_catalog_id()
+    current=processor.current or hash_worker.current or {}
+    current_catalog_id=current.get('catalog_id')
+    if current_catalog_id is None and current.get('path'):
+        current_catalog_id=catalog_id_for_path(db,current.get('path'))
+    if current.get('stage')=='waiting_for_resources' and current_catalog_id is None:
+        current_catalog_id=active_catalog_id
+    output=[]
+    catalogs=db.scalars(select(Catalog).order_by(Catalog.id.asc())).all()
+    for catalog in catalogs:
+        if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
+            continue
+        scope_filter=catalog_path_filter(db,catalog.id)
+        media_total=int(db.scalar(select(func.count(MediaFile.id)).where(scope_filter,MediaFile.is_missing.is_(False))) or 0)
+        hash_rows=db.query(HashJob.status,func.count(HashJob.id)).join(MediaFile,HashJob.file_id==MediaFile.id).filter(scope_filter).group_by(HashJob.status).all()
+        ai_rows=db.query(Job.status,func.count(Job.id)).join(MediaFile,Job.file_id==MediaFile.id).filter(scope_filter).group_by(Job.status).all()
+        hash_counts={str(status):int(count) for status,count in hash_rows}
+        ai_counts={str(status):int(count) for status,count in ai_rows}
+        is_current=int(current_catalog_id or 0)==catalog.id
+        is_selected=int(active_catalog_id or 0)==catalog.id
+        current_stage=current.get('stage') if is_current else ''
+        stage_index=int(current.get('stage_index') or (1 if current.get('path') and is_current and current.get('job_id') is None else 2)) if is_current else (
+            1 if hash_counts.get('pending',0)>0 else 2 if ai_counts.get('queued',0)>0 else 7
+        )
+        stage_label=current.get('stage_label') if is_current else (
+            'Хеширование' if stage_index==1 else 'Ожидание AI-анализа' if stage_index==2 else 'Очередь завершена'
+        )
+        has_queue=bool(
+            hash_counts.get('pending',0) or hash_counts.get('processing',0) or
+            ai_counts.get('queued',0) or ai_counts.get('processing',0)
+        )
+        paused=bool(is_selected and (processor.paused or hash_worker.paused))
+        if is_current:
+            state='processing'
+        elif paused:
+            state='paused'
+        elif has_queue:
+            state='queued' if not is_selected else 'waiting'
+        elif ai_counts.get('error',0) or hash_counts.get('failed',0):
+            state='error'
+        else:
+            state='idle'
+        output.append({
+            'id':catalog.id,'name':catalog.name,'path':catalog.path,'enabled':bool(catalog.enabled),
+            'total':media_total,'hash_pending':hash_counts.get('pending',0),'hash_processing':hash_counts.get('processing',0),
+            'hash_done':hash_counts.get('done',0),'hash_failed':hash_counts.get('failed',0),
+            'hash_cancelled':hash_counts.get('cancelled',0),'ai_queued':ai_counts.get('queued',0),
+            'ai_processing':ai_counts.get('processing',0),'ai_completed':ai_counts.get('completed',0),
+            'ai_error':ai_counts.get('error',0),'ai_cancelled':ai_counts.get('cancelled',0),
+            'has_queue':has_queue,'state':state,'is_current':is_current,'is_selected':is_selected,'paused':paused,
+            'current_file':current.get('name') if is_current else '',
+            'current_path':current.get('path') if is_current else '',
+            'current_stage':current_stage,'stage_index':stage_index,'stage_total':7,'stage_label':stage_label,
+            'stage_progress':int(current.get('progress') or 0) if is_current else 0,
+            'hash_worker_running':hash_worker.status().get('running',False),
+        })
+    return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
+            'current':{k:v for k,v in current.items() if k not in {'resources'}},
+            'paused':bool(processor.paused or hash_worker.paused)}
+
+
+@router.post('/processing/catalogs/{catalog_id}/{action}')
+def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    catalog=db.get(Catalog,catalog_id)
+    if not catalog:
+        raise HTTPException(404,'Каталог не найден')
+    if action not in {'start','pause','cancel'}:
+        raise HTTPException(400,'Неизвестное действие каталога')
+    scope_filter=catalog_path_filter(db,catalog_id)
+    media_ids=select(MediaFile.id).where(scope_filter)
+    cancelled_ai=0
+    cancelled_hash=0
+    requeued_ai=0
+    requeued_hash=0
+
+    if action=='start':
+        for item in db.scalars(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+            scope_filter,HashJob.status=='cancelled')).all():
+            item.status='pending';item.error='';item.retry_after=None;item.lease_until=None;item.worker_id=''
+            item.attempts=0;requeued_hash+=1
+            media=db.get(MediaFile,item.file_id)
+            if media: media.hash_status='pending';media.status='queued';media.stage='hashing';media.progress=0
+        for item in db.scalars(select(Job).where(Job.file_id.in_(media_ids),Job.status=='cancelled')).all():
+            item.status='queued';item.stage='queued';item.error='';item.retry_after=None;item.lease_until=None;item.worker_id=''
+            item.attempts=0;requeued_ai+=1
+            media=db.get(MediaFile,item.file_id)
+            if media: media.status='queued';media.stage='queued';media.progress=0;media.error=''
+        db.commit()
+        # Switching the scope makes the current workers yield the previous file
+        # at their next safe checkpoint and pick work from this catalog.
+        processing_scope.set_active_catalog_id(catalog_id)
+        hash_worker.resume()
+        processor.resume()
+        hash_worker.wake()
+        return {'ok':True,'action':action,'catalog_id':catalog_id,'requeued_ai':requeued_ai,
+                'requeued_hash':requeued_hash,'message':'Каталог выбран. Текущая операция другого каталога безопасно вернётся в очередь.'}
+
+    if action=='pause':
+        processing_scope.set_active_catalog_id(catalog_id)
+        processor.pause()
+        hash_worker.pause()
+        return {'ok':True,'action':action,'catalog_id':catalog_id,
+                'message':'Пауза запрошена; текущий вызов модели завершится до безопасной точки.'}
+
+    # Cancel waiting work, but never kill FFmpeg or a model call mid-write.
+    # An already-running AI file may finish; all remaining files stay cancelled.
+    for item in db.scalars(select(Job).where(Job.file_id.in_(media_ids),Job.status=='queued')).all():
+        item.status='cancelled';item.stage='cancelled';item.error='Отменено пользователем'
+        item.lease_until=None;item.worker_id='';cancelled_ai+=1
+        media=db.get(MediaFile,item.file_id)
+        if media and media.status!='completed':
+            media.status='cancelled';media.stage='cancelled';media.progress=0;media.error=''
+    active_hash_file_id=(hash_worker.current or {}).get('file_id')
+    for item in db.scalars(select(HashJob).join(MediaFile,HashJob.file_id==MediaFile.id).where(
+        scope_filter,HashJob.status.in_(['pending','failed']))).all():
+        item.status='cancelled';item.error='Отменено пользователем';item.retry_after=None
+        item.lease_until=None;item.worker_id='';cancelled_hash+=1
+        media=db.get(MediaFile,item.file_id)
+        if media and media.status!='completed':
+            media.hash_status='cancelled';media.status='cancelled';media.stage='cancelled';media.progress=0;media.error=''
+    if active_hash_file_id is not None:
+        current_hash=db.scalar(select(HashJob).where(HashJob.file_id==int(active_hash_file_id)))
+        if current_hash and current_hash.status=='processing':
+            current_hash.queue_ai=False
+            current_hash.status='cancelled'
+            current_hash.error='Каталог отменён; активное хеширование завершится без постановки AI-задачи'
+    db.commit()
+    processing_scope.set_active_catalog_id(catalog_id)
+    return {'ok':True,'action':action,'catalog_id':catalog_id,'cancelled_ai':cancelled_ai,
+            'cancelled_hash':cancelled_hash,'current_file_finishes':bool(
+                (processor.current or {}).get('catalog_id')==catalog_id or
+                (hash_worker.current or {}).get('catalog_id')==catalog_id
+            ),'message':'Ожидающие задачи каталога отменены. Уже выполняющийся файл завершится безопасно.'}
+
+
 @router.post('/processing/{action}')
 def processing(action:str):
     from app.workers.hash_worker import hash_worker
