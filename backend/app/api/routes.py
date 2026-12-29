@@ -1670,7 +1670,9 @@ async def pull_model(payload:dict):
                             if not line.strip(): continue
                             try: payload_line=json.loads(line)
                             except json.JSONDecodeError: continue
-                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})\n                            if payload_line.get('status') == 'success':\n                                pull_succeeded=True
+                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
+                            if payload_line.get('status') == 'success':
+                                pull_succeeded=True
                             now=time.monotonic()
                             if now-last_publish>=2.0:
                                 await hub.publish({'type':'model.pull.progress',**latest})
