@@ -621,7 +621,7 @@ function MapPage(){
    </div>}
   </div>
   <div className="map-footer">
-   <span><icon/>
+   <span><MapPinned size={13}/>
     При отдалении отдельные снимки объединяются в региональные, городские и районные группы. Приблизь карту, чтобы раскрыть их.
    </span>
    <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noreferrer">Сообщить об ошибке карты</a>
