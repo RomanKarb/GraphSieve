@@ -2165,7 +2165,7 @@ def processing_stage_summary(
         by_job.setdefault(int(row.job_id),{})[row.stage]=row
 
     buckets={
-        'image':{key:{'total':0,'completed':0,'skipped':0,'processing':0,'queued':0,'error':0,'inferred':0} for key in pipeline_stages('image')},
+        'image':{key:{'total':0,'completed':0,'skipped':0,'processing':0,'queued':0,'error':0,'unknown':0,'inferred':0} for key in pipeline_stages('image')},
         'video':{key:{'total':0,'completed':0,'skipped':0,'processing':0,'queued':0,'error':0,'inferred':0} for key in pipeline_stages('video')},
     }
     active=processor.current or {}
@@ -2211,13 +2211,13 @@ def processing_stage_summary(
                         else:
                             state='queued'
                     else:
-                        state='error' if index==0 else 'queued'
+                        state='unknown'
                 else:
                     resume_stage=str(getattr(job,'resume_from_stage','') or 'metadata')
                     resume_index=plan.index(resume_stage) if resume_stage in plan else 0
                     state='skipped' if index<resume_index else 'queued'
-            if state not in {'completed','skipped','processing','queued','error'}:
-                state='queued'
+            if state not in {'completed','skipped','processing','queued','error','unknown'}:
+                state='unknown'
             bucket[state]+=1
 
     def serialize(kind):
@@ -2225,7 +2225,7 @@ def processing_stage_summary(
         output=[]
         for key in plan:
             item=buckets[kind][key]
-            done=item['completed']+item['skipped']
+            done=item['completed']+item['skipped']+item['inferred']
             remaining=max(0,item['total']-done)
             output.append({
                 'key':key,'label':STAGE_LABELS.get(key,key),
