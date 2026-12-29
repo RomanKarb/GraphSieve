@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion
+from app.db.models import MediaFile, Job, JobStage, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion
 from app.services.ai import OllamaService
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
@@ -15,6 +15,7 @@ from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
+from app.services.pipeline import pipeline_stages, STAGE_LABELS
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -26,6 +27,18 @@ class ProcessingYield(Exception):
 
 class ProcessingReset(Exception):
     """Raised when the operator asks to restart the currently active AI file."""
+
+
+class ProcessingReset(Exception):
+    """Raised when an operator asks to restart the currently active AI file."""
+
+
+class ProcessingStageReset(Exception):
+    """Raised when an operator asks to resume the active file from a selected stage."""
+
+    def __init__(self, stage: str):
+        super().__init__(f"Оператор запросил продолжение с этапа {stage}")
+        self.stage = stage
 
 
 _STAGE_PROGRESS = {
@@ -49,6 +62,8 @@ class Processor:
         self.running = False
         self.current = None
         self.reset_target_job_id = None
+        self.reset_target_stage_job_id = None
+        self.reset_target_stage = None
         self.task = None
         self.ai = OllamaService()
         self.vectors = VectorStore(); self.vectors.connect()
@@ -99,6 +114,8 @@ class Processor:
 
     def _check_reset_request(self):
         current_job_id = (self.current or {}).get("job_id")
+        if self.reset_target_stage_job_id is not None and current_job_id == self.reset_target_stage_job_id:
+            raise ProcessingStageReset(str(self.reset_target_stage or "metadata"))
         if self.reset_target_job_id is not None and current_job_id == self.reset_target_job_id:
             raise ProcessingReset("Оператор запросил полный перезапуск текущего AI-файла")
 
@@ -173,6 +190,95 @@ class Processor:
         self.reset_target_job_id = int(job_id)
         return {"job_id": int(job_id), "file_id": int(file_id), "name": current.get("name") or Path(current.get("path") or "").name}
 
+
+    def request_stage_resume(self, expected_job_id: int, stage: str) -> dict:
+        current = self.current or {}
+        current_job_id = current.get("job_id")
+        if not current_job_id or int(current_job_id) != int(expected_job_id):
+            return {"active": False}
+        if self.reset_target_job_id is not None or self.reset_target_stage_job_id is not None:
+            raise RuntimeError("Для текущего файла уже запрошен перезапуск.")
+        self.reset_target_stage_job_id = int(expected_job_id)
+        self.reset_target_stage = str(stage)
+        return {
+            "active": True,
+            "job_id": int(expected_job_id),
+            "file_id": int(current.get("file_id") or 0),
+            "name": current.get("name") or Path(current.get("path") or "").name,
+            "stage": str(stage),
+        }
+
+    def queue_file_from_stage(self, job_id: int, file_id: int, stage: str) -> None:
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            media = db.get(MediaFile, file_id)
+            if not job or not media:
+                raise RuntimeError("AI-задача или медиафайл больше не существуют.")
+            plan = pipeline_stages(media.media_type)
+            if stage not in plan:
+                raise RuntimeError(f"Этап {stage} не поддерживается для типа медиа {media.media_type}.")
+            start_index = plan.index(stage)
+            now = datetime.utcnow()
+            rows = {
+                row.stage: row
+                for row in db.scalars(select(JobStage).where(JobStage.job_id == job_id)).all()
+            }
+            for index, key in enumerate(plan):
+                row = rows.get(key)
+                if index < start_index:
+                    if row is None:
+                        db.add(JobStage(
+                            job_id=job_id, stage=key, status="skipped",
+                            error="Не выполнялся в старой версии; пропущен по выбранной точке продолжения.",
+                            completed_at=now, updated_at=now,
+                        ))
+                    elif row.status not in {"completed", "skipped"}:
+                        row.status = "skipped"
+                        row.error = "Пропущен оператором при продолжении с более позднего этапа."
+                        row.completed_at = now
+                        row.updated_at = now
+                    continue
+                if row is None:
+                    db.add(JobStage(job_id=job_id, stage=key, status="pending", updated_at=now))
+                else:
+                    row.status = "pending"
+                    row.error = ""
+                    row.started_at = None
+                    row.completed_at = None
+                    row.updated_at = now
+            job.status = "queued"
+            job.stage = "queued"
+            job.error = ""
+            job.attempts = 0
+            job.retry_after = None
+            job.lease_until = None
+            job.worker_id = ""
+            job.resume_from_stage = stage
+            job.heartbeat_at = now
+            media.status = "queued"
+            media.stage = "queued"
+            media.progress = 0
+            media.error = ""
+            media.analysis_fingerprint = ""
+            db.commit()
+        if self.reset_target_stage_job_id == job_id:
+            self.reset_target_stage_job_id = None
+            self.reset_target_stage = None
+
+    def _record_stage_error(self, job_id: int, stage: str, error: str) -> None:
+        if not stage:
+            return
+        now = datetime.utcnow()
+        with SessionLocal() as db:
+            row = db.scalar(select(JobStage).where(JobStage.job_id == job_id, JobStage.stage == stage))
+            if row is None:
+                row = JobStage(job_id=job_id, stage=stage, status="error")
+                db.add(row)
+            row.status = "error"
+            row.error = str(error or "")[:4000]
+            row.completed_at = None
+            row.updated_at = now
+            db.commit()
 
     async def loop(self):
         self.running = True
