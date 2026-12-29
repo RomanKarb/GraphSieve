@@ -753,7 +753,7 @@ function Processing({status,notify}:any){
   const core=Number(hashAudit.missing_core_hashes||0);
   const phash=hashAudit.perceptual_enabled?Number(hashAudit.missing_perceptual_hashes||0):0;
   if(!core&&!phash){notify('По проверке все обязательные хеши уже рассчитаны.');return}
-  if(!await askConfirm(`Поставить в очередь недостающие хеши? Основные SHA-256/XXH3: ${core}; perceptual pHash: ${phash}. Уже обрабатываемые файлы будут пропущены. AI-анализ повторно не запускается этим действием.`))return;
+  if(!await askConfirm(`Поставить в очередь недостающие хеши? Основные SHA-256/XXH3: ${core}; perceptual pHash: ${phash}. Уже обрабатываемые файлы будут пропущены. Старые AI-задачи, упавшие именно из-за ошибки perceptual_hash, будут восстановлены после готовности основных хешей.`))return;
   setHashBackfillBusy(true);
   try{
    const result=await api.rebuildMissingHashes(true);
