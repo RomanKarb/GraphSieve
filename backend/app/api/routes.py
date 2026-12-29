@@ -284,7 +284,7 @@ def media_dict(f, adult_state: str = "safe"):
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),
+        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -1272,9 +1272,10 @@ def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),
     return {"groups":groups[offset:offset+30],"total_groups":total,"page":page}
 
 @router.get('/media')
-def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,
+def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,favorite:bool=False,
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
+    if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
     if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
     if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
@@ -1308,6 +1309,15 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
         offset+=len(batch)
         if len(batch)<batch_size: break
     return {"items":visible,"total":total_visible,"page":page,"pages":(total_visible+limit-1)//limit}
+
+
+@router.post('/media/{file_id}/favorite')
+def set_media_favorite(file_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing: raise HTTPException(404,'Файл не найден')
+    media.is_favorite=bool(payload.get('favorite',True))
+    db.commit()
+    return {'ok':True,'is_favorite':media.is_favorite}
 
 
 @router.get('/hidden/count')
