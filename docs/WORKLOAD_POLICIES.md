@@ -48,3 +48,13 @@ After selecting a preset, review each independent setting and choose only what t
 6. Use full-drive discovery as a deliberate one-time operation, preferably when the machine is idle.
 
 The application never edits or relocates source media. Removing an indexed file from disk marks it missing; it does not delete the original file or automatically erase the historical record.
+
+
+## Compute device policy (CUDA)
+
+- `cpu`: run supported inference on CPU only.
+- `gpu`: require a working NVIDIA CUDA runtime for PyTorch-backed SigLIP; if CUDA or free VRAM is unavailable, fail visibly instead of silently reporting a CPU fallback. Faster-Whisper/WhisperX likewise do not silently fall back after a CUDA model-load failure.
+- `balanced`: prefer CUDA when the runtime is available and the configured VRAM reserve is satisfied; otherwise use CPU for workloads that support fallback.
+- Selecting GPU or Balanced in Settings asks for confirmation, then installs the official CUDA-enabled PyTorch wheel into the project virtual environment using the PyTorch `cu126` index. Restart the application after installation.
+- Ollama manages its own GPU offload and must be checked independently. SigLIP must also be enabled to produce visual vectors. whisper.cpp is currently a CPU build. CUDA Whisper requires a CUDA-enabled CTranslate2 build plus compatible CUDA/cuDNN runtime libraries; this is reported separately.
+- SHA-256/XXH3 and perceptual hashing remain CPU work. File hashing is streaming I/O + cryptographic hashing; pHash includes image decoding and is not accelerated by this PyTorch setup. GPU transfer overhead would not reliably improve these stages.
