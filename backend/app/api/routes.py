@@ -1955,7 +1955,7 @@ async def models():
     try:
         installed=await service.models()
         return {"models":installed,"connected":True,"source":getattr(service,'models_source','/api/tags'),
-                "warning":getattr(service,'models_warning','')}
+                "warning":getattr(service,'models_warning',''),"url":service.base}
     except Exception as exc:
         return {"models":[],"connected":False,"error":str(exc),"source":"/api/tags"}
 
