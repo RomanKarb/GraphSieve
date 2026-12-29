@@ -43,12 +43,23 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
  if not packages or any(pkg not in PIP_ALLOWLIST for pkg in packages):
   raise ValueError('Пакет отсутствует в разрешённом списке модулей')
  target_python = python_executable or sys.executable
+ # uv's pip-compatible output can announce a multi-gigabyte wheel and then stay silent.
+ # For CUDA torch use pip's byte progress + ETA and retain its cache across restarts.
+ if action == 'install' and force_reinstall and packages == ['torch']:
+  bootstrap=subprocess.run([target_python,'-m','ensurepip','--upgrade'],capture_output=True,text=True,timeout=300,cwd=str(_project_root()))
+  if bootstrap.returncode != 0:
+   detail=(bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2000:]
+   raise RuntimeError(f'Не удалось подготовить pip в окружении проекта: {detail}')
+  command=[target_python,'-m','pip','install','--force-reinstall','--progress-bar','on','--retries','10','--timeout','120']
+  if index_url: command.extend(['--index-url',index_url])
+  command.extend(packages)
+  return _stream_process(command,timeout,log,cwd=str(_project_root())) if log else subprocess.run(command,capture_output=True,text=True,timeout=timeout,cwd=str(_project_root()))
  uv = _uv_executable()
  if uv:
   command = [uv, 'pip', action, '--python', target_python]
   if force_reinstall and action == 'install':
    # uv otherwise considers torch 2.8.0+cpu already satisfied and leaves the CPU wheel in place.
-   command.extend(['--reinstall', '--no-cache'])
+   command.extend(['--reinstall'])
   if index_url: command.extend(['--index-url', index_url])
   if action == 'uninstall': command.append('-y')
   command.extend(packages)
@@ -71,31 +82,62 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
 
 def _stream_process(command, timeout, log=None, cwd=None):
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               encoding='utf-8', errors='replace', bufsize=1, cwd=cwd,
+                               encoding='utf-8', errors='replace', bufsize=0, cwd=cwd,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
     lines=[]
     watchdog=threading.Timer(timeout, lambda: process.kill() if process.poll() is None else None)
     watchdog.daemon=True; watchdog.start()
     try:
-        for line in process.stdout:
-            line=line.rstrip(); lines.append(line)
-            if log: log(line)
+        # pip renders its progress bar with carriage returns, not newlines.
+        # Read incrementally and split on both delimiters so byte progress/ETA
+        # reaches the WebSocket while the large CUDA wheel is downloading.
+        pending=''
+        while True:
+            char=process.stdout.read(1)
+            if char=='':
+                break
+            if char in ('\\r','\\n'):
+                line=pending.strip(); pending=''
+                if line:
+                    lines.append(line)
+                    if log: log(line)
+            else:
+                pending+=char
+        if pending.strip():
+            lines.append(pending.strip())
+            if log: log(pending.strip())
         code=process.wait()
-        if code != 0 and process.poll() is not None and log:
+        if code != 0 and log:
             log(f'Процесс завершился с кодом {code}.')
     except Exception:
         process.kill(); process.wait(); raise
     finally:
         watchdog.cancel()
-    output='\n'.join(lines)
+    output='\\n'.join(lines)
     return subprocess.CompletedProcess(command, code, output, '')
+
 
 
 class ModuleRegistry:
  def __init__(self):
   self.path=resolve_data_path(settings.data_dir)/'module-registry.json'
   self.path.parent.mkdir(parents=True,exist_ok=True)
+  self.install_state_path=self.path.parent/'module-install-state.json'
+  self.install_state=self._load_install_state()
+  self.install_lock=threading.RLock()
   self.state=self._load()
+ def _load_install_state(self):
+  try:return json.loads(self.install_state_path.read_text(encoding='utf-8'))
+  except Exception:return {}
+ def _save_install_state(self):
+  tmp=self.install_state_path.with_suffix('.tmp')
+  tmp.write_text(json.dumps(self.install_state,ensure_ascii=False,indent=2),encoding='utf-8')
+  tmp.replace(self.install_state_path)
+ def _set_install_state(self,key,**updates):
+  current=self.install_state.setdefault(key,{'module_id':key,'progress':0,'status':'idle','logs':[]})
+  current.update(updates)
+  current['updated_at']=__import__('time').time()
+  self._save_install_state()
  def _load(self):
   try:return json.loads(self.path.read_text(encoding='utf-8'))
   except Exception:return {'paths':{},'disabled':[],'audio_engine':'faster_whisper','model_modes':{},'ollama_url':getattr(settings,'ollama_url','http://127.0.0.1:11434')}
@@ -180,7 +222,7 @@ class ModuleRegistry:
    ctranslate2_cuda=int(ctranslate2.get_cuda_device_count())
   except Exception: ctranslate2_cuda=0
   hw['cuda_runtime']={'pytorch_available':bool(next((m['installed'] for m in items if m['id']=='pytorch_cuda'),False)),'ctranslate2_cuda_devices':ctranslate2_cuda,'whisper_cuda_ready':ctranslate2_cuda>0}
-  return {'modules':items,'hardware':hw,'audio_engines':[{'id':'faster_whisper','label':'Faster-Whisper','quality':'Высокое качество, хорошая скорость; рекомендуемый вариант','available':self._python_present(['faster_whisper'])},{'id':'whisperx','label':'WhisperX','quality':'Выравнивание слов и диаризация; тяжелее','available':self._python_present(['whisperx'])},{'id':'whisper_cpp','label':'whisper.cpp','quality':'Низкие требования, CPU/GPU сборки','available':self._check('whisper_cpp',MODULES['whisper_cpp'])[0]},{'id':'vosk','label':'Vosk','quality':'Лёгкий офлайн-движок, нужны языковые модели','available':self._python_present(['vosk'])},{'id':'sherpa_onnx','label':'sherpa-onnx','quality':'ONNX streaming; интеграция backend ещё не включена','available':self._python_present(['sherpa_onnx'])}],'audio_engine':self.state.get('audio_engine','faster_whisper'),'ollama_url':self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))}
+  return {'modules':items,'hardware':hw,'installations':self.install_state,'audio_engines':[{'id':'faster_whisper','label':'Faster-Whisper','quality':'Высокое качество, хорошая скорость; рекомендуемый вариант','available':self._python_present(['faster_whisper'])},{'id':'whisperx','label':'WhisperX','quality':'Выравнивание слов и диаризация; тяжелее','available':self._python_present(['whisperx'])},{'id':'whisper_cpp','label':'whisper.cpp','quality':'Низкие требования, CPU/GPU сборки','available':self._check('whisper_cpp',MODULES['whisper_cpp'])[0]},{'id':'vosk','label':'Vosk','quality':'Лёгкий офлайн-движок, нужны языковые модели','available':self._python_present(['vosk'])},{'id':'sherpa_onnx','label':'sherpa-onnx','quality':'ONNX streaming; интеграция backend ещё не включена','available':self._python_present(['sherpa_onnx'])}],'audio_engine':self.state.get('audio_engine','faster_whisper'),'ollama_url':self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))}
  def is_enabled(self,key):
   if key not in MODULES or key in self.state.get('disabled',[]):return False
   ok,_,_=self._check(key,MODULES[key])
@@ -237,6 +279,53 @@ class ModuleRegistry:
    self.state['audio_engine']=payload['audio_engine']
   self._save();return self.scan()
  def install(self,key,log=None):
+  if not self.install_lock.acquire(blocking=False):
+   raise RuntimeError('Установка другого модуля уже выполняется. Дождись её завершения.')
+  try:
+   previous=self.install_state.get(key,{})
+   self._set_install_state(key,status='running',progress=0,eta_seconds=None,phase='Подготовка',error='',logs=previous.get('logs',[])[-120:])
+   last_state_write=[0.0]
+   def tracked_log(message):
+    line=str(message)
+    current=self.install_state.setdefault(key,{'module_id':key,'logs':[]})
+    logs=(current.get('logs') or [])[-119:]+[line]
+    import re, time
+    updates={'logs':logs,'status':'running','phase':line[:160]}
+    match=re.search(r'(\d+(?:\.\d+)?)%',line)
+    amount=re.search(r'(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*(B|kB|MB|GB|KiB|MiB|GiB)',line,re.I)
+    if match:
+     updates['progress']=max(1,min(99,float(match.group(1))))
+    elif amount and float(amount.group(2))>0:
+     factors={'b':1,'kb':1000,'mb':1000**2,'gb':1000**3,'kib':1024,'mib':1024**2,'gib':1024**3}
+     unit=amount.group(3).lower()
+     updates['progress']=max(1,min(99,100*float(amount.group(1))*factors[unit]/(float(amount.group(2))*factors[unit])))
+    eta=re.search(r'eta\s+([0-9:]+)',line,re.I)
+    if eta:
+     seconds=0
+     for part in eta.group(1).split(':'): seconds=seconds*60+int(part)
+     updates['eta_seconds']=seconds
+    now=time.monotonic()
+    if not match or now-last_state_write[0]>=0.75:
+     last_state_write[0]=now
+     self._set_install_state(key,**updates)
+    if log: log(line)
+   result=self._install_impl(key,tracked_log)
+   self._set_install_state(key,status='completed',progress=100,eta_seconds=0,phase='Установка завершена',error='')
+   return result
+  except Exception as exc:
+   self._set_install_state(key,status='failed',error=str(exc)[:2000],phase='Ошибка установки')
+   raise
+  finally:
+   self.install_lock.release()
+ def resume_interrupted_install(self,log=None):
+  pending=[key for key,value in self.install_state.items() if value.get('status') in {'running','interrupted'}]
+  for key in pending:
+   if key not in MODULES: continue
+   if log: log(key,'Обнаружена незавершённая установка. Возобновляю её; готовые пакеты будут взяты из локального кэша.')
+   try:self.install(key,lambda line: log(key,line) if log else None)
+   except Exception as exc:
+    if log: log(key,f'Автоматическое восстановление не удалось: {exc}')
+ def _install_impl(self,key,log=None):
   meta=MODULES.get(key)
   if not meta:raise ValueError('Unknown module')
   def say(message):

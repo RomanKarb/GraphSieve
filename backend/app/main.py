@@ -22,6 +22,7 @@ from app.workers.hash_worker import hash_worker
 from app.workers.visual_worker import visual_worker
 from app.workers.nude_worker import nude_worker
 from app.services.realtime import hub
+from app.services.modules import module_registry
 
 DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -53,7 +54,7 @@ def migrate_existing_database():
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
 
 migrate_existing_database()
-app = FastAPI(title='GraphSieve API', version='0.12.0', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='GraphSieve API', version='0.13.1', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -232,6 +233,13 @@ async def startup():
     if has_jobs:
         processor.start()
     await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
+    # A process restart may interrupt a large dependency download. The install
+    # journal is persisted outside the process; restart any job left in 'running'.
+    def publish_install_recovery(module_id, line):
+        hub.publish_threadsafe({'type':'module.install.log','module_id':module_id,'line':str(line)})
+        state=module_registry.install_state.get(module_id,{})
+        hub.publish_threadsafe({'type':'module.install.progress','module_id':module_id,'installation':{k:v for k,v in state.items() if k in {'status','progress','eta_seconds','phase','error','updated_at'}}})
+    asyncio.create_task(asyncio.to_thread(module_registry.resume_interrupted_install,publish_install_recovery))
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
     update_monitor_task = asyncio.create_task(_update_monitor())
