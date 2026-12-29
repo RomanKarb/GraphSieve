@@ -224,8 +224,11 @@ def restore_project_update(snapshot: dict, log) -> None:
         try:
             if not python.is_file() or not requirements.is_file():
                 raise FileNotFoundError("backend Python runtime or requirements.txt is missing")
-            _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
-                        cwd=ROOT / "backend", log=log, timeout=1800)
+            freeze_file = Path(snapshot.get("python_freeze_file") or (backup_dir / "python-freeze.txt"))
+            if not freeze_file.is_file():
+                raise FileNotFoundError("pre-update Python package snapshot is missing")
+            _run_hidden([str(python), "-m", "pip", "install", "-r", str(freeze_file)],
+                        cwd=ROOT / "backend", log=log, timeout=3600)
         except Exception as exc:
             errors.append(f"restore Python dependencies: {exc!r}")
 
@@ -410,6 +413,17 @@ def apply_project_update(manifest: dict, log) -> dict:
         if python.is_file():
             requirements = ROOT / "backend" / "requirements.txt"
             if requirements.is_file():
+                freeze_file = backup_dir / "python-freeze.txt"
+                log.write(f"[{utc_now()}] snapshotting exact pre-update Python packages\n"); log.flush()
+                with freeze_file.open("w", encoding="utf-8") as freeze_output:
+                    options = {
+                        "cwd": str(ROOT / "backend"), "check": True, "timeout": 300,
+                        "stdin": subprocess.DEVNULL, "stdout": freeze_output, "stderr": log,
+                    }
+                    if os.name == "nt":
+                        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run([str(python), "-m", "pip", "freeze"], **options)
+                snapshot["python_freeze_file"] = str(freeze_file)
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
