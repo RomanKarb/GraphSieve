@@ -55,7 +55,7 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
    raise RuntimeError(f'Не удалось подготовить pip в окружении проекта: {detail}')
   command=[target_python,'-m','pip','install','--progress-bar','on','--retries','10','--timeout','120','--disable-pip-version-check','--no-input']
   if force_reinstall:
-   command.extend(['--force-reinstall'])
+   command.extend(['--force-reinstall','--no-deps'])
   else:
    command.extend(['--upgrade'])
   command.extend(['--index-url',index_url])
@@ -417,6 +417,8 @@ class ModuleRegistry:
      driver=subprocess.run([nvidia_smi,'--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],capture_output=True,text=True,timeout=15)
      if driver.returncode==0 and driver.stdout.strip(): gpu_info=driver.stdout.strip().splitlines()[0]
     except Exception: pass
+   if not gpu_info and runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
+    gpu_info=str(runtime.get('device') or 'NVIDIA GPU')+' (подтверждена рабочим CUDA runtime PyTorch)'
    if not gpu_info:
     say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Оставляю существующий PyTorch без изменений; если PyTorch отсутствует, установлю CPU-сборку.')
     if runtime and runtime.get('cuda') is None:
