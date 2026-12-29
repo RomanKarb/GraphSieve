@@ -287,7 +287,7 @@ def serve() -> int:
                 # marker and returns its HTTP response; after a short grace period the manager
                 # closes Vite and Uvicorn itself. This avoids self-signalling Uvicorn, which can
                 # leave the detached stack orphaned on some Windows/PowerShell combinations.
-                if stop_file.exists() or restart_file.exists():
+                if stop_file.exists() or restart_file.exists() or update_file.exists():
                     time.sleep(1.8)  # Let the API response reach the browser and pending DB commits settle.
                 stop_child(children.get("frontend"), "frontend", manager_log)
                 stop_child(children.get("backend"), "backend", manager_log)
