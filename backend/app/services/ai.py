@@ -14,6 +14,16 @@ class OllamaService:
             from app.services.modules import module_registry
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
         except Exception: pass
+    @staticmethod
+    def _is_missing_endpoint(exc: httpx.HTTPStatusError) -> bool:
+        """Distinguish a missing API route from Ollama's 'model not found' 404."""
+        if exc.response.status_code != 404:
+            return False
+        body = (exc.response.text or "").casefold()
+        if "not found" in body and ("model" in body or "pull" in body):
+            return False
+        return True
+
     @property
     def keep_alive(self) -> str | int:
         # Keep models warm for a short interval between nearby stages, then let
@@ -103,7 +113,7 @@ class OllamaService:
                 self.api_compatibility='native-generate'
                 return response.json().get('response','')
             except httpx.HTTPStatusError as native_error:
-                if native_error.response.status_code != 404:
+                if not self._is_missing_endpoint(native_error):
                     raise
 
             # Native /api/chat supports both text and base64 images and is the
@@ -121,7 +131,7 @@ class OllamaService:
                 self.api_compatibility='native-chat-fallback'
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as chat_error:
-                if chat_error.response.status_code != 404:
+                if not self._is_missing_endpoint(chat_error):
                     raise
 
             # Last resort for OpenAI-compatible Ollama gateways. The standard
@@ -199,7 +209,7 @@ class OllamaService:
                 self.api_compatibility=getattr(self,'api_compatibility','native-api')
                 return embeddings[0]
             except httpx.HTTPStatusError as native_error:
-                if native_error.response.status_code != 404:
+                if not self._is_missing_endpoint(native_error):
                     raise
             response=await client.post(f'{self.base}/v1/embeddings',json={'model':selected_model,'input':text})
             response.raise_for_status()
