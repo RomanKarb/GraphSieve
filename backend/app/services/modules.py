@@ -119,12 +119,17 @@ class ModuleRegistry:
    values=json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode==0 else {}
    return all(values.get(n,False) for n in names)
   except Exception:return False
- def _check(self,key,meta):
+ def _check(self,key,meta,deep=False):
   custom=self.state.get('paths',{}).get(key)
   if meta['kind']=='python':
    python_executable=self._module_python(key)
    ok=self._python_present(meta.get('imports',[]),python_executable)
    if key=='pytorch_cuda':
+    # Fast discovery must never launch a second Python interpreter or import CUDA.
+    # Package presence is reported immediately; only an explicit deep scan
+    # performs the expensive CUDA runtime/device validation.
+    if not deep:
+     return bool(ok),(python_executable if ok else ''),'python-package' if ok else 'missing'
     try:
      probe=subprocess.run([python_executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda':torch.version.cuda,'available':torch.cuda.is_available(),'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
      if probe.returncode!=0: return False,'',(probe.stderr or 'PyTorch CUDA не запускается')[-180:]
@@ -133,7 +138,7 @@ class ModuleRegistry:
      if runtime['available']: detail+=f"; {runtime['device']}"
      elif runtime['cuda'] is None: detail+='; установлена CPU-сборка PyTorch (GPU wheel требуется переустановить)'
      elif runtime['cuda']: detail+='; CUDA wheel есть, но драйвер/runtime не смог открыть устройство'
-     return bool(runtime['available']),(sys.executable if runtime['available'] else ''),detail
+     return bool(runtime['available']),(python_executable if runtime['available'] else ''),detail
     except Exception as exc:
      return False,'',f'CUDA runtime недоступен: {str(exc)[:180]}'
    if key=='vosk' and custom and Path(custom).is_dir():return ok,str(Path(custom).resolve()),'custom-model'
@@ -156,20 +161,20 @@ class ModuleRegistry:
   for p in candidates:
    if p.is_file() and p.name.lower().startswith(binary.lower()):return True,str(p),'common-path'
   return False,'','missing'
- def scan(self):
+ def scan(self, deep=False):
   items=[]
   for key,meta in MODULES.items():
-   ok,path,source=self._check(key,meta)
+   ok,path,source=self._check(key,meta,deep=deep)
    connected=False
    if key=='ollama':
     try:
      req=urllib.request.Request(self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434')).rstrip('/')+'/api/tags')
-     with urllib.request.urlopen(req,timeout=1.5) as response: connected=response.status==200
+     with urllib.request.urlopen(req,timeout=1.0) as response: connected=response.status==200
      if connected: ok=True;source='HTTP service';path=self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))
     except Exception: pass
    disabled=key in self.state.get('disabled',[])
    items.append({'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))})
-  hw=self.hardware()
+  hw=self.hardware(deep=deep)
   try:
    import ctranslate2
    ctranslate2_cuda=int(ctranslate2.get_cuda_device_count())
@@ -187,7 +192,7 @@ class ModuleRegistry:
   ok,found,_=self._check(key,meta) if meta else (False,'','missing')
   if ok and found and Path(found).is_file():return found
   return shutil.which(meta.get('binary') or '') or fallback or meta.get('binary') or key
- def hardware(self):
+ def hardware(self,deep=False):
   result={'cpu_count':os.cpu_count() or 2,'ram_gb':None,'gpu':'unknown','vram_mb':0}
   try:
    import psutil;result['ram_gb']=round(psutil.virtual_memory().total/1024**3,1)
@@ -197,11 +202,14 @@ class ModuleRegistry:
    if p.returncode==0:
     line=p.stdout.strip().splitlines()[0].split(',');result['gpu']=line[0].strip();result['vram_mb']=int(line[1].strip())
   except Exception:pass
-  try:
-   probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda_available':torch.cuda.is_available(),'cuda_version':torch.version.cuda,'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
-   result['pytorch']=json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode==0 and probe.stdout.strip() else {'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
-   result['pytorch']['installed']=bool(probe.returncode==0)
-  except Exception: result['pytorch']={'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
+  if deep:
+   try:
+    probe=subprocess.run([sys.executable,'-c',"import torch,json; print(json.dumps({'version':torch.__version__,'cuda_available':torch.cuda.is_available(),'cuda_version':torch.version.cuda,'device':torch.cuda.get_device_name(0) if torch.cuda.is_available() else None}))"],capture_output=True,text=True,timeout=45)
+    result['pytorch']=json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode==0 and probe.stdout.strip() else {'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
+    result['pytorch']['installed']=bool(probe.returncode==0)
+   except Exception: result['pytorch']={'installed':False,'version':None,'cuda_available':False,'cuda_version':None,'device':None}
+  else:
+   result['pytorch']={'installed':importlib.util.find_spec('torch') is not None,'version':None,'cuda_available':None,'cuda_version':None,'device':None,'verification':'deep-scan-required'}
   vram=result['vram_mb'];ram=result['ram_gb'] or 8
   result['recommendations']={'vision':'qwen2.5vl:3b' if vram<8000 else 'qwen2.5vl:7b','text':'qwen2.5:3b' if ram<16 else 'qwen2.5:7b','siglip_device':'cuda' if vram>=4000 else 'cpu','whisper':'tiny' if ram<8 else 'small' if ram<16 or vram<6000 else 'medium'}
   return result

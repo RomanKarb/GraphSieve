@@ -9,6 +9,8 @@ class RealtimeHub:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.clients: set[Any] = set()
         self.send_locks: dict[Any, asyncio.Lock] = {}
+        # Keep the latest startup state so browsers connecting after boot still see it.
+        self.retained_events: dict[str, dict] = {}
 
     def bind(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
@@ -16,6 +18,8 @@ class RealtimeHub:
     async def add(self, websocket):
         self.clients.add(websocket)
         self.send_locks[websocket] = asyncio.Lock()
+        for event in tuple(self.retained_events.values()):
+            await self.send(websocket, event)
 
     def remove(self, websocket):
         self.clients.discard(websocket)
@@ -28,6 +32,8 @@ class RealtimeHub:
             await websocket.send_json(event)
 
     async def publish(self, event: dict):
+        if event.get('retain_key'):
+            self.retained_events[str(event['retain_key'])] = {k: v for k, v in event.items() if k != 'retain_key'}
         dead = []
         for client in tuple(self.clients):
             try:
