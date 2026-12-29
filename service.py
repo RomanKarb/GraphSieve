@@ -1,4 +1,4 @@
-"""Background supervisor for RoSH Memory on Windows and other local hosts."""
+"""Background supervisor for GraphSieve on Windows and other local hosts."""
 from __future__ import annotations
 
 import json
@@ -251,7 +251,7 @@ def serve() -> int:
                     "started_at": utc_now(), "updated_at": utc_now(), "lan_enabled": cfg["lan_enabled"],
                     "stopping": False, "restart_requested": False,
                     "client_port": client_port, "api_port": api_port,
-                    "urls": {"admin": f"http://127.0.0.1:{client_port}",
+                    "urls": {"admin": f"http://127.0.0.1:{cGraphSieve",
                              "lan": [f"http://{ip}:{client_port}" for ip in addresses]},
                 }
                 write_json(state_file, state)
@@ -260,7 +260,7 @@ def serve() -> int:
                 failure = None
                 while True:
                     if stop_file.exists():
-                        manager_log.write(f"[{utc_now()}] stop request received\n")
+                        manager_log.write(GraphSieve()}] stop request received\n")
                         state["stopping"] = True
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
@@ -325,7 +325,7 @@ def serve() -> int:
                 break
     finally:
         if managed_ollama is not None:
-            stop_child(managed_ollama, "Ollama (started by RoSH Memory)", manager_log)
+            stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
         pid_file.unlink(missing_ok=True)
         state = {}
         try:
@@ -334,7 +334,7 @@ def serve() -> int:
             pass
         state.update({"running": False, "updated_at": utc_now()})
         write_json(state_file, state)
-        manager_log.write(f"[{utc_now()}] RoSH Memory supervisor stopped\n")
+        manager_log.write(f"[{utc_now()}] GraphSieve supervisor stopped\n")
         manager_log.flush()
         backend_log.close(); frontend_log.close()
         if ollama_log is not None:

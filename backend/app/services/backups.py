@@ -99,7 +99,7 @@ class BackupService:
                 src = data_dir / name
                 if src.exists(): shutil.copy2(src, work / 'settings' / name)
             # Manifest explicitly records the media fingerprints already stored in SQLite.
-            manifest = {"format": 1, "created_at": datetime.now(timezone.utc).isoformat(), "app": "RoSH Memory",
+            manifest = {"format": 1, "created_at": datetime.now(timezone.utc).isoformat(), "app": "GraphSieve",
                         "includes_original_media": False, "includes_media_paths_and_hashes": True,
                         "includes": ["database", "graph", "vector-index", "settings"]}
             (work / 'manifest.json').write_text(json.dumps(manifest, indent=2), 'utf-8')
@@ -112,7 +112,7 @@ class BackupService:
                 import secrets
                 salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
                 key = hashlib.scrypt((password or '').encode(), salt=salt, n=2**15, r=8, p=1, maxmem=128 * 1024 * 1024, dklen=32)
-                encrypted = AESGCM(key).encrypt(nonce, archive.read_bytes(), b'RoSH Memory backup v1')
+                encrypted = AESGCM(key).encrypt(nonce, archive.read_bytes(), b'GraphSieve backup v1')
                 final = archive.with_suffix('.roshenc')
                 final.write_bytes(b'ROSHBK01' + salt + nonce + encrypted); archive.unlink()
             self._state.update(last_backup=datetime.now(timezone.utc).isoformat(), last_backup_epoch=time.time(), last_file=str(final), last_error=None)

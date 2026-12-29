@@ -86,3 +86,5 @@ local-media/
 *.roshenc
 rosh-memory-*.zip
 .rosh-backup-*/
+frontend/package-lock.json
+frontend/tsconfig.tsbuildinfo

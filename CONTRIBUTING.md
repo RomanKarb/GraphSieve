@@ -1,4 +1,4 @@
-# Contributing to RoSH Memory
+# Contributing to GraphSieve
 
 Thanks for considering a contribution! Bug reports, documentation improvements, UI fixes, performance work, and thoughtful feature proposals are welcome.
 

@@ -1,6 +1,6 @@
 # Localization
 
-RoSH Memory uses stable translation keys. Starter dictionaries live in `frontend/src/i18n.tsx`; downloadable JSON templates are in `frontend/public/locales/`.
+GraphSieve uses stable translation keys. Starter dictionaries live in `frontend/src/i18n.tsx`; downloadable JSON templates are in `frontend/public/locales/`.
 
 A custom language file must be UTF-8 JSON with this shape:
 
@@ -8,7 +8,7 @@ A custom language file must be UTF-8 JSON with this shape:
 {
   "code": "de",
   "messages": {
-    "app.name": "RoSH Memory",
+    "app.name": "GraphSieve",
     "nav.overview": "Übersicht",
     "nav.gallery": "Galerie",
     "nav.catalogs": "Ordner",

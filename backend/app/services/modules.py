@@ -263,7 +263,7 @@ class ModuleRegistry:
    if check.returncode or 'True' not in (check.stdout or '').splitlines():
     raise RuntimeError('PyTorch установлен, но CUDA не обнаружена. Проверь NVIDIA-драйвер и совместимость CUDA. CPU fallback не будет выдаваться за GPU-режим.')
    if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
-   self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти RoSH Memory.')
+   self._save(); say('CUDA PyTorch готов. Для применения к уже запущенным модулям перезапусти GraphSieve.')
    return self.scan()
   if key == 'siglip':
    torch_installed=False; cuda_ready=False

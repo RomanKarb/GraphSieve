@@ -1,4 +1,4 @@
-# RoSH Memory
+# GraphSieve
 
 
 ## Localization, appearance and backups
@@ -7,7 +7,7 @@
 - Russian and English translation dictionaries use stable keys; developers can add locale JSON files. Custom locale JSON is validated and saved in the current browser profile. See [Localization](docs/LOCALIZATION.md).
 - Scheduled/on-demand backups preserve the application database, media catalog structure, groups, permissions, graph/vector indexes, settings and SHA-256 fingerprints. Original media files are not copied. Optional AES-256-GCM encryption is available. See [Backups](docs/BACKUPS.md).
 
-**A local-first AI library for photos, videos, and personal memories.** RoSH Memory indexes media folders, extracts metadata, transcribes audio, and provides semantic and graph-based discovery through a browser UI available on the host computer and (optionally) on a trusted local network.
+**A local-first AI library for photos, videos, and personal memories.** GraphSieve indexes media folders, extracts metadata, transcribes audio, and provides semantic and graph-based discovery through a browser UI available on the host computer and (optionally) on a trusted local network.
 
 [Русская версия](README.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Publishing on GitHub](GITHUB_PUBLISHING.md)
 
@@ -81,7 +81,7 @@ Only two main BAT launchers are provided:
 - `УСТАНОВИТЬ.bat` installs the project-local Python runtime and dependencies.
 - `ЗАПУСТИТЬ.bat` starts the background service and opens the web UI.
 
-Stop the service in **Settings → RoSH Memory background service → Stop**. Windows Explorer integration can also be installed or removed from Settings.
+Stop the service in **Settings → GraphSieve background service → Stop**. Windows Explorer integration can also be installed or removed from Settings.
 
 Do not delete `.runtime`, `backend/.venv`, `frontend/node_modules`, or `backend/data` when updating the source code.
 
@@ -138,7 +138,7 @@ ollama pull qwen2.5:7b
 ollama pull nomic-embed-text
 ```
 
-Model names can be changed in the UI. The selected vision model must support images. Model weights have their own licenses and terms; they are not covered by the RoSH Memory license.
+Model names can be changed in the UI. The selected vision model must support images. Model weights have their own licenses and terms; they are not covered by the GraphSieve license.
 
 The first `faster-whisper` run may download a speech-recognition model. Once downloaded, inference is performed locally.
 
@@ -189,7 +189,7 @@ Before the first public push, review the staged files, replace the `OWNER/REPOSI
 
 ## License
 
-RoSH Memory source code is distributed under **GNU General Public License v3.0 only (GPL-3.0-only)**. See [LICENSE](LICENSE) for the complete license text.
+GraphSieve source code is distributed under **GNU General Public License v3.0 only (GPL-3.0-only)**. See [LICENSE](LICENSE) for the complete license text.
 
 Third-party packages, Ollama, FFmpeg, Tesseract, and downloaded AI models are licensed separately. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The project license does not grant rights to any user's photos, videos, documents, or other personal data.
 

@@ -1,6 +1,6 @@
 # Backups and restore
 
-Backups are configured by an administrator in Settings. The destination is a folder writable by the account running the RoSH Memory backend. Automatic intervals are measured in hours; on-demand backup is also available. A retention limit keeps only the configured newest number of RoSH archives in the destination.
+Backups are configured by an administrator in Settings. The destination is a folder writable by the account running the GraphSieve backend. Automatic intervals are measured in hours; on-demand backup is also available. A retention limit keeps only the configured newest number of RoSH archives in the destination.
 
 A backup contains:
 
@@ -20,6 +20,6 @@ The SQLite snapshot preserves each media record's SHA-256 fingerprint, file meta
 
 ## Restore
 
-Stop RoSH Memory before restoring. Extract the archive to a temporary directory, verify `manifest.json`, then restore the SQLite database and `indexes/graph` and `indexes/qdrant` to the configured data paths. Restore settings selectively; do not overwrite fresh authentication secrets blindly. For `.roshenc`, decrypt with the same passphrase using the matching RoSH Memory restore workflow (planned separately); do not rename the encrypted file to `.zip`.
+Stop GraphSieve before restoring. Extract the archive to a temporary directory, verify `manifest.json`, then restore the SQLite database and `indexes/graph` and `indexes/qdrant` to the configured data paths. Restore settings selectively; do not overwrite fresh authentication secrets blindly. For `.roshenc`, decrypt with the same passphrase using the matching GraphSieve restore workflow (planned separately); do not rename the encrypted file to `.zip`.
 
 The current release creates backups but does not yet provide a one-click restore UI. Keep an additional copy of important backups on a separate physical device.

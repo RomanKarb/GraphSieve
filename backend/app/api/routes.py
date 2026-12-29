@@ -221,10 +221,10 @@ def _install_context_menu() -> dict:
     except Exception: pass
     py = '"' + str(pythonw) + '"'; script = '"' + str(sender) + '"'
     commands = [
-        (r'Software\Classes\Directory\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить папку в RoSH Memory'),
-        (r'Software\Classes\Directory\Background\shell\RoSHMemory', f'{py} {script} "%V"', 'Добавить текущую папку в RoSH Memory'),
-        (r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить фото в RoSH Memory'),
-        (r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить видео в RoSH Memory'),
+        (r'Software\Classes\Directory\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить папку в GraphSieve'),
+        (r'Software\Classes\Directory\Background\shell\RoSHMemory', f'{py} {script} "%V"', 'Добавить текущую папку в GraphSieve'),
+        (r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить фото в GraphSieve'),
+        (r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить видео в GraphSieve'),
     ]
     for root, command, label in commands:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_WRITE) as key:
@@ -294,7 +294,7 @@ def _current_session(request: Request) -> str | None:
 
 @router.get('/health')
 def health():
-    return {"ok":True,"service":"RoSH Memory","version":"0.10.0"}
+    return {"ok":True,"service":"GraphSieve","version":"0.10.0"}
 
 @router.get('/dashboard')
 def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -519,7 +519,7 @@ def install_context_menu():
         return _install_context_menu()
     except HTTPException:
         raise
-    except Exception as exc:
+    except Exception as exc:GraphSieve
         raise HTTPException(500, f'Не удалось добавить команды в Проводник: {exc}')
 
 
@@ -546,7 +546,7 @@ def _get_network_config() -> dict:
         defaults.update(raw if isinstance(raw, dict) else {})
     except Exception:
         pass
-    return defaults
+    return defaulGraphSieve
 
 
 def _local_ipv4_addresses() -> list[str]:
@@ -600,7 +600,7 @@ def save_network_settings(payload: dict):
     temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(path)
     return {**config, "restart_required": config != current,
-            "message": "Настройки сохранены. Для применения потребуется перезапуск RoSH Memory."}
+            "message": "Настройки сохранены. Для применения потребуется перезапуск GraphSieve."}
 
 
 @router.post('/system/restart', dependencies=[Depends(require_admin)])
@@ -627,7 +627,7 @@ def configure_lan_firewall(payload: dict):
     if os.name != 'nt':
         raise HTTPException(400, 'Автоматическое правило Windows Firewall доступно только в Windows.')
     import subprocess
-    rule_name = 'RoSH Memory LAN Client'
+    rule_name = 'GraphSieve LAN Client'
     delete = subprocess.run(['netsh', 'advfirewall', 'firewall', 'delete', 'rule', f'name={rule_name}'],
                             capture_output=True, text=True, timeout=15, check=False)
     if action == 'disable':

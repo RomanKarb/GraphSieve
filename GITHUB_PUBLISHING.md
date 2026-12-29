@@ -1,4 +1,4 @@
-# Publishing RoSH Memory on GitHub
+# Publishing GraphSieve on GitHub
 
 This checklist is for the first public repository upload.
 
@@ -47,7 +47,7 @@ The root `.gitignore` excludes these paths, but always review `git status` manua
 git add .
 git status --short
 git diff --cached --stat
-git commit -m "Update: RoSH Memory 0.7.0"
+git commit -m "Update: GraphSieve 0.7.0"
 git branch -M main
 git remote add origin https://github.com/OWNER/REPOSITORY.git
 git push -u origin main
@@ -69,6 +69,6 @@ After the first push:
 
 The repository is marked **GPL-3.0-only**. Before making it public, make sure you have the right to publish every first-party file in the repository under GPL-3.0-only. Do not include code copied from another project unless its license permits this and the required notices are preserved.
 
-The GPL license for RoSH Memory does not relicense dependencies, Ollama, FFmpeg builds, Tesseract, or model weights. See `THIRD_PARTY_NOTICES.md`. Make sure no private media or user data is included in test fixtures or screenshots.
+The GPL license for GraphSieve does not relicense dependencies, Ollama, FFmpeg builds, Tesseract, or model weights. See `THIRD_PARTY_NOTICES.md`. Make sure no private media or user data is included in test fixtures or screenshots.
 
 This checklist is practical project guidance, not legal advice.

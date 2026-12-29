@@ -5,7 +5,7 @@
 @media(max-width:420px){.quick-grid{grid-template-columns:1fr}.months-grid{grid-template-columns:1fr}.media-grid{grid-template-columns:1fr 1fr}.media-thumb{height:112px}.page-heading .primary-btn{font-size:0;padding:10px}.page-heading .primary-btn svg{width:17px}.catalog-row .subtle-btn{font-size:0;padding:8px}.catalog-row .subtle-btn svg{width:15px}.path-input-row{flex-direction:column}.topbar .breadcrumbs{font-size:9px}.role-grid{grid-template-columns:1fr}}
 .model-config-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}.model-config{display:flex;flex-direction:column;gap:6px;padding:13px;background:#121721;border:1px solid #263142;border-radius:9px}.model-config span{font-size:11px;font-weight:700;color:#e4e8f1}.model-config small{font-size:9px;color:#8994a8}.model-config select{background:#0c1018;border:1px solid #2a3445;color:#cbd2e2;border-radius:7px;padding:9px;font-size:10px}.save-models{margin-top:14px}@media(max-width:760px){.model-config-grid{grid-template-columns:1fr}}
 
-/* RoSH Memory 0.2 — extended local-memory tools */
+/* GraphSieve 0.2 — extended local-memory tools */
 .watch-check,.auto-check{display:flex;align-items:center;gap:8px;color:#aab5c7;font-size:10px;margin-top:11px}
 .watch-check input,.auto-check input,.settings-options input{accent-color:#8997ff;width:15px;height:15px}
 .group-form .auto-check{grid-column:1/-1}
@@ -77,7 +77,7 @@
 .service-control .inline-actions{flex-wrap:wrap;justify-content:flex-end}
 @media(max-width:760px){.service-control{align-items:flex-start;flex-direction:column}.service-control .inline-actions{justify-content:flex-start;width:100%}}
 
-/* RoSH Memory 0.4 — compact desktop density and responsive application shell */
+/* GraphSieve 0.4 — compact desktop density and responsive application shell */
 :root{--sidebar-width:248px;--content-max:1440px}
 html{font-size:14px;scrollbar-color:#30394a #0b0e14;scrollbar-width:thin}
 body{font-size:14px;overflow-x:hidden}
@@ -259,7 +259,7 @@ button,input,select,textarea{max-width:100%}
 
 
 /* -------------------------------------------------------------------------- */
-/* RoSH Memory 0.5 — refined design system                                    */
+/* GraphSieve 0.5 — refined design system                                    */
 /* -------------------------------------------------------------------------- */
 :root{
   color-scheme:dark;
@@ -421,7 +421,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 5px rgba(
 }
 
 /* -------------------------------------------------------------------------- */
-/* RoSH Memory 0.5.1 — initial visual consistency pass                         */
+/* GraphSieve 0.5.1 — initial visual consistency pass                         */
 /* -------------------------------------------------------------------------- */
 :root{
   --control-h:42px;
@@ -602,7 +602,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 6px rgba(
 .switch-control input[type=checkbox]{position:absolute;left:0;top:0;width:1px;height:1px;min-width:1px;min-height:1px;margin:0;padding:0;opacity:0;appearance:none;-webkit-appearance:none;border:0;background:transparent;box-shadow:none}
 .switch-control input[type=checkbox]:checked:after{display:none}
 
-/* RoSH Memory 0.7.0 — unified premium UI system */
+/* GraphSieve 0.7.0 — unified premium UI system */
 :root{
   --rm-control:40px;
   --rm-radius:14px;
@@ -889,7 +889,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 7px rgba(
 @media(max-width:700px){.preference-grid{grid-template-columns:1fr}.locale-import{align-items:flex-start;flex-direction:column}}
 
 
-/* RoSH Memory 0.11 — accessible themes, user accent and tabbed settings */
+/* GraphSieve 0.11 — accessible themes, user accent and tabbed settings */
 :root{--accent:var(--accent);--accent-rgb:135,148,255;--surface:#11151e;--surface-2:#151a25;--surface-3:#202838;--text:#eef0f6;--line:#222938}
 .primary-btn,.top-add{background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 92%,white),color-mix(in srgb,var(--accent) 78%,#26305c));}
 .nav-item.active{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);box-shadow:inset 2px 0 var(--accent)}

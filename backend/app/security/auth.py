@@ -98,7 +98,7 @@ def _check_origin(request: Request) -> None:
     origin_host = urlsplit(origin).netloc.lower()
     request_host = request.headers.get("host", "").lower()
     if origin_host != request_host:
-        raise HTTPException(403, "Запрос отклонён: Origin не совпадает с текущим адресом RoSH Memory.")
+        raise HTTPException(403, "Запрос отклонён: Origin не совпадает с текущим адресом GraphSieve.")
 
 
 def _client_details(request: Request) -> tuple[str, str, str]:
@@ -166,7 +166,7 @@ def token_from_request(request: Request, allow_cookie: bool = True) -> str | Non
 def require_user(request: Request, db: Session = Depends(get_db)) -> User:
     token = token_from_request(request)
     if not token:
-        raise HTTPException(401, "Требуется вход в RoSH Memory.")
+        raise HTTPException(401, "Требуется вход в GraphSieve.")
     result = _resolve_token_user(token, db)
     if not result:
         raise HTTPException(401, "Сессия истекла или отозвана. Войди снова.")
@@ -197,7 +197,7 @@ def bootstrap(payload: dict, request: Request, response: Response, db: Session =
     _check_origin(request)
     client_ip = request.client.host if request.client else ""
     if client_ip not in {"127.0.0.1", "::1", "localhost", "testclient"}:
-        raise HTTPException(403, "Первого владельца можно создать только на самом компьютере сервера. Открой RoSH Memory по адресу 127.0.0.1.")
+        raise HTTPException(403, "Первого владельца можно создать только на самом компьютере сервера. Открой GraphSieve по адресу 127.0.0.1.")
     # One process-wide lock prevents two simultaneous first-run requests from
     # creating competing owner accounts on a fresh database.
     with _BOOTSTRAP_LOCK:

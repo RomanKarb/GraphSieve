@@ -78,7 +78,7 @@ $env:UV_NO_PROGRESS = '0'
 
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host ' RoSH MEMORY — WINDOWS INSTALL / BACKGROUND START' -ForegroundColor Cyan
+Write-Host ' GraphSieve — WINDOWS INSTALL / BACKGROUND START' -ForegroundColor Cyan
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host "Проект: $ProjectRoot"
 Write-Host "Все локальные инструменты: $runtimeRoot" -ForegroundColor DarkGray
@@ -86,7 +86,7 @@ Write-Host ''
 
 # Download uv locally. Its Python downloads, cache and venv all remain under this project.
 if (-not (Test-Path -LiteralPath $uvExe)) {
-    if (-not [Environment]::Is64BitOperatingSystem) { Stop-WithMessage 'Для RoSH Memory требуется 64-разрядная Windows.' }
+    if (-not [Environment]::Is64BitOperatingSystem) { Stop-WithMessage 'Для GraphSieve требуется 64-разрядная Windows.' }
     $machineArch = $env:PROCESSOR_ARCHITECTURE
     if ($env:PROCESSOR_ARCHITEW6432) { $machineArch = $env:PROCESSOR_ARCHITEW6432 }
     $uvArchiveName = if ($machineArch -eq 'ARM64') { 'uv-aarch64-pc-windows-msvc.zip' } else { 'uv-x86_64-pc-windows-msvc.zip' }
@@ -275,7 +275,7 @@ New-Item -ItemType Directory -Force -Path $serviceDir | Out-Null
 
 if ($InstallOnly) {
     Write-Host ''
-    Write-Host 'Установка RoSH Memory завершена.' -ForegroundColor Green
+    Write-Host 'Установка GraphSieve завершена.' -ForegroundColor Green
     Write-Host "Python runtime: $pythonDir" -ForegroundColor Green
     Write-Host "Virtualenv:     $venv" -ForegroundColor Green
     Write-Host 'Теперь запусти ЗАПУСТИТЬ.bat. Отдельный файл для открытия админки не нужен.' -ForegroundColor Cyan
@@ -333,11 +333,11 @@ $uiReady = Test-HttpReady ("http://127.0.0.1:{0}/" -f $clientPort)
 if (-not $managerAlive) {
     if (Test-Path -LiteralPath $managerPidFile) { Remove-Item -LiteralPath $managerPidFile -Force -ErrorAction SilentlyContinue }
     if ($apiReady -or $uiReady) {
-        Stop-WithMessage ("Порты {0} или {1} уже заняты другой/старой копией RoSH Memory. Закрой старую копию и повтори запуск." -f $apiPort, $clientPort)
+        Stop-WithMessage ("Порты {0} или {1} уже заняты другой/старой копией GraphSieve. Закрой старую копию и повтори запуск." -f $apiPort, $clientPort)
     }
     if (-not (Test-Path -LiteralPath $venvPythonw)) { $venvPythonw = $venvPython }
     $startArgs = '"{0}" serve' -f $serviceScript
-    Write-Host 'Запускаю RoSH Memory в фоновом режиме…' -ForegroundColor Yellow
+    Write-Host 'Запускаю GraphSieve в фоновом режиме…' -ForegroundColor Yellow
     try {
         Start-Process -FilePath $venvPythonw -ArgumentList $startArgs -WorkingDirectory $ProjectRoot -WindowStyle Hidden | Out-Null
     }
@@ -370,11 +370,11 @@ if (-not $ready) {
             Get-Content -LiteralPath $file -Tail 18 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
         }
     }
-    Stop-WithMessage 'Не удалось запустить RoSH Memory. Проверь логи в .runtime\service.'
+    Stop-WithMessage 'Не удалось запустить GraphSieve. Проверь логи в .runtime\service.'
 }
 
 Write-Host ''
-Write-Host 'RoSH Memory запущена в фоне.' -ForegroundColor Green
+Write-Host 'GraphSieve запущена в фоне.' -ForegroundColor Green
 Write-Host ("Админка: http://127.0.0.1:{0}" -f $clientPort) -ForegroundColor Cyan
 Write-Host 'Логи:    .runtime\service\' -ForegroundColor DarkGray
 Write-Host 'Остановка и контекстное меню управляются из веб-админки → Настройки.' -ForegroundColor Yellow

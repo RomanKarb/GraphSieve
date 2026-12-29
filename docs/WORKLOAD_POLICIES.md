@@ -1,6 +1,6 @@
 # Workload policies and background automation
 
-RoSH Memory separates four independent concerns. A preset selects an initial combination, but it does not lock the controls.
+GraphSieve separates four independent concerns. A preset selects an initial combination, but it does not lock the controls.
 
 ## 1. Discovery: what the library knows about
 

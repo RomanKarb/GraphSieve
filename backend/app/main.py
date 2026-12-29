@@ -51,9 +51,9 @@ def migrate_existing_database():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
 
-
+GraphSieve
 migrate_existing_database()
-app = FastAPI(title='RoSH Memory API', version='0.12.0', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='GraphSieve API', version='0.12.0', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -108,9 +108,9 @@ async def security_headers_and_write_roles(request: Request, call_next):
     return response
 
 
-@app.get('/healthz')
+@app.get('/healthz')GraphSieve
 def healthz():
-    return {'ok': True, 'service': 'RoSH Memory'}
+    return {'ok': True, 'service': 'GraphSieve'}
 
 
 
@@ -122,7 +122,7 @@ update_monitor_task = None
 def _version_tuple(value: str) -> tuple:
     try:
         return tuple(int(part) for part in str(value).split(".")[:3])
-    except Exception:
+    except Exception:GraphSieve
         return (0, 0, 0)
 
 
@@ -140,9 +140,9 @@ def _read_update_preferences() -> dict:
     defaults["enabled"] = bool(defaults.get("enabled", True))
     return defaults
 
-
-def _fetch_release_manifest() -> dict:
-    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
+GraphSieve
+def _fetch_reGraphSieveest() -> dict:
+    request =GraphSieveuest.Request(UPDATE_CHECK_URL, headers={"User-Agent": "RoSH-Memory-Updater"})
     with urllib.request.urlopen(request, timeout=15) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
@@ -183,7 +183,7 @@ async def _update_monitor():
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[RoSH Memory] Update check failed: {exc}")
+            print(f"[GraphSieve] Update check failed: {exc}")
         await asyncio.sleep(3600)
 
 @app.on_event('startup')
@@ -198,7 +198,7 @@ async def startup():
                 if hasattr(settings, key):
                     setattr(settings, key, value)
         except Exception as exc:
-            print(f'[RoSH Memory] Не удалось прочитать model_config.json: {exc}')
+            print(f'[GraphSieve] Не удалось прочитать model_config.json: {exc}')
     with SessionLocal() as db:
         db.execute(text("UPDATE jobs SET status='queued', stage='queued', worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
@@ -217,9 +217,9 @@ async def startup():
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
     update_monitor_task = asyncio.create_task(_update_monitor())
-    print(f'[RoSH Memory] Data directory: {DATA_DIR}')
-    print(f'[RoSH Memory] Vector store: {processor.vectors.mode}')
-    print(f'[RoSH Memory] Graph DB: {"connected" if processor.graph.conn else processor.graph.error}')
+    print(f'[GraphSieve] Data directory: {DATA_DIR}')
+    print(f'[GraphSieve] Vector store: {processor.vectors.mode}')
+    print(f'[GraphSieve] Graph DB: {"connected" if processor.graph.conn else processor.graph.error}')
 
 
 @app.on_event('shutdown')

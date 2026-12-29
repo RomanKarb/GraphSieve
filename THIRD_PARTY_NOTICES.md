@@ -1,6 +1,6 @@
 # Third-party software and model notices
 
-RoSH Memory's first-party source code is licensed under GPL-3.0-only. The following tools and libraries are separate projects. Their own license texts and terms apply; this file does not relicense them or grant rights to bundled/downloaded models.
+GraphSieve's first-party source code is licensed under GPL-3.0-only. The following tools and libraries are separate projects. Their own license texts and terms apply; this file does not relicense them or grant rights to bundled/downloaded models.
 
 ## Direct application dependencies
 

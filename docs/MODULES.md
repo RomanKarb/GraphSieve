@@ -1,6 +1,6 @@
 # Local modules manager
 
-RoSH Memory stores module configuration in `backend/data/module-registry.json` (inside the configured data directory). It does not store secrets there.
+GraphSieve stores module configuration in `backend/data/module-registry.json` (inside the configured data directory). It does not store secrets there.
 
 ## Discovery
 

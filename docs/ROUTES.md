@@ -1,4 +1,4 @@
-# RoSH Memory frontend routes
+# GraphSieve frontend routes
 
 The React application uses `BrowserRouter` and supports direct links, browser history and refresh on each route. All pages require an authenticated session.
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 name: Bug report
-description: Report a reproducible problem in RoSH Memory.
+description: Report a reproducible problem in GraphSieve.
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
@@ -11,7 +11,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: RoSH Memory version / commit
+      label: GraphSieve version / commit
       placeholder: "0.7.0 or commit SHA"
     validations:
       required: true

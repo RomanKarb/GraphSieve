@@ -1,6 +1,6 @@
 # Code of Conduct
 
-The RoSH Memory project welcomes constructive participation from people with different backgrounds and experience levels.
+The GraphSieve project welcomes constructive participation from people with different backgrounds and experience levels.
 
 Expected behavior:
 

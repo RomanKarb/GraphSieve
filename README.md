@@ -1,4 +1,4 @@
-# RoSH Memory
+# GraphSieve
 
 
 ## Localization, appearance and backups
@@ -7,7 +7,7 @@
 - Russian and English translation dictionaries use stable keys; developers can add locale JSON files. Custom locale JSON is validated and saved in the current browser profile. See [Localization](docs/LOCALIZATION.md).
 - Scheduled/on-demand backups preserve the application database, media catalog structure, groups, permissions, graph/vector indexes, settings and SHA-256 fingerprints. Original media files are not copied. Optional AES-256-GCM encryption is available. See [Backups](docs/BACKUPS.md).
 
-**Локальная AI-библиотека фотографий, видео и воспоминаний.** RoSH Memory индексирует ваши медиакаталоги, извлекает метаданные, транскрибирует аудио, строит семантический поиск и граф взаимосвязей. Интерфейс работает в браузере на компьютере и в локальной сети.
+**Локальная AI-библиотека фотографий, видео и воспоминаний.** GraphSieve индексирует ваши медиакаталоги, извлекает метаданные, транскрибирует аудио, строит семантический поиск и граф взаимосвязей. Интерфейс работает в браузере на компьютере и в локальной сети.
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
@@ -90,7 +90,7 @@ Python вручную устанавливать не требуется: `УС�
 - `УСТАНОВИТЬ.bat` — загрузка локального Python runtime и установка зависимостей.
 - `ЗАПУСТИТЬ.bat` — запуск фоновой службы и автоматическое открытие веб-интерфейса.
 
-Остановка службы выполняется из веб-админки: **Настройки → Фоновая работа RoSH Memory → Остановить систему**. Контекстное меню Windows добавляется и удаляется из раздела настроек.
+Остановка службы выполняется из веб-админки: **Настройки → Фоновая работа GraphSieve → Остановить систему**. Контекстное меню Windows добавляется и удаляется из раздела настроек.
 
 > Установщик использует локальный каталог `.runtime`. Не удаляйте его, `backend/.venv`, `frontend/node_modules` и `backend/data` при обычном обновлении проекта.
 
@@ -147,7 +147,7 @@ ollama pull qwen2.5:7b
 ollama pull nomic-embed-text
 ```
 
-Названия моделей можно изменить в интерфейсе. Мультимодальная vision-модель должна поддерживать изображения. Условия лицензирования и использования весов моделей определяются авторами конкретной модели и не меняются лицензией RoSH Memory.
+Названия моделей можно изменить в интерфейсе. Мультимодальная vision-модель должна поддерживать изображения. Условия лицензирования и использования весов моделей определяются авторами конкретной модели и не меняются лицензией GraphSieve.
 
 Первый запуск `faster-whisper` может загрузить выбранную модель распознавания речи. Загрузка моделей требует интернета; сама обработка после загрузки выполняется локально.
 
@@ -171,7 +171,7 @@ Backend API по умолчанию остаётся на loopback-интерф�
 - `thumbnails/` и `frames/` — миниатюры и извлечённые кадры;
 - `auth_secret.key` — локальный секрет подписи access-токенов.
 
-Исходные медиафайлы остаются в подключённых каталогах. RoSH Memory не должен перемещать или переписывать оригиналы. При этом описания, OCR, транскрипции, эмбеддинги, миниатюры и метаданные сохраняются в локальной базе приложения.
+Исходные медиафайлы остаются в подключённых каталогах. GraphSieve не должен перемещать или переписывать оригиналы. При этом описания, OCR, транскрипции, эмбеддинги, миниатюры и метаданные сохраняются в локальной базе приложения.
 
 Если нужно вынести базу на другой диск, скопируйте `backend/.env.example` в `backend/.env` и измените пути **до первого запуска**, например:
 
@@ -223,7 +223,7 @@ GitHub Actions выполняет эти проверки при push и pull re
 
 ## Лицензия
 
-Исходный код RoSH Memory распространяется по **GNU General Public License v3.0 only (GPL-3.0-only)**. Полный текст находится в [LICENSE](LICENSE).
+Исходный код GraphSieve распространяется по **GNU General Public License v3.0 only (GPL-3.0-only)**. Полный текст находится в [LICENSE](LICENSE).
 
 GPLv3 разрешает запуск, изучение, изменение и распространение программы на условиях этой лицензии. При распространении модифицированных версий необходимо соблюдать требования GPLv3, в том числе предоставлять соответствующий исходный код и сохранять уведомления об авторских правах и лицензии.
 
@@ -244,7 +244,7 @@ Release 0.10.0 adds scene-aware video sampling, perceptual hashes, adaptive reso
 
 ## Processing architecture (0.11.0)
 
-RoSH Memory separates lightweight file discovery and hashing from AI inference.
+GraphSieve separates lightweight file discovery and hashing from AI inference.
 
 - Discovery records paths and metadata without running vision or speech models.
 - A persistent SQLite `hash_jobs` queue computes XXH3-128 (when `xxhash` is installed) and SHA-256 in one streaming pass.

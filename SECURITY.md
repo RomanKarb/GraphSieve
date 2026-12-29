@@ -20,7 +20,7 @@ Do not include real user media, passwords, cookies, refresh/access tokens, signi
 
 ## Deployment guidance
 
-- Do not expose RoSH Memory directly to the public internet.
+- Do not expose GraphSieve directly to the public internet.
 - Do not forward the client port from a router to the internet.
 - Plain HTTP on a LAN is not encrypted. Use a VPN and HTTPS/TLS for untrusted networks.
 - Keep `backend/.env`, `backend/data/`, `.runtime/`, and all database/secret files private.

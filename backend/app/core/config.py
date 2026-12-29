@@ -3,7 +3,7 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
-    app_name: str = "RoSH Memory"
+    app_name: str = "GraphSieve"
     database_url: str = "sqlite:///./data/rosh_memory.db"
     ollama_url: str = "http://127.0.0.1:11434"
     qdrant_url: str = "http://127.0.0.1:6333"

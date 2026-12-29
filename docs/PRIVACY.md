@@ -1,6 +1,6 @@
 # Privacy, 18+ content, and local data handling
 
-RoSH Memory is local-first. Original media is read from folders you explicitly connect; the application is not designed to upload personal media to a hosted RoSH service.
+GraphSieve is local-first. Original media is read from folders you explicitly connect; the application is not designed to upload personal media to a hosted RoSH service.
 
 ## Local data
 
@@ -8,7 +8,7 @@ The configured data directory (default: `backend/data/`) stores media metadata, 
 
 ## 18+ classification and hiding
 
-RoSH Memory has multiple independent privacy signals:
+GraphSieve has multiple independent privacy signals:
 
 1. **Manual media flag.** An administrator can mark any individual image or video as 18+. The flag belongs to the media record, not to its group membership.
 2. **Folder/path markers.** Explicit markers such as `18+`, `NSFW`, `adult`, and selected Russian terms cause media under that path to be hidden during scanning or monitoring.

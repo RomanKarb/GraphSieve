@@ -1,6 +1,6 @@
 # Advanced media pipeline
 
-RoSH Memory keeps the default installation lightweight. Advanced detectors are opt-in and never modify source media.
+GraphSieve keeps the default installation lightweight. Advanced detectors are opt-in and never modify source media.
 
 ## Pipeline
 
