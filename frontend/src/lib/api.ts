@@ -86,7 +86,7 @@ export const api = {
   dashboard: () => request<any>('/dashboard'),
   system: () => request<any>('/system'),
   service: () => request<any>('/system/service'),
-  systemLogs: (source='all',level='all',limit=300) => request<any>(`/system/logs?source=${source}&level=${level}&limit=${limit}`),
+  systemLogs: (source='all',level='all',limit=100,offset=0) => request<any>(`/system/logs?source=${encodeURIComponent(source)}&level=${encodeURIComponent(level)}&limit=${limit}&offset=${offset}`),
   recoverySettings: () => request<any>('/system/recovery'),
   saveRecoverySettings: (payload:any) => request<any>('/system/recovery',{method:'POST',body:JSON.stringify(payload)}),
   checkUpdatesNow: () => request<any>('/system/updates/check',{method:'POST'}),

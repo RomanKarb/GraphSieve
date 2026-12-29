@@ -463,7 +463,12 @@ def save_recovery_settings(payload: dict):
 
 
 @router.get('/system/logs', dependencies=[Depends(require_admin)])
-def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(300, ge=1, le=2000)):
+def get_system_logs(
+    source: str = "all",
+    level: str = "all",
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
     allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
     allowed_levels = {"all", "critical", "error", "warning", "info", "debug", "crash"}
     if source not in allowed_sources or level not in allowed_levels:
@@ -485,11 +490,11 @@ def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(
         "debug": ("DEBUG",),
     }
     for name, path in selected.items():
-        # Include rotated generations as well as the active file; oldest first.
+        # Include rotated generations as well as the active file; older generations come first.
         generations = [path.with_name(path.name + f".{index}") for index in range(4, 0, -1)] + [path]
         for generation in generations:
             try:
-                lines = generation.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+                lines = generation.read_text(encoding="utf-8", errors="replace").splitlines()
             except FileNotFoundError:
                 continue
             except Exception as exc:
@@ -500,9 +505,20 @@ def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(
                 detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
                 if level == "all" or detected == level:
                     rows.append({"source": name, "level": detected, "message": line})
-    rows = rows[-limit:]
-    return {"items": rows, "sources": {name: str(path) for name, path in paths.items()},
-            "count": len(rows), "updated_at": time.time()}
+    # The API returns newest entries first so the client can request older pages by offset.
+    rows.reverse()
+    total = len(rows)
+    page = rows[offset:offset + limit]
+    return {
+        "items": page,
+        "count": len(page),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < total,
+        "sources": {name: str(path) for name, path in paths.items()},
+        "updated_at": time.time(),
+    }
 
 
 def _update_preferences_path() -> Path:
