@@ -1491,7 +1491,7 @@ def processing(action:str):
         processor.resume()
     elif action=='stop':
         processor.stop()
-        hash_worker.stop()
+        hash_worker.pause()
     else:
         raise HTTPException(400,'Неизвестное действие')
     return {"running":processor.running or bool(hash_worker._thread and hash_worker._thread.is_alive()),
