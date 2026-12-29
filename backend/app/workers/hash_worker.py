@@ -161,12 +161,38 @@ class HashWorker:
                 job.status="done"; job.error=""; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                 # A catalog cancel may mark the in-flight hash row while this
                 # file is being read. Preserve the hash result, but do not enqueue AI.
-                auto_ai=bool(not was_cancelled and (job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at)))
+                # The old AI image path failed with NameError after calling a
+                # pHash function that was never imported. Recover that exact class
+                # of failed AI task once the primary file hashes are complete.
+                failed_phash_job=db.scalar(
+                    select(Job).where(
+                        Job.file_id==file_id,
+                        Job.status=='error',
+                        Job.error.ilike("%perceptual_hash%not defined%"),
+                    ).order_by(Job.id.desc()).limit(1)
+                )
+                auto_ai=bool(not was_cancelled and (
+                    job.queue_ai or (settings.auto_ai_analysis and not media.analyzed_at) or failed_phash_job
+                ))
                 job.queue_ai=False
                 if auto_ai:
                     ai_job=db.scalar(select(Job).where(Job.file_id==file_id, Job.status.in_(["queued","processing"])).limit(1))
                     if not ai_job:
-                        db.add(Job(file_id=file_id,status="queued",stage="queued"))
+                        if failed_phash_job:
+                            failed_phash_job.status='queued'
+                            failed_phash_job.stage='queued'
+                            failed_phash_job.error=''
+                            failed_phash_job.attempts=0
+                            failed_phash_job.retry_after=None
+                            failed_phash_job.lease_until=None
+                            failed_phash_job.worker_id=''
+                            failed_phash_job.heartbeat_at=datetime.utcnow()
+                            media.status='queued'
+                            media.stage='queued'
+                            media.progress=0
+                            media.error=''
+                        else:
+                            db.add(Job(file_id=file_id,status="queued",stage="queued"))
                 if settings.enable_nudenet:
                     nude_fingerprint=hashlib.sha256(f'{fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
                     nude_job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==file_id))
@@ -240,7 +266,7 @@ class HashWorker:
             # them responsive to the same pressure governor as AI inference.
             try:
                 from app.services.resource_scheduler import scheduler
-                allowed, wait_seconds, _ = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+                allowed, wait_seconds, _ = scheduler.allow_cpu_hash_task(low_resource_mode=settings.low_resource_mode)
                 if not allowed:
                     self._wake.wait(max(0.5, wait_seconds)); self._wake.clear()
                     continue

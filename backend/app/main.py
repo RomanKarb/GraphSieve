@@ -221,7 +221,26 @@ async def startup():
         db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE visual_embedding_jobs SET status='pending' WHERE status='processing'"))
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
-        db.execute(text("INSERT OR IGNORE INTO hash_jobs (file_id, status, attempts, queue_ai, error, worker_id, created_at, updated_at) SELECT id, 'pending', 0, 0, '', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM media_files WHERE is_missing = 0 AND (sha256 IS NULL OR sha256 = '')"))
+        # Recover every incomplete primary hash, not only a missing SHA-256.
+        # This covers older databases where XXH3, the content fingerprint or the
+        # hash_status flag was never committed after an interrupted worker run.
+        missing_core_sql = "(sha256 IS NULL OR sha256 = '' OR fast_hash IS NULL OR fast_hash = '' OR content_fingerprint IS NULL OR content_fingerprint = '' OR hash_status != 'done')"
+        db.execute(text(f"UPDATE media_files SET hash_status='pending' WHERE is_missing=0 AND {missing_core_sql}"))
+        db.execute(text(f"UPDATE hash_jobs SET status='pending', attempts=0, error='', retry_after=NULL, lease_until=NULL, worker_id='', perceptual_only=0 WHERE status!='processing' AND file_id IN (SELECT id FROM media_files WHERE is_missing=0 AND {missing_core_sql})"))
+        db.execute(text(f"INSERT OR IGNORE INTO hash_jobs (file_id, status, attempts, queue_ai, perceptual_only, error, worker_id, created_at, updated_at) SELECT id, 'pending', 0, 0, 0, '', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM media_files WHERE is_missing=0 AND {missing_core_sql}"))
+        # Retry only AI jobs failed by the old undefined pHash call, and only
+        # when the underlying file already has complete primary hashes. Files
+        # with missing hashes are retried by HashWorker after its backfill.
+        phash_nameerror_file_sql = """SELECT j.file_id FROM jobs j
+            JOIN media_files m ON m.id=j.file_id
+            WHERE j.status='error'
+              AND lower(j.error) LIKE '%perceptual_hash%not defined%'
+              AND m.is_missing=0 AND m.hash_status='done'
+              AND m.sha256 IS NOT NULL AND m.sha256!=''
+              AND m.fast_hash IS NOT NULL AND m.fast_hash!=''
+              AND m.content_fingerprint IS NOT NULL AND m.content_fingerprint!=''"""
+        db.execute(text(f"UPDATE media_files SET status='queued', stage='queued', progress=0, error='' WHERE id IN ({phash_nameerror_file_sql})"))
+        db.execute(text(f"UPDATE jobs SET status='queued', stage='queued', error='', attempts=0, retry_after=NULL, lease_until=NULL, worker_id='', heartbeat_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE status='error' AND lower(error) LIKE '%perceptual_hash%not defined%' AND file_id IN ({phash_nameerror_file_sql})"))
         db.execute(text("UPDATE media_files SET status='queued', stage='queued', progress=0 WHERE status='processing'"))
         db.execute(text("UPDATE catalogs SET scan_status='interrupted', scan_error='Сканирование было прервано перезапуском приложения' WHERE scan_status='scanning'"))
         has_jobs = db.scalar(select(models.Job.id).where(models.Job.status == 'queued').limit(1))

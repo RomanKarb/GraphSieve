@@ -651,6 +651,8 @@ function Processing({status,notify}:any){
  const [hasMore,setHasMore]=useState(false);
  const [loadingMore,setLoadingMore]=useState(false);
  const [hash,setHash]=useState<any>({running:false,current:null,counts:{}});
+ const [hashAudit,setHashAudit]=useState<any>({missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
+ const [hashBackfillBusy,setHashBackfillBusy]=useState(false);
  const [capabilities,setCapabilities]=useState<any>(null);
  const [catalogs,setCatalogs]=useState<any[]>([]);
  const [catalogCurrent,setCatalogCurrent]=useState<any>(null);
@@ -677,11 +679,12 @@ function Processing({status,notify}:any){
 
  const load=async()=>{
   try{
-   const [page,hashData,capabilityData,catalogData]=await Promise.all([
+   const [page,hashData,capabilityData,catalogData,auditData]=await Promise.all([
     api.jobs(0,Math.min(500,Math.max(100,jobs.length))),
     api.hashQueue(),
     api.processingCapabilities(),
-    api.processingCatalogs()
+    api.processingCatalogs(),
+    api.hashAudit()
    ]);
    const items=Array.isArray(page)?page:(page.items||[]);
    const merged=[...items,...jobs.filter((j:any)=>!items.some((item:any)=>item.id===j.id))];
@@ -691,6 +694,7 @@ function Processing({status,notify}:any){
    setJobCounts(page.counts||{});
    setHasMore(!!page.has_more||total>merged.length);
    setHash(hashData||{running:false,current:null,counts:{}});
+   setHashAudit(auditData||{missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
    setCapabilities(capabilityData||null);
    setCatalogs(catalogData.items||[]);
    setCatalogCurrent(catalogData.current||null);
@@ -744,6 +748,19 @@ function Processing({status,notify}:any){
  const retryAllHashes=async()=>{
   try{const r=await api.retryFailedHashes();notify(r.message);await openErrors('hash');load()}
   catch(e:any){notify(e.message)}
+ };
+ const rebuildMissingHashes=async()=>{
+  const core=Number(hashAudit.missing_core_hashes||0);
+  const phash=hashAudit.perceptual_enabled&&hashAudit.perceptual_available?Number(hashAudit.missing_perceptual_hashes||0):0;
+  if(!core&&!phash){notify('По проверке все обязательные хеши уже рассчитаны.');return}
+  if(!await askConfirm(`Поставить в очередь недостающие хеши? Основные SHA-256/XXH3: ${core}; perceptual pHash: ${phash}. Уже обрабатываемые файлы будут пропущены. Старые AI-задачи, упавшие именно из-за ошибки perceptual_hash, будут восстановлены после готовности основных хешей.`))return;
+  setHashBackfillBusy(true);
+  try{
+   const result=await api.rebuildMissingHashes(true);
+   notify(result.message||`В очередь добавлено: ${result.queued||0}`);
+   await load();
+  }catch(e:any){notify(e.message)}
+  finally{setHashBackfillBusy(false)}
  };
  const act=async(a:string)=>{
   if(a==='stop'&&!await askConfirm('Остановить глобальную очередь? Текущая операция завершится на безопасной контрольной точке.'))return;
@@ -837,6 +854,20 @@ function Processing({status,notify}:any){
     <span>Текущий этап: <b>{current.stage_label||statusLabel(current.stage)}</b></span>
     <span><b>{currentStageIndex||1}/{currentStageTotal}</b></span>
    </div>}
+   <div className="hash-backfill-row">
+    <div>
+     <b>Проверка полноты первого этапа</b>
+     <small>
+      Не хватает SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>
+      {hashAudit.perceptual_enabled&&hashAudit.perceptual_available&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
+      {hashAudit.perceptual_enabled&&!hashAudit.perceptual_available&&<> · <strong>ImageHash не установлен — pHash недоступен</strong></>}
+     </small>
+     <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
+    </div>
+    <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!hashAudit.perceptual_available||!Number(hashAudit.missing_perceptual_hashes||0)))}>
+     <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
+    </button>
+   </div>
    {(stageIsAi||stageIsHash)&&<div className="processing-stage-meta processing-stage-secondary">
     <span>{stageIsAi?'Хеширование выполняется отдельной очередью':'Текущий hash-файл'}</span>
     <span>{stageIsAi

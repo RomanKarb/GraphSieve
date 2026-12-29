@@ -1443,3 +1443,15 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
  .processing-stage-meta{align-items:flex-start;flex-direction:column;gap:4px}
  .processing-stage-secondary span:last-child{text-align:left}
 }
+
+
+.hash-backfill-row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:12px;padding:12px 13px;border:1px solid #35435a;border-radius:10px;background:rgba(13,20,31,.62)}
+.hash-backfill-row>div{display:flex;flex-direction:column;gap:4px;min-width:0}
+.hash-backfill-row b{font-size:10px;color:#e7edf7}
+.hash-backfill-row small{font-size:9px;color:#91a0b6;line-height:1.55}
+.hash-backfill-row small strong{color:#f3c08e;font-weight:750}
+.hash-backfill-row button{flex:0 0 auto}
+@media(max-width:680px){
+ .hash-backfill-row{align-items:flex-start;flex-direction:column}
+ .hash-backfill-row button{width:100%;justify-content:center}
+}
