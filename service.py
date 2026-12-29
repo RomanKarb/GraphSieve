@@ -174,63 +174,183 @@ def stop_child(proc: subprocess.Popen | None, name: str, log) -> None:
 
 
 
-def apply_project_update(manifest: dict, log) -> None:
-    """Download and install the published source archive, preserving local data/runtime."""
+def _run_hidden(args: list[str], *, cwd: Path, log, timeout: int) -> None:
+    options = {
+        "cwd": str(cwd), "check": True, "timeout": timeout,
+        "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(args, **options)
+
+
+def restore_project_update(snapshot: dict, log) -> None:
+    """Restore source files and the previous production frontend after a failed update."""
+    backup_dir = Path(snapshot["backup_dir"])
+    for relative in snapshot.get("created", []):
+        try:
+            (ROOT / relative).unlink(missing_ok=True)
+        except OSError as exc:
+            log.write(f"[{utc_now()}] rollback could not remove {relative}: {exc!r}\n")
+    for relative in snapshot.get("backed_up", []):
+        source = backup_dir / "files" / relative
+        destination = ROOT / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_file():
+            shutil.copy2(source, destination)
+    dist_backup = backup_dir / "frontend-dist"
+    dist_target = FRONTEND / "dist"
+    if snapshot.get("dist_backed_up") and dist_backup.is_dir():
+        if dist_target.exists():
+            shutil.rmtree(dist_target, ignore_errors=True)
+        shutil.copytree(dist_backup, dist_target)
+    # Reconcile package sets against the restored manifests after a failed update.
+    python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    requirements = ROOT / "backend" / "requirements.txt"
+    if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
+        try:
+            _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
+                        cwd=ROOT / "backend", log=log, timeout=1800)
+        except Exception as exc:
+            log.write(f"[{utc_now()}] dependency rollback warning (Python): {exc!r}\n")
+    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
+    if snapshot.get("frontend_dependencies_touched") and npm and (FRONTEND / "package.json").is_file():
+        try:
+            _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
+                        cwd=FRONTEND, log=log, timeout=1800)
+        except Exception as exc:
+            log.write(f"[{utc_now()}] dependency rollback warning (frontend): {exc!r}\n")
+    log.write(f"[{utc_now()}] previous application files restored from update snapshot\n")
+    log.flush()
+
+
+def notify_windows_update(version: str, log) -> None:
+    """Show a native Windows toast only after the updated stack passes its health checks."""
+    if os.name != "nt":
+        return
+    script = ROOT / "scripts" / "update-notification.ps1"
+    if not script.is_file():
+        log.write(f"[{utc_now()}] Windows notification script is missing\n")
+        log.flush()
+        return
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        return
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-File", str(script), "-Version", str(version)],
+            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True,
+        )
+    except Exception as exc:
+        log.write(f"[{utc_now()}] could not show Windows update notification: {exc!r}\n")
+        log.flush()
+
+
+def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
+                         timeout: float = 60.0) -> tuple[bool, str]:
+    api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
+    client_url = f"http://127.0.0.1:{client_port}/"
+    deadline = time.monotonic() + timeout
+    last_error = "Службы не ответили до истечения тайм-аута."
+    while time.monotonic() < deadline:
+        dead = [(name, proc.returncode) for name, proc in children.items() if proc.poll() is not None]
+        if dead:
+            return False, f"Процесс завершился при запуске: {dead}"
+        api_ok = health_ok(api_url)
+        client_ok = health_ok(client_url)
+        if api_ok and client_ok:
+            return True, ""
+        last_error = f"API={'OK' if api_ok else 'нет ответа'}, frontend={'OK' if client_ok else 'нет ответа'}"
+        time.sleep(0.75)
+    return False, last_error
+
+
+def apply_project_update(manifest: dict, log) -> dict:
+    """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
     updates_dir = RUNTIME / "updates"
     updates_dir.mkdir(parents=True, exist_ok=True)
     archive_path = updates_dir / "release.zip"
     extract_dir = updates_dir / "extracted"
+    backup_dir = updates_dir / f"rollback-{int(time.time())}"
     if extract_dir.exists():
         shutil.rmtree(extract_dir, ignore_errors=True)
-    log.write(f"[{utc_now()}] downloading update archive: {url}\\n"); log.flush()
-    request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
-    with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
-        shutil.copyfileobj(response, target)
-    with zipfile.ZipFile(archive_path) as archive:
-        archive.extractall(extract_dir)
-    roots = [p for p in extract_dir.iterdir() if p.is_dir()]
-    if len(roots) != 1:
-        raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
-    source_root = roots[0]
-    protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
-    for current, dirs, files in os.walk(source_root):
-        current_path = Path(current)
-        relative = current_path.relative_to(source_root)
-        dirs[:] = [d for d in dirs if d not in protected and not d.startswith(".pytest_cache")]
-        destination = ROOT / relative
-        destination.mkdir(parents=True, exist_ok=True)
-        for filename in files:
-            if filename in {".env", ".env.local"}:
-                continue
-            src = current_path / filename
-            dst = destination / filename
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if python.is_file():
-        requirements = ROOT / "backend" / "requirements.txt"
-        if requirements.is_file():
-            log.write(f"[{utc_now()}] ensuring pip and updating backend dependencies\\n"); log.flush()
-            subprocess.run([str(python), "-m", "ensurepip", "--upgrade"], cwd=str(ROOT / "backend"),
-                           check=True, timeout=300, stdout=log, stderr=subprocess.STDOUT)
-            subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)],
-                           cwd=str(ROOT / "backend"), check=True, timeout=1800,
-                           stdout=log, stderr=subprocess.STDOUT)
-    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
-    if not npm:
-        raise RuntimeError("Node.js/npm не найден. Обновление остановлено: production-сайт не был пересобран.")
-    log.write(f"[{utc_now()}] installing frontend dependencies before rebuilding production site\\n"); log.flush()
-    subprocess.run([npm, "install", "--include=dev", "--no-audit", "--no-fund"], cwd=str(FRONTEND),
-                   check=True, timeout=1800, stdout=log, stderr=subprocess.STDOUT)
-    log.write(f"[{utc_now()}] building updated production frontend\\n"); log.flush()
-    subprocess.run([npm, "run", "build"], cwd=str(FRONTEND), check=True, timeout=1800,
-                   stdout=log, stderr=subprocess.STDOUT)
-    if not (FRONTEND / "dist" / "index.html").is_file():
-        raise RuntimeError("Frontend build completed without frontend/dist/index.html.")
-    archive_path.unlink(missing_ok=True)
-    shutil.rmtree(extract_dir, ignore_errors=True)
-    log.write(f"[{utc_now()}] update installed: {manifest.get('version', 'unknown')}\\n"); log.flush()
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": [], "dist_backed_up": False, "python_dependencies_touched": False, "frontend_dependencies_touched": False}
+    try:
+        log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
+        request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
+            shutil.copyfileobj(response, target)
+        with zipfile.ZipFile(archive_path) as archive:
+            archive.extractall(extract_dir)
+        roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+        if len(roots) != 1:
+            raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
+        source_root = roots[0]
+        dist_target = FRONTEND / "dist"
+        if dist_target.is_dir():
+            shutil.copytree(dist_target, backup_dir / "frontend-dist")
+            snapshot["dist_backed_up"] = True
+        protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
+        for current, dirs, files in os.walk(source_root):
+            current_path = Path(current)
+            relative = current_path.relative_to(source_root)
+            dirs[:] = [d for d in dirs if d not in protected and not d.startswith(".pytest_cache")]
+            destination = ROOT / relative
+            destination.mkdir(parents=True, exist_ok=True)
+            for filename in files:
+                if filename in {".env", ".env.local"}:
+                    continue
+                src = current_path / filename
+                dst = destination / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                rel = str((relative / filename).as_posix())
+                if dst.is_file():
+                    backup = backup_dir / "files" / rel
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst, backup)
+                    snapshot["backed_up"].append(rel)
+                else:
+                    snapshot["created"].append(rel)
+                shutil.copy2(src, dst)
+
+        python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if python.is_file():
+            requirements = ROOT / "backend" / "requirements.txt"
+            if requirements.is_file():
+                log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
+                snapshot["python_dependencies_touched"] = True
+                _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
+                _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
+                            cwd=ROOT / "backend", log=log, timeout=1800)
+        npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
+        if not npm:
+            raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
+        log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
+        snapshot["frontend_dependencies_touched"] = True
+        _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
+                    cwd=FRONTEND, log=log, timeout=1800)
+        log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
+        _run_hidden([npm, "run", "build"], cwd=FRONTEND, log=log, timeout=1800)
+        if not (FRONTEND / "dist" / "index.html").is_file():
+            raise RuntimeError("Frontend build completed without frontend/dist/index.html.")
+        log.write(f"[{utc_now()}] update files installed; waiting for startup validation\n"); log.flush()
+        archive_path.unlink(missing_ok=True)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        return snapshot
+    except Exception:
+        try:
+            restore_project_update(snapshot, log)
+        except Exception as rollback_error:
+            log.write(f"[{utc_now()}] CRITICAL: update rollback failed: {rollback_error!r}\n")
+            log.flush()
+        raise
 
 def serve() -> int:
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
@@ -270,6 +390,8 @@ def serve() -> int:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     watchdog_process = None
     crash_restarts: list[float] = []
+    update_snapshot: dict | None = None
+    update_version: str | None = None
     try:
         if not health_ok("http://127.0.0.1:11434/api/tags"):
             ollama_exe = shutil.which("ollama") or shutil.which("ollama.exe")
@@ -312,6 +434,30 @@ def serve() -> int:
                     stdin=subprocess.DEVNULL, stdout=backend_log, stderr=subprocess.STDOUT, creationflags=flags)
                 children["frontend"] = subprocess.Popen(frontend_cmd, cwd=str(FRONTEND), env=env,
                     stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, creationflags=flags)
+                stack_ready, startup_error = wait_for_stack_ready(api_port, client_port, children)
+                if not stack_ready:
+                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\\n")
+                    manager_log.flush()
+                    stop_child(children.get("frontend"), "frontend", manager_log)
+                    stop_child(children.get("backend"), "backend", manager_log)
+                    if update_snapshot is not None:
+                        restore_project_update(update_snapshot, manager_log)
+                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        update_snapshot = None
+                        update_version = None
+                        write_json(state_file, {"running": False, "update_error": startup_error,
+                                                "updated_at": utc_now(), "recovered_previous_version": True})
+                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\\n")
+                        manager_log.flush()
+                        continue
+                    write_json(state_file, {"running": False, "error": startup_error, "updated_at": utc_now()})
+                    break
+                if update_snapshot is not None:
+                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks\\n")
+                    manager_log.flush()
+                    shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                    update_snapshot = None
+                    notify_windows_update(update_version or "новая версия", manager_log)
                 state = {
                     "running": True, "manager_pid": os.getpid(),
                     "backend_pid": children["backend"].pid, "frontend_pid": children["frontend"].pid,
@@ -384,14 +530,21 @@ def serve() -> int:
                     if should_update:
                         try:
                             manifest = json.loads(UPDATE_MANIFEST.read_text(encoding="utf-8"))
-                            apply_project_update(manifest, manager_log)
+                            update_version = str(manifest.get("version") or "unknown")
+                            update_snapshot = apply_project_update(manifest, manager_log)
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                         except Exception as exc:
-                            manager_log.write(f"[{utc_now()}] update failed: {exc!r}\\n")
+                            manager_log.write(f"[{utc_now()}] update failed and was rolled back: {exc!r}\\n")
                             manager_log.flush()
-                            write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}", "updated_at": utc_now()})
-                            break
+                            update_file.unlink(missing_ok=True)
+                            UPDATE_MANIFEST.unlink(missing_ok=True)
+                            update_snapshot = None
+                            update_version = None
+                            write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}",
+                                                    "updated_at": utc_now(), "recovered_previous_version": True})
+                            time.sleep(1.0)
+                            continue
                     manager_log.write(f"[{utc_now()}] restarting service stack\\n")
                     manager_log.flush()
                     time.sleep(1.0)
@@ -400,10 +553,24 @@ def serve() -> int:
                 write_json(state_file, state)
                 break
             except Exception as exc:
-                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\n")
+                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\\n")
                 manager_log.flush()
                 for name, proc in locals().get("children", {}).items():
                     stop_child(proc, name, manager_log)
+                if update_snapshot is not None:
+                    try:
+                        restore_project_update(update_snapshot, manager_log)
+                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        update_snapshot = None
+                        update_version = None
+                        write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
+                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\\n")
+                        manager_log.flush()
+                        time.sleep(1.0)
+                        continue
+                    except Exception as rollback_error:
+                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\\n")
+                        manager_log.flush()
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
     finally:
