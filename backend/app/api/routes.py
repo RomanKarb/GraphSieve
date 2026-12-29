@@ -1508,6 +1508,7 @@ async def models():
 
 @router.post('/models/pull')
 async def pull_model(payload:dict):
+    from app.services.realtime import hub
     name=str(payload.get('name','')).strip()
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}',name): raise HTTPException(400,'Некорректное имя модели')
     service=OllamaService()
