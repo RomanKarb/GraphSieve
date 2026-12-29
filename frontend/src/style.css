@@ -1145,3 +1145,127 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .compute-info svg{flex:0 0 16px;margin-top:1px;color:var(--accent)}
 .compute-mode-panel .gpu-install-card{margin-top:0}
 @media(max-width:680px){.compute-mode-control{grid-template-columns:1fr;gap:8px}.compute-mode-notes{grid-template-columns:1fr}.compute-mode-notes>div{padding:11px}}
+
+
+/* Settings controls: consistent switches and a single aligned update toolbar. */
+.switch-control{
+  position:relative;
+  display:inline-flex;
+  flex:0 0 44px;
+  width:44px;
+  height:25px;
+  box-sizing:border-box;
+  vertical-align:middle;
+}
+.switch-control input{
+  position:absolute;
+  inset:0;
+  z-index:2;
+  width:100%;
+  height:100%;
+  margin:0;
+  opacity:0;
+  cursor:pointer;
+}
+.switch-control>span{
+  position:relative;
+  display:block;
+  width:100%;
+  height:100%;
+  box-sizing:border-box;
+  border:1px solid #4a566c;
+  border-radius:999px;
+  background:#313a4b;
+  transition:background-color .2s ease,border-color .2s ease,box-shadow .2s ease;
+}
+.switch-control>span::after{
+  content:"";
+  position:absolute;
+  top:50%;
+  left:2px;
+  width:17px;
+  height:17px;
+  margin:0;
+  border-radius:50%;
+  background:#c2cada;
+  transform:translateY(-50%);
+  transition:transform .2s cubic-bezier(.2,.8,.2,1),background-color .2s ease;
+}
+.switch-control input:checked+span{
+  background:var(--accent);
+  border-color:color-mix(in srgb,var(--accent) 80%,white);
+  box-shadow:none;
+}
+.switch-control input:checked+span::after{
+  transform:translate(19px,-50%);
+  background:#fff;
+}
+.switch-control input:focus-visible+span{
+  outline:2px solid color-mix(in srgb,var(--accent) 75%,white);
+  outline-offset:3px;
+}
+.update-settings-card{
+  align-items:center!important;
+  gap:18px;
+}
+.update-controls{
+  display:flex;
+  align-items:center;
+  gap:12px;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+}
+.update-controls .update-toggle{
+  display:inline-flex;
+  flex-direction:row;
+  align-items:center;
+  justify-content:flex-start;
+  gap:10px;
+  min-height:38px;
+  color:var(--rm-muted,#929db0);
+  font-size:10px;
+  white-space:nowrap;
+}
+.update-controls .update-mode-control{
+  display:inline-flex;
+  flex-direction:row;
+  align-items:center;
+  gap:8px;
+  min-height:38px;
+  color:var(--rm-muted,#929db0);
+  font-size:10px;
+  white-space:nowrap;
+}
+.update-controls .update-mode-control select{
+  height:38px;
+  min-height:38px;
+  box-sizing:border-box;
+  padding:0 32px 0 10px;
+}
+.update-controls .inline-actions{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.update-controls .inline-actions button{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  height:38px;
+  min-height:38px;
+  box-sizing:border-box;
+  padding:0 12px;
+  white-space:nowrap;
+}
+.update-controls>small{
+  flex:0 0 100%;
+  text-align:right;
+}
+@media(max-width:760px){
+  .update-settings-card{flex-direction:column;align-items:stretch!important}
+  .update-controls{justify-content:flex-start;align-items:stretch;flex-direction:column}
+  .update-controls .update-toggle,.update-controls .update-mode-control{justify-content:space-between;width:100%;white-space:normal}
+  .update-controls .update-mode-control select{flex:1;min-width:0}
+  .update-controls .inline-actions{flex-wrap:wrap}
+  .update-controls>small{text-align:left}
+}
