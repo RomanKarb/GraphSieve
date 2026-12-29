@@ -65,6 +65,7 @@ class MediaFile(Base):
     adult_source: Mapped[str] = mapped_column(String(30), default="none")
     is_missing: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     error: Mapped[str] = mapped_column(Text, default="")
     thumbnail: Mapped[str] = mapped_column(String(4096), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
