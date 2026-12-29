@@ -1106,7 +1106,7 @@ def delete_catalog(catalog_id:int,db:Session=Depends(get_db)):
 def import_files(payload:dict,db:Session=Depends(get_db)):
     paths=payload.get('paths') or []
     if not isinstance(paths,list) or not paths: raise HTTPException(400,'Список путей пуст')
-    imported=0; skipped=0; errors=[]
+    imported=0; skipped=0; errors=[]; changed_items=[]
     allowed={x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
     for raw in paths[:500]:
         try:
@@ -1114,16 +1114,21 @@ def import_files(payload:dict,db:Session=Depends(get_db)):
             if not path.is_file() or path.suffix.lower() not in allowed:
                 errors.append({"path":str(raw),"error":"Файл не найден или формат не поддерживается"}); continue
             resolved=str(path.resolve())
-            if db.scalar(select(MediaFile.id).where(MediaFile.path==resolved)):
-                skipped+=1; continue
+            existing=db.scalar(select(MediaFile).where(MediaFile.path==resolved))
+            if existing:
+                skipped+=1; changed_items.append({'id':existing.id,'path':existing.path,'name':existing.name,'media_type':existing.media_type}); continue
             stat=path.stat(); kind='video' if path.suffix.lower() in VIDEO else 'image'
             media=MediaFile(path=resolved,name=path.name,extension=path.suffix.lower(),media_type=kind,size=stat.st_size,mtime=stat.st_mtime,status='queued')
             db.add(media); db.flush()
             hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
+            changed_items.append({'id':media.id,'path':media.path,'name':media.name,'media_type':media.media_type})
             imported+=1
         except Exception as exc: errors.append({"path":str(raw),"error":str(exc)})
     db.commit()
     if imported: hash_worker.wake()
+    if changed_items:
+        from app.services.realtime import hub
+        hub.publish_threadsafe({'type':'library.changed','reason':'external-media-import','catalogs':[],'files':changed_items,'imported':imported,'skipped':skipped})
     return {"imported":imported,"skipped":skipped,"errors":errors,"hashing_queued":bool(imported),"ai_analysis_queued":bool(imported and settings.auto_ai_analysis)}
 
 
