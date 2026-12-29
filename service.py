@@ -564,6 +564,7 @@ def serve() -> int:
                     watchdog_stop_file.write_text("updater handoff", encoding="utf-8")
                     if watchdog_process is not None:
                         stop_child(watchdog_process, "watchdog", manager_log)
+                        (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
                         watchdog_process = None
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
@@ -671,6 +672,7 @@ def serve() -> int:
                                 watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
                                 if watchdog_process is not None:
                                     stop_child(watchdog_process, "watchdog", manager_log)
+                                    (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
                                     watchdog_process = None
                             write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}",
                                                     "updated_at": utc_now(), "recovered_previous_version": not rollback_failed,
@@ -710,6 +712,7 @@ def serve() -> int:
                         watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
                         if watchdog_process is not None:
                             stop_child(watchdog_process, "watchdog", manager_log)
+                            (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
                             watchdog_process = None
                         write_json(state_file, {"running": False, "error": str(exc), "rollback_error": str(rollback_error),
                                                 "rollback_backup": update_snapshot.get("backup_dir"), "updated_at": utc_now(),
@@ -721,6 +724,7 @@ def serve() -> int:
         if watchdog_process is not None and watchdog_process.poll() is None:
             if stop_file.exists() or UPDATE_REQUEST.exists() or watchdog_stop_file.exists():
                 stop_child(watchdog_process, "watchdog", manager_log)
+                (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
         if managed_ollama is not None:
             stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
         pid_file.unlink(missing_ok=True)
