@@ -1251,6 +1251,24 @@ def hash_queue_status():
     """Operational status for the persistent, lightweight hashing queue."""
     return hash_worker.status()
 
+@router.get('/queue/hash-errors')
+def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    total=int(db.scalar(select(func.count(HashJob.id)).where(HashJob.status=='failed')) or 0)
+    rows=db.scalars(select(HashJob).where(HashJob.status=='failed').order_by(HashJob.id.desc()).offset(offset).limit(limit)).all()
+    output=[]
+    for item in rows:
+        media=db.get(MediaFile,item.file_id)
+        if not media: continue
+        state=media_adult_state(db,media,actor,_current_session(request))
+        if state=='forbidden': continue
+        output.append({'id':item.id,'file_id':item.file_id,
+                       'file':'Контент 18+' if state=='locked' else media.name,
+                       'path':'' if state=='locked' else media.path,
+                       'error':'' if state=='locked' else item.error,
+                       'attempts':item.attempts,'status':item.status,'stage':'hashing'})
+    return {'items':output,'total':total,'offset':offset,'limit':limit,'has_more':offset+len(rows)<total}
+
+
 @router.get('/duplicates/visual')
 def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     threshold=max(0,min(16,int(threshold)))
