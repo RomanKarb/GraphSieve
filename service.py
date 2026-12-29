@@ -251,7 +251,7 @@ def serve() -> int:
                     "started_at": utc_now(), "updated_at": utc_now(), "lan_enabled": cfg["lan_enabled"],
                     "stopping": False, "restart_requested": False,
                     "client_port": client_port, "api_port": api_port,
-                    "urls": {"admin": f"http://127.0.0.1:{cGraphSieve",
+                    "urls": {"admin": f"http://127.0.0.1:{client_port}",
                              "lan": [f"http://{ip}:{client_port}" for ip in addresses]},
                 }
                 write_json(state_file, state)
@@ -260,7 +260,7 @@ def serve() -> int:
                 failure = None
                 while True:
                     if stop_file.exists():
-                        manager_log.write(GraphSieve()}] stop request received\n")
+                        manager_log.write(f"[{utc_now()}] stop request received\n")
                         state["stopping"] = True
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
