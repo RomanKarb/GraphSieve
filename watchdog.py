@@ -57,12 +57,13 @@ def start_manager() -> subprocess.Popen:
     flags = 0
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    return subprocess.Popen(
-        [str(python), str(ROOT / "service.py"), "serve"],
-        cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=flags,
-    )
+    with LOG.open("a", encoding="utf-8", buffering=1) as log_stream:
+        return subprocess.Popen(
+            [str(python), str(ROOT / "service.py"), "serve"],
+            cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
+            stdout=log_stream, stderr=subprocess.STDOUT,
+            creationflags=flags,
+        )
 
 
 def main() -> int:
