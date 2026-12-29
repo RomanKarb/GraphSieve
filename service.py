@@ -111,7 +111,7 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
         pass
     watchdog_script = ROOT / "watchdog.py"
     if not watchdog_script.is_file():
-        log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\\n")
+        log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\n")
         log.flush()
         return None
     flags = 0
@@ -121,11 +121,11 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
         proc = subprocess.Popen([str(python), str(watchdog_script)], cwd=str(ROOT), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, close_fds=True)
-        log.write(f"[{utc_now()}] [INFO] independent watchdog started pid={proc.pid}\\n")
+        log.write(f"[{utc_now()}] [INFO] independent watchdog started pid={proc.pid}\n")
         log.flush()
         return proc
     except Exception as exc:
-        log.write(f"[{utc_now()}] [ERROR] failed to start watchdog: {exc!r}\\n")
+        log.write(f"[{utc_now()}] [ERROR] failed to start watchdog: {exc!r}\n")
         log.flush()
         return None
 
@@ -227,31 +227,6 @@ def restore_project_update(snapshot: dict, log) -> None:
     log.flush()
 
 
-def notify_windows_update(version: str, log) -> None:
-    """Show a native Windows toast only after the updated stack passes its health checks."""
-    if os.name != "nt":
-        return
-    script = ROOT / "scripts" / "update-notification.ps1"
-    if not script.is_file():
-        log.write(f"[{utc_now()}] Windows notification script is missing\n")
-        log.flush()
-        return
-    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
-    if not powershell:
-        return
-    try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(
-            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-WindowStyle", "Hidden", "-File", str(script), "-Version", str(version)],
-            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True,
-        )
-    except Exception as exc:
-        log.write(f"[{utc_now()}] could not show Windows update notification: {exc!r}\n")
-        log.flush()
-
-
 def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
                          timeout: float = 60.0) -> tuple[bool, str]:
     api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
@@ -336,7 +311,7 @@ def start_update_handoff(snapshot: dict, version: str, log) -> int:
         cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
         stdout=log, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True,
     )
-    log.write(f"[{utc_now()}] update handoff coordinator started pid={proc.pid}; it will relaunch the new supervisor after this process exits\\n")
+    log.write(f"[{utc_now()}] update handoff coordinator started pid={proc.pid}; it will relaunch the new supervisor after this process exits\n")
     log.flush()
     return proc.pid
 
@@ -513,7 +488,7 @@ def serve() -> int:
                     stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, creationflags=flags)
                 stack_ready, startup_error = wait_for_stack_ready(api_port, client_port, children)
                 if not stack_ready:
-                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\\n")
+                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\n")
                     manager_log.flush()
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
@@ -524,13 +499,13 @@ def serve() -> int:
                         update_version = None
                         write_json(state_file, {"running": False, "update_error": startup_error,
                                                 "updated_at": utc_now(), "recovered_previous_version": True})
-                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\\n")
+                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\n")
                         manager_log.flush()
                         continue
                     write_json(state_file, {"running": False, "error": startup_error, "updated_at": utc_now()})
                     break
                 if update_snapshot is not None:
-                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks; handing off to the updated supervisor\\n")
+                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks; handing off to the updated supervisor\n")
                     manager_log.flush()
                     # The currently running Python interpreter has the OLD service.py loaded in
                     # memory. Stop the old watchdog and children, then let a separate process wait
@@ -545,7 +520,7 @@ def serve() -> int:
                     try:
                         helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log)
                     except Exception as handoff_error:
-                        manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\\n")
+                        manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\n")
                         manager_log.flush()
                         restore_project_update(update_snapshot, manager_log)
                         shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
@@ -555,7 +530,7 @@ def serve() -> int:
                         continue
                     write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
                                             "handoff_pid": helper_pid, "updated_at": utc_now()})
-                    manager_log.write(f"[{utc_now()}] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\\n")
+                    manager_log.write(f"[{utc_now()}] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\n")
                     manager_log.flush()
                     break
                 state = {
@@ -582,7 +557,7 @@ def serve() -> int:
                         break
                     if restart_file.exists() or update_file.exists():
                         should_update = update_file.exists()
-                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\\n")
+                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
                         state["updating"] = should_update
@@ -612,14 +587,14 @@ def serve() -> int:
                         crash_restarts = [value for value in crash_restarts if now - value < 3600]
                         if len(crash_restarts) < 5:
                             crash_restarts.append(now)
-                            manager_log.write(f"[{utc_now()}] [WARNING] child crash detected; restarting stack ({len(crash_restarts)}/5 per hour): {failure}\\n")
+                            manager_log.write(f"[{utc_now()}] [WARNING] child crash detected; restarting stack ({len(crash_restarts)}/5 per hour): {failure}\n")
                             manager_log.flush()
                             state.update({"running": False, "recovering": True, "error": failure, "updated_at": utc_now()})
                             write_json(state_file, state)
                             time.sleep(min(15, 2 ** len(crash_restarts)))
                             continue
                         watchdog_stop_file.write_text("restart limit reached", encoding="ascii")
-                        manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\\n")
+                        manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\n")
                         manager_log.flush()
                     state.update({"running": False, "error": failure, "stopped_at": utc_now(), "updated_at": utc_now()})
                     write_json(state_file, state)
@@ -635,7 +610,7 @@ def serve() -> int:
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                         except Exception as exc:
-                            manager_log.write(f"[{utc_now()}] update failed and was rolled back: {exc!r}\\n")
+                            manager_log.write(f"[{utc_now()}] update failed and was rolled back: {exc!r}\n")
                             manager_log.flush()
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
@@ -645,7 +620,7 @@ def serve() -> int:
                                                     "updated_at": utc_now(), "recovered_previous_version": True})
                             time.sleep(1.0)
                             continue
-                    manager_log.write(f"[{utc_now()}] restarting service stack\\n")
+                    manager_log.write(f"[{utc_now()}] restarting service stack\n")
                     manager_log.flush()
                     time.sleep(1.0)
                     continue
@@ -653,7 +628,7 @@ def serve() -> int:
                 write_json(state_file, state)
                 break
             except Exception as exc:
-                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\\n")
+                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\n")
                 manager_log.flush()
                 for name, proc in locals().get("children", {}).items():
                     stop_child(proc, name, manager_log)
@@ -664,12 +639,12 @@ def serve() -> int:
                         update_snapshot = None
                         update_version = None
                         write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
-                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\\n")
+                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\n")
                         manager_log.flush()
                         time.sleep(1.0)
                         continue
                     except Exception as rollback_error:
-                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\\n")
+                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\n")
                         manager_log.flush()
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
