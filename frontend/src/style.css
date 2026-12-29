@@ -1093,3 +1093,10 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:5px}
 .update-settings-card{align-items:flex-start!important;gap:18px}.update-controls{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;justify-content:flex-end}.update-controls label:not(.check-line){display:flex;flex-direction:column;gap:6px;font-size:10px;color:var(--rm-muted,#929db0)}.update-controls select{min-width:210px;padding:9px 10px;border:1px solid var(--rm-border,#344057);border-radius:8px;background:var(--rm-input,#0d121c);color:var(--rm-text,#eef1f7);font-size:10px}
 @media(max-width:760px){.notification-card{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:auto}.update-settings-card{flex-direction:column;align-items:stretch!important}.update-controls{justify-content:flex-start;align-items:stretch;flex-direction:column}.update-controls select{width:100%}.dialog-card{padding:20px}}
+
+
+/* Toasts and actionable notices share one notification visual language. */
+.toast,.notification-card{background:var(--rm-surface,#151b28)!important;border:1px solid var(--rm-border,#344057)!important;color:var(--rm-text,#eef1f7)!important;border-radius:14px!important;box-shadow:0 18px 55px #0009!important;backdrop-filter:blur(18px)}
+.toast{min-height:48px;max-width:min(430px,calc(100vw - 32px));font-size:11px!important}
+.notification-card{bottom:82px}
+@media(max-width:760px){.notification-card{bottom:calc(72px + env(safe-area-inset-bottom))}}
