@@ -487,7 +487,15 @@ class Processor:
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
+            job=db.get(Job,job_id)
             path=media.path; name=media.name; ext=media.extension
+            plan=pipeline_stages(media.media_type)
+            resume_from_stage=str(job.resume_from_stage or 'metadata') if job else 'metadata'
+            if resume_from_stage not in plan:
+                resume_from_stage='metadata'
+            resume_index=plan.index(resume_from_stage)
+            def should_run(stage_name):
+                return stage_name in plan and plan.index(stage_name)>=resume_index
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
             # Bump this whenever the order or semantics of the analysis pipeline changes.
             # Older "completed" records must not be skipped under the new evidence-first flow.
@@ -499,27 +507,29 @@ class Processor:
                 f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}|"
                 f"audio_engine={module_registry.state.get('audio_engine','faster_whisper') if module_registry else 'unknown'}"
             ).encode('utf-8')).hexdigest()
-            if media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
+            if not (job and job.resume_from_stage) and media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
                 job=db.get(Job,job_id)
                 if job:
                     job.status='completed'; job.stage='skipped_cached'; job.error=''; job.lease_until=None
                 db.commit()
                 return
             if not Path(path).is_file(): raise FileNotFoundError(path)
-            self._stage(db,job_id,media,'metadata',5)
-            size=Path(path).stat().st_size
-            if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
-            meta=await asyncio.to_thread(extract_metadata,path)
-            if not meta.get('taken_at'):
-                # Preserve a usable timeline while explicitly marking the weaker filesystem timestamp.
-                meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
-                meta['date_source']='filesystem_mtime'
-            media.taken_at=meta.get('taken_at')
-            media.date_source=meta.get('date_source','unknown')
-            media.duration=float(meta.get('duration') or 0)
-            media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
-            media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
-            await self._pause_checkpoint()
+            if should_run('metadata'):
+                self._stage(db,job_id,media,'metadata',5)
+                size=Path(path).stat().st_size
+                if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
+                meta=await asyncio.to_thread(extract_metadata,path)
+                if not meta.get('taken_at'):
+                    # Preserve a usable timeline while explicitly marking the weaker filesystem timestamp.
+                    meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
+                    meta['date_source']='filesystem_mtime'
+                media.taken_at=meta.get('taken_at')
+                media.date_source=meta.get('date_source','unknown')
+                media.duration=float(meta.get('duration') or 0)
+                media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
+                media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+                await self._pause_checkpoint()
+    
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
@@ -529,6 +539,8 @@ class Processor:
                 media.sha256=digest.hexdigest()
                 canonical=db.scalar(select(MediaFile).where(MediaFile.sha256==media.sha256,MediaFile.id!=media.id).order_by(MediaFile.id).limit(1))
                 media.duplicate_of=canonical.id if canonical else None
+            if should_run('metadata'):
+                db.commit()
             catalogs=db.scalars(select(Catalog)).all()
             catalog=max((c for c in catalogs if path==c.path or path.startswith(c.path.rstrip('/\\')+os.sep)),key=lambda c:len(c.path),default=None)
             catalog_path=catalog.path if catalog else str(Path(path).parent)
