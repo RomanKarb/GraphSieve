@@ -413,13 +413,9 @@ class Processor:
             await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
             await self._pause_checkpoint()
-            if settings.enable_perceptual_hash:
-                phash=await asyncio.to_thread(perceptual_hash,path)
-                await self._pause_checkpoint()
-                with SessionLocal() as hash_db:
-                    item=hash_db.get(MediaFile,file_id)
-                    if item: item.perceptual_hash=phash; hash_db.commit()
-
+            # Perceptual hashes belong to the dedicated HashWorker stage.
+            # AI analysis must never recompute them or fail if ImageHash is absent.
+            # The first-stage worker fills missing pHash values independently.
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
                 if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
