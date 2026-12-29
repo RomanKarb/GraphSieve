@@ -186,7 +186,8 @@ async def _update_monitor():
 
 @app.on_event('startup')
 async def startup():
-    global update_monitor_task\n    hub.bind(asyncio.get_running_loop())
+    global update_monitor_task
+    hub.bind(asyncio.get_running_loop())
     processor.bind_loop(asyncio.get_running_loop())
     config_path = DATA_DIR / 'model_config.json'
     if config_path.exists():
