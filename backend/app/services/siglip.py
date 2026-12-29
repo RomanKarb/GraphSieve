@@ -24,9 +24,24 @@ class SigLIPEncoder:
         import torch
         from transformers import AutoProcessor, AutoModel
         requested=settings.siglip_device
-        if requested=='auto':
+        compute_mode=getattr(settings,'compute_device_mode','auto')
+        if compute_mode=='cpu':
+            device='cpu'
+        elif compute_mode=='gpu':
+            device='cuda'
+        elif requested=='auto':
             device='cuda' if torch.cuda.is_available() else 'cpu'
-        else: device=requested
+            if device=='cuda':
+                try:
+                    from app.services.resource_scheduler import scheduler
+                    snap=scheduler.snapshot()
+                    free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
+                    if free_vram < max(settings.resource_gpu_free_mb,1200):
+                        device='cpu'
+                except Exception:
+                    pass
+        else:
+            device=requested
         if device=='cuda' and not torch.cuda.is_available(): device='cpu'
         self._processor=AutoProcessor.from_pretrained(settings.siglip_model)
         model=AutoModel.from_pretrained(settings.siglip_model)

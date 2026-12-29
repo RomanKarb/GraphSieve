@@ -162,6 +162,16 @@ class HashWorker:
             db.query(HashJob).filter(HashJob.status=="processing", HashJob.lease_until < datetime.utcnow()).update({"status":"pending","worker_id":"","lease_until":None}, synchronize_session=False)
             db.commit()
         while not self._stop.is_set():
+            # SHA-256 and XXH3 are CPU/disk workloads, not CUDA kernels. Keep
+            # them responsive to the same pressure governor as AI inference.
+            try:
+                from app.services.resource_scheduler import scheduler
+                allowed, wait_seconds, _ = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+                if not allowed:
+                    self._wake.wait(max(0.5, wait_seconds)); self._wake.clear()
+                    continue
+            except Exception:
+                pass
             claimed=self._claim()
             if claimed:
                 self._process(*claimed)

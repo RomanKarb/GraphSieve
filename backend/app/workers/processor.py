@@ -488,11 +488,29 @@ class Processor:
             engine=registry.get('audio_engine','faster_whisper')
             model_name=settings.whisper_model
             if not module_registry.is_enabled(engine if engine in {'faster_whisper','whisperx','vosk','whisper_cpp'} else 'faster_whisper'):return ''
+            # faster-whisper / WhisperX can use CUDA. Select it only when the
+            # configured policy allows it and the GPU has enough free VRAM.
+            whisper_device='cpu'
+            whisper_compute='int8'
+            if getattr(settings,'compute_device_mode','auto') in {'auto','gpu','balanced'}:
+                try:
+                    import ctranslate2
+                    from app.services.resource_scheduler import scheduler
+                    snap=scheduler.snapshot()
+                    free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
+                    if ctranslate2.get_cuda_device_count()>0 and free_vram>=max(settings.resource_gpu_free_mb,1200):
+                        whisper_device='cuda'; whisper_compute='float16'
+                except Exception:
+                    pass
             if engine=='whisperx':
                 import whisperx
-                cache_key=f'whisperx:{model_name}'
+                cache_key=f'whisperx:{model_name}:{whisper_device}:{whisper_compute}'
                 if self._whisper_model is None or self._whisper_name!=cache_key:
-                    self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,'cpu',compute_type='int8')
+                    try:
+                        self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,whisper_device,compute_type=whisper_compute)
+                    except Exception:
+                        whisper_device='cpu'; whisper_compute='int8'; cache_key=f'whisperx:{model_name}:cpu:int8'
+                        self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,'cpu',compute_type='int8')
                     self._whisper_name=cache_key
                 def run_whisperx():
                     result=self._whisper_model.transcribe(path,batch_size=2)
@@ -528,9 +546,13 @@ class Processor:
                     return (p.stdout or '').strip() if p.returncode==0 else ''
                 return await asyncio.to_thread(run_cpp)
             from faster_whisper import WhisperModel
-            cache_key=f'faster-whisper:{model_name}'
+            cache_key=f'faster-whisper:{model_name}:{whisper_device}:{whisper_compute}'
             if self._whisper_model is None or self._whisper_name!=cache_key:
-                self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
+                try:
+                    self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device=whisper_device,compute_type=whisper_compute)
+                except Exception:
+                    whisper_device='cpu'; whisper_compute='int8'; cache_key=f'faster-whisper:{model_name}:cpu:int8'
+                    self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
                 self._whisper_name=cache_key
             def run():
                 segments,info=self._whisper_model.transcribe(path,language=None,vad_filter=True,beam_size=3)
