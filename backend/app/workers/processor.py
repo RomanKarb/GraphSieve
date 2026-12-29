@@ -160,12 +160,16 @@ class Processor:
         if self.reset_target_job_id == job_id:
             self.reset_target_job_id = None
 
-    def request_reset_current(self) -> dict:
+    def request_reset_current(self, expected_job_id: int | None = None) -> dict:
         current = self.current or {}
         job_id = current.get("job_id")
         file_id = current.get("file_id")
         if not job_id or not file_id:
             raise RuntimeError("Сейчас нет активного AI-файла, который можно перезапустить.")
+        if expected_job_id is not None and int(job_id) != int(expected_job_id):
+            raise RuntimeError("Активный файл уже сменился. Обнови страницу и проверь текущую задачу.")
+        if self.reset_target_job_id is not None:
+            raise RuntimeError("Перезапуск текущего файла уже запрошен.")
         self.reset_target_job_id = int(job_id)
         return {"job_id": int(job_id), "file_id": int(file_id), "name": current.get("name") or Path(current.get("path") or "").name}
 
