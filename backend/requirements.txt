@@ -11,7 +11,7 @@ faster-whisper==1.1.1
 qdrant-client==1.13.3
 kuzu==0.11.3
 pytesseract==0.3.13
-opencv-python-headless==4.10.0.84
+opencv-python-headless==5.1.0.95
 psutil>=7.2.2
 argon2-cffi>=23.1.0,<26
 PyJWT>=2.10.1,<3
