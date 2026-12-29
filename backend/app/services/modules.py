@@ -45,13 +45,20 @@ def _run_python_package_manager(action: str, packages: list[str], timeout: int, 
  target_python = python_executable or sys.executable
  # uv's pip-compatible output can announce a multi-gigabyte wheel and then stay silent.
  # For CUDA torch use pip's byte progress + ETA and retain its cache across restarts.
- if action == 'install' and force_reinstall and packages == ['torch']:
+ if action == 'install' and packages == ['torch'] and index_url:
+  # Always use pip for torch wheels: unlike uv's terse output, pip exposes byte-level
+  # download progress. Upgrade (not force-reinstall) keeps the current CPU wheel intact
+  # until the CUDA wheel and its dependencies have been downloaded and resolved.
   bootstrap=subprocess.run([target_python,'-m','ensurepip','--upgrade'],capture_output=True,text=True,timeout=300,cwd=str(_project_root()))
   if bootstrap.returncode != 0:
    detail=(bootstrap.stderr or bootstrap.stdout or 'ensurepip недоступен').strip()[-2000:]
    raise RuntimeError(f'Не удалось подготовить pip в окружении проекта: {detail}')
-  command=[target_python,'-m','pip','install','--force-reinstall','--progress-bar','on','--retries','10','--timeout','120']
-  if index_url: command.extend(['--index-url',index_url])
+  command=[target_python,'-m','pip','install','--progress-bar','on','--retries','10','--timeout','120','--disable-pip-version-check','--no-input']
+  if force_reinstall:
+   command.extend(['--force-reinstall','--no-deps'])
+  else:
+   command.extend(['--upgrade'])
+  command.extend(['--index-url',index_url])
   command.extend(packages)
   return _stream_process(command,timeout,log,cwd=str(_project_root())) if log else subprocess.run(command,capture_output=True,text=True,timeout=timeout,cwd=str(_project_root()))
  uv = _uv_executable()
@@ -85,19 +92,26 @@ def _stream_process(command, timeout, log=None, cwd=None):
                                encoding='utf-8', errors='replace', bufsize=0, cwd=cwd,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
     lines=[]
-    watchdog=threading.Timer(timeout, lambda: process.kill() if process.poll() is None else None)
-    watchdog.daemon=True; watchdog.start()
+    timed_out=threading.Event()
+    def stop_process():
+        if process.poll() is None:
+            timed_out.set()
+            try: process.kill()
+            except OSError: pass
+    watchdog=threading.Timer(timeout, stop_process)
+    watchdog.daemon=True
+    watchdog.start()
     try:
-        # pip renders its progress bar with carriage returns, not newlines.
-        # Read incrementally and split on both delimiters so byte progress/ETA
-        # reaches the WebSocket while the large CUDA wheel is downloading.
+        # pip progress bars use carriage returns; normal logs use newlines.
+        # Split on actual control characters to stream byte progress to the UI.
         pending=''
         while True:
             char=process.stdout.read(1)
             if char=='':
                 break
-            if char in ('\\r','\\n'):
-                line=pending.strip(); pending=''
+            if char in ('\r','\n'):
+                line=pending.strip()
+                pending=''
                 if line:
                     lines.append(line)
                     if log: log(line)
@@ -107,15 +121,23 @@ def _stream_process(command, timeout, log=None, cwd=None):
             lines.append(pending.strip())
             if log: log(pending.strip())
         code=process.wait()
+        if timed_out.is_set():
+            message=f'Установка превысила лимит времени {timeout} секунд; процесс остановлен.'
+            if log: log(message)
+            raise subprocess.TimeoutExpired(command,timeout,output='\n'.join(lines))
         if code != 0 and log:
             log(f'Процесс завершился с кодом {code}.')
     except Exception:
-        process.kill(); process.wait(); raise
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
     finally:
         watchdog.cancel()
-    output='\\n'.join(lines)
+        if process.stdout:
+            process.stdout.close()
+    output='\n'.join(lines)
     return subprocess.CompletedProcess(command, code, output, '')
-
 
 
 class ModuleRegistry:
@@ -395,6 +417,8 @@ class ModuleRegistry:
      driver=subprocess.run([nvidia_smi,'--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],capture_output=True,text=True,timeout=15)
      if driver.returncode==0 and driver.stdout.strip(): gpu_info=driver.stdout.strip().splitlines()[0]
     except Exception: pass
+   if not gpu_info and runtime and runtime.get('cuda') and runtime.get('available') and runtime.get('operation_test'):
+    gpu_info=str(runtime.get('device') or 'NVIDIA GPU')+' (подтверждена рабочим CUDA runtime PyTorch)'
    if not gpu_info:
     say('Совместимая NVIDIA CUDA-видеокарта не обнаружена. Оставляю существующий PyTorch без изменений; если PyTorch отсутствует, установлю CPU-сборку.')
     if runtime and runtime.get('cuda') is None:
@@ -415,7 +439,7 @@ class ModuleRegistry:
     say('Обнаружена CPU-сборка PyTorch. Заменяю её на CUDA wheel, совместимый с NVIDIA-драйвером и RTX-классом видеокарты.')
    else:
     say('Проверяю/обновляю CUDA-сборку PyTorch из официального индекса CUDA 12.6.')
-   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=True,python_executable=target_python)
+   p=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cuda_index_url'],force_reinstall=False,python_executable=target_python)
    if p.returncode:
     say('CUDA wheel установить не удалось. Возвращаю/устанавливаю CPU-сборку PyTorch, чтобы AI-модули продолжили работать.')
     cpu=_run_python_package_manager('install',['torch'],3600,log,index_url=meta['cpu_index_url'],force_reinstall=True,python_executable=target_python)
@@ -441,7 +465,8 @@ class ModuleRegistry:
    target_python=self._module_python(key)
    if settings.compute_device_mode in {'gpu','balanced','auto'}:
     say('Подбираю вычислительный backend для SigLIP: CUDA при совместимой NVIDIA, иначе CPU.')
-    self.install('pytorch_cuda',log)
+    # Already inside install() and holding install_lock; call the implementation directly.
+    self._install_impl('pytorch_cuda',log)
    else:
     probe=subprocess.run([target_python,'-c',"import torch; print(torch.__version__)"],capture_output=True,text=True,timeout=45)
     if probe.returncode!=0:
