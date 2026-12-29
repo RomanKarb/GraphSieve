@@ -1277,11 +1277,11 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
     page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
     if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
-    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(MediaFile.mtime,'unixepoch'),MediaFile.created_at))==str(year))
+    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
     if date:
         try: datetime.strptime(date,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
-        stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))==date)
+        stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(func.nullif(MediaFile.mtime,0), 'unixepoch'), MediaFile.created_at))==date)
     if date_from or date_to:
         try:
             if date_from: datetime.strptime(date_from,'%Y-%m-%d')
