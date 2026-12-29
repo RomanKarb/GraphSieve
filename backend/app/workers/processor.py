@@ -265,11 +265,21 @@ class Processor:
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
+            # Make the preview available before the slow Vision model call.
+            thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
+            with SessionLocal() as preview_db:
+                preview_media=preview_db.get(MediaFile,file_id)
+                if preview_media:
+                    preview_media.thumbnail=thumbnail
+                    preview_db.commit()
+
             # Keep GPU-heavy inference serialized; optional local detectors are lazy-loaded.
             with scheduler.inference_lock():
                 result=await self.ai.describe_image(path, context=context)
             await self._pause_checkpoint()
-            thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',38)
             ocr=await asyncio.to_thread(extract_ocr,path) or str(result.get('visible_text') or '')
             await self._pause_checkpoint()
             faces=await asyncio.to_thread(detect_faces,path)
@@ -281,7 +291,7 @@ class Processor:
                     item=hash_db.get(MediaFile,file_id)
                     if item: item.perceptual_hash=phash; hash_db.commit()
         elif ext in VIDEO:
-            result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0))
+            result=await self._analyze_video(path,context,file_id,duration=float(meta.get('duration') or 0),job_id=job_id)
             await self._pause_checkpoint()
             transcript=result.pop('transcript','')
             thumbnail=result.pop('thumbnail','')
@@ -295,7 +305,7 @@ class Processor:
         await self._pause_checkpoint()
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
-            self._stage(db,job_id,media,'embedding',78)
+            self._stage(db,job_id,media,'summarization',62)
             media.description=description
             media.transcript=transcript
             media.ocr_text=ocr
@@ -324,11 +334,12 @@ class Processor:
                 media.adult_confidence = adult_confidence
                 media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
                 media.adult_source = "ai_suspected"
-            media.status='completed'; media.progress=100; media.stage='completed'; media.error=''
-            media.analysis_fingerprint=model_fingerprint
-            media.analyzed_at=datetime.utcnow()
+            media.status='processing'; media.progress=70; media.stage='grouping'; media.error=''
             job=db.get(Job,job_id)
-            if job: job.status='completed'; job.stage='completed'; job.error=''; job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+            if job:
+                job.status='processing'; job.stage='grouping'; job.error=''
+                job.heartbeat_at=datetime.utcnow()
+                job.lease_until=datetime.utcnow()+timedelta(minutes=15)
             if faces:
                 db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
                 for idx,face in enumerate(faces[:50]):
@@ -354,6 +365,9 @@ class Processor:
             db.commit()
 
         await self._pause_checkpoint()
+        with SessionLocal() as stage_db:
+            stage_media=stage_db.get(MediaFile,file_id)
+            if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
         try:
             vector=await self.ai.embed(all_text[:16000])
             self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
@@ -366,7 +380,27 @@ class Processor:
         try:
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
-        except Exception: pass
+        except Exception as exc:
+            logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
+
+        # Only report "completed" after semantic indexing and graph work have run.
+        with SessionLocal() as complete_db:
+            completed_media=complete_db.get(MediaFile,file_id)
+            completed_job=complete_db.get(Job,job_id)
+            if completed_media and completed_job:
+                self._stage(complete_db,job_id,completed_media,'completed',100)
+                completed_media.status='completed'
+                completed_media.progress=100
+                completed_media.stage='completed'
+                completed_media.error=''
+                completed_media.analysis_fingerprint=model_fingerprint
+                completed_media.analyzed_at=datetime.utcnow()
+                completed_job.status='completed'
+                completed_job.stage='completed'
+                completed_job.error=''
+                completed_job.lease_until=None
+                completed_job.heartbeat_at=datetime.utcnow()
+                complete_db.commit()
         try:
             from app.services.realtime import hub
             hub.publish_threadsafe({'type':'library.changed','reason':'media-analysis-complete','catalogs':[],'files':[{'id':file_id,'path':path,'name':name,'media_type':'video' if ext in VIDEO else 'image'}]})
@@ -521,7 +555,7 @@ class Processor:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,job_id=None):
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
         for old in frame_dir.glob('*.jpg'):
@@ -551,6 +585,22 @@ class Processor:
                 except Exception: unique.append((frame_path,stamp))
         except Exception:
             unique=frames
+        # Save a video poster as soon as the first frame is available.
+        thumb=''
+        if unique:
+            thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'
+            thumb_dir.mkdir(parents=True,exist_ok=True)
+            target=thumb_dir/f'{file_id}.jpg'
+            with Image.open(unique[0][0]) as im:
+                im.thumbnail((720,720))
+                im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+            thumb=target.name
+            with SessionLocal() as preview_db:
+                preview_media=preview_db.get(MediaFile,file_id)
+                if preview_media:
+                    preview_media.thumbnail=thumb
+                    preview_db.commit()
+
         descriptions=[]; ocr_parts=[]
         for frame_path,stamp in unique:
             await self._pause_checkpoint()
@@ -559,13 +609,31 @@ class Processor:
                     description=await self.ai.describe_image(frame_path,context=context+f' Видеокадр примерно на {int(stamp)} секунде.')
                 descriptions.append(f"[{int(stamp)}s] {description.get('description','')}")
                 await self._pause_checkpoint()
+                if job_id is not None:
+                    with SessionLocal() as stage_db:
+                        stage_media=stage_db.get(MediaFile,file_id)
+                        if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',42)
                 text=await asyncio.to_thread(extract_ocr,frame_path)
                 await self._pause_checkpoint()
                 if text: ocr_parts.append(f"[{int(stamp)}s] {text}")
-            except Exception: continue
+            except ProcessingYield:
+                raise
+            except Exception as exc:
+                logger.warning("Не удалось проанализировать видеокадр %s: %s", frame_path, exc)
+                continue
+        if not descriptions:
+            raise RuntimeError("Не удалось проанализировать ни одного видеокадра. Проверь FFmpeg и Ollama Vision.")
         await self._pause_checkpoint()
+        if job_id is not None:
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',50)
         transcript=await self._transcribe(path)
         await self._pause_checkpoint()
+        if job_id is not None:
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'summarization',60)
         prompt=("Суммируй видео по описаниям кадров и речи. Верни JSON: description, tags, objects, scene, "
                 "adult_content (true только при явной наготе/сексуальном контенте для взрослых), adult_confidence (0..1), adult_reason. "
                 "Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
@@ -575,13 +643,6 @@ class Processor:
         raw=await self.ai.generate(prompt)
         await self._pause_checkpoint()
         summary=self.ai.parse_json(raw)
-        thumb=''
-        if unique:
-            thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
-            target=thumb_dir/f'{file_id}.jpg'
-            with Image.open(unique[0][0]) as im:
-                im.thumbnail((720,720)); im.convert('RGB').save(target,'JPEG',quality=84)
-            thumb=target.name
         summary['transcript']=transcript; summary['thumbnail']=thumb
         summary['ocr_text']='\n'.join(ocr_parts)
         summary['scene_frames']=[int(stamp) for _,stamp in unique]
