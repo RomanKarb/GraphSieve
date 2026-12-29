@@ -337,8 +337,23 @@ def apply_project_update(manifest: dict, log) -> dict:
     try:
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        max_archive_bytes = 1024 * 1024 * 1024
         with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
-            shutil.copyfileobj(response, target)
+            final_url = urlparse(response.geturl())
+            if final_url.scheme != "https" or final_url.hostname not in {"github.com", "codeload.github.com"}:
+                raise RuntimeError("GitHub перенаправил загрузку обновления на недоверенный домен.")
+            declared_size = int(response.headers.get("Content-Length") or 0)
+            if declared_size > max_archive_bytes:
+                raise RuntimeError("Сжатый архив обновления превышает допустимый размер (1 ГБ).")
+            downloaded = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_archive_bytes:
+                    raise RuntimeError("Сжатый архив обновления превысил допустимый размер (1 ГБ).")
+                target.write(chunk)
         with zipfile.ZipFile(archive_path) as archive:
             safe_extract_zip(archive, extract_dir)
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
