@@ -31,12 +31,25 @@ def process_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         import ctypes
-        kernel32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            # Access denied means the PID exists; never launch a second supervisor on that assumption.
+            return ctypes.get_last_error() == 5
         try:
-            return kernel32.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT
+            wait_result = kernel32.WaitForSingleObject(handle, 0)
+            if wait_result == 0x00000102:  # WAIT_TIMEOUT: process is still running
+                return True
+            if wait_result == 0x00000000:  # WAIT_OBJECT_0: process has exited
+                return False
+            raise OSError(ctypes.get_last_error(), "WaitForSingleObject failed")
         finally:
             kernel32.CloseHandle(handle)
     try:
