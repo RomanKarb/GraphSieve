@@ -67,9 +67,9 @@ class ResourceScheduler:
             from app.core.config import settings
             mode = str(getattr(settings, "compute_device_mode", "auto") or "auto")
             pressure = "normal"
-            if cpu >= settings.resource_cpu_limit or vm.percent >= settings.resource_memory_limit or (total is not None and total-used < settings.resource_gpu_free_mb):
+            if cpu >= settings.resource_cpu_limit or vm.percent >= settings.resource_memory_limit or (total is not None and used is not None and total-used < settings.resource_gpu_free_mb):
                 pressure = "critical"
-            elif cpu >= max(40, settings.resource_cpu_limit-16) or vm.percent >= max(60, settings.resource_memory_limit-8) or (total is not None and total-used < settings.resource_gpu_free_mb+500):
+            elif cpu >= max(40, settings.resource_cpu_limit-16) or vm.percent >= max(60, settings.resource_memory_limit-8) or (total is not None and used is not None and total-used < settings.resource_gpu_free_mb+500):
                 pressure = "high"
             elif cpu >= 55 or vm.percent >= 75 or (utilization is not None and utilization >= 95):
                 pressure = "moderate"
