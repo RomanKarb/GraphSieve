@@ -5,6 +5,7 @@ import os
 import threading
 from pathlib import Path
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 try:
     from watchdog.observers import Observer
     from watchdog.events import FileSystemEventHandler
@@ -197,7 +198,26 @@ class CatalogWatcher:
                     kind = 'video' if p.suffix.lower() in VIDEO_EXT else 'image'
                     item = MediaFile(path=resolved, name=p.name, extension=p.suffix.lower(), media_type=kind,
                                      size=stat.st_size, mtime=stat.st_mtime, status='pending', is_missing=False)
-                    db.add(item); db.flush()
+                    # Filesystem watcher, manual scans and full-disk discovery can
+                    # discover the same path concurrently. The UNIQUE constraint is
+                    # the final arbiter; isolate the insert in a savepoint so a race
+                    # does not poison the outer transaction.
+                    try:
+                        with db.begin_nested():
+                            db.add(item)
+                            db.flush()
+                    except IntegrityError:
+                        item = db.scalar(select(MediaFile).where(MediaFile.path == resolved))
+                        if item is None:
+                            raise
+                        created = False
+                        unchanged = item.size == stat.st_size and item.mtime == stat.st_mtime and not item.is_missing
+                        if not unchanged:
+                            item.size = stat.st_size; item.mtime = stat.st_mtime; item.is_missing = False
+                            item.status = 'pending'; item.progress = 0; item.error = ''; item.stage = 'hashing'
+                            item.sha256 = None; item.fast_hash = None; item.content_fingerprint = ''
+                            item.hash_status = 'pending'; item.analysis_fingerprint = ''; item.analyzed_at = None
+                            db.query(Job).filter(Job.file_id == item.id, Job.status.in_(['queued', 'error'])).delete(synchronize_session=False)
 
                 adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
                 if any(token in resolved.casefold() for token in adult_markers) and item.adult_source != 'reviewed':
