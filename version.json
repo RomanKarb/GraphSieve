@@ -1,8 +1,8 @@
 {
-  "version": "0.13.6",
+  "version": "0.13.7",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-29T12:15:00Z",
-  "release_notes": "Исправлены зависание вывода установки CUDA PyTorch, потоковый прогресс pip, безопасная замена CPU/CUDA wheel, таймауты и вложенная установка SigLIP.",
+  "published_at": "2026-12-29T13:05:00Z",
+  "release_notes": "Добавлены журнал событий с уровнями, отдельный watchdog и автовосстановление после вылетов, ручная проверка обновлений и маршрутизируемые разделы настроек.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
