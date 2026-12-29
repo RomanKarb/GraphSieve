@@ -651,7 +651,7 @@ function Processing({status,notify}:any){
  const [hasMore,setHasMore]=useState(false);
  const [loadingMore,setLoadingMore]=useState(false);
  const [hash,setHash]=useState<any>({running:false,current:null,counts:{}});
- const [hashAudit,setHashAudit]=useState<any>({missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false});
+ const [hashAudit,setHashAudit]=useState<any>({missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
  const [hashBackfillBusy,setHashBackfillBusy]=useState(false);
  const [capabilities,setCapabilities]=useState<any>(null);
  const [catalogs,setCatalogs]=useState<any[]>([]);
@@ -694,7 +694,7 @@ function Processing({status,notify}:any){
    setJobCounts(page.counts||{});
    setHasMore(!!page.has_more||total>merged.length);
    setHash(hashData||{running:false,current:null,counts:{}});
-   setHashAudit(auditData||{missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false});
+   setHashAudit(auditData||{missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
    setCapabilities(capabilityData||null);
    setCatalogs(catalogData.items||[]);
    setCatalogCurrent(catalogData.current||null);
@@ -859,8 +859,10 @@ function Processing({status,notify}:any){
      <b>Проверка полноты первого этапа</b>
      <small>
       Не хватает SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>
-      {hashAudit.perceptual_enabled&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
+      {hashAudit.perceptual_enabled&&hashAudit.perceptual_available&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
+      {hashAudit.perceptual_enabled&&!hashAudit.perceptual_available&&<> · <strong>ImageHash не установлен — pHash недоступен</strong></>}
      </small>
+     <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
     </div>
     <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!Number(hashAudit.missing_perceptual_hashes||0)))}>
      <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
