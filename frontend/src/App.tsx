@@ -663,6 +663,12 @@ function Processing({status,notify}:any){
  const [errorTotal,setErrorTotal]=useState(0);
  const [errorLoading,setErrorLoading]=useState(false);
  const [errorMore,setErrorMore]=useState(false);
+ const [stageSummaryOpen,setStageSummaryOpen]=useState(false);
+ const [stageSummary,setStageSummary]=useState<any>(null);
+ const [stageSummaryLoading,setStageSummaryLoading]=useState(false);
+ const [selectedResumeStage,setSelectedResumeStage]=useState('visual_analysis');
+ const [resumeScope,setResumeScope]=useState<'current'|'errors'>('current');
+ const [stageResumeBusy,setStageResumeBusy]=useState(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
   if(!errorOpen)return;
@@ -676,6 +682,18 @@ function Processing({status,notify}:any){
    document.body.style.paddingRight=previousPadding;
   };
  },[errorOpen]);
+ useEffect(()=>{
+  if(!stageSummaryOpen)return;
+  const previousOverflow=document.body.style.overflow;
+  const previousPadding=document.body.style.paddingRight;
+  const scrollbarWidth=Math.max(0,window.innerWidth-document.documentElement.clientWidth);
+  document.body.style.overflow='hidden';
+  if(scrollbarWidth)document.body.style.paddingRight=scrollbarWidth+'px';
+  return()=>{
+   document.body.style.overflow=previousOverflow;
+   document.body.style.paddingRight=previousPadding;
+  };
+ },[stageSummaryOpen]);
 
  const load=async()=>{
   try{
@@ -731,6 +749,41 @@ function Processing({status,notify}:any){
    setErrorTotal(Number(page.total||0));
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
+ };
+ const openStageSummary=async()=>{
+  setStageSummaryOpen(true);
+  setStageSummaryLoading(true);
+  try{
+   const activeCatalogId=Number(catalogCurrent?.catalog_id||status.current?.catalog_id||catalogs.find((c:any)=>c.is_current)?.id||0)||undefined;
+   const data=await api.processingStageSummary(activeCatalogId);
+   setStageSummary(data);
+   const activeStage=String(data.active?.stage||'');
+   const options=data.active?.media_type==='video'?data.video_stages:data.image_stages;
+   const valid=Array.isArray(options)&&options.some((x:any)=>x.key===activeStage);
+   setSelectedResumeStage(valid?activeStage:'visual_analysis');
+   setResumeScope(data.active?.job_id?'current':'errors');
+  }catch(e:any){notify(e.message)}
+  finally{setStageSummaryLoading(false)}
+ };
+ const resumeFromSelectedStage=async()=>{
+  const activeJobId=Number(stageSummary?.active?.job_id||status.current?.job_id||catalogCurrent?.job_id||0)||undefined;
+  const catalogId=Number(stageSummary?.catalog_id||catalogCurrent?.catalog_id||status.current?.catalog_id||catalogs.find((c:any)=>c.is_current)?.id||0)||undefined;
+  if(resumeScope==='current'&&!activeJobId){notify('Нет активного файла. Выбери «Ошибочные файлы каталога».');return}
+  if(resumeScope==='errors'&&!catalogId){notify('Не удалось определить активный каталог для списка ошибок.');return}
+  const scopeText=resumeScope==='current'?'текущий файл':'все ошибочные файлы текущего каталога';
+  if(!await askConfirm(`Начать переанализ ${scopeText} с этапа «${selectedResumeStage}»? Предыдущие результаты сохранятся; более ранние этапы повторно запускаться не будут, кроме технических зависимостей вроде повторного извлечения кадров видео.`))return;
+  setStageResumeBusy(true);
+  try{
+   const result=await api.resumeFromStage({
+    stage:selectedResumeStage,
+    scope:resumeScope,
+    ...(resumeScope==='current'?{job_id:activeJobId}:{catalog_id:catalogId})
+   });
+   notify(result.message||'Задачи возвращены в очередь с выбранного этапа');
+   await openStageSummary();
+   load();
+  }catch(e:any){notify(e.message)}
+  finally{setStageResumeBusy(false)}
  };
  const loadMoreErrors=async()=>{
   if(errorLoading||!errorMore)return;
@@ -898,6 +951,7 @@ function Processing({status,notify}:any){
      <p>{current.catalog_name&&<><b>Каталог: {current.catalog_name}</b> · </>}{current.name||current.path||'Индексация и AI-анализ выполняются отдельными очередями.'}</p>
     </div>
     <div className="processing-buttons">
+     <button className="subtle-btn" onClick={openStageSummary}><Activity size={14}/> Сводка этапов</button>
      {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
      {running&&current.job_id&&<button className="subtle-btn" onClick={restartCurrent} disabled={stopping}><RefreshCw size={14}/> Перезапустить файл</button>}
      {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Остановить'}</button>}
@@ -906,7 +960,7 @@ function Processing({status,notify}:any){
    {current.stage&&<div className="current-task">
     <div className="progress-meta">
      <span>Текущий этап: {current.stage_label||statusLabel(current.stage)}</span>
-     <b>{currentStageIndex?currentStageIndex+'/7':statusLabel(current.stage)}</b>
+     <b>{currentStageIndex?currentStageIndex+'/'+currentStageTotal:statusLabel(current.stage)}</b>
     </div>
     <div className={`progress-track ${paused&&current.waiting_for_pause?'paused-progress':''}`}><i style={{width:currentProgress+'%'}}/></div>
     <small className="muted">Счётчик этапов показывает реальный шаг конвейера. Процент — доля пройденных этапов, а не оценка времени.</small>
@@ -971,6 +1025,77 @@ function Processing({status,notify}:any){
   </div>
   {hasMore&&<div id="jobs-sentinel" className="jobs-sentinel">{loadingMore?'Загружаю следующие задачи…':'Прокрути ниже для загрузки следующих задач'}</div>}
 
+  {stageSummaryOpen&&createPortal(<div className="modal-backdrop processing-error-backdrop" onClick={()=>setStageSummaryOpen(false)}>
+   <section className="detail-modal processing-stage-summary-modal" role="dialog" aria-modal="true" aria-labelledby="processing-stage-summary-title" onClick={(e:any)=>e.stopPropagation()}>
+    <header className="processing-error-header">
+     <div>
+      <div className="eyebrow">AI PIPELINE · STAGE AUDIT</div>
+      <h2 id="processing-stage-summary-title">Сводка этапов обработки</h2>
+      <p>{stageSummary?.catalog_name||'Загрузка каталога…'} · {Number(stageSummary?.total_jobs||0).toLocaleString('ru-RU')} AI-задач · фото {Number(stageSummary?.image_jobs||0).toLocaleString('ru-RU')} · видео {Number(stageSummary?.video_jobs||0).toLocaleString('ru-RU')}</p>
+     </div>
+     <button className="subtle-btn processing-error-close" onClick={()=>setStageSummaryOpen(false)} aria-label="Закрыть сводку этапов"><X size={16}/></button>
+    </header>
+    <div className="processing-stage-summary-scroll">
+     {stageSummaryLoading&&!stageSummary?<div className="photos-loading">Собираю статистику этапов…</div>:stageSummary&&<>
+      {Number(stageSummary.legacy_untracked_errors||0)>0&&<div className="hint-box warning"><AlertCircle size={15}/><span>{Number(stageSummary.legacy_untracked_errors).toLocaleString('ru-RU')} старых ошибок не имеют точного журнала этапов. Для них стадия определяется по сохранённому тексту ошибки или помечается как неизвестная.</span></div>}
+      <div className="processing-stage-summary-grid">
+       <section className="processing-stage-summary-group">
+        <h3>Фотографии</h3>
+        <div className="processing-stage-table">
+         {(stageSummary.image_stages||[]).map((item:any)=><div className="processing-stage-summary-row" key={'image-'+item.key}>
+          <div className="processing-stage-summary-name"><b>{item.label}</b><small>{Number(item.percent||0)}% · {Number(item.done||0).toLocaleString('ru-RU')} обработано</small></div>
+          <div className="processing-stage-summary-numbers">
+           <span className="done">{Number(item.completed||0).toLocaleString('ru-RU')} готово</span>
+           <span className="skip">{Number(item.skipped||0).toLocaleString('ru-RU')} пропуск</span>
+           <span className="wait">{Number(item.remaining||0).toLocaleString('ru-RU')} осталось</span>
+           {Number(item.error||0)>0&&<span className="error">{Number(item.error).toLocaleString('ru-RU')} ошибок</span>}
+          </div>
+          <div className="progress-track"><i style={{width:(item.percent||0)+'%'}}/></div>
+         </div>)}
+        </div>
+       </section>
+       <section className="processing-stage-summary-group">
+        <h3>Видео</h3>
+        <div className="processing-stage-table">
+         {(stageSummary.video_stages||[]).map((item:any)=><div className="processing-stage-summary-row" key={'video-'+item.key}>
+          <div className="processing-stage-summary-name"><b>{item.label}</b><small>{Number(item.percent||0)}% · {Number(item.done||0).toLocaleString('ru-RU')} обработано</small></div>
+          <div className="processing-stage-summary-numbers">
+           <span className="done">{Number(item.completed||0).toLocaleString('ru-RU')} готово</span>
+           <span className="skip">{Number(item.skipped||0).toLocaleString('ru-RU')} пропуск</span>
+           <span className="wait">{Number(item.remaining||0).toLocaleString('ru-RU')} осталось</span>
+           {Number(item.error||0)>0&&<span className="error">{Number(item.error).toLocaleString('ru-RU')} ошибок</span>}
+          </div>
+          <div className="progress-track"><i style={{width:(item.percent||0)+'%'}}/></div>
+         </div>)}
+        </div>
+       </section>
+      </div>
+      <section className="processing-stage-resume-panel">
+       <div className="eyebrow">MANUAL RESUME</div>
+       <h3>С какого этапа продолжить?</h3>
+       <p>Выбери точку продолжения. Всё до неё сохраняется или помечается как пропущенное по твоему выбору; выбранный этап и следующие выполняются заново.</p>
+       <div className="processing-stage-resume-controls">
+        <label><span>Файлы</span><select value={resumeScope} onChange={e=>setResumeScope(e.target.value as 'current'|'errors')}>
+         <option value="current" disabled={!stageSummary.active?.job_id}>Текущий файл</option>
+         <option value="errors">Ошибочные файлы текущего каталога</option>
+        </select></label>
+        <label><span>Начальный этап</span><select value={selectedResumeStage} onChange={e=>setSelectedResumeStage(e.target.value)}>
+         {(resumeScope==='current'
+           ?(stageSummary.active?.media_type==='video'?stageSummary.video_stages:stageSummary.image_stages)
+           :(stageSummary.image_stages||[]).filter((x:any)=>x.key!=='preprocessing').concat((stageSummary.video_stages||[]).filter((x:any)=>!['metadata','ocr','visual_analysis','summarization','grouping','embedding','graph'].includes(x.key)))
+          ).filter((item:any,index:number,all:any[])=>all.findIndex((x:any)=>x.key===item.key)===index)
+          .map((item:any)=><option value={item.key} key={item.key}>{item.label}</option>)}
+        </select></label>
+       </div>
+       <div className="hint-box"><Shield size={15}/><span>При выборе Ollama Vision Whisper и OCR повторно не запускаются. Для видео кадры извлекаются заново, поскольку временные кадры не хранятся постоянно. Для выбора поздней сводки необходим уже сохранённый результат Vision.</span></div>
+       <button className="primary-btn" onClick={resumeFromSelectedStage} disabled={stageResumeBusy||(resumeScope==='current'&&!stageSummary.active?.job_id)||(resumeScope==='errors'&&!stageSummary.catalog_id)}>
+        <RefreshCw size={14}/> {stageResumeBusy?'Ставлю в очередь…':'Перезапустить с выбранного этапа'}
+       </button>
+      </section>
+     </>}
+    </div>
+   </section>
+  </div>,document.body)}
   {errorOpen&&createPortal(<div className="modal-backdrop processing-error-backdrop" onClick={()=>setErrorOpen(false)}>
    <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="processing-error-title" onClick={(e:any)=>e.stopPropagation()}>
     <header className="processing-error-header">
