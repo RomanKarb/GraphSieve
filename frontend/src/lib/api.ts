@@ -144,6 +144,8 @@ export const api = {
   buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
   processingCapabilities: () => request<any>('/processing/capabilities'),
   processingCatalogs: () => request<any>('/processing/catalogs'),
+  processingStageSummary: (catalog_id?: number) => request<any>(`/processing/stage-summary${catalog_id ? `?catalog_id=${catalog_id}` : ''}`),
+  resumeFromStage: (payload: {stage:string;scope:'current'|'errors';job_id?:number;catalog_id?:number}) => request<any>('/processing/resume-stage', { method:'POST', body:JSON.stringify(payload) }),
   restartCurrentAnalysis: (job_id: number) => request<any>('/processing/restart-current', { method: 'POST', body: JSON.stringify({ job_id }) }),
   catalogProcessingAction: (id: number, action: 'start'|'pause'|'cancel') => request<any>(`/processing/catalogs/${id}/${action}`, { method: 'POST' }),
   visualIndexStatus: () => request<any>('/visual-index/status'),
