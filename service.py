@@ -553,10 +553,24 @@ def serve() -> int:
                 write_json(state_file, state)
                 break
             except Exception as exc:
-                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\n")
+                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\\n")
                 manager_log.flush()
                 for name, proc in locals().get("children", {}).items():
                     stop_child(proc, name, manager_log)
+                if update_snapshot is not None:
+                    try:
+                        restore_project_update(update_snapshot, manager_log)
+                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        update_snapshot = None
+                        update_version = None
+                        write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
+                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\\n")
+                        manager_log.flush()
+                        time.sleep(1.0)
+                        continue
+                    except Exception as rollback_error:
+                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\\n")
+                        manager_log.flush()
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
     finally:
