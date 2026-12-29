@@ -980,7 +980,7 @@ def processing_capabilities(actor:User=Depends(require_user)):
     return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
             'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
                         'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
-                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure}}
+                        'pause_heavy_on_pressure':settings.pause_heavy_on_pressure,'compute_device_mode':settings.compute_device_mode}}
 
 
 @router.post('/queue/hash/build-perceptual')
@@ -1370,16 +1370,21 @@ def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin)
 
 
 @router.get('/jobs')
-def jobs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    # The former endpoint silently stopped at 200 rows, making a 10k+ library
+    # look as if only 200 AI jobs existed. Return true aggregate counts plus a
+    # bounded page so the browser can infinite-scroll without loading everything.
+    total=int(db.scalar(select(func.count(Job.id))) or 0)
+    counts={str(status):int(count) for status,count in db.query(Job.status,func.count(Job.id)).group_by(Job.status).all()}
     output=[]
-    for j in db.scalars(select(Job).order_by(Job.id.desc()).limit(500)).all():
+    rows=db.scalars(select(Job).order_by(Job.id.desc()).offset(offset).limit(limit)).all()
+    for j in rows:
         f=db.get(MediaFile,j.file_id)
         if not f: continue
         state=media_adult_state(db,f,actor,_current_session(request))
         if state=='forbidden': continue
         output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,"status":j.status,"stage":j.stage,"error":"" if state=='locked' else j.error,"attempts":j.attempts})
-        if len(output)>=200: break
-    return output
+    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,"has_more":offset+len(rows)<total}
 
 @router.post('/jobs/{job_id}/retry')
 def retry_job(job_id:int,db:Session=Depends(get_db)):
@@ -1463,7 +1468,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure"}
     int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device"}
+    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode"}
     owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet'}
     for key,value in payload.items():
         if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
@@ -1477,7 +1482,11 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
             low,high=int_ranges[key]; setattr(settings,key,max(low,min(high,int(value))))
         elif key in float_ranges:
             low,high=float_ranges[key]; setattr(settings,key,max(low,min(high,float(value))))
-        elif key in string_keys and isinstance(value,str) and value.strip(): setattr(settings,key,value.strip()[:160])
+        elif key in string_keys and isinstance(value,str) and value.strip():
+            clean=value.strip()[:160]
+            if key=='compute_device_mode' and clean not in {'auto','cpu','gpu','balanced'}:
+                raise HTTPException(400,'Неизвестный режим вычислений.')
+            setattr(settings,key,clean)
     # Keep the older UI field as a compatibility alias for automatic group filling.
     settings.auto_grouping=bool(settings.auto_fill_groups)
     if previous_auto_fill != bool(settings.auto_fill_groups):
