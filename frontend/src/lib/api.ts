@@ -119,6 +119,7 @@ export const api = {
   hiddenCount: () => request<any>('/hidden/count'),
   hiddenMedia: (page=1) => request<any>(`/media?page=${page}&limit=48&hidden=true`),
   mediaForDate: (date: string) => request<any>(`/media?date=${encodeURIComponent(date)}&limit=100`),
+  mediaDetail: (id:number) => request<any>(`/media/${id}`),
   duplicates: (page = 1) => request<any>(`/duplicates?page=${page}`),
   visualDuplicates: (mediaId: number, threshold = 8) => request<any>(`/duplicates/visual?media_id=${mediaId}&threshold=${threshold}`),
   groups: () => request<any[]>('/groups'),
