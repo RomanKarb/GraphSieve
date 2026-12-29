@@ -11,7 +11,7 @@
 
 [Русская версия](README.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Publishing on GitHub](GITHUB_PUBLISHING.md)
 
-> **Project status: pre-release (0.10.0).** The project is under active development. Back up important data before using it. Compatibility and performance depend on the operating system, hardware, codecs, and selected AI models.
+> **Project status: pre-release (0.13.15).** The project is under active development. Back up important data before using it. Compatibility and performance depend on the operating system, hardware, codecs, and selected AI models.
 
 ## Features
 
