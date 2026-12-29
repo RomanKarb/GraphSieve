@@ -1215,7 +1215,7 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
   flex-wrap:wrap;
   justify-content:flex-end;
 }
-.update-controls .update-toggle{
+.update-controls label.update-toggle{
   display:inline-flex;
   flex-direction:row;
   align-items:center;
@@ -1226,7 +1226,7 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
   font-size:10px;
   white-space:nowrap;
 }
-.update-controls .update-mode-control{
+.update-controls label.update-mode-control{
   display:inline-flex;
   flex-direction:row;
   align-items:center;
@@ -1264,7 +1264,7 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 @media(max-width:760px){
   .update-settings-card{flex-direction:column;align-items:stretch!important}
   .update-controls{justify-content:flex-start;align-items:stretch;flex-direction:column}
-  .update-controls .update-toggle,.update-controls .update-mode-control{justify-content:space-between;width:100%;white-space:normal}
+  .update-controls label.update-toggle,.update-controls label.update-mode-control{justify-content:space-between;width:100%;white-space:normal}
   .update-controls .update-mode-control select{flex:1;min-width:0}
   .update-controls .inline-actions{flex-wrap:wrap}
   .update-controls>small{text-align:left}
