@@ -8,6 +8,7 @@ from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import HashJob, MediaFile, Job, NudeDetectionJob
 from app.core.config import settings
+from app.services.processing_scope import processing_scope, catalog_path_filter
 
 try:
     import xxhash
@@ -78,7 +79,13 @@ class HashWorker:
     def _claim(self):
         now=datetime.utcnow()
         with SessionLocal() as db:
-            job=db.scalar(select(HashJob).where(or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now), (HashJob.status == "processing") & (HashJob.lease_until < now))).order_by(HashJob.id).limit(1))
+            query=select(HashJob).join(MediaFile, HashJob.file_id == MediaFile.id).where(
+                or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now),
+                    (HashJob.status == "processing") & (HashJob.lease_until < now)))
+            scope_filter=catalog_path_filter(db, processing_scope.get_active_catalog_id())
+            if scope_filter is not None:
+                query=query.where(scope_filter)
+            job=db.scalar(query.order_by(HashJob.id).limit(1))
             if not job: return None
             job.status="processing"; job.attempts=int(job.attempts or 0)+1; job.retry_after=None
             job.worker_id=self.worker_id; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=10)
