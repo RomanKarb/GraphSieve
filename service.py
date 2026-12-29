@@ -10,6 +10,9 @@ import socket
 import subprocess
 import sys
 import time
+import stat
+from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen
@@ -108,7 +111,7 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
         pass
     watchdog_script = ROOT / "watchdog.py"
     if not watchdog_script.is_file():
-        log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\\n")
+        log.write(f"[{utc_now()}] [ERROR] watchdog.py is missing; crash recovery cannot start\n")
         log.flush()
         return None
     flags = 0
@@ -118,11 +121,11 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
         proc = subprocess.Popen([str(python), str(watchdog_script)], cwd=str(ROOT), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, close_fds=True)
-        log.write(f"[{utc_now()}] [INFO] independent watchdog started pid={proc.pid}\\n")
+        log.write(f"[{utc_now()}] [INFO] independent watchdog started pid={proc.pid}\n")
         log.flush()
         return proc
     except Exception as exc:
-        log.write(f"[{utc_now()}] [ERROR] failed to start watchdog: {exc!r}\\n")
+        log.write(f"[{utc_now()}] [ERROR] failed to start watchdog: {exc!r}\n")
         log.flush()
         return None
 
@@ -185,70 +188,67 @@ def _run_hidden(args: list[str], *, cwd: Path, log, timeout: int) -> None:
 
 
 def restore_project_update(snapshot: dict, log) -> None:
-    """Restore source files and the previous production frontend after a failed update."""
+    """Restore source files, dependencies and the previous production frontend."""
     backup_dir = Path(snapshot["backup_dir"])
+    errors: list[str] = []
     for relative in snapshot.get("created", []):
         try:
             (ROOT / relative).unlink(missing_ok=True)
         except OSError as exc:
-            log.write(f"[{utc_now()}] rollback could not remove {relative}: {exc!r}\n")
+            errors.append(f"remove {relative}: {exc!r}")
     for relative in snapshot.get("backed_up", []):
         source = backup_dir / "files" / relative
         destination = ROOT / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_file():
+        try:
+            if not source.is_file():
+                raise FileNotFoundError(f"rollback copy is missing: {source}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
+        except OSError as exc:
+            errors.append(f"restore {relative}: {exc!r}")
     dist_backup = backup_dir / "frontend-dist"
     dist_target = FRONTEND / "dist"
-    if snapshot.get("dist_backed_up") and dist_backup.is_dir():
-        if dist_target.exists():
-            shutil.rmtree(dist_target, ignore_errors=True)
-        shutil.copytree(dist_backup, dist_target)
-    # Reconcile package sets against the restored manifests after a failed update.
+    if snapshot.get("dist_backed_up"):
+        try:
+            if not dist_backup.is_dir():
+                raise FileNotFoundError(f"frontend rollback build is missing: {dist_backup}")
+            if dist_target.exists():
+                shutil.rmtree(dist_target)
+            shutil.copytree(dist_backup, dist_target)
+        except OSError as exc:
+            errors.append(f"restore frontend/dist: {exc!r}")
+
     python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = ROOT / "backend" / "requirements.txt"
-    if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
+    if snapshot.get("python_dependencies_touched"):
         try:
-            _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
-                        cwd=ROOT / "backend", log=log, timeout=1800)
+            if not python.is_file() or not requirements.is_file():
+                raise FileNotFoundError("backend Python runtime or requirements.txt is missing")
+            freeze_file = Path(snapshot.get("python_freeze_file") or (backup_dir / "python-freeze.txt"))
+            if not freeze_file.is_file():
+                raise FileNotFoundError("pre-update Python package snapshot is missing")
+            _run_hidden([str(python), "-m", "pip", "install", "-r", str(freeze_file)],
+                        cwd=ROOT / "backend", log=log, timeout=3600)
         except Exception as exc:
-            log.write(f"[{utc_now()}] dependency rollback warning (Python): {exc!r}\n")
-    npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
-    if snapshot.get("frontend_dependencies_touched") and npm and (FRONTEND / "package.json").is_file():
+            errors.append(f"restore Python dependencies: {exc!r}")
+
+    if snapshot.get("frontend_dependencies_touched"):
+        npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
         try:
+            if not npm or not (FRONTEND / "package.json").is_file():
+                raise FileNotFoundError("npm or frontend/package.json is missing")
             _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                         cwd=FRONTEND, log=log, timeout=1800)
         except Exception as exc:
-            log.write(f"[{utc_now()}] dependency rollback warning (frontend): {exc!r}\n")
-    log.write(f"[{utc_now()}] previous application files restored from update snapshot\n")
+            errors.append(f"restore frontend dependencies: {exc!r}")
+
+    if errors:
+        message = "; ".join(errors)
+        log.write(f"[{utc_now()}] CRITICAL: rollback incomplete: {message}\n")
+        log.flush()
+        raise RuntimeError(message)
+    log.write(f"[{utc_now()}] previous application files and dependencies restored from update snapshot\n")
     log.flush()
-
-
-def notify_windows_update(version: str, log) -> None:
-    """Show a native Windows toast only after the updated stack passes its health checks."""
-    if os.name != "nt":
-        return
-    script = ROOT / "scripts" / "update-notification.ps1"
-    if not script.is_file():
-        log.write(f"[{utc_now()}] Windows notification script is missing\n")
-        log.flush()
-        return
-    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
-    if not powershell:
-        return
-    try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(
-            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-WindowStyle", "Hidden", "-File", str(script), "-Version", str(version)],
-            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True,
-        )
-    except Exception as exc:
-        log.write(f"[{utc_now()}] could not show Windows update notification: {exc!r}\n")
-        log.flush()
-
-
 def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
                          timeout: float = 60.0) -> tuple[bool, str]:
     api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
@@ -268,9 +268,83 @@ def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, su
     return False, last_error
 
 
+
+def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_size: int = 2 * 1024 * 1024 * 1024) -> None:
+    """Extract a source archive without allowing path traversal, symlinks or zip bombs."""
+    root = destination.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    total_size = 0
+    seen: set[str] = set()
+    for member in archive.infolist():
+        normalized = member.filename.replace("\\", "/")
+        posix_path = PurePosixPath(normalized)
+        windows_path = PureWindowsPath(member.filename)
+        if (not normalized or posix_path.is_absolute() or windows_path.is_absolute()
+                or windows_path.drive or any(part in {"", ".", ".."} for part in posix_path.parts)
+                or len(normalized) > 4096):
+            raise RuntimeError(f"Недопустимый путь в архиве обновления: {member.filename!r}")
+        collision_key = normalized.casefold()
+        if collision_key in seen:
+            raise RuntimeError(f"Повторяющийся путь в архиве обновления: {member.filename!r}")
+        seen.add(collision_key)
+        total_size += int(member.file_size or 0)
+        if total_size > max_total_size:
+            raise RuntimeError("Архив обновления превышает допустимый распакованный размер (2 ГБ).")
+        target = root.joinpath(*posix_path.parts).resolve()
+        if target != root and root not in target.parents:
+            raise RuntimeError(f"Путь обновления выходит за пределы каталога: {member.filename!r}")
+        if stat.S_ISLNK(member.external_attr >> 16):
+            raise RuntimeError(f"Символические ссылки в архиве обновления запрещены: {member.filename!r}")
+        if member.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with archive.open(member, "r") as source, target.open("wb") as output:
+            shutil.copyfileobj(source, output)
+
+
+
+def start_update_handoff(snapshot: dict, version: str, log) -> int:
+    """Start a tiny independent coordinator that relaunches the freshly updated supervisor."""
+    script = ROOT / "scripts" / "update_handoff.py"
+    if not script.is_file():
+        raise RuntimeError("Не найден scripts/update_handoff.py; безопасная передача новому апдейтеру невозможна.")
+    # Fail before shutting down the current supervisor if the handoff script is malformed.
+    compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
+    handoff_file = SERVICE_DIR / "update-handoff.json"
+    write_json(handoff_file, {
+        "version": version,
+        "snapshot": snapshot,
+        "old_manager_pid": os.getpid(),
+        "created_at": utc_now(),
+    })
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
+        python = python.with_name("python.exe")
+    env = os.environ.copy()
+    env["ROSH_PROJECT_ROOT"] = str(ROOT)
+    env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(
+        [str(python), str(script), "--project-root", str(ROOT),
+         "--service-dir", str(SERVICE_DIR), "--handoff-file", str(handoff_file)],
+        cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
+        stdout=log, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True,
+    )
+    log.write(f"[{utc_now()}] update handoff coordinator started pid={proc.pid}; it will relaunch the new supervisor after this process exits\n")
+    log.flush()
+    return proc.pid
+
+
 def apply_project_update(manifest: dict, log) -> dict:
     """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
+    parsed_url = urlparse(url)
+    if (parsed_url.scheme != "https" or parsed_url.hostname not in {"github.com", "codeload.github.com"}
+            or "RomanKarb/GraphSieve" not in parsed_url.path or "/archive/" not in parsed_url.path):
+        raise RuntimeError("Источник обновления не прошёл проверку домена и репозитория GitHub.")
     updates_dir = RUNTIME / "updates"
     updates_dir.mkdir(parents=True, exist_ok=True)
     archive_path = updates_dir / "release.zip"
@@ -285,10 +359,25 @@ def apply_project_update(manifest: dict, log) -> dict:
     try:
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        max_archive_bytes = 1024 * 1024 * 1024
         with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
-            shutil.copyfileobj(response, target)
+            final_url = urlparse(response.geturl())
+            if final_url.scheme != "https" or final_url.hostname not in {"github.com", "codeload.github.com"}:
+                raise RuntimeError("GitHub перенаправил загрузку обновления на недоверенный домен.")
+            declared_size = int(response.headers.get("Content-Length") or 0)
+            if declared_size > max_archive_bytes:
+                raise RuntimeError("Сжатый архив обновления превышает допустимый размер (1 ГБ).")
+            downloaded = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_archive_bytes:
+                    raise RuntimeError("Сжатый архив обновления превысил допустимый размер (1 ГБ).")
+                target.write(chunk)
         with zipfile.ZipFile(archive_path) as archive:
-            archive.extractall(extract_dir)
+            safe_extract_zip(archive, extract_dir)
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
         if len(roots) != 1:
             raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
@@ -324,6 +413,17 @@ def apply_project_update(manifest: dict, log) -> dict:
         if python.is_file():
             requirements = ROOT / "backend" / "requirements.txt"
             if requirements.is_file():
+                freeze_file = backup_dir / "python-freeze.txt"
+                log.write(f"[{utc_now()}] snapshotting exact pre-update Python packages\n"); log.flush()
+                with freeze_file.open("w", encoding="utf-8") as freeze_output:
+                    options = {
+                        "cwd": str(ROOT / "backend"), "check": True, "timeout": 300,
+                        "stdin": subprocess.DEVNULL, "stdout": freeze_output, "stderr": log,
+                    }
+                    if os.name == "nt":
+                        options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    subprocess.run([str(python), "-m", "pip", "freeze"], **options)
+                snapshot["python_freeze_file"] = str(freeze_file)
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
@@ -344,12 +444,14 @@ def apply_project_update(manifest: dict, log) -> dict:
         archive_path.unlink(missing_ok=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
         return snapshot
-    except Exception:
+    except Exception as update_error:
         try:
             restore_project_update(snapshot, log)
+            shutil.rmtree(backup_dir, ignore_errors=True)
         except Exception as rollback_error:
-            log.write(f"[{utc_now()}] CRITICAL: update rollback failed: {rollback_error!r}\n")
+            log.write(f"[{utc_now()}] CRITICAL: update rollback failed; backup retained at {backup_dir}: {rollback_error!r}\n")
             log.flush()
+            raise RuntimeError(f"UPDATE_ROLLBACK_FAILED: update error={update_error!r}; rollback error={rollback_error!r}; backup={backup_dir}") from update_error
         raise
 
 def serve() -> int:
@@ -436,7 +538,7 @@ def serve() -> int:
                     stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, creationflags=flags)
                 stack_ready, startup_error = wait_for_stack_ready(api_port, client_port, children)
                 if not stack_ready:
-                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\\n")
+                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\n")
                     manager_log.flush()
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
@@ -447,17 +549,41 @@ def serve() -> int:
                         update_version = None
                         write_json(state_file, {"running": False, "update_error": startup_error,
                                                 "updated_at": utc_now(), "recovered_previous_version": True})
-                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\\n")
+                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\n")
                         manager_log.flush()
                         continue
                     write_json(state_file, {"running": False, "error": startup_error, "updated_at": utc_now()})
                     break
                 if update_snapshot is not None:
-                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks\\n")
+                    manager_log.write(f"[{utc_now()}] update {update_version or 'unknown'} passed startup health checks; handing off to the updated supervisor\n")
                     manager_log.flush()
-                    shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
-                    update_snapshot = None
-                    notify_windows_update(update_version or "новая версия", manager_log)
+                    # The currently running Python interpreter has the OLD service.py loaded in
+                    # memory. Stop the old watchdog and children, then let a separate process wait
+                    # for this PID to exit and launch the new service.py from disk. The rollback
+                    # snapshot stays intact until that new supervisor reports healthy.
+                    watchdog_stop_file.write_text("updater handoff", encoding="utf-8")
+                    if watchdog_process is not None:
+                        stop_child(watchdog_process, "watchdog", manager_log)
+                        (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
+                        watchdog_process = None
+                    stop_child(children.get("frontend"), "frontend", manager_log)
+                    stop_child(children.get("backend"), "backend", manager_log)
+                    try:
+                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log)
+                    except Exception as handoff_error:
+                        manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\n")
+                        manager_log.flush()
+                        restore_project_update(update_snapshot, manager_log)
+                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        update_snapshot = None
+                        update_version = None
+                        write_json(state_file, {"running": False, "error": f"Не удалось перезапустить обновлённый диспетчер: {handoff_error}", "updated_at": utc_now(), "recovered_previous_version": True})
+                        continue
+                    write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
+                                            "handoff_pid": helper_pid, "updated_at": utc_now()})
+                    manager_log.write(f"[{utc_now()}] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\n")
+                    manager_log.flush()
+                    break
                 state = {
                     "running": True, "manager_pid": os.getpid(),
                     "backend_pid": children["backend"].pid, "frontend_pid": children["frontend"].pid,
@@ -482,7 +608,7 @@ def serve() -> int:
                         break
                     if restart_file.exists() or update_file.exists():
                         should_update = update_file.exists()
-                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\\n")
+                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
                         state["updating"] = should_update
@@ -512,14 +638,14 @@ def serve() -> int:
                         crash_restarts = [value for value in crash_restarts if now - value < 3600]
                         if len(crash_restarts) < 5:
                             crash_restarts.append(now)
-                            manager_log.write(f"[{utc_now()}] [WARNING] child crash detected; restarting stack ({len(crash_restarts)}/5 per hour): {failure}\\n")
+                            manager_log.write(f"[{utc_now()}] [WARNING] child crash detected; restarting stack ({len(crash_restarts)}/5 per hour): {failure}\n")
                             manager_log.flush()
                             state.update({"running": False, "recovering": True, "error": failure, "updated_at": utc_now()})
                             write_json(state_file, state)
                             time.sleep(min(15, 2 ** len(crash_restarts)))
                             continue
                         watchdog_stop_file.write_text("restart limit reached", encoding="ascii")
-                        manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\\n")
+                        manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\n")
                         manager_log.flush()
                     state.update({"running": False, "error": failure, "stopped_at": utc_now(), "updated_at": utc_now()})
                     write_json(state_file, state)
@@ -535,17 +661,29 @@ def serve() -> int:
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                         except Exception as exc:
-                            manager_log.write(f"[{utc_now()}] update failed and was rolled back: {exc!r}\\n")
+                            rollback_failed = str(exc).startswith("UPDATE_ROLLBACK_FAILED:")
+                            manager_log.write(f"[{utc_now()}] update failed; rollback_failed={rollback_failed}: {exc!r}\n")
                             manager_log.flush()
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                             update_snapshot = None
                             update_version = None
+                            if rollback_failed:
+                                watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
+                                if watchdog_process is not None:
+                                    stop_child(watchdog_process, "watchdog", manager_log)
+                                    (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
+                                    watchdog_process = None
                             write_json(state_file, {"running": False, "error": f"Обновление не установлено: {exc}",
-                                                    "updated_at": utc_now(), "recovered_previous_version": True})
+                                                    "updated_at": utc_now(), "recovered_previous_version": not rollback_failed,
+                                                    "critical": rollback_failed})
+                            if rollback_failed:
+                                manager_log.write(f"[{utc_now()}] CRITICAL: supervisor will remain stopped; inspect rollback backup path in service.log\n")
+                                manager_log.flush()
+                                break
                             time.sleep(1.0)
                             continue
-                    manager_log.write(f"[{utc_now()}] restarting service stack\\n")
+                    manager_log.write(f"[{utc_now()}] restarting service stack\n")
                     manager_log.flush()
                     time.sleep(1.0)
                     continue
@@ -553,7 +691,7 @@ def serve() -> int:
                 write_json(state_file, state)
                 break
             except Exception as exc:
-                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\\n")
+                manager_log.write(f"[{utc_now()}] stack error: {exc!r}\n")
                 manager_log.flush()
                 for name, proc in locals().get("children", {}).items():
                     stop_child(proc, name, manager_log)
@@ -564,19 +702,29 @@ def serve() -> int:
                         update_snapshot = None
                         update_version = None
                         write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
-                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\\n")
+                        manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\n")
                         manager_log.flush()
                         time.sleep(1.0)
                         continue
                     except Exception as rollback_error:
-                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\\n")
+                        manager_log.write(f"[{utc_now()}] CRITICAL: rollback after startup exception failed: {rollback_error!r}\n")
                         manager_log.flush()
+                        watchdog_stop_file.write_text("update rollback failed", encoding="utf-8")
+                        if watchdog_process is not None:
+                            stop_child(watchdog_process, "watchdog", manager_log)
+                            (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
+                            watchdog_process = None
+                        write_json(state_file, {"running": False, "error": str(exc), "rollback_error": str(rollback_error),
+                                                "rollback_backup": update_snapshot.get("backup_dir"), "updated_at": utc_now(),
+                                                "recovered_previous_version": False, "critical": True})
+                        break
                 write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now()})
                 break
     finally:
         if watchdog_process is not None and watchdog_process.poll() is None:
-            if stop_file.exists() or UPDATE_REQUEST.exists():
+            if stop_file.exists() or UPDATE_REQUEST.exists() or watchdog_stop_file.exists():
                 stop_child(watchdog_process, "watchdog", manager_log)
+                (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
         if managed_ollama is not None:
             stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
         pid_file.unlink(missing_ok=True)

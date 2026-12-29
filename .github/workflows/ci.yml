@@ -24,7 +24,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Compile Python sources
-        run: python -m compileall -q service.py backend/app desktop/windows
+        run: python -m compileall -q service.py watchdog.py scripts backend/app desktop/windows
+      - name: Run updater security tests
+        run: python -m unittest discover -s tests -v
 
   frontend-build:
     name: Frontend production build (Node 22)
@@ -42,3 +44,29 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Build frontend
         run: npm run build
+
+  windows-updater-static:
+    name: Windows updater and PowerShell validation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Compile Windows supervisor and updater
+        run: python -m compileall -q service.py watchdog.py scripts
+      - name: Run updater security tests
+        run: python -m unittest discover -s tests -v
+      - name: Parse PowerShell scripts
+        shell: powershell
+        run: |
+          $files = @('scripts/start-admin.ps1', 'scripts/update-notification.ps1')
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              exit 1
+            }
+          }
