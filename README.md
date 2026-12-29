@@ -9,7 +9,7 @@
 
 **Локальная AI-библиотека фотографий, видео и воспоминаний.** RoSH Memory индексирует ваши медиакаталоги, извлекает метаданные, транскрибирует аудио, строит семантический поиск и граф взаимосвязей. Интерфейс работает в браузере на компьютере и в локальной сети.
 
-[English version](README.en.md) · [Сообщить об ошибке](https://github.com/OWNER/REPOSITORY/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
+[English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
 > **Статус проекта: предварительный выпуск (0.11.4).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
@@ -74,7 +74,7 @@ Python вручную устанавливать не требуется: `УС�
 
 1. Скачайте репозиторий через **Code → Download ZIP** или клонируйте его:
    ```powershell
-   git clone https://github.com/OWNER/REPOSITORY.git
+   git clone https://github.com/RomanKarb/GraphSieve.git
    cd REPOSITORY
    ```
 2. Установите Node.js. Для видео установите FFmpeg и добавьте `ffmpeg.exe` и `ffprobe.exe` в `PATH`.
@@ -219,7 +219,7 @@ GitHub Actions выполняет эти проверки при push и pull re
 
 ## Публикация на GitHub
 
-Перед первым публичным push проверь список файлов, замени URL-заглушки `OWNER/REPOSITORY` и включи Private vulnerability reporting. Подробный чек-лист находится в [GITHUB_PUBLISHING.md](GITHUB_PUBLISHING.md).
+Перед первым публичным push проверь список файлов, замени URL-заглушки `RomanKarb/GraphSieve` и включи Private vulnerability reporting. Подробный чек-лист находится в [GITHUB_PUBLISHING.md](GITHUB_PUBLISHING.md).
 
 ## Лицензия
 
