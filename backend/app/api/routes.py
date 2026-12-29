@@ -1607,6 +1607,17 @@ def processing(action:str):
             "stop_requested":processor.stop_requested,"current":processor.current,
             "hash_current":hash_worker.current}
 
+def _ollama_model_key(name: str) -> str:
+    """Compare Ollama model names while treating an omitted tag and :latest as equivalent."""
+    value = str(name or '').strip().lower()
+    return value[:-7] if value.endswith(':latest') else value
+
+
+def _ollama_has_model(models: list[dict], requested: str) -> bool:
+    expected = _ollama_model_key(requested)
+    return any(_ollama_model_key(item.get('name') or item.get('model') or '') == expected for item in models)
+
+
 @router.get('/models')
 async def models():
     try: return {"models":await OllamaService().models(),"connected":True}
@@ -1621,6 +1632,7 @@ async def pull_model(payload:dict):
     last_publish=0.0
     latest={'status':'starting','completed':0,'total':0,'model':name}
     last_error='Неизвестная ошибка Ollama'
+    pull_succeeded=False
     try:
         # Warm up the local daemon before a large pull. A newly started Ollama
         # process can accept its TCP port slightly before its API is ready.
@@ -1658,7 +1670,7 @@ async def pull_model(payload:dict):
                             if not line.strip(): continue
                             try: payload_line=json.loads(line)
                             except json.JSONDecodeError: continue
-                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
+                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})\n                            if payload_line.get('status') == 'success':\n                                pull_succeeded=True
                             now=time.monotonic()
                             if now-last_publish>=2.0:
                                 await hub.publish({'type':'model.pull.progress',**latest})
@@ -1672,9 +1684,17 @@ async def pull_model(payload:dict):
                     await asyncio.sleep(1.0)
                     continue
                 raise RuntimeError(f'Ошибка соединения с Ollama при загрузке {name}: {last_error}') from exc
-        latest.update({'status':'success','completed':latest.get('total') or latest.get('completed',0)})
+        # A closed HTTP stream is not proof of a completed pull. Ollama's
+        # terminal status is authoritative; /api/tags is the final source of truth.
+        # This also handles a cached model where completed/total are both zero.
+        installed_models = await service.models()
+        if not _ollama_has_model(installed_models, name):
+            if not pull_succeeded:
+                raise RuntimeError(f'Ollama завершила поток без статуса success, модель {name} не найдена в /api/tags')
+            raise RuntimeError(f'Ollama сообщила success, но модель {name} не появилась в /api/tags')
+        latest.update({'status':'success','completed':latest.get('total') or latest.get('completed',0),'installed_name':next((m.get('name') for m in installed_models if _ollama_model_key(m.get('name','')) == _ollama_model_key(name)),name)})
         await hub.publish({'type':'model.pull.completed',**latest})
-        return {'ok':True,'name':name,'status':'success'}
+        return {'ok':True,'name':name,'installed_name':latest['installed_name'],'status':'success'}
     except Exception as exc:
         latest.update({'status':'error','error':str(exc)[:1500]})
         await hub.publish({'type':'model.pull.failed',**latest})
