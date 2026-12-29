@@ -122,7 +122,7 @@ export const api = {
   populateGroup: (id: number) => request<any>(`/groups/${id}/populate`, { method: 'POST' }),
   addToGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'POST' }),
   removeFromGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'DELETE' }),
-  jobs: () => request<any[]>('/jobs'),
+  jobs: (offset = 0, limit = 100) => request<any>(`/jobs?offset=${offset}&limit=${limit}`),
   hashQueue: () => request<any>('/queue/hash-status'),
   retryFailedHashes: () => request<any>('/queue/hash/retry-failed', { method: 'POST' }),
   buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
