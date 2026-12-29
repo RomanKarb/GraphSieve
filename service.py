@@ -128,7 +128,7 @@ def apply_project_update(manifest: dict, log) -> None:
     if extract_dir.exists():
         shutil.rmtree(extract_dir, ignore_errors=True)
     log.write(f"[{utc_now()}] downloading update archive: {url}\\n"); log.flush()
-    request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
+    request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
     with urllib.request.urlopen(request, timeout=120) as response, archive_path.open("wb") as target:
         shutil.copyfileobj(response, target)
     with zipfile.ZipFile(archive_path) as archive:
