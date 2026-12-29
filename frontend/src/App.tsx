@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {useEffect,useMemo,useState,type FormEvent} from 'react';
+import {useEffect,useMemo,useRef,useState,type FormEvent} from 'react';
 import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react-router-dom';
 import {AnimatePresence,motion} from 'framer-motion';
 import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, X, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff} from 'lucide-react';
@@ -272,13 +272,14 @@ function PhotoViewer({items,selected,onClose,onSelect,onHide,canManage}:any){
 }
 function Gallery({notify,currentUser}:any){
  const [items,setItems]=useState<any[]>([]);const [type,setType]=useState('all');const [q,setQ]=useState('');const [selected,setSelected]=useState<any>(null);const [page,setPage]=useState(1);const [pages,setPages]=useState(1);const [total,setTotal]=useState(0);const [busy,setBusy]=useState(false);const [loadingMore,setLoadingMore]=useState(false);
- const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';
+ const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';const [scrollFast,setScrollFast]=useState(false);const scrollMetric=useRef({y:0,t:0,timer:0 as any});
+ useEffect(()=>{const onScroll=()=>{const now=performance.now(),y=window.scrollY,dt=Math.max(1,now-scrollMetric.current.t),speed=Math.abs(y-scrollMetric.current.y)/dt;scrollMetric.current={...scrollMetric.current,y,t:now};if(speed>1.5){setScrollFast(true);window.clearTimeout(scrollMetric.current.timer);scrollMetric.current.timer=window.setTimeout(()=>setScrollFast(false),Math.min(900,220+speed*180))}};window.addEventListener('scroll',onScroll,{passive:true});return()=>{window.removeEventListener('scroll',onScroll);window.clearTimeout(scrollMetric.current.timer)}},[]);
  const load=async(next=1,append=false)=>{const r=await api.media(next,type,q);setItems(v=>append?[...v,...(r.items||[])]:r.items||[]);setPage(r.page||next);setPages(r.pages||1);setTotal(r.total||0)};
  useEffect(()=>{setBusy(true);setItems([]);load(1).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))},[type]);
  useEffect(()=>{const onChange=()=>load(1).catch(()=>{});window.addEventListener('rosh:library-changed',onChange);return()=>window.removeEventListener('rosh:library-changed',onChange)},[type,q]);
  useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then(setSelected).catch(()=>{})},[selected?.id]);
- const more=async()=>{if(loadingMore||page>=pages)return;setLoadingMore(true);try{await load(page+1,true)}catch(e:any){notify(e.message)}finally{setLoadingMore(false)}};
- useEffect(()=>{const node=document.getElementById('photo-load-sentinel');if(!node||page>=pages)return;const io=new IntersectionObserver(es=>{if(es.some(x=>x.isIntersecting))more()},{rootMargin:'850px'});io.observe(node);return()=>io.disconnect()},[page,pages,loadingMore]);
+ const more=async()=>{if(scrollFast||loadingMore||page>=pages)return;setLoadingMore(true);try{await load(page+1,true)}catch(e:any){notify(e.message)}finally{setLoadingMore(false)}};
+ useEffect(()=>{const node=document.getElementById('photo-load-sentinel');if(!node||page>=pages)return;const io=new IntersectionObserver(es=>{if(es.some(x=>x.isIntersecting)&&!scrollFast)more()},{rootMargin:'850px'});io.observe(node);return()=>io.disconnect()},[page,pages,loadingMore,scrollFast]);
  const hide=async(f:any)=>{try{await api.setMediaHidden(f.id,true);setItems(v=>v.filter(x=>x.id!==f.id));setSelected(null);setTotal(v=>Math.max(0,v-1));notify('Медиа отправлено в скрытый альбом')}catch(e:any){notify(e.message)}};
  const groups=useMemo(()=>{const map=new Map<string,any[]>();items.forEach(f=>{const d=f.timeline_at||f.taken_at;const dt=d?new Date(d):null;const k=dt&&!Number.isNaN(dt.getTime())?dt.toLocaleDateString('ru-RU',{month:'long',year:'numeric'}):'Без даты';if(!map.has(k))map.set(k,[]);map.get(k)!.push(f)});return [...map.entries()]},[items]);
  const reveal=async()=>{try{const st=await api.adultStatus();if(!st.can_view_adult)throw new Error('Нет разрешения на просмотр 18+.');if((st.shield_enabled||st.password_required)&&!st.unlocked){const p=st.password_required?await askInput('Пароль хранилища 18+:')||'':'';if(st.password_required&&!p)return;await api.unlockAdult(p)}await load(1);notify('Доступ к хранилищу 18+ открыт')}catch(e:any){notify(e.message)}};
