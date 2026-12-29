@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess
+import json, os, re, asyncio, sys, time, subprocess, shutil
 import httpx
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +21,7 @@ from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
+from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
@@ -284,7 +285,7 @@ def media_dict(f, adult_state: str = "safe"):
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else None,"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
+        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -1372,6 +1373,65 @@ def get_media(file_id:int,request:Request,actor:User=Depends(require_user),db:Se
     payload['groups']=[{'id':g.id,'name':g.name} for g in db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)).all() if group_adult_state(db,g,actor,_current_session(request))=='safe']
     payload['events']=[{'id':e.id,'name':e.name,'date_start':e.date_start.isoformat() if e.date_start else None} for e in db.scalars(select(Event).join(MediaEvent,MediaEvent.event_id==Event.id).where(MediaEvent.file_id==file_id)).all()]
     return payload
+
+
+@router.get('/media/{file_id}/preview')
+def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Return a cached thumbnail or generate one without waiting for AI analysis."""
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Файл не найден')
+    if media_adult_state(db,media,_current_session(request))!='safe':
+        raise HTTPException(404,'Предпросмотр недоступен или заблокирован.')
+    source=Path(media.path)
+    if not source.is_file():
+        raise HTTPException(410,'Исходный файл недоступен.')
+    folder=resolve_data_path(settings.data_dir)/'thumbnails'
+    folder.mkdir(parents=True,exist_ok=True)
+    existing=(folder/Path(media.thumbnail).name) if media.thumbnail else None
+    if existing and existing.is_file():
+        return FileResponse(existing,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+    target=folder/f'{media.id}.jpg'
+    if target.is_file():
+        media.thumbnail=target.name
+        db.commit()
+        return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+    try:
+        if media.media_type=='video' or source.suffix.lower() in VIDEO:
+            try:
+                ffmpeg=module_registry.binary_path('ffmpeg','ffmpeg')
+            except Exception:
+                ffmpeg=shutil.which('ffmpeg')
+            if not ffmpeg:
+                raise RuntimeError('FFmpeg не найден. Установи или включи модуль FFmpeg.')
+            command=[str(ffmpeg),'-hide_banner','-loglevel','error','-i',str(source),'-ss','0.2',
+                     '-frames:v','1','-an','-vf','scale=720:720:force_original_aspect_ratio=decrease',
+                     '-q:v','4','-y',str(target)]
+            result=subprocess.run(command,capture_output=True,text=True,timeout=90,check=False,
+                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if result.returncode!=0 or not target.is_file():
+                detail=(result.stderr or result.stdout or 'FFmpeg не смог извлечь кадр').strip()[-1200:]
+                raise RuntimeError(detail)
+        else:
+            from PIL import Image, ImageOps
+            try:
+                from pillow_heif import register_heif_opener
+                register_heif_opener()
+            except Exception:
+                pass
+            with Image.open(source) as image:
+                image=ImageOps.exif_transpose(image)
+                image.thumbnail((720,720))
+                if image.mode not in ('RGB','L'):
+                    image=image.convert('RGB')
+                image.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(503,f'Не удалось создать предпросмотр: {exc}') from exc
+    media.thumbnail=target.name
+    db.commit()
+    return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
 
 
 @router.get('/media/{file_id}/content')
