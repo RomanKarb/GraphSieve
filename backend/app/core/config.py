@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     enable_siglip: bool = False
     siglip_model: str = "google/siglip-base-patch16-256-multilingual"
     siglip_device: str = "auto"
+    # auto | cpu | gpu | balanced. GPU is used only by compatible workloads.
+    compute_device_mode: str = "auto"
     resource_cpu_limit: int = 88
     resource_memory_limit: int = 92
     resource_gpu_free_mb: int = 700
