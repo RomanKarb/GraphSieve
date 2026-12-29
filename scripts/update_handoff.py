@@ -160,7 +160,9 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
         shutil.copytree(dist_backup, dist_target)
     python = root / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = root / "backend" / "requirements.txt"
-    if snapshot.get("python_dependencies_touched") and python.is_file() and requirements.is_file():
+    if snapshot.get("python_dependencies_touched"):
+        if not python.is_file() or not requirements.is_file():
+            raise FileNotFoundError("backend Python runtime or requirements.txt is missing during rollback")
         run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)], root / "backend", log)
     if snapshot.get("frontend_dependencies_touched"):
         npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
