@@ -361,16 +361,67 @@ class Processor:
             self.running=False
 
     def _stage(self, db, job_id, media, stage, progress, stage_label=None):
-        media.stage = stage
-        media.progress = progress
+        now = datetime.utcnow()
+        plan = pipeline_stages(media.media_type)
+        stage_label = stage_label or STAGE_LABELS.get(stage, stage)
         job = db.get(Job, job_id)
         if job:
+            previous_stage = str(job.stage or "")
+            if previous_stage in plan and previous_stage != stage:
+                previous_row = db.scalar(
+                    select(JobStage).where(JobStage.job_id == job_id, JobStage.stage == previous_stage)
+                )
+                if previous_row and previous_row.status == "processing":
+                    previous_row.status = "completed"
+                    previous_row.error = ""
+                    previous_row.completed_at = now
+                    previous_row.updated_at = now
+
+            if stage in plan:
+                stage_row = db.scalar(
+                    select(JobStage).where(JobStage.job_id == job_id, JobStage.stage == stage)
+                )
+                if stage_row is None:
+                    stage_row = JobStage(job_id=job_id, stage=stage)
+                    db.add(stage_row)
+                is_skip = any(token in str(stage_label).casefold() for token in ("отключён", "отключен", "пропуск"))
+                if is_skip:
+                    stage_row.status = "skipped"
+                    stage_row.error = ""
+                    stage_row.completed_at = now
+                    if stage_row.started_at is None:
+                        stage_row.started_at = now
+                else:
+                    if stage_row.status != "processing":
+                        stage_row.attempts = int(stage_row.attempts or 0) + 1
+                        stage_row.started_at = now
+                    stage_row.status = "processing"
+                    stage_row.error = ""
+                    stage_row.completed_at = None
+                stage_row.updated_at = now
+            elif stage == "completed" and previous_stage in plan:
+                previous_row = db.scalar(
+                    select(JobStage).where(JobStage.job_id == job_id, JobStage.stage == previous_stage)
+                )
+                if previous_row:
+                    previous_row.status = "completed"
+                    previous_row.error = ""
+                    previous_row.completed_at = now
+                    previous_row.updated_at = now
+
             job.stage = stage
-            job.updated_at = datetime.utcnow()
-            job.heartbeat_at = datetime.utcnow()
-            job.lease_until = datetime.utcnow() + timedelta(minutes=15)
+            job.updated_at = now
+            job.heartbeat_at = now
+            job.lease_until = now + timedelta(minutes=15)
+
+        media.stage = stage
+        media.progress = progress
         db.commit()
-        stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
+
+        if stage in plan:
+            stage_index = plan.index(stage) + 1
+        else:
+            stage_index = len(plan)
         previous = self.current or {}
         self.current = {
             **previous,
@@ -381,8 +432,8 @@ class Processor:
             "stage": stage,
             "progress": progress,
             "stage_index": stage_index,
-            "stage_total": 7,
-            "stage_label": stage_label or default_label,
+            "stage_total": len(plan),
+            "stage_label": stage_label,
         }
 
     @staticmethod
