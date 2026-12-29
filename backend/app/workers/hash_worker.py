@@ -121,7 +121,7 @@ class HashWorker:
             if not job or not media: return
             path=media.path; expected_size=media.size; expected_mtime=media.mtime; perceptual_only=bool(job.perceptual_only)
         with SessionLocal() as scope_db:
-            current_catalog_id = catalog_id_for_path(scope_db, path)
+            current_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, path)
         self.current={"job_id":job_id,"file_id":file_id,"path":path,"catalog_id":current_catalog_id,"stage_index":1,"stage_total":7,"stage_label":"Хеширование"}
         try:
             stat=Path(path).stat()
