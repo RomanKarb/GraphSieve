@@ -763,28 +763,32 @@ class Processor:
             await self._create_ai_groups(file_id,context,description,tags)
             await self._pause_checkpoint()
 
-        with SessionLocal() as stage_db:
-            stage_media=stage_db.get(MediaFile,file_id)
-            if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
-        try:
-            vector=await self.ai.embed(all_text[:16000])
-            await self._pause_checkpoint()
-            self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
-            await self._apply_semantic_groups(file_id,vector)
-            await self._pause_checkpoint()
-        except ProcessingYield:
-            raise
-        except Exception as exc:
-            self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
+        if should_run('embedding'):
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
+            try:
+                vector=await self.ai.embed(all_text[:16000])
+                await self._pause_checkpoint()
+                self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
+                await self._apply_semantic_groups(file_id,vector)
+                await self._pause_checkpoint()
+            except ProcessingYield:
+                raise
+            except Exception as exc:
+                self._record_stage_error(job_id,'embedding',str(exc))
+                self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
 
-        with SessionLocal() as stage_db:
-            stage_media=stage_db.get(MediaFile,file_id)
-            if stage_media: self._stage(stage_db,job_id,stage_media,'graph',92)
-        try:
-            self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
-            for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
-        except Exception as exc:
-            logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
+        if should_run('graph'):
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'graph',92)
+            try:
+                self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
+                for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
+            except Exception as exc:
+                self._record_stage_error(job_id,'graph',str(exc))
+                logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
 
         await self._pause_checkpoint()
         # Only report "completed" after semantic indexing and graph work have run.
@@ -801,6 +805,7 @@ class Processor:
                 completed_media.analyzed_at=datetime.utcnow()
                 completed_job.status='completed'
                 completed_job.stage='completed'
+                completed_job.resume_from_stage=''
                 completed_job.error=''
                 completed_job.lease_until=None
                 completed_job.heartbeat_at=datetime.utcnow()
