@@ -82,72 +82,75 @@ def main() -> int:
     WATCHDOG_PID_FILE.write_text(str(os.getpid()), encoding="ascii")
     write_log(f"watchdog started; pid={os.getpid()}")
     try:
-        manager_pid = int(PID_FILE.read_text(encoding="ascii").strip())
-    except Exception:
-        manager_pid = 0
-    last_restarts: list[float] = []
-    while True:
-        time.sleep(2.0)
-        if not enabled() or intentional_exit():
-            write_log("watchdog stopped by configuration or intentional shutdown")
-            clear_watchdog_pid()
-            return 0
-        alive = False
-        if manager_pid > 0:
-            try:
-                if os.name == "nt":
-                    import ctypes
-                    from ctypes import wintypes
-                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-                    kernel32.OpenProcess.restype = wintypes.HANDLE
-                    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-                    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-                    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-                    kernel32.CloseHandle.restype = wintypes.BOOL
-                    handle = kernel32.OpenProcess(0x1000, False, manager_pid)
-                    if handle:
-                        try:
-                            code = wintypes.DWORD()
-                            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                                raise ctypes.WinError(ctypes.get_last_error())
-                            alive = code.value == 259  # STILL_ACTIVE
-                        finally:
-                            kernel32.CloseHandle(handle)
-                    else:
-                        alive = ctypes.get_last_error() == 5  # ACCESS_DENIED: assume PID still exists
-                else:
-                    os.kill(manager_pid, 0)
-                    alive = True
-            except Exception:
-                alive = False
-        if alive:
-            continue
-        now = time.time()
-        last_restarts = [value for value in last_restarts if now - value < 3600]
-        if len(last_restarts) >= 5:
-            try:
-                config = json.loads(CONFIG.read_text(encoding="utf-8"))
-                config["auto_restart_after_crash"] = False
-                CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-            write_log("restart limit reached (5 per hour); automatic recovery disabled to prevent a crash loop")
-            clear_watchdog_pid()
-            return 2
-        if intentional_exit():
-            write_log("manager exited intentionally; no restart")
-            clear_watchdog_pid()
-            return 0
         try:
-            child = start_manager()
-            manager_pid = child.pid
-            PID_FILE.write_text(str(manager_pid), encoding="ascii")
-            last_restarts.append(now)
-            write_log(f"manager crashed; restarted service.py serve pid={manager_pid} (attempt {len(last_restarts)}/5)")
-        except Exception as exc:
-            write_log(f"failed to restart manager: {exc!r}")
-            time.sleep(5.0)
+            manager_pid = int(PID_FILE.read_text(encoding="ascii").strip())
+        except Exception:
+            manager_pid = 0
+        last_restarts: list[float] = []
+        while True:
+            time.sleep(2.0)
+            if not enabled() or intentional_exit():
+                write_log("watchdog stopped by configuration or intentional shutdown")
+                clear_watchdog_pid()
+                return 0
+            alive = False
+            if manager_pid > 0:
+                try:
+                    if os.name == "nt":
+                        import ctypes
+                        from ctypes import wintypes
+                        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                        kernel32.OpenProcess.restype = wintypes.HANDLE
+                        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+                        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+                        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                        kernel32.CloseHandle.restype = wintypes.BOOL
+                        handle = kernel32.OpenProcess(0x1000, False, manager_pid)
+                        if handle:
+                            try:
+                                code = wintypes.DWORD()
+                                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                                    raise ctypes.WinError(ctypes.get_last_error())
+                                alive = code.value == 259  # STILL_ACTIVE
+                            finally:
+                                kernel32.CloseHandle(handle)
+                        else:
+                            alive = ctypes.get_last_error() == 5  # ACCESS_DENIED: assume PID still exists
+                    else:
+                        os.kill(manager_pid, 0)
+                        alive = True
+                except Exception:
+                    alive = False
+            if alive:
+                continue
+            now = time.time()
+            last_restarts = [value for value in last_restarts if now - value < 3600]
+            if len(last_restarts) >= 5:
+                try:
+                    config = json.loads(CONFIG.read_text(encoding="utf-8"))
+                    config["auto_restart_after_crash"] = False
+                    CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                write_log("restart limit reached (5 per hour); automatic recovery disabled to prevent a crash loop")
+                clear_watchdog_pid()
+                return 2
+            if intentional_exit():
+                write_log("manager exited intentionally; no restart")
+                clear_watchdog_pid()
+                return 0
+            try:
+                child = start_manager()
+                manager_pid = child.pid
+                PID_FILE.write_text(str(manager_pid), encoding="ascii")
+                last_restarts.append(now)
+                write_log(f"manager crashed; restarted service.py serve pid={manager_pid} (attempt {len(last_restarts)}/5)")
+            except Exception as exc:
+                write_log(f"failed to restart manager: {exc!r}")
+                time.sleep(5.0)
+    finally:
+        clear_watchdog_pid()
 
 
 if __name__ == "__main__":
