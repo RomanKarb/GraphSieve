@@ -481,9 +481,9 @@ def get_system_logs(source: str = "all", level: str = "all", limit: int = Query(
     rows = []
     markers = {
         "critical": ("CRITICAL", "FATAL", "PANIC"),
+        "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "SEGFAULT", "EXITED UNEXPECTEDLY", "CHILD PROCESS EXITED"),
         "error": ("ERROR", "EXCEPTION", "TRACEBACK", "FAILED", "FAILURE"),
         "warning": ("WARNING", "WARN"),
-        "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "EXITED UNEXPECTEDLY"),
         "debug": ("DEBUG",),
     }
     for name, path in selected.items():
