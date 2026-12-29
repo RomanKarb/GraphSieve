@@ -162,6 +162,7 @@ async def _update_monitor():
                 latest = str(manifest["version"])
                 if _version_tuple(latest) > _version_tuple(current) and latest != notified_version:
                     notified_version = latest
+                    (DATA_DIR / "update_available.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
                     if preferences["mode"] == "auto":
                         await hub.publish({"type": "update.auto_scheduled", "version": latest,
                                            "release_notes": manifest.get("release_notes", ""),
