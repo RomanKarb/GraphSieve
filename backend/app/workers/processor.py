@@ -23,15 +23,20 @@ class ProcessingYield(Exception):
     """Raised when an operator switches the active catalog at a safe checkpoint."""
 
 
+class ProcessingReset(Exception):
+    """Raised when the operator asks to restart the currently active AI file."""
+
+
 _STAGE_PROGRESS = {
-    "metadata": (2, "Подготовка метаданных"),
-    "visual_analysis": (2, "AI-анализ изображения"),
-    "video_frames": (2, "Извлечение кадров видео"),
+    "metadata": (1, "Метаданные и дата съёмки"),
+    "preprocessing": (2, "Локальная подготовка изображения"),
+    "transcription": (2, "Whisper — субтитры с таймкодами"),
+    "video_frames": (3, "Извлечение кадров видео"),
     "ocr": (3, "OCR — распознавание текста"),
-    "transcription": (3, "Whisper — распознавание речи"),
-    "summarization": (4, "Сводка и структурирование"),
-    "grouping": (5, "Тематические группы"),
-    "embedding": (6, "Векторный индекс"),
+    "visual_analysis": (4, "Ollama Vision — визуальный анализ"),
+    "summarization": (4, "Ollama — итоговая сводка"),
+    "grouping": (5, "Правила и тематические группы"),
+    "embedding": (6, "Embeddings и семантический индекс"),
     "graph": (7, "Граф связей"),
     "completed": (7, "Завершено"),
 }
@@ -42,6 +47,7 @@ class Processor:
         self.stop_requested = False
         self.running = False
         self.current = None
+        self.reset_target_job_id = None
         self.task = None
         self.ai = OllamaService()
         self.vectors = VectorStore(); self.vectors.connect()
@@ -90,23 +96,77 @@ class Processor:
         self.stop_requested = True
         self.paused = False
 
+    def _check_reset_request(self):
+        current_job_id = (self.current or {}).get("job_id")
+        if self.reset_target_job_id is not None and current_job_id == self.reset_target_job_id:
+            raise ProcessingReset("Оператор запросил полный перезапуск текущего AI-файла")
+
     async def _pause_checkpoint(self):
-        """Pause or yield a file at safe boundaries, never interrupt model inference."""
+        """Pause, reset or yield a file only at safe boundaries."""
+        self._check_reset_request()
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
         if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
             raise ProcessingYield("Оператор переключил активный каталог")
 
         while self.paused and not self.stop_requested:
+            self._check_reset_request()
             if self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
             await asyncio.sleep(0.25)
+            self._check_reset_request()
             active_catalog_id = processing_scope.get_active_catalog_id()
             current_catalog_id = (self.current or {}).get("catalog_id")
             if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
                 raise ProcessingYield("Оператор переключил активный каталог")
         if self.current is not None and self.current.get("waiting_for_pause"):
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
+
+    def reset_current_file(self, job_id: int, file_id: int) -> None:
+        """Clear partial AI products and put this exact file back at queue start."""
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            media = db.get(MediaFile, file_id)
+            if job:
+                job.status = "queued"
+                job.stage = "queued"
+                job.error = ""
+                job.attempts = max(0, int(job.attempts or 0) - 1)
+                job.retry_after = None
+                job.lease_until = None
+                job.worker_id = ""
+                job.heartbeat_at = datetime.utcnow()
+            if media:
+                media.status = "queued"
+                media.stage = "queued"
+                media.progress = 0
+                media.error = ""
+                media.description = ""
+                media.transcript = ""
+                media.ocr_text = ""
+                media.tags = "[]"
+                media.objects = "[]"
+                media.scene = ""
+                media.face_count = 0
+                media.analysis_fingerprint = ""
+                media.analyzed_at = None
+                db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
+            db.commit()
+        try:
+            self.vectors.delete(file_id)
+        except Exception as exc:
+            logger.warning("Не удалось удалить старые векторы файла %s перед повторным анализом: %s", file_id, exc)
+        if self.reset_target_job_id == job_id:
+            self.reset_target_job_id = None
+
+    def request_reset_current(self) -> dict:
+        current = self.current or {}
+        job_id = current.get("job_id")
+        file_id = current.get("file_id")
+        if not job_id or not file_id:
+            raise RuntimeError("Сейчас нет активного AI-файла, который можно перезапустить.")
+        self.reset_target_job_id = int(job_id)
+        return {"job_id": int(job_id), "file_id": int(file_id), "name": current.get("name") or Path(current.get("path") or "").name}
 
 
     async def loop(self):
@@ -138,9 +198,12 @@ class Processor:
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":2,"stage_total":7,"stage_label":"Подготовка метаданных"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":1,"stage_total":7,"stage_label":"Метаданные и дата съёмки"}
                 try:
                     await self.process(file_id, job_id)
+                except ProcessingReset:
+                    self.reset_current_file(job_id, file_id)
+                    logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
                 except ProcessingYield:
                     # Put the partially processed file back without counting an error.
                     with SessionLocal() as db:
@@ -153,18 +216,22 @@ class Processor:
                             media.status = 'queued'; media.stage = 'queued'; media.progress = 0; media.error = ''
                         db.commit()
                 except Exception as exc:
-                    with SessionLocal() as db:
-                        job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
-                        if job:
-                            retryable = int(job.attempts or 0) < 3
-                            job.status='queued' if retryable else 'error'
-                            job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
-                            job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                            job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
-                        if media:
-                            media.status='queued' if job and job.status=='queued' else 'error'
-                            media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
-                        db.commit()
+                    if self.reset_target_job_id == job_id:
+                        self.reset_current_file(job_id, file_id)
+                        logger.info("AI-анализ файла %s сброшен после безопасного выхода из неудачного этапа: %s", file_id, exc)
+                    else:
+                        with SessionLocal() as db:
+                            job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
+                            if job:
+                                retryable = int(job.attempts or 0) < 3
+                                job.status='queued' if retryable else 'error'
+                                job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
+                                job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                                job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
+                            if media:
+                                media.status='queued' if job and job.status=='queued' else 'error'
+                                media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
+                            db.commit()
                 self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
