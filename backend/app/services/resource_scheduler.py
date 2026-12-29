@@ -90,6 +90,21 @@ class ResourceScheduler:
             return True, 0.8 if low_resource_mode else 0.25, snap.__dict__
         return True, 0.2 if low_resource_mode else 0.03, snap.__dict__
 
+    def allow_cpu_hash_task(self, *, low_resource_mode=True) -> tuple[bool, float, dict]:
+        """Gate disk/CPU checksums on CPU and RAM only; GPU VRAM is irrelevant."""
+        snap = self.snapshot()
+        from app.core.config import settings
+        cpu = float(snap.cpu_percent or 0)
+        memory = float(snap.memory_percent or 0)
+        details = {**snap.__dict__, "resource_class": "cpu_disk"}
+        if cpu >= settings.resource_cpu_limit or memory >= settings.resource_memory_limit:
+            return False, 4.0, details
+        if cpu >= max(40, settings.resource_cpu_limit-16) or memory >= max(60, settings.resource_memory_limit-8):
+            return (not low_resource_mode), 2.0, details
+        if cpu >= 55 or memory >= 75:
+            return True, 0.8 if low_resource_mode else 0.25, details
+        return True, 0.2 if low_resource_mode else 0.03, details
+
     def inference_lock(self):
         return self._lock
 
