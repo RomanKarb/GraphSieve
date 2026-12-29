@@ -214,6 +214,8 @@ def serve() -> int:
     restart_file = SERVICE_DIR / "restart.request"
     update_file = UPDATE_REQUEST
     pid_file = SERVICE_DIR / "manager.pid"
+    watchdog_stop_file = SERVICE_DIR / "watchdog.stop"
+    watchdog_stop_file.unlink(missing_ok=True)
     state_file = SERVICE_DIR / "state.json"
     manager_log = (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1)
     backend_log = (SERVICE_DIR / "backend.log").open("a", encoding="utf-8", buffering=1)
@@ -300,6 +302,7 @@ def serve() -> int:
                 failure = None
                 while True:
                     if stop_file.exists():
+                        watchdog_stop_file.write_text("intentional shutdown", encoding="ascii")
                         manager_log.write(f"[{utc_now()}] stop request received\n")
                         state["stopping"] = True
                         state["updated_at"] = utc_now()
@@ -343,6 +346,7 @@ def serve() -> int:
                             write_json(state_file, state)
                             time.sleep(min(15, 2 ** len(crash_restarts)))
                             continue
+                        watchdog_stop_file.write_text("restart limit reached", encoding="ascii")
                         manager_log.write(f"[{utc_now()}] [CRITICAL] restart limit reached; automatic recovery stopped to prevent crash loop\\n")
                         manager_log.flush()
                     state.update({"running": False, "error": failure, "stopped_at": utc_now(), "updated_at": utc_now()})
