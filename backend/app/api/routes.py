@@ -1494,7 +1494,7 @@ def processing(action:str):
         hash_worker.pause()
     else:
         raise HTTPException(400,'Неизвестное действие')
-    return {"running":processor.running or bool(hash_worker._thread and hash_worker._thread.is_alive()),
+    return {"running":processor.running or hash_worker.current is not None or (processor.paused and hash_worker.paused),
             "paused":processor.paused and hash_worker.paused,
             "ai_paused":processor.paused,"hash_paused":hash_worker.paused,
             "stop_requested":processor.stop_requested,"current":processor.current,
