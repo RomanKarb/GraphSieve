@@ -1094,6 +1094,7 @@ class OllamaService:
         collect_large_image = False
         last_raw = ""
         last_error = ""
+        last_generation_error = ""
         last_done_reason = None
 
         def remaining_seconds() -> float:
@@ -1206,6 +1207,7 @@ class OllamaService:
                     raise
                 except Exception as generation_error:
                     last_error = str(generation_error)[:1200]
+                    last_generation_error = last_error
                     last_raw = ""
                     self.trace(
                         "-> Ошибка генерации Vision",
@@ -1261,14 +1263,20 @@ class OllamaService:
                         break
                     continue
 
-                objects = result.get("objects") if isinstance(result.get("objects"), list) else []
-                tags = result.get("tags") if isinstance(result.get("tags"), list) else []
+                result = normalize_llm_payload(
+                    result,
+                    file_name=file_label,
+                    folder_name=Path(path).parent.name,
+                )
+                result["_raw_response"] = ensure_str(last_raw, max_length=24000)
+                objects = ensure_list_of_str(result.get("objects"))
+                tags = ensure_list_of_str(result.get("tags"))
                 meaningful = any((
-                    str(result.get("description") or "").strip(),
-                    str(result.get("scene") or "").strip(),
-                    any(str(value).strip() for value in objects),
-                    any(str(value).strip() for value in tags),
-                    str(result.get("visible_text") or "").strip(),
+                    ensure_str(result.get("description")),
+                    ensure_str(result.get("scene")),
+                    bool(objects),
+                    bool(tags),
+                    ensure_str(result.get("visible_text")),
                 ))
                 parse_seconds = round(time.monotonic() - parse_started, 4)
                 self.trace(
@@ -1285,6 +1293,7 @@ class OllamaService:
                 # generation hit its token limit. Retry once to avoid accepting
                 # a response that was truncated after a misleading valid prefix.
                 if meaningful and (last_done_reason != "length" or is_retry):
+                    result["_quality"] = ensure_str(result.get("_quality"), "complete")
                     return result
 
                 if not meaningful:
@@ -1304,20 +1313,48 @@ class OllamaService:
                     break
 
             message = (
-                f"Ollama Vision ({settings.vision_model}) не вернула содержательный валидный JSON "
+                f"Ollama Vision ({settings.vision_model}) не вернула полный ответ "
                 f"за {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд или после одной повторной попытки "
-                f"(последний ответ: {len(str(last_raw or ''))} символов, "
+                f"(последний ответ: {len(ensure_str(last_raw))} символов, "
                 f"done_reason={last_done_reason or 'не указан'}). "
                 f"Причина: {last_error or 'пустой или неполный JSON'}"
             )
             self.trace(
-                "-> Vision исчерпала одну повторную попытку; фиксирую ошибку только текущего файла",
+                "-> Vision завершила попытки; применяю безопасное частичное восстановление",
                 media_id=media_id,
                 file_name=file_label,
                 elapsed_seconds=round(time.monotonic() - started_at, 3),
                 error=last_error or "invalid_or_empty_json",
             )
-            raise VisionAnalysisError(message)
+
+            # Transport/model failures are retained for the stage-level Chat healer.
+            # Bad-but-present model text is saved as a partial result and never kills
+            # the file's remaining indexing stages.
+            if last_generation_error and not ensure_str(last_raw):
+                raise VisionAnalysisError(
+                    message,
+                    raw_response=last_raw,
+                    error_kind="generation",
+                )
+
+            salvage = self.parse_json(last_raw, strict=False) if ensure_str(last_raw) else {}
+            salvage = normalize_llm_payload(
+                salvage,
+                file_name=file_label,
+                folder_name=Path(path).parent.name,
+            )
+            if not ensure_str(salvage.get("description")):
+                salvage["description"] = fallback_media_description(
+                    file_label,
+                    Path(path).parent.name,
+                )
+            if not ensure_list_of_str(salvage.get("tags")):
+                salvage["tags"] = fallback_media_tags(file_label, Path(path).parent.name)
+            salvage["_quality"] = "partial"
+            salvage["_parse_level"] = ensure_str(salvage.get("_parse_level"), "vision_fallback")
+            salvage["_raw_response"] = ensure_str(last_raw, max_length=24000)
+            salvage["_warning"] = ensure_str(message, max_length=1200)
+            return salvage
 
         except asyncio.CancelledError:
             raise
