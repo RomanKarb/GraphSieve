@@ -14,9 +14,13 @@ RAW_EXT = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw",
 }
 AI_IMAGE_SIZES = (768, 1024, 1280)
-# OCR keeps materially more source detail than face previews: a 1544x4277
-# ticket is only 6.6 MP and must not be reduced to ~923x2560 before reading
-# the dot-matrix glyphs. The 8 MP ceiling still bounds peak CPU memory.
+# OCR is explicitly tiered. Every image first uses the small screening raster;
+# only probable documents are decoded into the balanced/maximum profiles.
+OCR_FAST_MAX_SIDE = 1280
+OCR_FAST_MAX_PIXELS = 1_638_400
+OCR_BALANCED_MAX_SIDE = 3072
+OCR_BALANCED_NARROW_MAX_SIDE = 4096
+OCR_BALANCED_MAX_PIXELS = 6_000_000
 OCR_MAX_SIDE = 4096
 OCR_NARROW_MAX_SIDE = 4608
 OCR_MAX_PIXELS = 8_000_000
@@ -39,7 +43,11 @@ def _vision_max_side() -> int:
 
 def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
     """Return (long-edge pixels, total pixels, in-memory JPEG quality)."""
-    if profile == "ocr":
+    if profile == "ocr_fast":
+        return OCR_FAST_MAX_SIDE, OCR_FAST_MAX_PIXELS, 90
+    if profile == "ocr_balanced":
+        return OCR_BALANCED_MAX_SIDE, OCR_BALANCED_MAX_PIXELS, 94
+    if profile in {"ocr", "ocr_max"}:
         return OCR_MAX_SIDE, OCR_MAX_PIXELS, 95
     if profile == "faces":
         return FACE_MAX_SIDE, FACE_MAX_PIXELS, 92
@@ -83,7 +91,9 @@ def limit_image(image: Image.Image, profile: str = "vision") -> Image.Image:
     if width <= 0 or height <= 0:
         raise ValueError("Исходное изображение имеет нулевой размер.")
     edge_limit = max_side
-    if profile == "ocr" and max(width, height) / max(1, min(width, height)) > 2.5:
+    if profile == "ocr_balanced" and max(width, height) / max(1, min(width, height)) > 2.5:
+        edge_limit = OCR_BALANCED_NARROW_MAX_SIDE
+    elif profile in {"ocr", "ocr_max"} and max(width, height) / max(1, min(width, height)) > 2.5:
         edge_limit = OCR_NARROW_MAX_SIDE
     elif profile == "faces" and max(width, height) / max(1, min(width, height)) > 2.5:
         edge_limit = FACE_NARROW_MAX_SIDE
@@ -128,7 +138,9 @@ def _decode_source(path: Path, profile: str = "vision") -> Image.Image:
         # Other Pillow formats ignore draft and are bounded immediately afterwards.
         try:
             max_side, _max_pixels, _quality = image_profile_limits(profile)
-            if profile == "ocr" and max(source.size) / max(1, min(source.size)) > 2.5:
+            if profile == "ocr_balanced" and max(source.size) / max(1, min(source.size)) > 2.5:
+                max_side = OCR_BALANCED_NARROW_MAX_SIDE
+            elif profile in {"ocr", "ocr_max"} and max(source.size) / max(1, min(source.size)) > 2.5:
                 max_side = OCR_NARROW_MAX_SIDE
             elif profile == "faces" and max(source.size) / max(1, min(source.size)) > 2.5:
                 max_side = FACE_NARROW_MAX_SIDE
@@ -139,7 +151,7 @@ def _decode_source(path: Path, profile: str = "vision") -> Image.Image:
             # a bounded ~48 MiB RGB raster at the threshold. Keep draft for huge
             # camera images to avoid an unbounded full-resolution allocation.
             source_pixels = int(source.width) * int(source.height)
-            if profile != "ocr" or source_pixels > 16_000_000:
+            if not profile.startswith("ocr") or source_pixels > 16_000_000:
                 source.draft("RGB", (max_side, max_side))
         except Exception:
             pass
