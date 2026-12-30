@@ -19,6 +19,14 @@ class HashYield(Exception):
     """Raised when a catalog switch reaches a safe hashing checkpoint."""
 
 
+class HashStopped(Exception):
+    """Raised when the operator stops hashing at a safe chunk boundary."""
+
+
+class HashCancelled(Exception):
+    """Raised when the current catalog is hidden or removed."""
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,12 +41,16 @@ class HashWorker:
         self._loop = None
         self.worker_id = f"hash-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.current = None
+        self._cancelled_file_ids: set[int] = set()
 
     def start(self, loop=None):
         self._loop = loop or self._loop
         if self._thread and self._thread.is_alive():
             self._wake.set(); return
-        self._stop.clear(); self._wake.set()
+        self._stop.clear()
+        if not self.paused:
+            self._resume_gate.set()
+        self._wake.set()
         self._thread = threading.Thread(target=self._run, name="rosh-hash-worker", daemon=True)
         self._thread.start()
 
@@ -49,10 +61,34 @@ class HashWorker:
 
     def resume(self):
         self.paused = False
+        # A stopped worker may still be alive while it unwinds the current file.
+        # Clear the stop flag so that it can return to the durable pending queue.
+        self._stop.clear()
         self._resume_gate.set()
         self._wake.set()
+        if not self._thread or not self._thread.is_alive():
+            self.start(self._loop)
+
+    def cancel_file(self, file_id: int):
+        self._cancelled_file_ids.add(int(file_id))
+        self._wake.set()
+
+    def cancel_catalog(self, catalog_id: int, keep_file_ids=None):
+        current = self.current or {}
+        file_id=current.get("file_id")
+        if file_id is not None and keep_file_ids and int(file_id) in keep_file_ids:
+            return
+        if file_id is not None and int(current.get("catalog_id") or 0) == int(catalog_id):
+            self.cancel_file(int(file_id))
 
     def _pause_checkpoint(self):
+        current_file_id = (self.current or {}).get("file_id")
+        if current_file_id is not None and int(current_file_id) in self._cancelled_file_ids:
+            raise HashCancelled("Каталог скрыт или удалён; хеширование текущего файла отменено.")
+        if self._stop.is_set():
+            if current_file_id is not None:
+                raise HashStopped("Хеширование остановлено пользователем.")
+            return
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
         if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
@@ -64,7 +100,12 @@ class HashWorker:
                 waiting = True
             active_catalog_id = processing_scope.get_active_catalog_id()
             current_catalog_id = (self.current or {}).get("catalog_id")
-            if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
+            current_file_id = (self.current or {}).get("file_id")
+            if current_file_id is not None and int(current_file_id) in self._cancelled_file_ids:
+                raise HashCancelled("Каталог скрыт или удалён; хеширование текущего файла отменено.")
+            if self._stop.is_set() and current_file_id is not None:
+                raise HashStopped("Хеширование остановлено пользователем.")
+            if active_catalog_id is not None and current_file_id is not None and current_catalog_id != active_catalog_id:
                 raise HashYield("Оператор переключил активный каталог")
         if waiting and self.current is not None:
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
@@ -75,8 +116,10 @@ class HashWorker:
 
     def wake(self):
         self._wake.set()
-        # A previous uncaught exception must never leave the durable queue asleep.
-        if (not self._thread or not self._thread.is_alive()) and not self._stop.is_set():
+        # stop() intentionally terminates the worker thread. A later enqueue/rebuild
+        # must clear that stop event and create a fresh thread instead of leaving
+        # durable pending jobs stranded forever.
+        if not self._thread or not self._thread.is_alive():
             self.start(self._loop)
 
     def enqueue(self, db, media: MediaFile, queue_ai: bool = False):
@@ -121,7 +164,7 @@ class HashWorker:
                 if checkpoint:
                     checkpoint()
                 if stop_event is not None and stop_event.is_set():
-                    raise RuntimeError("Хеширование остановлено оператором")
+                    raise HashStopped("Хеширование остановлено пользователем.")
                 bytes_read += len(chunk)
                 sha.update(chunk); fast.update(chunk)
                 now=time.monotonic()
@@ -256,6 +299,32 @@ class HashWorker:
             if auto_ai and self._loop and self._loop.is_running():
                 from app.workers.processor import processor
                 self._loop.call_soon_threadsafe(processor.start)
+        except HashCancelled:
+            with SessionLocal() as db:
+                job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+                if job:
+                    job.status="cancelled"; job.error="Каталог скрыт или удалён"
+                    job.lease_until=None; job.retry_after=None; job.worker_id=""
+                    job.heartbeat_at=datetime.utcnow()
+                if media:
+                    media.status="cancelled"; media.stage="cancelled"
+                    if not perceptual_only: media.hash_status="cancelled"
+                db.commit()
+            self._cancelled_file_ids.discard(int(file_id))
+        except HashStopped:
+            # Global stop keeps the unfinished task durable and retryable.
+            with SessionLocal() as db:
+                job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
+                if job:
+                    if job.status != "cancelled":
+                        job.status="pending"
+                        job.error="Остановлено пользователем; файл можно продолжить."
+                        job.attempts=max(0,int(job.attempts or 0)-1)
+                    job.lease_until=None; job.retry_after=None; job.worker_id=""
+                    job.heartbeat_at=datetime.utcnow()
+                if media and job and job.status!="cancelled":
+                    if not perceptual_only: media.hash_status="pending"
+                db.commit()
         except HashYield:
             # Catalog switching is not a failure: make this hash job claimable later.
             with SessionLocal() as db:
@@ -291,7 +360,7 @@ class HashWorker:
     def _run(self):
         # Recover leases left behind by a crash. Only expired processing leases are reclaimed.
         with SessionLocal() as db:
-            db.query(HashJob).filter(HashJob.status=="processing", HashJob.lease_until < datetime.utcnow()).update({"status":"pending","worker_id":"","lease_until":None}, synchronize_session=False)
+            db.query(HashJob).filter(HashJob.status=="processing", or_(HashJob.lease_until.is_(None), HashJob.lease_until <= datetime.utcnow())).update({"status":"pending","worker_id":"","lease_until":None}, synchronize_session=False)
             db.commit()
         while not self._stop.is_set():
             self._pause_checkpoint()

@@ -113,6 +113,7 @@ export const api = {
   queuePendingAnalysis: () => request<any>('/analysis/queue-pending', { method: 'POST' }),
   updateCatalog: (id: number, payload: any) => request<any>(`/catalogs/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteCatalog: (id: number) => request<any>(`/catalogs/${id}`, { method: 'DELETE' }),
+  removeCatalog: (id: number, mode: 'hide'|'delete') => request<any>(`/catalogs/${id}/remove`, { method: 'POST', body: JSON.stringify({ mode }) }),
   importFiles: (paths: string[]) => request<any>('/import-files', { method: 'POST', body: JSON.stringify({ paths }) }),
   media: (page = 1, type = 'all', q = '', range: any = {}) => { const params=new URLSearchParams({page:String(page),limit:'48',type,q}); if(range.hidden)params.set('hidden','true'); if(range.favorite)params.set('favorite','true'); if(range.from)params.set('date_from',range.from); if(range.to)params.set('date_to',range.to); return request<any>(`/media?${params.toString()}`); },
   setMediaHidden: (id:number, hidden:boolean) => request<any>(`/media/${id}/hidden`,{method:'POST',body:JSON.stringify({hidden})}),

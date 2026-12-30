@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging
 import httpx
 from datetime import datetime
 from pathlib import Path
@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, ProcessingStageRecord, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
 from app.services.ai import OllamaService
 from app.services.stores import GraphStore
@@ -24,6 +24,7 @@ from app.workers.hash_worker import hash_worker
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
+logger=logging.getLogger(__name__)
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
 
 # The map requests only tiles currently visible in the user's viewport. A small
@@ -1021,12 +1022,38 @@ def add_catalog(payload:dict,db:Session=Depends(get_db)):
     return {"id":c.id,"path":path,"name":c.name}
 
 @router.patch('/catalogs/{catalog_id}')
-def update_catalog(catalog_id:int,payload:dict,db:Session=Depends(get_db)):
+def update_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     c=db.get(Catalog,catalog_id)
     if not c: raise HTTPException(404,'Каталог не найден')
-    for key in ('name','enabled','recursive','watch'):
+    was_enabled=bool(c.enabled)
+    disabled_info={}
+    restored={}
+    for key in ('name','recursive','watch'):
         if key in payload: setattr(c,key,payload[key])
-    db.commit(); watcher.refresh(); return {"ok":True}
+    if 'enabled' in payload:
+        next_enabled=bool(payload['enabled'])
+        if was_enabled and not next_enabled:
+            disabled_info=_disable_catalog_and_queues(db,c)
+        elif not was_enabled and next_enabled:
+            restored=_enable_catalog_and_queues(db,c)
+        else:
+            c.enabled=next_enabled
+    db.commit()
+    watcher.refresh()
+    if disabled_info:
+        scan_task=_active_catalog_scans.get(catalog_id)
+        if scan_task and not scan_task.done():
+            scan_task.cancel()
+        keep=set(disabled_info.get('shared_file_ids') or [])
+        processor.cancel_catalog(catalog_id,keep_file_ids=keep)
+        hash_worker.cancel_catalog(catalog_id,keep_file_ids=keep)
+        if processing_scope.get_active_catalog_id()==catalog_id:
+            processing_scope.set_active_catalog_id(None)
+    if c.enabled and restored:
+        hash_worker.resume(); hash_worker.wake()
+        processor.resume()
+    disabled_summary={key:value for key,value in disabled_info.items() if key not in {"exclusive_file_ids","shared_file_ids"}}
+    return {"ok":True,"enabled":bool(c.enabled),"disabled":disabled_summary,"restored":restored}
 
 _active_catalog_scans: dict[int, asyncio.Task] = {}
 _vector_reindex_task: asyncio.Task | None = None
@@ -1304,11 +1331,131 @@ async def scan_all(db:Session=Depends(get_db)):
     return {"catalogs":ids,"started":started,"message":"Сканирование подключённых каталогов запущено в фоне."}
 
 @router.delete('/catalogs/{catalog_id}')
-def delete_catalog(catalog_id:int,db:Session=Depends(get_db)):
-    c=db.get(Catalog,catalog_id)
-    if not c: raise HTTPException(404,'Не найден')
-    db.delete(c); db.commit(); watcher.refresh()
-    return {"ok":True,"note":"Каталог удалён только из индекса. Исходные файлы не затронуты."}
+def delete_catalog(catalog_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    raise HTTPException(
+        409,
+        "Безопасное удаление требует выбора: POST /catalogs/{id}/remove с mode='hide' или mode='delete'. Исходные файлы никогда не удаляются."
+    )
+
+
+@router.post('/catalogs/{catalog_id}/remove')
+async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    catalog=db.get(Catalog,catalog_id)
+    if not catalog: raise HTTPException(404,'Каталог не найден')
+    mode=str(payload.get('mode') or '').strip().lower()
+    if mode not in {'hide','delete'}:
+        raise HTTPException(400,"Выбери режим удаления: hide или delete.")
+
+    root=catalog.path
+    # Cancel an in-progress scan before changing the catalog's visibility.
+    scan_task=_active_catalog_scans.get(catalog_id)
+    if scan_task and not scan_task.done():
+        scan_task.cancel()
+
+    disable_info=_disable_catalog_and_queues(db,catalog)
+    db.commit()
+    watcher.refresh()
+    # Cancel only exclusive work. A shared file remains active under another enabled source.
+    keep=set(disable_info.get('shared_file_ids') or [])
+    processor.cancel_catalog(catalog_id,keep_file_ids=keep)
+    hash_worker.cancel_catalog(catalog_id,keep_file_ids=keep)
+    if processing_scope.get_active_catalog_id()==catalog_id:
+        processing_scope.set_active_catalog_id(None)
+
+    def is_active_exclusive(current):
+        return (
+            int((current or {}).get('catalog_id') or 0)==catalog_id
+            and (current or {}).get("file_id") is not None
+            and int(current["file_id"]) not in keep
+        )
+    deadline=time.monotonic()+6.0
+    while time.monotonic()<deadline:
+        ai_active=is_active_exclusive(processor.current)
+        hash_active=is_active_exclusive(hash_worker.current)
+        if not ai_active and not hash_active:
+            break
+        await asyncio.sleep(0.05)
+    ai_active=is_active_exclusive(processor.current)
+    hash_active=is_active_exclusive(hash_worker.current)
+
+    if mode=='hide':
+        db.commit()
+        return {
+            'ok':True,'mode':'hide','catalog_id':catalog_id,
+            'current_operation_finishing':bool(ai_active or hash_active),
+            'message':'Каталог выключен. Медиа скрыты, очереди AI и хеширования остановлены. Результаты анализа и хеши сохранены; включить каталог можно в любое время.'
+        }
+
+    if ai_active or hash_active:
+        db.commit()
+        raise HTTPException(409,'Текущая операция ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление данных после исчезновения текущего файла из очереди.')
+
+    # Delete derived records only for media exclusively owned by this catalog.
+    # A nested/overlapping catalog keeps its shared media and analysis.
+    other_catalogs=db.scalars(select(Catalog).where(Catalog.id!=catalog_id)).all()
+    media_rows=db.scalars(select(MediaFile).where(
+        MediaFile.path==root
+    )).all()
+    prefix=root.rstrip('/\\')+os.sep
+    media_rows.extend(db.scalars(select(MediaFile).where(MediaFile.path.startswith(prefix))).all())
+    unique={int(item.id):item for item in media_rows}
+    delete_ids=[]
+    shared_ids=[]
+    for media in unique.values():
+        shared=any(_catalog_path_contains(media.path,other.path) for other in other_catalogs)
+        if shared:
+            shared_ids.append(int(media.id))
+        else:
+            delete_ids.append(int(media.id))
+
+    event_ids=[]
+    removed_bytes=0
+    thumbnails_dir=resolve_data_path(settings.data_dir)/'thumbnails'
+    frames_dir=resolve_data_path(settings.data_dir)/'frames'
+    for media_id in delete_ids:
+        media=db.get(MediaFile,media_id)
+        if not media: continue
+        removed_bytes+=int(media.size or 0)
+        event_ids.extend(db.scalars(select(MediaEvent.event_id).where(MediaEvent.file_id==media_id)).all())
+        try: processor.vectors.delete(media_id)
+        except Exception as exc: logger.warning("Vector cleanup for media %s: %s",media_id,exc)
+        try: processor.graph.delete_media(media_id)
+        except Exception as exc: logger.warning("Graph cleanup for media %s: %s",media_id,exc)
+        try:
+            target=(thumbnails_dir/Path(media.thumbnail).name) if media.thumbnail else (thumbnails_dir/f'{media_id}.jpg')
+            target.unlink(missing_ok=True)
+            shutil.rmtree(frames_dir/str(media_id),ignore_errors=True)
+        except OSError:
+            pass
+
+    if delete_ids:
+        for start in range(0,len(delete_ids),500):
+            batch=delete_ids[start:start+500]
+            db.query(ProcessingStageRecord).filter(ProcessingStageRecord.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(Job).filter(Job.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(HashJob).filter(HashJob.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(VisualEmbeddingJob).filter(VisualEmbeddingJob.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(NudeDetectionJob).filter(NudeDetectionJob.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(FaceRegion).filter(FaceRegion.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(GroupFile).filter(GroupFile.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(MediaEvent).filter(MediaEvent.file_id.in_(batch)).delete(synchronize_session=False)
+            db.query(MediaFile).filter(MediaFile.id.in_(batch)).delete(synchronize_session=False)
+
+    for event_id in set(map(int,event_ids)):
+        if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event_id).limit(1)):
+            event=db.get(Event,event_id)
+            if event: db.delete(event)
+    db.delete(catalog)
+    db.commit()
+    watcher.refresh()
+    from app.services.realtime import hub
+    hub.publish_threadsafe({'type':'library.changed','reason':'catalog-data-deleted','catalogs':[],'files':[]})
+    return {
+        'ok':True,'mode':'delete','catalog_id':catalog_id,
+        'deleted_media':len(delete_ids),'preserved_shared_media':len(shared_ids),
+        'deleted_source_bytes':0,'unindexed_source_bytes':removed_bytes,
+        'message':f'Удалены анализы, хеши, очереди, ошибки, связи и индексы для {len(delete_ids)} файлов. Оригиналы на диске не удалялись; общие файлы другого каталога сохранены.'
+    }
 
 @router.post('/import-files')
 def import_files(payload:dict,db:Session=Depends(get_db)):
@@ -1413,7 +1560,9 @@ def build_perceptual_hashes(actor:User=Depends(require_admin),db:Session=Depends
         else: db.add(HashJob(file_id=media.id,status='pending',perceptual_only=True,queue_ai=False))
         count+=1
     db.commit()
-    if count: hash_worker.wake()
+    if count:
+        hash_worker.resume()
+        hash_worker.wake()
     return {'queued':count,'message':f'В очередь pHash поставлено: {count}. AI-анализ повторно не запускается.'}
 
 
@@ -1427,7 +1576,9 @@ def retry_failed_hash_jobs(actor:User=Depends(require_admin),db:Session=Depends(
         if media: media.hash_status='pending'
         count+=1
     db.commit()
-    if count: hash_worker.wake()
+    if count:
+        hash_worker.resume()
+        hash_worker.wake()
     return {'requeued':count,'message':f'Повторно поставлено в очередь: {count}'}
 
 
@@ -1588,6 +1739,7 @@ def rebuild_missing_hashes(
 
     total_queued=queued_core+queued_perceptual
     if total_queued:
+        hash_worker.resume()
         hash_worker.wake()
     details=[]
     if queued_core:
@@ -2150,6 +2302,119 @@ _STAGE_INDEX_BY_KEY = {
 }
 
 
+def _catalog_path_contains(path_value: str, root_value: str) -> bool:
+    try:
+        path_norm=os.path.normcase(os.path.abspath(str(path_value)))
+        root_norm=os.path.normcase(os.path.abspath(str(root_value))).rstrip(os.sep)
+        return path_norm==root_norm or path_norm.startswith(root_norm+os.sep)
+    except (OSError,ValueError,TypeError):
+        return False
+
+
+def _resume_stage_for_job(db: Session, job: Job, media: MediaFile) -> int:
+    stage=str(job.stage or "")
+    if stage.startswith("resume:"):
+        try: return max(1,min(7,int(stage.split(":",1)[1])))
+        except (TypeError,ValueError): pass
+    current=_STAGE_INDEX_BY_KEY.get(stage) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+    if current:
+        return max(1,min(7,current))
+    record=db.scalar(select(ProcessingStageRecord).where(
+        ProcessingStageRecord.job_id==job.id,
+        ProcessingStageRecord.status.in_(("processing","failed"))
+    ).order_by(ProcessingStageRecord.stage_index.desc()).limit(1))
+    if record:
+        return max(1,min(7,int(record.stage_index)))
+    completed=db.scalar(select(func.max(ProcessingStageRecord.stage_index)).where(
+        ProcessingStageRecord.job_id==job.id,
+        ProcessingStageRecord.status.in_(("completed","skipped"))
+    ))
+    return max(1,min(7,int(completed or 0)+1))
+
+
+def _disable_catalog_and_queues(db: Session, catalog: Catalog) -> dict:
+    catalog_id=int(catalog.id)
+    catalog.enabled=False
+    catalog.watch=False
+    scope_filter=catalog_path_filter(db,catalog_id)
+    media_rows=db.scalars(select(MediaFile).where(scope_filter)).all()
+    other_enabled=db.scalars(select(Catalog).where(
+        Catalog.enabled.is_(True),Catalog.id!=catalog_id
+    )).all()
+    exclusive_ids=[]
+    shared_ids=[]
+    for media in media_rows:
+        shared=any(_catalog_path_contains(media.path,other.path) for other in other_enabled)
+        if shared:
+            shared_ids.append(int(media.id))
+        else:
+            exclusive_ids.append(int(media.id))
+            media.is_missing=True
+
+    queued_ai=0
+    for job in db.scalars(select(Job).where(
+        Job.file_id.in_(exclusive_ids),Job.status.in_(("queued","processing"))
+    )).all() if exclusive_ids else []:
+        media=db.get(MediaFile,job.file_id)
+        resume_at=_resume_stage_for_job(db,job,media) if media else 1
+        job.status="cancelled"
+        job.stage=f"resume:{resume_at}"
+        job.error="Каталог выключен пользователем"
+        job.lease_until=None;job.retry_after=None;job.worker_id=""
+        if media and media.status!="completed":
+            media.status="cancelled";media.stage=f"resume:{resume_at}";media.error=""
+        queued_ai+=1
+
+    queued_hash=0
+    for job in db.scalars(select(HashJob).where(
+        HashJob.file_id.in_(exclusive_ids),HashJob.status.in_(("pending","processing"))
+    )).all() if exclusive_ids else []:
+        job.status="cancelled";job.error="Каталог выключен пользователем"
+        job.lease_until=None;job.retry_after=None;job.worker_id=""
+        media=db.get(MediaFile,job.file_id)
+        if media and media.hash_status!="done":
+            media.hash_status="cancelled"
+        queued_hash+=1
+
+    return {
+        "media_count":len(media_rows),
+        "hidden_count":len(exclusive_ids),
+        "exclusive_file_ids":exclusive_ids,
+        "shared_file_ids":shared_ids,
+        "cancelled_ai":queued_ai,
+        "cancelled_hash":queued_hash,
+    }
+
+
+def _enable_catalog_and_queues(db: Session, catalog: Catalog) -> dict:
+    catalog.enabled=True
+    scope_filter=catalog_path_filter(db,catalog.id)
+    media_rows=db.scalars(select(MediaFile).where(scope_filter)).all()
+    restored=0;queued_ai=0;queued_hash=0
+    for media in media_rows:
+        if Path(media.path).is_file() and media.is_missing:
+            media.is_missing=False
+            restored+=1
+        job=db.scalar(select(Job).where(Job.file_id==media.id,Job.status=="cancelled").order_by(Job.id.desc()).limit(1))
+        if job:
+            job.status="queued"
+            if not str(job.stage or "").startswith("resume:"):
+                job.stage="queued"
+            job.error="";job.attempts=0;job.retry_after=None;job.lease_until=None;job.worker_id=""
+            if media.status!="completed":
+                media.status="queued";media.stage=job.stage;media.progress=0;media.error=""
+            queued_ai+=1
+        hash_job=db.scalar(select(HashJob).where(HashJob.file_id==media.id,HashJob.status=="cancelled"))
+        if hash_job and Path(media.path).is_file():
+            hash_job.status="pending";hash_job.error="";hash_job.attempts=0
+            hash_job.retry_after=None;hash_job.lease_until=None;hash_job.worker_id=""
+            if not hash_job.perceptual_only:
+                media.hash_status="pending"
+            queued_hash+=1
+    processing_scope.set_active_catalog_id(catalog.id)
+    return {"restored":restored,"queued_ai":queued_ai,"queued_hash":queued_hash}
+
+
 @router.get('/processing/stage-summary')
 def processing_stage_summary(
     catalog_id: int | None = Query(None, ge=1),
@@ -2464,6 +2729,8 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
         raise HTTPException(404,'Каталог не найден')
     if action not in {'start','pause','cancel'}:
         raise HTTPException(400,'Неизвестное действие каталога')
+    if action=='start' and not catalog.enabled:
+        raise HTTPException(409,'Каталог выключен. Сначала включи его в разделе «Каталоги».')
     scope_filter=catalog_path_filter(db,catalog_id)
     media_ids=select(MediaFile.id).where(scope_filter)
     cancelled_ai=0
@@ -2547,24 +2814,27 @@ def catalog_processing_action(catalog_id:int,action:str,actor:User=Depends(requi
 
 @router.post('/processing/{action}')
 def processing(action:str):
-    from app.workers.hash_worker import hash_worker
     if action=='start':
         processing_scope.set_active_catalog_id(None)
-        processor.start()
+        processor.resume()
         hash_worker.resume()
+        hash_worker.wake()
     elif action=='pause':
-        # The processing-page control pauses both stages: indexing/hash and AI.
+        # Pause is reversible; both workers retain their current durable tasks.
         processor.pause()
         hash_worker.pause()
     elif action=='resume':
         hash_worker.resume()
+        hash_worker.wake()
         processor.resume()
     elif action=='stop':
+        # Stop cancels the current AI request and stops hashing at its next 4 MB chunk.
+        # Both tasks are persisted for an explicit later resume.
         processor.stop()
-        hash_worker.pause()
+        hash_worker.stop()
     else:
         raise HTTPException(400,'Неизвестное действие')
-    return {"running":processor.running or hash_worker.current is not None or (processor.paused and hash_worker.paused),
+    return {"running":processor.running or hash_worker.status().get("running") or hash_worker.current is not None,
             "paused":processor.paused and hash_worker.paused,
             "ai_paused":processor.paused,"hash_paused":hash_worker.paused,
             "stop_requested":processor.stop_requested,"current":processor.current,

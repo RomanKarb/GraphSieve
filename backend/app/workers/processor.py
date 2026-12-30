@@ -60,6 +60,7 @@ class Processor:
         self.ollama_blocked_reason = ""
         self.ollama_retry_at = 0.0
         self.ollama_preflight_at = 0.0
+        self.cancelled_job_ids: set[int] = set()
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -97,8 +98,33 @@ class Processor:
             self.start()
 
     def stop(self):
+        """Cancel the in-flight async inference at its next await and keep its resume marker."""
         self.stop_requested = True
         self.paused = False
+        if self.task and not self.task.done():
+            loop=self._event_loop
+            if loop and loop.is_running():
+                loop.call_soon_threadsafe(self.task.cancel)
+            else:
+                self.task.cancel()
+
+    def cancel_catalog(self, catalog_id: int, keep_file_ids=None) -> bool:
+        """Interrupt active exclusive work; shared files remain owned by other catalogs."""
+        current = self.current or {}
+        job_id = current.get("job_id")
+        file_id = current.get("file_id")
+        if file_id is not None and keep_file_ids and int(file_id) in keep_file_ids:
+            return False
+        if not job_id or int(current.get("catalog_id") or 0) != int(catalog_id):
+            return False
+        self.cancelled_job_ids.add(int(job_id))
+        if self.task and not self.task.done():
+            loop=self._event_loop
+            if loop and loop.is_running():
+                loop.call_soon_threadsafe(self.task.cancel)
+            else:
+                self.task.cancel()
+        return True
 
     def _check_reset_request(self):
         current_job_id = (self.current or {}).get("job_id")
@@ -277,6 +303,41 @@ class Processor:
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
                 try:
                     await self.process(file_id, job_id, start_stage=start_stage)
+                except asyncio.CancelledError:
+                    # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
+                    # for the entire media file. Preserve the current stage for resume.
+                    cancelled_for_catalog = int(job_id) in self.cancelled_job_ids
+                    resume_at = int((self.current or {}).get("stage_index") or start_stage or 1)
+                    resume_marker = f"resume:{max(1, min(7, resume_at))}"
+                    with SessionLocal() as db:
+                        job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
+                        if job:
+                            job.status='cancelled' if cancelled_for_catalog else 'queued'
+                            job.stage=resume_marker
+                            job.error='Каталог скрыт или удалён' if cancelled_for_catalog else 'Остановлено пользователем; файл сохранён для продолжения.'
+                            job.attempts=max(0,int(job.attempts or 0)-1)
+                            job.lease_until=None; job.worker_id=''; job.retry_after=None
+                            job.heartbeat_at=datetime.utcnow()
+                        if media:
+                            media.status='cancelled' if cancelled_for_catalog else 'queued'
+                            media.stage=resume_marker
+                            media.progress=max(0,(resume_at-1)*12)
+                            media.error=''
+                        active_record=db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id==job_id,
+                            ProcessingStageRecord.status=='processing'
+                        ))
+                        if active_record:
+                            active_record.status='cancelled' if cancelled_for_catalog else 'pending'
+                            active_record.message='Каталог скрыт или удалён' if cancelled_for_catalog else 'Остановлено; можно продолжить с этого этапа.'
+                            active_record.completed_at=datetime.utcnow() if cancelled_for_catalog else None
+                        db.commit()
+                    self.cancelled_job_ids.discard(int(job_id))
+                    self.current=None
+                    if self.stop_requested:
+                        self.stop_requested=False
+                        break
+                    continue
                 except ProcessingReset:
                     self.reset_current_file(job_id, file_id)
                     logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
@@ -336,6 +397,13 @@ class Processor:
                 self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
+        except asyncio.CancelledError:
+            # The stop button can also be pressed while the worker is idle
+            # (waiting for a queue/resource/hash). Clear the flag so the UI
+            # does not remain in "stopping" state after the task is gone.
+            self.stop_requested=False
+            self.current=None
+            return
         finally:
             self.running=False
 

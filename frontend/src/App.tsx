@@ -249,19 +249,148 @@ function Stat({label,value,sub,icon:Icon,color='blue',onClick}:any){return <div 
 function Overview({data,status,setPage}:any){return <><div className="stats-grid"><Stat label="Всего материалов" value={data?.total??'—'} sub="В личной библиотеке" icon={GalleryHorizontal}/><Stat label="Фотографии" value={data?.photos??'—'} sub="Изображения и скриншоты" icon={ImageIcon} color="violet"/><Stat label="Видеозаписи" value={data?.videos??'—'} sub="Видеоархив" icon={Video} color="orange"/><Stat label="Проиндексировано" value={data?.completed??'—'} sub={`${data?.pending??0} ожидают анализа`} icon={CheckCircle2} color="green"/></div><div className="overview-grid"><div className="panel welcome-panel"><div className="welcome-art"><div className="orb orb-one"/><div className="orb orb-two"/><div className="memory-symbol"><Sparkles size={31}/></div><div className="float-chip chip-a"><Images size={15}/> Фото</div><div className="float-chip chip-b"><Video size={15}/> Видео</div><div className="float-chip chip-c"><Network size={15}/> Контекст</div></div><div className="welcome-copy"><div className="eyebrow">ТВОЯ ИСТОРИЯ, НАКОНЕЦ-ТО ПОИСКОВАЯ</div><h2>Воспоминания обретают смысл.</h2><p>GraphSieve анализирует содержимое файлов, понимает контекст каталогов и связывает похожие события. Всё работает локально на твоём компьютере.</p><button className="primary-btn" onClick={()=>setPage('catalogs')}>Начать с папки <ChevronRight size={16}/></button></div></div><div className="panel activity-panel"><div className="panel-title"><div><h3>Состояние системы</h3><p>Текущая активность</p></div><span className="live-dot">LIVE</span></div><div className="activity-state"><div className="activity-icon"><Cpu size={20}/></div><div><b>{status.running?(status.paused?'Обработка приостановлена':'Идёт анализ файлов'):'Ожидание задач'}</b><small>{status.current?.name||'Добавь каталог, чтобы начать'}</small></div></div>{status.current&&<><div className="progress-meta"><span>{status.current.stage||'Обработка'}</span><b>{status.current.progress||0}%</b></div><div className="progress-track"><i style={{width:`${status.current.progress||0}%`}}/></div></>}<div className="activity-footer"><span><i className="green-dot"/> Ollama API</span><span><i className="green-dot"/> Локальная БД</span></div><button className="text-btn" onClick={()=>setPage('processing')}>Открыть центр обработки <ChevronRight size={15}/></button></div></div><div className="section-row"><div><h3>Быстрый доступ</h3><p>Основные разделы библиотеки</p></div></div><div className="quick-grid">{[{icon:FolderOpen,title:'Каталоги',desc:'Источники файлов',id:'catalogs',tone:'blue'},{icon:Tags,title:'Умные группы',desc:'Подборки по смыслу',id:'groups',tone:'violet'},{icon:Network,title:'Граф знаний',desc:'Связи и контекст',id:'graph',tone:'orange'},{icon:Search,title:'Семантический поиск',desc:'Найди по описанию',id:'search',tone:'green'}].map(x=><button className="quick-card" key={x.id} onClick={()=>setPage(x.id)}><div className={`quick-icon ${x.tone}`}><x.icon size={19}/></div><div><b>{x.title}</b><small>{x.desc}</small></div><ChevronRight size={16}/></button>)}</div></>}
 function Empty({icon:Icon,title,desc,action,click}:any){return <div className="empty"><div className="empty-icon"><Icon size={25}/></div><h3>{title}</h3><p>{desc}</p>{action&&<button className="primary-btn" onClick={click}><Plus size={16}/>{action}</button>}</div>}
 function Catalogs({notify,refresh}:any){
-  const [items,setItems]=useState<any[]>([]);const [path,setPath]=useState('');const [loading,setLoading]=useState(false);const [watch,setWatch]=useState(true);
+  const [items,setItems]=useState<any[]>([]);
+  const [path,setPath]=useState('');
+  const [loading,setLoading]=useState(false);
+  const [watch,setWatch]=useState(true);
+  const [removeTarget,setRemoveTarget]=useState<any>(null);
+  const [removeBusy,setRemoveBusy]=useState(false);
   const load=()=>api.catalogs().then(setItems).catch((e:any)=>notify(e.message));
-  useEffect(()=>{load();const onChange=()=>load();const onProgress=(event:Event)=>{const d=(event as CustomEvent).detail||{};setItems(old=>old.map(item=>item.id===d.catalog_id?{...item,scan_status:d.status||'scanning',scan_seen:d.seen??item.scan_seen,scan_added:d.added??item.scan_added,scan_errors:d.errors??item.scan_errors,scan_error:d.status==='error'?'Сканирование завершилось с ошибкой':item.scan_error}:item))};window.addEventListener('rosh:library-changed',onChange);window.addEventListener('rosh:catalog-progress',onProgress);return()=>{window.removeEventListener('rosh:library-changed',onChange);window.removeEventListener('rosh:catalog-progress',onProgress)}},[]);
-  const add=async()=>{if(!path.trim())return;setLoading(true);try{await api.addCatalog(path,watch);setPath('');await load();notify('Каталог добавлен')}catch(e:any){notify(e.message)}finally{setLoading(false)}};
-  const scan=async(id:number)=>{try{const r=await api.scan(id);notify(r.message||'Сканирование запущено');refresh();load()}catch(e:any){notify(e.message)}};
-  const scanAll=async()=>{try{const r=await api.scanAll();notify(`Запущено каталогов: ${r.started?.length||0}`);load()}catch(e:any){notify(e.message)}};
-  const remove=async(id:number)=>{if(!await askConfirm('Убрать каталог из индекса? Исходные файлы останутся на диске.'))return;try{await api.deleteCatalog(id);load();notify('Источник отключён. Файлы не удалены')}catch(e:any){notify(e.message)}};
+  useEffect(()=>{
+    load();
+    const onChange=()=>load();
+    const onProgress=(event:Event)=>{
+      const d=(event as CustomEvent).detail||{};
+      setItems(old=>old.map(item=>item.id===d.catalog_id?{
+        ...item,scan_status:d.status||'scanning',scan_seen:d.seen??item.scan_seen,
+        scan_added:d.added??item.scan_added,scan_errors:d.errors??item.scan_errors,
+        scan_error:d.status==='error'?'Сканирование завершилось с ошибкой':item.scan_error
+      }:item));
+    };
+    window.addEventListener('rosh:library-changed',onChange);
+    window.addEventListener('rosh:catalog-progress',onProgress);
+    return()=>{
+      window.removeEventListener('rosh:library-changed',onChange);
+      window.removeEventListener('rosh:catalog-progress',onProgress);
+    };
+  },[]);
+  const add=async()=>{
+    if(!path.trim())return;
+    setLoading(true);
+    try{await api.addCatalog(path,watch);setPath('');await load();notify('Каталог добавлен')}
+    catch(e:any){notify(e.message)}
+    finally{setLoading(false)}
+  };
+  const scan=async(id:number)=>{
+    try{const r=await api.scan(id);notify(r.message||'Сканирование запущено');refresh();load()}
+    catch(e:any){notify(e.message)}
+  };
+  const scanAll=async()=>{
+    try{const r=await api.scanAll();notify('Запущено каталогов: '+(r.started?.length||0));load()}
+    catch(e:any){notify(e.message)}
+  };
+  const remove=async(mode:'hide'|'delete')=>{
+    if(!removeTarget||removeBusy)return;
+    setRemoveBusy(true);
+    try{
+      const result=await api.removeCatalog(removeTarget.id,mode);
+      setRemoveTarget(null);
+      await load();
+      refresh();
+      notify(result.message||(mode==='hide'?'Каталог скрыт и выключен':'Данные анализа каталога удалены'));
+    }catch(e:any){
+      notify(e.message||'Не удалось выполнить операцию с каталогом');
+      await load();
+    }finally{setRemoveBusy(false)}
+  };
+  const enable=async(id:number)=>{
+    try{
+      const result=await api.updateCatalog(id,{enabled:true});
+      await load();refresh();
+      notify('Каталог включён. Сохранённые задачи возвращены в очередь.');
+    }catch(e:any){notify(e.message)}
+  };
   return <>
-    <div className="panel add-folder-panel"><div className="add-folder-icon"><FolderPlus size={22}/></div><div className="add-folder-copy"><h3>Подключить каталог</h3><p>Укажи абсолютный путь к папке на компьютере, где запущен backend.</p><div className="path-input-row"><input value={path} onChange={e=>setPath(e.target.value)} placeholder="Например: E:\Фото\МЖД 2023" onKeyDown={e=>e.key==='Enter'&&add()}/><button className="primary-btn" disabled={loading||!path.trim()} onClick={add}>{loading?'Добавление…':<><Plus size={16}/> Добавить</>}</button></div><label className="watch-check"><input type="checkbox" checked={watch} onChange={e=>setWatch(e.target.checked)}/> Следить за новыми файлами автоматически</label></div></div>
-    <div className="section-row"><div><h3>Подключённые источники</h3><p>{items.length} каталогов в библиотеке</p></div><div className="inline-actions"><button className="subtle-btn" onClick={scanAll}><Play size={14}/> Сканировать все</button><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button></div></div>
-    {items.length===0?<Empty icon={FolderOpen} title="Пока нет каталогов" desc="Добавь папку с фотографиями или видео. Оригиналы останутся на месте."/>:<div className="catalog-list">{items.map(c=><div className="catalog-row" key={c.id}><div className="catalog-icon"><FolderOpen size={20}/></div><div className="catalog-info"><b>{c.name}</b><small>{c.path}{!c.exists?' · диск или папка недоступны':''}{c.watch?' · наблюдение включено':''}</small>{c.scan_status==='scanning'?<small className="scan-running">Сканирование: просмотрено {c.scan_seen||0}, добавлено {c.scan_added||0}, ошибок {c.scan_errors||0}</small>:c.scan_status==='error'||c.scan_status==='interrupted'?<small className="scan-error">{c.scan_error||'Нужен повторный запуск сканирования'}</small>:c.scan_status==='completed_with_errors'?<small className="scan-error">Завершено с ошибками: {c.scan_errors}</small>:c.scan_status==='completed'?<small className="scan-done">Последнее сканирование завершено · добавлено {c.scan_added||0}</small>:null}</div><div className="catalog-count"><b>{c.files}</b><small>файлов</small></div><button className="subtle-btn" disabled={c.scan_status==='scanning'||!c.exists} onClick={()=>scan(c.id)}>{c.scan_status==='scanning'?<><RefreshCw size={14}/> Сканирует…</>:<><Play size={14}/> Сканировать</>}</button><button className="subtle-btn" onClick={async()=>{try{await api.updateCatalog(c.id,{watch:!c.watch});load();notify(c.watch?'Наблюдение выключено':'Наблюдение включено')}catch(e:any){notify(e.message)}}}>{c.watch?'Наблюдение: вкл.':'Наблюдение: выкл.'}</button><button className="icon-btn danger-hover" title="Убрать источник" onClick={()=>remove(c.id)}><X size={16}/></button></div>)}</div>}
+    <div className="panel add-folder-panel">
+      <div className="add-folder-icon"><FolderPlus size={22}/></div>
+      <div className="add-folder-copy">
+        <h3>Подключить каталог</h3>
+        <p>Укажи абсолютный путь к папке на компьютере, где запущен backend.</p>
+        <div className="path-input-row">
+          <input value={path} onChange={e=>setPath(e.target.value)} placeholder="Например: E:\Фото\МЖД 2023" onKeyDown={e=>e.key==='Enter'&&add()}/>
+          <button className="primary-btn" disabled={loading||!path.trim()} onClick={add}>{loading?'Добавление…':<><Plus size={16}/> Добавить</>}</button>
+        </div>
+        <label className="watch-check"><input type="checkbox" checked={watch} onChange={e=>setWatch(e.target.checked)}/> Следить за новыми файлами автоматически</label>
+      </div>
+    </div>
+    <div className="section-row">
+      <div><h3>Подключённые источники</h3><p>{items.length} каталогов в библиотеке</p></div>
+      <div className="inline-actions"><button className="subtle-btn" onClick={scanAll}><Play size={14}/> Сканировать все</button><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button></div>
+    </div>
+    {items.length===0
+      ?<Empty icon={FolderOpen} title="Пока нет каталогов" desc="Добавь папку с фотографиями или видео. Оригиналы останутся на месте."/>
+      :<div className="catalog-list">{items.map(c=><div className="catalog-row" key={c.id}>
+        <div className="catalog-icon"><FolderOpen size={20}/></div>
+        <div className="catalog-info">
+          <b>{c.name}</b>
+          <small>{c.path}{!c.exists?' · диск или папка недоступны':''}{c.watch?' · наблюдение включено':''}</small>
+          {!c.enabled
+            ?<small className="scan-error">Выключен · медиа скрыты · анализ и хеширование остановлены</small>
+            :c.scan_status==='scanning'
+              ?<small className="scan-running">Сканирование: просмотрено {c.scan_seen||0}, добавлено {c.scan_added||0}, ошибок {c.scan_errors||0}</small>
+              :c.scan_status==='error'||c.scan_status==='interrupted'
+                ?<small className="scan-error">{c.scan_error||'Нужен повторный запуск сканирования'}</small>
+                :c.scan_status==='completed_with_errors'
+                  ?<small className="scan-error">Завершено с ошибками: {c.scan_errors}</small>
+                  :c.scan_status==='completed'
+                    ?<small className="scan-done">Последнее сканирование завершено · добавлено {c.scan_added||0}</small>
+                    :null}
+        </div>
+        <div className="catalog-count"><b>{c.files}</b><small>файлов</small></div>
+        {c.enabled
+          ?<button className="subtle-btn" disabled={c.scan_status==='scanning'||!c.exists} onClick={()=>scan(c.id)}>{c.scan_status==='scanning'?<><RefreshCw size={14}/> Сканирует…</>:<><Play size={14}/> Сканировать</>}</button>
+          :<button className="subtle-btn" onClick={()=>enable(c.id)}><Play size={14}/> Включить</button>}
+        <button className="subtle-btn" disabled={!c.enabled} onClick={async()=>{try{await api.updateCatalog(c.id,{watch:!c.watch});load();notify(c.watch?'Наблюдение выключено':'Наблюдение включено')}catch(e:any){notify(e.message)}}}>{c.watch?'Наблюдение: вкл.':'Наблюдение: выкл.'}</button>
+        <button className="icon-btn danger-hover" title="Настройки удаления каталога" onClick={()=>setRemoveTarget(c)}><X size={16}/></button>
+      </div>)}</div>}
     <div className="hint-box"><AlertCircle size={17}/><span>Можно указывать любые локальные диски, например E:\Фото. Сканирование идёт в фоне, поэтому большие папки не блокируют админку. Система не копирует и не перемещает оригиналы.</span></div>
-  </>
+
+    {removeTarget&&createPortal(
+      <div className="modal-backdrop" onClick={()=>!removeBusy&&setRemoveTarget(null)}>
+        <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="catalog-remove-title" onClick={(e:any)=>e.stopPropagation()} style={{width:'min(620px, calc(100vw - 32px))',padding:22}}>
+          <div className="panel-title" style={{marginBottom:14}}>
+            <div>
+              <div className="eyebrow">CATALOG REMOVAL</div>
+              <h2 id="catalog-remove-title">Что сделать с каталогом?</h2>
+              <p>{removeTarget.name} · {removeTarget.path}</p>
+            </div>
+            <button className="icon-btn" disabled={removeBusy} onClick={()=>setRemoveTarget(null)} aria-label="Закрыть"><X size={18}/></button>
+          </div>
+          <div className="hint-box" style={{marginBottom:14,alignItems:'flex-start'}}>
+            <AlertCircle size={18}/>
+            <span>В обоих вариантах оригинальные фото и видео на диске останутся нетронутыми. Изменения касаются только GraphSieve.</span>
+          </div>
+          <div style={{display:'grid',gap:10}}>
+            <div style={{padding:14,border:'1px solid var(--line, rgba(148,163,184,.2))',borderRadius:12}}>
+              <b>Скрыть каталог и остановить анализ</b>
+              <p style={{margin:'6px 0 12px',color:'var(--muted, #94a3b8)'}}>Каталог останется в списке, но станет выключенным. Его медиа скроются из галереи, карт, хронологии и поиска. Очереди AI и хеширования для файлов только этого каталога остановятся. Анализы и хеши сохранятся; каталог можно будет включить позже. Файлы, которые одновременно входят в другой включённый каталог, останутся доступны через него.</p>
+              <button className="subtle-btn" disabled={removeBusy} onClick={()=>remove('hide')}><EyeOff size={15}/> Скрыть и остановить</button>
+            </div>
+            <div style={{padding:14,border:'1px solid rgba(220,80,80,.35)',borderRadius:12}}>
+              <b>Удалить все данные анализа</b>
+              <p style={{margin:'6px 0 12px',color:'var(--muted, #94a3b8)'}}>Удалятся описания AI, OCR, транскрипты, теги, хеши, ошибки и история задач, данные этапов, связи, векторы и миниатюры этого каталога. Записи, которые одновременно используются другим каталогом, сохранятся.</p>
+              <p style={{margin:'0 0 12px',fontWeight:600}}>Оригинальные фото и видео на диске не удаляются.</p>
+              <button className="primary-btn" style={{background:'#a33c36',borderColor:'#a33c36'}} disabled={removeBusy} onClick={()=>remove('delete')}><X size={15}/> Удалить все данные анализа</button>
+            </div>
+          </div>
+          <div style={{display:'flex',justifyContent:'flex-end',marginTop:16}}>
+            <button className="subtle-btn" disabled={removeBusy} onClick={()=>setRemoveTarget(null)}>Отмена</button>
+          </div>
+          {removeBusy&&<p className="muted" style={{marginTop:12}}>Останавливаю текущие операции и обновляю индекс…</p>}
+        </section>
+      </div>,document.body
+    )}
+  </>;
 }
 
 
@@ -769,11 +898,11 @@ function Processing({status,notify}:any){
   finally{setHashBackfillBusy(false)}
  };
  const act=async(a:string)=>{
-  if(a==='stop'&&!await askConfirm('Остановить глобальную очередь? Текущая операция завершится на безопасной контрольной точке.'))return;
+  if(a==='stop'&&!await askConfirm('Немедленно остановить AI- и hash-очереди? Текущие AI-запросы будут прерваны, хеширование остановится на ближайшем 4-МБ блоке. Незаконченные файлы и задания сохранятся в очереди и продолжатся после нажатия «Старт».'))return;
   try{
    const result=await api.action(a);
    if(typeof result?.paused==='boolean')setControllerPaused(result.paused);
-   notify(({start:'Общая очередь запущена',pause:'Пауза запрошена для обеих очередей.',resume:'Обработка продолжена',stop:'Остановка запрошена; текущий файл завершится безопасно'} as any)[a]);
+   notify(({start:'Общая очередь запущена',pause:'Пауза запрошена для обеих очередей.',resume:'Обработка продолжена',stop:'Остановка принята. Текущие операции прерываются, незаконченные задания сохранены для продолжения.'} as any)[a]);
    load();
   }catch(e:any){notify(e.message)}
  };
