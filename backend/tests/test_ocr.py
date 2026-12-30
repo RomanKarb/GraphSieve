@@ -35,7 +35,7 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(captured["Rec.model_path"], "model.onnx")
         self.assertEqual(captured["Rec.rec_keys_path"], "cyrillic_dict.txt")
         self.assertEqual(captured["Rec.ocr_version"], "PP-OCRv5")
-        self.assertEqual(captured["Rec.lang_type"], "ru")
+        self.assertEqual(captured["Rec.lang_type"], "cyrillic")
         self.assertEqual(captured["Det.limit_side_len"], 1280)
         self.assertEqual(captured["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
         self.assertEqual(captured["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
