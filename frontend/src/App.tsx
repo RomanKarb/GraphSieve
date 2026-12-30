@@ -1053,7 +1053,11 @@ function Processing({status,notify}:any){
          <span>В работе: <b>{stage.processing}</b></span>
          <span>Ошибки: <b>{stage.errors}</b></span>
          {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
+         {Number(stage.unverified)>0&&<span>Не проверено (старые задачи): <b>{stage.unverified}</b></span>}
         </div>
+        {!!stage.error_samples?.length&&<div style={{marginTop:9,padding:9,borderRadius:8,background:'rgba(239,68,68,.08)',fontSize:11,color:'var(--muted, #94a3b8)'}}>
+         {stage.error_samples.map((item:any,index:number)=><div key={index}><b>{item.file}:</b> {item.message}</div>)}
+        </div>}
        </button>
       ))}
      </div>}

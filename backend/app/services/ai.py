@@ -111,7 +111,8 @@ class OllamaService:
         if not names:
             raise RuntimeError(f"Ollama доступна по адресу {self.base}, но не установлено ни одной модели. Установи Vision-модель в разделе «AI-модели».")
         selected = str(model or settings.vision_model or "").strip()
-        if selected and names and selected not in names:
+        selected_aliases = {selected, f"{selected}:latest"} if selected else set()
+        if selected and not (selected_aliases & names):
             raise RuntimeError(
                 f"Модель Ollama '{selected}' не установлена. Доступные модели: "
                 + ", ".join(sorted(names)[:20])

@@ -2192,43 +2192,56 @@ def processing_stage_summary(
     job_ids = [int(job.id) for _media, job in rows if job is not None]
     record_map = {}
     if job_ids:
-        records = db.scalars(select(ProcessingStageRecord).where(
-            ProcessingStageRecord.job_id.in_(job_ids)
-        )).all()
+        records = []
+        # Keep the query below SQLite's variable limit for large photo libraries.
+        for offset in range(0, len(job_ids), 500):
+            batch_ids = job_ids[offset:offset + 500]
+            records.extend(db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id.in_(batch_ids)
+            )).all())
         record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
 
     stage_output = []
     total = len(rows)
     for index, label in _PROCESSING_STAGES:
-        counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0}
+        counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+        error_samples = []
         for media, job in rows:
             status = "pending"
             record = record_map.get((int(job.id), index)) if job else None
             if record:
                 status = record.status if record.status in counts else "pending"
             elif job and job.status == "completed":
-                status = "completed"
+                # Jobs created before durable stage history are not proof that optional
+                # OCR/Whisper actually ran; keep them visibly unverified.
+                status = "unverified"
             elif job:
                 stage_key = str(job.stage or "")
                 resume_index = int(stage_key.split(":", 1)[1]) if stage_key.startswith("resume:") and stage_key.split(":", 1)[1].isdigit() else 0
                 current_stage = _STAGE_INDEX_BY_KEY.get(stage_key, _STAGE_INDEX_BY_KEY.get(str(media.stage or ""), 0))
                 if resume_index:
-                    status = "completed" if index < resume_index else "pending"
+                    status = "unverified" if index < resume_index else "pending"
                 elif current_stage:
                     if index < current_stage:
-                        status = "completed"
+                        status = "unverified"
                     elif index == current_stage:
                         status = "processing" if job.status == "processing" else "failed" if job.status == "error" else "pending"
                 elif job.status == "error":
-                    status = "failed" if index == 1 else "pending"
+                    status = "failed" if index == 1 else "unverified"
             counts[status] += 1
+            if status == "failed" and len(error_samples) < 3:
+                error_samples.append({
+                    "file": media.name,
+                    "message": (record.message if record else (job.error if job else ""))[:500],
+                })
         processed = counts["completed"] + counts["skipped"]
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
-            "processed": processed, "remaining": max(0, total - processed),
-            "queued": counts["pending"], "processing": counts["processing"],
-            "errors": counts["failed"],
+            "processed": processed, "verified": processed, "unverified": counts["unverified"],
+            "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
+            "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(processed * 100 / total) if total else 100,
         })
     current = processor.current or {}
@@ -2289,16 +2302,26 @@ def restart_catalog_from_stage(
         media.progress = progress_by_stage[stage_index]
         media.error = ""
         # Retain earlier outputs and invalidate stage results from the selected point onward.
-        for record in db.scalars(select(ProcessingStageRecord).where(
+        stage_records = db.scalars(select(ProcessingStageRecord).where(
             ProcessingStageRecord.job_id == job.id
-        )).all():
+        )).all()
+        existing_indexes = set()
+        for record in stage_records:
+            existing_indexes.add(int(record.stage_index))
             if record.stage_index < stage_index:
                 if record.status in {"pending", "processing"}:
-                    record.status = "completed"
-                    record.completed_at = record.completed_at or datetime.utcnow()
-                    record.message = record.message or "Результат сохранён — повторный запуск не требуется"
+                    record.status = "unverified"
+                    record.completed_at = None
+                    record.message = "Предыдущий этап не перезапускался; сохранённый результат не проверен."
             else:
                 db.delete(record)
+        for previous_index in range(1, stage_index):
+            if previous_index not in existing_indexes:
+                db.add(ProcessingStageRecord(
+                    job_id=job.id, file_id=media.id, stage_index=previous_index,
+                    stage_key="legacy_unverified", status="unverified",
+                    message="Этап пропущен при продолжении; результат сохранён, но не проверен."
+                ))
         queued += 1
     db.commit()
     processing_scope.set_active_catalog_id(catalog_id)

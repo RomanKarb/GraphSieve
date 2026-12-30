@@ -188,7 +188,10 @@ class Processor:
                 # starting another expensive AI file, without consulting VRAM.
                 try:
                     from app.workers.hash_worker import hash_worker
-                    hash_counts = hash_worker.status().get("counts") or {}
+                    hash_status = hash_worker.status()
+                    hash_counts = hash_status.get("counts") or {}
+                    if not hash_worker.paused and int(hash_counts.get("pending", 0)) > 0 and not hash_status.get("running"):
+                        hash_worker.wake()
                     if not hash_worker.paused and (int(hash_counts.get("pending", 0)) > 0 or int(hash_counts.get("processing", 0)) > 0):
                         self.current = {
                             "stage": "waiting_for_hashes", "stage_index": 1, "stage_total": 7,
@@ -208,7 +211,8 @@ class Processor:
                         await asyncio.sleep(1.0)
                         continue
                     try:
-                        await self.ai.preflight(settings.vision_model)
+                        for model_name in dict.fromkeys((settings.vision_model, settings.text_model, settings.embedding_model)):
+                            await self.ai.preflight(model_name)
                         self.ollama_blocked_reason = ""
                         self.ollama_retry_at = 0.0
                     except Exception as exc:
@@ -280,7 +284,8 @@ class Processor:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
                             active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
                             error_text = str(exc)[:4000]
-                            is_ollama_failure = ("ollama" in error_text.casefold() or "/api/generate" in error_text.casefold() or "/api/chat" in error_text.casefold()) and ("404" in error_text or "not found" in error_text.casefold() or "endpoint" in error_text.casefold())
+                            lowered_error = error_text.casefold()
+                            is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and ("404" in lowered_error or "not found" in lowered_error or "endpoint" in lowered_error)
                             if is_ollama_failure:
                                 self.ollama_blocked_reason = error_text[:1000]
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
@@ -321,11 +326,13 @@ class Processor:
                     ProcessingStageRecord.stage_index == index
                 ))
                 if record is None:
+                    # Do not backfill a successful status for legacy steps that were
+                    # never recorded. Their output may exist, but execution is unverified.
                     record = ProcessingStageRecord(job_id=job_id, file_id=media.id, stage_index=index,
-                                                   stage_key="completed", status="completed",
-                                                   message="Этап завершён", started_at=now, completed_at=now)
+                                                   stage_key="legacy_unverified", status="unverified",
+                                                   message="Ранее этап не журналировался; выполнение не подтверждено.")
                     db.add(record)
-                elif record.status not in {"skipped", "failed"}:
+                elif record.status not in {"skipped", "failed", "unverified"}:
                     record.status = "completed"
                     record.completed_at = now
                     record.message = record.message or "Этап завершён"
@@ -343,7 +350,7 @@ class Processor:
             ))
             normalized_label = label.casefold().strip()
             skipped = normalized_label.startswith(("ocr отключён", "whisper отключён")) or normalized_label.endswith("— пропуск")
-            failed = normalized_label.startswith(("ocr ошибка", "ocr недоступен"))
+            failed = normalized_label.startswith(("ocr ошибка", "ocr недоступен", "embeddings ошибка", "ошибка embedding"))
             record_status = "failed" if failed else "skipped" if skipped else "processing"
             if record is None:
                 record = ProcessingStageRecord(job_id=job_id, file_id=media.id,
@@ -652,7 +659,7 @@ class Processor:
                 ocr=media.ocr_text or ''
                 transcript=media.transcript or ''
                 thumbnail=media.thumbnail or ''
-        all_text='\\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
+        all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
@@ -720,7 +727,16 @@ class Processor:
             except ProcessingYield:
                 raise
             except Exception as exc:
-                self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
+                warning=f'Не удалось создать семантический индекс: {exc}'
+                self.current={**(self.current or {}),"warning":warning}
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'embedding',78,stage_label=f"Embeddings ошибка — {str(exc)[:300]}")
+                lowered_error=str(exc).casefold()
+                if any(token in lowered_error for token in ("/api/embed", "/v1/embeddings", "ollama")) and ("404" in lowered_error or "not found" in lowered_error or "endpoint" in lowered_error):
+                    self.ollama_blocked_reason=str(exc)[:1000]
+                    self.ollama_retry_at=asyncio.get_running_loop().time()+60.0
     
     
 
