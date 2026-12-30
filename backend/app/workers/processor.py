@@ -417,6 +417,15 @@ class Processor(ProcessingPipelineMixin):
                                 file_name=completed_name,
                                 job_id=job_id,
                             )
+                        elif completed_job and completed_job.status == "queued":
+                            queued_name = completed_media.name if completed_media else Path(queued_path).name
+                            self.ai.trace(
+                                "-> Этап сохранён; продолжаю конвейер с очередью",
+                                media_id=file_id,
+                                file_name=queued_name,
+                                job_id=job_id,
+                                next_stage=completed_job.stage,
+                            )
                     # Preserve one stable catalog stage between files. Otherwise
                     # the UI sees current=None for a poll and incorrectly falls
                     # back to the independent hash worker's stage.
