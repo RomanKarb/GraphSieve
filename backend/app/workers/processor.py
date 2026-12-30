@@ -191,7 +191,14 @@ class Processor(ProcessingPipelineMixin):
             while not self.stop_requested:
                 if self.paused:
                     await asyncio.sleep(.4); continue
-                # Hashing is an independent first-stage queue. Drain it before
+                # Resolve an existing AI error before yielding to the independent
+                # hash queue. Hashing may continue, but it must not overwrite a
+                # blocked/retry-wait AI state in the controller.
+                active_catalog_id = processing_scope.get_active_catalog_id()
+                with SessionLocal() as gate_db:
+                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+
+                # Hashing is an independent preparation queue. Drain it before
                 # starting another expensive AI file, without consulting VRAM.
                 try:
                     from app.workers.hash_worker import hash_worker
@@ -200,19 +207,20 @@ class Processor(ProcessingPipelineMixin):
                     if not hash_worker.paused and int(hash_counts.get("pending", 0)) > 0 and not hash_status.get("running"):
                         hash_worker.wake()
                     if not hash_worker.paused and (int(hash_counts.get("pending", 0)) > 0 or int(hash_counts.get("processing", 0)) > 0):
-                        self.current = {
-                            "stage": "waiting_for_hashes", "stage_index": 1, "stage_total": 7,
-                            "stage_label": "Приоритетный пересчёт недостающих хешей",
-                            "hash_pending": int(hash_counts.get("pending", 0)),
-                            "hash_processing": int(hash_counts.get("processing", 0)),
-                        }
+                        if (self.current or {}).get("stage") not in {"stage_blocked", "stage_retry_wait"}:
+                            self.current = {
+                                "stage": "waiting_for_hashes",
+                                "stage_index": 1,
+                                "stage_total": 7,
+                                "stage_label": "Подготовка файлов · приоритетное хеширование",
+                                "hash_pending": int(hash_counts.get("pending", 0)),
+                                "hash_processing": int(hash_counts.get("processing", 0)),
+                                "catalog_id": active_catalog_id,
+                            }
                         await asyncio.sleep(.5)
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
-                active_catalog_id = processing_scope.get_active_catalog_id()
-                with SessionLocal() as gate_db:
-                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
                 if stage_barrier and stage_barrier["blocked_ids"]:
                     blocked_count = len(stage_barrier["blocked_ids"])
                     blocked_stage = int(stage_barrier["stage_index"])
