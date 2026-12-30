@@ -14,7 +14,7 @@ from sqlalchemy import inspect, text, select
 from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
-from app.api.routes import router
+from app.api.routes import router, _service_dir
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
 from app.workers.processor import processor
@@ -28,20 +28,25 @@ from app.workers.face_worker import face_worker
 from app.services.realtime import hub
 from app.services.modules import module_registry
 
-# Uvicorn redirects the backend process stderr to .runtime/service/backend.log.
-# Give application modules their own explicit handler so worker/API exceptions are
-# never silently lost when the root/uvicorn logger configuration changes.
+# Application logs must reach the same file exposed by /system/logs even when
+# Uvicorn is launched outside service.py (where stderr redirection is absent).
+# Do not rely on propagation to Uvicorn/root handlers for worker exceptions.
 _app_logger = logging.getLogger("app")
 _app_logger.setLevel(logging.INFO)
 _app_logger.propagate = False
-if not any(getattr(handler, "_graphsieve_backend_handler", False) for handler in _app_logger.handlers):
-    _backend_handler = logging.StreamHandler(sys.stderr)
-    _backend_handler._graphsieve_backend_handler = True
-    _backend_handler.setFormatter(logging.Formatter(
-        "%(asctime)s %(levelname)s %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    ))
-    _app_logger.addHandler(_backend_handler)
+_backend_log_path = _service_dir() / "backend.log"
+_backend_log_path.parent.mkdir(parents=True, exist_ok=True)
+for _handler in list(_app_logger.handlers):
+    if getattr(_handler, "_graphsieve_backend_handler", False):
+        _app_logger.removeHandler(_handler)
+        _handler.close()
+_backend_handler = logging.FileHandler(_backend_log_path, mode="a", encoding="utf-8", delay=True)
+_backend_handler._graphsieve_backend_handler = True
+_backend_handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+))
+_app_logger.addHandler(_backend_handler)
 
 DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
