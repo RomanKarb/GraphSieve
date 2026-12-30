@@ -33,7 +33,7 @@ class OCRTests(unittest.TestCase):
 
         self.assertEqual(captured["rec_model_path"], "model.onnx")
         self.assertEqual(captured["rec_keys_path"], "cyrillic_dict.txt")
-        self.assertEqual(captured["det_limit_side_len"], 2560)
+        self.assertEqual(captured["det_limit_side_len"], 4096)
         self.assertGreaterEqual(captured["det_unclip_ratio"], 1.8)
 
     def test_ocr_quality_penalizes_mixed_latin_cyrillic_garbage(self):
