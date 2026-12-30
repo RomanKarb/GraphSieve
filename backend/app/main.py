@@ -129,6 +129,7 @@ def migrate_existing_database():
             "CREATE INDEX IF NOT EXISTS ix_media_type_nsfw_created ON media_files(media_type, is_nsfw, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_status_created ON media_files(status, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_nsfw_created ON media_files(is_nsfw, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_media_path_status ON media_files(path, status)",
             "CREATE INDEX IF NOT EXISTS ix_group_files_group_file ON group_files(group_id, file_id)",
             "CREATE INDEX IF NOT EXISTS ix_media_events_file_event ON media_events(file_id, event_id)",
             "CREATE INDEX IF NOT EXISTS ix_transcript_media_start ON transcript_segments(media_id, start_seconds)",
