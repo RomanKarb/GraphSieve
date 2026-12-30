@@ -1321,20 +1321,152 @@ function Models(){
 }
 
 function Graph(){
- const [g,setG]=useState<any>(null);const [selected,setSelected]=useState<any>(null);const [filter,setFilter]=useState('all');const [zoom,setZoom]=useState(1);const [busy,setBusy]=useState(false);
- const load=()=>{setBusy(true);api.graph().then(setG).finally(()=>setBusy(false))};useEffect(()=>{load()},[]);
- const nodes=(g?.nodes||[]).filter((n:any)=>filter==='all'||n.type===filter);const visible=new Set(nodes.map((n:any)=>n.id));
- // Keep a compact, predictable canvas. The old width multiplied row count by 870,
- // making 200 nodes render into a 30k-pixel-wide SVG and appear as tiny stripes.
- const columns=6, cellW=145, cellH=92, canvasW=1020;
- const positioned=nodes.map((n:any,i:number)=>({...n,x:75+(i%columns)*cellW,y:55+Math.floor(i/columns)*cellH}));
- const canvasH=Math.max(360,Math.ceil(positioned.length/columns)*cellH+100);
- const positions=new Map<string,any>(positioned.map((n:any)=>[n.id,n] as [string,any]));
+ const [tree,setTree]=useState<any>(null);
+ const [stack,setStack]=useState<any[]>([]);
+ const [status,setStatus]=useState<any>({status:'idle',active:false,processed:0,total:0});
+ const [busy,setBusy]=useState(false);
+ const [message,setMessage]=useState('');
+ const [pageOffset,setPageOffset]=useState(0);
+ const current=stack.length?stack[stack.length-1]:null;
+ const parentId=current?.id||'';
+ const load=async(id=parentId,offset=0,append=false)=>{
+  const result=await api.graphHierarchy(id,offset,48);
+  setTree((previous:any)=>append&&previous?{
+   ...result,
+   children:[...(previous.children||[]),...(result.children||[])],
+   files:[...(previous.files||[]),...(result.files||[])],
+  }:result);
+  setPageOffset(offset);
+  return result;
+ };
+ const refreshStatus=async()=>{
+  try{
+   const next=await api.graphBuildStatus();
+   setStatus((previous:any)=>{
+    if((next.status==='completed'&&previous.status!=='completed')||
+       (next.status==='error'&&previous.status!=='error')) {
+      window.setTimeout(()=>load(parentId,0,false).catch(()=>{}),0);
+    }
+    return next;
+   });
+  }catch(e:any){setMessage(e.message||'Не удалось получить состояние построения графа.')}
+ };
+ useEffect(()=>{load('',0,false).catch((e:any)=>setMessage(e.message));refreshStatus()},[]);
+ useEffect(()=>{load(parentId,0,false).catch((e:any)=>setMessage(e.message))},[parentId]);
+ useEffect(()=>{
+  const timer=window.setInterval(()=>{
+   refreshStatus();
+   if(status.active)load(parentId,0,false).catch(()=>{});
+  },2500);
+  return()=>window.clearInterval(timer);
+ },[parentId,status.active]);
+ const runBuild=async(payload:{resume?:boolean;incremental?:boolean})=>{
+  setBusy(true);setMessage('');
+  try{
+   const result=await api.startGraphBuild(payload);
+   setMessage(result.message||'Построение запущено.');
+   await refreshStatus();
+  }catch(e:any){setMessage(e.message||'Не удалось запустить построение.')}
+  finally{setBusy(false)}
+ };
+ const stopBuild=async()=>{
+  setBusy(true);
+  try{const result=await api.stopGraphBuild();setMessage(result.message||'Останавливаю построение…');await refreshStatus()}
+  catch(e:any){setMessage(e.message||'Не удалось остановить построение.')}
+  finally{setBusy(false)}
+ };
+ const cleanup=async()=>{
+  if(!await askConfirm('Удалить из Kuzu узлы медиафайлов, каталогов и AI-групп, которых больше нет в библиотеке? Исходные файлы и актуальные записи не затрагиваются.'))return;
+  setBusy(true);
+  try{
+   const result=await api.cleanupGraph();
+   setMessage(`Очистка завершена: удалено медиа — ${result.removed_media||0}, каталогов — ${result.removed_catalogs||0}, AI-групп — ${result.removed_ai_clusters||0}, прочих узлов — ${result.removed_orphan_nodes||0}.`);
+   await load(parentId,0,false);
+  }catch(e:any){setMessage(e.message||'Не удалось очистить граф.')}
+  finally{setBusy(false)}
+ };
+ const openGroup=(item:any)=>setStack((previous:any[])=>[...previous,item]);
+ const goRoot=()=>setStack([]);
+ const goBack=()=>setStack((previous:any[])=>previous.slice(0,-1));
+ const canResume=['stopped','interrupted','error'].includes(status.status);
+ const built=Number(tree?.overview?.ai_groups||0)>0;
+ const children=tree?.children||[];
+ const files=tree?.files||[];
+ const hasMore=!!(tree?.has_more_children||tree?.has_more_files);
+ const pct=Math.max(0,Math.min(100,Number(status.percent||0)));
  return <>
-  <div className="graph-intro"><div><h2>Граф связей библиотеки</h2><p>Связи между файлами, каталогами, группами, событиями и темами. Выбери узел, чтобы посмотреть детали.</p><div className="graph-metrics"><span><b>{g?.media_nodes??0}</b> файлов в Kuzu</span><span><b>{g?.nodes?.length??0}</b> узлов в срезе</span><span><b>{g?.edges?.length??0}</b> связей</span></div></div><div className="graph-filter"><label>Тип узлов</label><select value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">Все</option><option value="catalog">Каталоги</option><option value="image">Фото</option><option value="video">Видео</option><option value="event">События</option><option value="topic">Темы</option><option value="group">Группы</option><option value="object">Объекты</option><option value="date">Даты</option><option value="place">Места</option></select><button className="subtle-btn" onClick={()=>setZoom(z=>Math.max(.5,Math.round((z-.1)*10)/10))}>−</button><span className="graph-zoom-value">{Math.round(zoom*100)}%</span><button className="subtle-btn" onClick={()=>setZoom(z=>Math.min(1.8,Math.round((z+.1)*10)/10))}>+</button><button className="subtle-btn" onClick={()=>setZoom(1)}>Сбросить</button><button className="subtle-btn" onClick={load} disabled={busy}><RefreshCw size={15}/> {busy?'Обновляю…':'Обновить'}</button></div></div>
-  <div className="graph-canvas"><svg style={{transform:`scale(${zoom})`,transformOrigin:'top left'}} viewBox={`0 0 ${canvasW} ${canvasH}`} width="100%" role="img" aria-label="Граф связей"><g className="graph-edges">{(g?.edges||[]).map((edge:any,i:number)=>{const a=positions.get(edge.source),b=positions.get(edge.target);return a&&b&&visible.has(edge.source)&&visible.has(edge.target)?<line key={i} x1={a.x+58} y1={a.y+19} x2={b.x+58} y2={b.y+19}/>:null})}</g>{positioned.map((n:any)=><g key={n.id} className={`graph-point ${n.type}`} transform={`translate(${n.x},${n.y})`} onClick={()=>setSelected(n)} role="button" tabIndex={0} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setSelected(n)}}}><rect width="116" height="38" rx="8"/><text x="58" y="23" textAnchor="middle">{n.label?.length>18?n.label.slice(0,17)+'…':n.label}</text></g>)}</svg>{nodes.length===0&&<div className="graph-empty">Пока нет узлов. Добавь каталог и проиндексируй файлы.</div>}</div>
-  {selected&&<div className="hint-box"><Network size={17}/><span><b>{selected.label}</b> · {selected.type} · {selected.path||`ID: ${selected.file_id||selected.id}`} {selected.file_id?`· Файл #${selected.file_id}`:''}</span>{selected.file_id&&<a className="subtle-btn" href={`/api/media/${selected.file_id}/content`} target="_blank" rel="noreferrer">Открыть файл</a>}<button className="subtle-btn" onClick={()=>setSelected(null)}>Закрыть</button></div>}
-  {g?.truncated&&<div className="hint-box"><AlertCircle size={17}/><span>Показана ограниченная выборка. Для больших библиотек граф следует исследовать по типам и связям.</span></div>}
+  <div className="graph-intro graph-ai-intro">
+   <div>
+    <h2>Иерархический граф знаний</h2>
+    <p>AI группирует материалы по содержанию и метаданным. Открывай только нужные ветки — вся библиотека не загружается в браузер.</p>
+    <div className="graph-metrics">
+     <span><b>{tree?.overview?.media_nodes??0}</b> файлов в Kuzu</span>
+     <span><b>{tree?.overview?.ai_groups??0}</b> AI-групп</span>
+     <span><b>{tree?.total_children??0}</b> групп в этом разделе</span>
+     <span><b>{tree?.total_files??0}</b> файлов в этом разделе</span>
+    </div>
+   </div>
+   <div className="graph-ai-actions">
+    {status.active
+      ? <button className="subtle-btn danger-btn" onClick={stopBuild} disabled={busy}><Square size={15}/> Остановить</button>
+      : canResume
+       ? <button className="primary-btn" onClick={()=>runBuild({resume:true})} disabled={busy}><Play size={15}/> Продолжить</button>
+       : !built
+        ? <button className="primary-btn" onClick={()=>runBuild({})} disabled={busy}><Sparkles size={15}/> Построить AI-граф</button>
+        : <button className="primary-btn" onClick={()=>runBuild({incremental:true})} disabled={busy}><Sparkles size={15}/> Добавить новые файлы</button>}
+    {built&&!status.active&&<button className="subtle-btn" onClick={()=>runBuild({})} disabled={busy}><RefreshCw size={15}/> Перестроить полностью</button>}
+    <button className="subtle-btn" onClick={cleanup} disabled={busy}><Database size={15}/> Очистить старые узлы</button>
+    <button className="subtle-btn" onClick={()=>load(parentId,0,false)} disabled={busy}><RefreshCw size={15}/> Обновить</button>
+   </div>
+  </div>
+  {(status.active||status.status==='stopped'||status.status==='interrupted'||status.status==='error')&&
+   <div className="graph-build-status">
+    <div className="graph-build-status-top">
+     <b>{status.status==='running'?'AI строит иерархию':status.status==='stopped'?'Построение остановлено':status.status==='interrupted'?'Построение прервано перезапуском':status.status==='error'?'Ошибка построения':'Состояние графа'}</b>
+     <span>{status.processed||0} / {status.total||0} файлов · {pct}%</span>
+    </div>
+    <div className="progress-track"><i style={{width:`${pct}%`}}/></div>
+    <small>Каталогов обработано: {status.catalogs_processed||0} / {status.catalogs_total||0} · Модель: {status.model||'—'} · Режим: {status.mode==='incremental'?'добавление новых файлов':'полное построение'}</small>
+    {status.error&&<small className="service-error">{status.error}</small>}
+   </div>}
+  {message&&<div className="hint-box graph-ai-message">{message}</div>}
+  <div className="graph-breadcrumbs">
+   <button className="subtle-btn" onClick={goRoot} disabled={!stack.length}>Корень графа</button>
+   {stack.map((item:any,index:number)=><span key={item.id} className="graph-crumb">
+    <span>›</span><button className="subtle-btn" onClick={()=>setStack((previous:any[])=>previous.slice(0,index+1))}>{item.name}</button>
+   </span>)}
+   {stack.length>0&&<button className="subtle-btn" onClick={goBack}><ChevronLeft size={14}/> Назад</button>}
+  </div>
+  {current?.summary&&<div className="graph-current-summary"><b>{current.name}</b><span>{current.summary}</span></div>}
+  <div className="graph-tree-grid">
+   {children.map((item:any)=>(
+    <button type="button" className="graph-tree-card" key={item.id} onClick={()=>openGroup(item)}>
+     <span className="graph-tree-card-icon"><Network size={20}/></span>
+     <span className="graph-tree-card-body"><b>{item.name}</b><small>{item.summary||'AI-группа'}</small>
+      <span className="graph-tree-card-meta">{item.child_groups? `${item.child_groups} подгрупп`:''}{item.child_groups&&item.file_count?' · ':''}{item.file_count?`${item.file_count} файлов`:''}{!item.child_groups&&!item.file_count?'Открыть группу':''}</span>
+     </span>
+     <ChevronRight size={17}/>
+    </button>
+   ))}
+  </div>
+  {files.length>0&&<div className="graph-file-list">
+   <div className="graph-file-list-title"><b>Файлы в группе</b><span>{tree?.total_files??files.length}</span></div>
+   {files.map((item:any)=>(
+    <div className="graph-file-row" key={item.id}>
+     <span className="graph-file-icon">{item.media_type==='video'?<Video size={17}/>:<ImageIcon size={17}/>}</span>
+     <span className="graph-file-info"><b>{item.name}</b><small>{item.path}</small></span>
+     <a className="subtle-btn" href={`/api/media/${item.id}/content`} target="_blank" rel="noreferrer">Открыть</a>
+    </div>
+   ))}
+  </div>}
+  {hasMore&&<div className="graph-load-more">
+   <button className="subtle-btn" onClick={()=>load(parentId,pageOffset+48,true)} disabled={busy}>Загрузить ещё 48</button>
+  </div>}
+  {!children.length&&!files.length&&<div className="graph-empty graph-ai-empty">
+   {!built
+    ? <><Sparkles size={28}/><b>Граф ещё не построен</b><span>Запусти AI-построение. Группы будут создаваться по мере анализа каталогов.</span></>
+    : <><FolderOpen size={28}/><b>{current?'В этой группе пока нет дочерних узлов':'В библиотеке пока нет корневых AI-групп'}</b><span>{current?'Вернись на уровень выше или обнови построение.':'Добавь каталоги или запусти обновление графа.'}</span></>}
+  </div>}
  </>;
 }
 
