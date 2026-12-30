@@ -1355,6 +1355,19 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     disable_info=_disable_catalog_and_queues(db,catalog)
     db.commit()
     watcher.refresh()
+    # The graph builder owns Kuzu while processing a batch. Ask it to stop
+    # before catalog deletion so it cannot recreate groups after cleanup.
+    from app.services.graph_intelligence import graph_intelligence
+    if graph_intelligence.status().get("active"):
+        graph_intelligence.stop()
+        graph_deadline=time.monotonic()+6.0
+        while graph_intelligence.status().get("active") and time.monotonic()<graph_deadline:
+            await asyncio.sleep(0.05)
+        if graph_intelligence.status().get("active"):
+            raise HTTPException(
+                409,
+                "AI-построитель графа ещё завершает текущий пакет. Каталог уже выключен; повтори удаление после остановки построения."
+            )
     # Cancel only exclusive work. A shared file remains active under another enabled source.
     keep=set(disable_info.get('shared_file_ids') or [])
     processor.cancel_catalog(catalog_id,keep_file_ids=keep)
