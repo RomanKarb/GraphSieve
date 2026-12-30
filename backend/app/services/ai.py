@@ -665,7 +665,7 @@ class OllamaService:
         complete output is assembled transiently because callers need to parse it.
         """
         self.base = self.refresh_base()
-        selected_model = model or settings.text_model
+        selected_model = ensure_str(model or (getattr(settings, "chat_model", "") if thinking_role == "assistant" else "") or settings.text_model, "qwen2.5:7b", 160)
         role_fields = {
             "vision": "vision_thinking",
             "assistant": "assistant_thinking",
@@ -675,14 +675,16 @@ class OllamaService:
             bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
             if thinking_override is None else bool(thinking_override)
         )
-        generation_options = dict(options or {})
+        generation_options = dict(options) if isinstance(options, dict) else {}
         generation_options["temperature"] = 0.2
         if thinking_role == "vision":
             generation_options["num_ctx"] = 8192
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
         else:
-            generation_options.setdefault("num_ctx", 2048)
+            generation_options["num_ctx"] = int(ensure_float(
+                generation_options.get("num_ctx"), 2048, minimum=1024, maximum=8192
+            ))
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
@@ -716,7 +718,7 @@ class OllamaService:
         def remember_stream_state():
             if stream_context is not None:
                 stream_context["done_reason"] = (
-                    stream_state["done_reason"]
+                    ensure_str(stream_state["done_reason"])
                     or ("json_complete" if stream_state["json_closed_early"] else None)
                 )
                 stream_context["eval_count"] = stream_state["eval_count"]
@@ -804,19 +806,21 @@ class OllamaService:
                     if not isinstance(item, dict):
                         continue
                     if item.get("error"):
-                        raise RuntimeError(str(item["error"]))
+                        raise RuntimeError(ensure_str(item["error"], "Ollama stream returned an error", 2000))
                     if mode == "generate":
-                        await on_fragment(str(item.get("thinking") or ""), True)
-                        await on_fragment(str(item.get("response") or ""), False)
+                        await on_fragment(ensure_str(item.get("thinking")), True)
+                        await on_fragment(ensure_str(item.get("response")), False)
                     else:
                         message = item.get("message") or {}
-                        await on_fragment(str(message.get("thinking") or ""), True)
-                        await on_fragment(str(message.get("content") or ""), False)
+                        if not isinstance(message, dict):
+                            message = {"content": message}
+                        await on_fragment(ensure_str(message.get("thinking")), True)
+                        await on_fragment(ensure_str(message.get("content")), False)
 
-                    if item.get("done") is True:
+                    if ensure_bool(item.get("done"), False):
                         stream_state["done"] = True
-                        stream_state["done_reason"] = item.get("done_reason")
-                        stream_state["eval_count"] = int(item.get("eval_count") or stream_state["output_chunks"])
+                        stream_state["done_reason"] = ensure_str(item.get("done_reason"))
+                        stream_state["eval_count"] = int(ensure_float(item.get("eval_count"), stream_state["output_chunks"], minimum=0, maximum=100000000))
                         self.trace(
                             "-> Получен done=True",
                             media_id=media_id,
@@ -871,16 +875,23 @@ class OllamaService:
                         break
                     try:
                         item = json.loads(data)
-                        choice = (item.get("choices") or [{}])[0]
+                        if not isinstance(item, dict):
+                            raise ValueError("SSE payload root must be an object")
+                        choices = item.get("choices")
+                        choice = choices[0] if isinstance(choices, list) and choices else {}
+                        if not isinstance(choice, dict):
+                            choice = {}
                         delta = choice.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            delta = {"content": delta}
                     except (TypeError, ValueError, IndexError):
                         logger.warning("Ollama OpenAI stream returned malformed SSE data: %r", data[:500])
                         continue
-                    await on_fragment(str(delta.get("reasoning_content") or delta.get("thinking") or ""), True)
-                    await on_fragment(str(delta.get("content") or ""), False)
+                    await on_fragment(ensure_str(delta.get("reasoning_content") or delta.get("thinking")), True)
+                    await on_fragment(ensure_str(delta.get("content")), False)
                     if choice.get("finish_reason") is not None:
                         stream_state["done"] = True
-                        stream_state["done_reason"] = choice.get("finish_reason")
+                        stream_state["done_reason"] = ensure_str(choice.get("finish_reason"))
                         self.trace(
                             "-> Получен terminal finish_reason",
                             media_id=media_id,
@@ -921,7 +932,9 @@ class OllamaService:
                     else:
                         default_tokens = 512
                         max_tokens = 4096
-                    requested_tokens = int(generation_options.get("num_predict") or default_tokens)
+                    requested_tokens = int(ensure_float(
+                        generation_options.get("num_predict"), default_tokens, minimum=32, maximum=max_tokens
+                    ))
                     generation_options["num_predict"] = max(32, min(max_tokens, requested_tokens))
                     request_started_at = time.monotonic()
                     self.trace(
