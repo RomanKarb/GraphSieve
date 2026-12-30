@@ -170,6 +170,21 @@ class GraphStore:
                     continue
         return list(related)[:limit]
 
+    def delete_media(self, media_id):
+        """Remove one media node and all catalog/event/group/topic relations."""
+        if not self.conn:
+            return
+        mid=self._esc(media_id)
+        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+            try:
+                self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
+            except Exception:
+                pass
+        try:
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}) DELETE m")
+        except Exception as exc:
+            self.error=str(exc)
+
     def remove_group_link(self, media_id, group_id):
         if not self.conn: return
         mid=self._esc(media_id); gid=self._esc(group_id)
