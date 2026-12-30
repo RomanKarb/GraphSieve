@@ -3698,13 +3698,13 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     for entity in entity_terms:
         entity_stems.update(
             _russian_stem(token)
-            for token in re.findall(r'[^\\W_]+',str(entity).casefold(),flags=re.UNICODE)
+            for token in re.findall(r'[^\W_]+',str(entity).casefold(),flags=re.UNICODE)
         )
         term=re.sub(re.escape(entity),' ',term,flags=re.IGNORECASE)
     # Remove inflected variants of recognized entity words as well as exact spellings.
     term=' '.join(
         word for word in term.split()
-        if _russian_stem(re.sub(r'[^\\w-]','',word)) not in entity_stems
+        if _russian_stem(re.sub(r'[^\w-]','',word)) not in entity_stems
     )
     core=term
     if inferred_video:
