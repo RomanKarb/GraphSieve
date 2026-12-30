@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Persistent opt-in NudeNet evidence worker; it never runs the general AI pipeline."""
 from __future__ import annotations
-import asyncio, hashlib, threading, time
+import asyncio, hashlib, threading, time, logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from sqlalchemy import select, or_, func
@@ -12,6 +12,8 @@ from app.services.advanced_media import detect_nudity, scene_frames
 from app.services.multimodal import nudenet_risk_score, combine_nsfw_scores
 from app.services.ai import OllamaService
 from app.services.resource_scheduler import scheduler
+
+logger = logging.getLogger(__name__)
 
 class NudeDetectionWorker:
     def __init__(self):
@@ -92,11 +94,15 @@ class NudeDetectionWorker:
                         )
                         if should_review:
                             try:
-                                with scheduler.inference_lock():
-                                    llm_vote=asyncio.run(OllamaService().classify_nsfw_image(frame_path))
+                                # OllamaService owns a cross-loop async-safe inference gate.
+                                # Never hold scheduler's threading.RLock while asyncio.run awaits HTTP.
+                                llm_vote = asyncio.run(OllamaService().classify_nsfw_image(frame_path))
                             except Exception:
-                                # Keep the detector result if Ollama is offline or the Vision model is absent.
-                                llm_vote=None
+                                logger.exception(
+                                    "NudeNet Ollama review failed: media_id=%s frame=%s; keeping detector-only result",
+                                    file_id, frame_path,
+                                )
+                                llm_vote = None
                         final_score=combine_nsfw_scores(
                             nudenet_score,
                             llm_vote.get('score') if llm_vote else None,
