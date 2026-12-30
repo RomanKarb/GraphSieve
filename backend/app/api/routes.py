@@ -16,6 +16,7 @@ from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
 from app.services.content_access import current_session_id, media_adult_state, group_adult_state, safe_media_payload, _has_adult_marker
+from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, rebuild_graph_background
 from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
 from app.services.discovery import discovery
 from app.services.modules import module_registry
@@ -3795,6 +3796,10 @@ async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:Use
 @router.get('/search')
 async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,group_id:int|None=None,
                  request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    search_config = load_database_settings()
+    search_mode = search_config["search_mode"]
+    source_weights = search_config["weights"]
+    score_threshold = float(search_config["score_threshold"])
     term=q.strip()
     if len(term)<2:
         raise HTTPException(400,'Запрос должен содержать минимум два символа')
@@ -3859,14 +3864,14 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     if len(core)<2:
         core=q.strip()
     core_pattern=f'%{core}%'
-    if matched_people:
+    if matched_people and search_mode != "wide":
         profile_ids=[p.id for p in matched_people]
         person_media=select(FaceRegion.file_id).where(FaceRegion.profile_id.in_(profile_ids))
         stmt=stmt.where(MediaFile.id.in_(person_media))
-    if matched_groups:
+    if matched_groups and search_mode != "wide":
         ids=[g.id for g in matched_groups]
         stmt=stmt.where(MediaFile.id.in_(select(GroupFile.file_id).where(GroupFile.group_id.in_(ids))))
-    if matched_catalogs:
+    if matched_catalogs and search_mode != "wide":
         folder_filters=[]
         for catalog in matched_catalogs:
             root=str(catalog.path or '').rstrip('/\\')
@@ -3874,7 +3879,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                 folder_filters.extend([MediaFile.path==root,MediaFile.path.like(root+os.sep+'%'),MediaFile.path.like(root+'/%')])
         if folder_filters:
             stmt=stmt.where(or_(*folder_filters))
-    if matched_locations:
+    if matched_locations and search_mode != "wide":
         location_filters=[]
         for value in matched_locations:
             pattern=f'%{value}%'
@@ -3919,13 +3924,21 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         except Exception:
             fts_rows=[]
 
+    # Strict mode keeps exact database/text filters only. Wide mode expands the
+    # semantic candidate pool; hybrid uses the balanced default candidate count.
     vector_scores={}
-    try:
-        vector=await OllamaService().embed(core[:4000])
-        points=processor.vectors.search(vector,100)
-        vector_scores={int(point.id):float(getattr(point,'score',0) or 0) for point in points if str(point.id).isdigit()}
-    except Exception:
-        pass
+    if search_mode != "strict":
+        try:
+            vector=await OllamaService().embed(core[:4000])
+            vector_limit=240 if search_mode == "wide" else 100
+            points=processor.vectors.search(vector,vector_limit)
+            vector_scores={
+                int(point.id):float(getattr(point,'score',0) or 0)
+                for point in points
+                if str(point.id).isdigit() and float(getattr(point,'score',0) or 0) >= score_threshold
+            }
+        except Exception:
+            pass
 
     # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and Qdrant all vote.
     score_map={}
@@ -3945,16 +3958,32 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         current=best_segments.get(segment.media_id)
         if current is None or segment.start_seconds<current.start_seconds:
             best_segments[segment.media_id]=segment
-    add_ranked(list(best_segments.keys()),1.5)
-    add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),1.0)
-    graph_entity_ids=processor.graph.search_media_by_entities(
-        person_ids=[str(person.id) for person in matched_people],
-        group_ids=[str(group.id) for group in matched_groups if group.kind=='semantic'],
-        location_names=matched_locations,
-        folder_names=[catalog.name for catalog in matched_catalogs],
-        limit=500,
-    )
-    add_ranked(graph_entity_ids,0.9)
+    # Independent OCR and scene/description ranks let users tune the four
+    # semantic sources without changing exact name/path matching.
+    ocr_rows=db.scalars(stmt.where(MediaFile.ocr_text.ilike(core_pattern)).limit(250)).unique().all()
+    vision_rows=db.scalars(stmt.where(or_(
+        MediaFile.description.ilike(core_pattern), MediaFile.tags.ilike(core_pattern)
+    )).limit(250)).unique().all()
+    add_ranked([int(row[0]) for row in fts_rows],1.0)
+    add_ranked([item.id for item in ocr_rows],source_weights["ocr"])
+    best_segments={}
+    for segment in segment_rows:
+        current=best_segments.get(segment.media_id)
+        if current is None or segment.start_seconds<current.start_seconds:
+            best_segments[segment.media_id]=segment
+    add_ranked(list(best_segments.keys()),source_weights["whisper"])
+    add_ranked([item.id for item in vision_rows],source_weights["vision"] * 0.6)
+    add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),source_weights["vision"])
+    graph_entity_ids=[]
+    if search_mode != "strict":
+        graph_entity_ids=processor.graph.search_media_by_entities(
+            person_ids=[str(person.id) for person in matched_people],
+            group_ids=[str(group.id) for group in matched_groups if group.kind=='semantic'],
+            location_names=matched_locations,
+            folder_names=[catalog.name for catalog in matched_catalogs],
+            limit=500 if search_mode == "hybrid" else 1000,
+        )
+        add_ranked(graph_entity_ids,source_weights["graph"])
 
     found={f.id:f for f in lexical}
     candidate_ids=set(score_map)
@@ -3964,12 +3993,13 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
         found.update({f.id:f for f in rows})
     seed_ids=list(found.keys())[:40]
-    graph_ids=processor.graph.related_media(seed_ids,limit=120) if seed_ids else []
+    graph_ids=(processor.graph.related_media(seed_ids,limit=240 if search_mode == "wide" else 120)
+               if seed_ids and search_mode != "strict" else [])
     graph_ids=[item_id for item_id in graph_ids if item_id not in found]
     if graph_ids:
         graph_rows=db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all()
         found.update({f.id:f for f in graph_rows})
-        add_ranked(graph_ids,0.45)
+        add_ranked(graph_ids,source_weights["graph"] * 0.5)
     # Legacy media imported before timestamped segment storage is still seekable.
     from types import SimpleNamespace
     for media_item in found.values():
@@ -4021,6 +4051,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         "semantic_enabled":bool(vector_scores),"fts_enabled":bool(fts_rows),
         "lexical_count":len(lexical),"vector_count":len(vector_scores),
         "graph_count":len(graph_ids),"transcript_count":len(best_segments),
+        "search_tuning":{"mode":search_mode,"score_threshold":score_threshold,"weights":source_weights},
         "detected_filters":{
             "media_type":"video" if inferred_video else kind,
             "people":[p.name for p in matched_people],
