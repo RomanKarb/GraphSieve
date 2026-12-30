@@ -299,6 +299,13 @@ class ProcessingPipelineMixin:
             media.error = ""
             media.progress = int(stage_index / 7 * 100)
             db.commit()
+            self.ai.trace(
+                "-> Этап сохранён в SQLite; задача возвращена в очередь",
+                media_id=file_id,
+                file_name=media.name,
+                stage=stage_index,
+                next_stage=next_stage,
+            )
 
     @staticmethod
     def _ocr_is_enabled():
