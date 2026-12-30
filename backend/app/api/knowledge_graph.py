@@ -140,6 +140,18 @@ async def stop_graph_build():
     return graph_intelligence.stop()
 
 
+@router.post("/graph/cleanup/legacy", dependencies=[Depends(require_admin)])
+def cleanup_legacy_flat_graph():
+    if graph_intelligence.status().get("active"):
+        raise HTTPException(409, "Сначала останови AI-построение графа, затем запускай очистку старых узлов.")
+    graph = _graph()
+    try:
+        result = graph.clear_legacy_flat_graph()
+    except Exception as exc:
+        raise HTTPException(500, f"Не удалось удалить старый плоский граф Kuzu: {exc}") from exc
+    return {"ok": True, **result}
+
+
 @router.post("/graph/cleanup", dependencies=[Depends(require_admin)])
 def cleanup_graph_orphans(db=Depends(get_db)):
     if graph_intelligence.status().get("active"):
