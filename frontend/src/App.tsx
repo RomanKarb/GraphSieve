@@ -587,7 +587,7 @@ function DatabasePerformanceSettings({notify}:any){
     setBusy('resync');setMessage('');
     try{
       const result=await api.resyncGraphFromSqlite();
-      setSync({running:!!result.started,processed:0,total:0,error:''});
+      setSync(result.status||{running:!!result.started,processed:0,total:0,error:''});
       setMessage(result.message||'Синхронизация графа запущена.');
       if(!result.started)notify(result.message||'Синхронизация уже выполняется.');
     }catch(e:any){setMessage(e.message||'Не удалось запустить синхронизацию')}finally{setBusy('')}
