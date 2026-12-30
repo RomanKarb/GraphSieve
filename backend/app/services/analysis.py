@@ -156,6 +156,119 @@ def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[
     return normalize_ocr_text("\n".join(text_lines)), blocks
 
 
+
+def _rapid_recognize_merged_fragments(
+    engine, pixels, blocks: list[dict], width: int, height: int
+) -> tuple[str, list[dict]]:
+    """Re-read neighboring detector fragments as complete word crops, without redetecting.
+
+    PP-OCR's DB detector can split a low-resolution or dot-matrix word into two
+    adjacent polygons. The recognizer then sees isolated fragments and may choose
+    Latin homoglyphs (for example KOHTP + РОЛЬНЫЙ). Joining only boxes on the same
+    baseline and with a sub-character gap lets the Cyrillic recognizer use the
+    complete word context. This pass is invoked only after a suspicious first pass.
+    """
+    import numpy as np
+
+    if not blocks or len(blocks) < 2:
+        return "", []
+
+    normalized = []
+    for block in blocks:
+        try:
+            x = max(0.0, min(1.0, float(block["x"])))
+            y = max(0.0, min(1.0, float(block["y"])))
+            w = max(0.0, min(1.0 - x, float(block["width"])))
+            h = max(0.0, min(1.0 - y, float(block["height"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w > 0 and h > 0:
+            normalized.append({"x": x, "y": y, "width": w, "height": h})
+
+    normalized.sort(key=lambda item: (item["y"] + item["height"] / 2.0, item["x"]))
+    rows: list[list[dict]] = []
+    for item in normalized:
+        center_y = item["y"] + item["height"] / 2.0
+        target = None
+        for row in rows:
+            row_center = sum(
+                value["y"] + value["height"] / 2.0 for value in row
+            ) / len(row)
+            row_height = sum(value["height"] for value in row) / len(row)
+            if abs(center_y - row_center) <= max(item["height"], row_height) * 0.42:
+                target = row
+                break
+        if target is None:
+            rows.append([item])
+        else:
+            target.append(item)
+
+    merged_groups = []
+    for row in rows:
+        row.sort(key=lambda item: item["x"])
+        if len(row) < 2:
+            continue
+        heights = sorted(item["height"] for item in row)
+        median_height = heights[len(heights) // 2]
+        max_gap = median_height * 0.72
+        current = [row[0]]
+        for item in row[1:]:
+            previous = current[-1]
+            gap = (item["x"] - (previous["x"] + previous["width"])) * width
+            if gap <= max_gap * width:
+                current.append(item)
+            else:
+                if len(current) > 1:
+                    merged_groups.append(current)
+                current = [item]
+        if len(current) > 1:
+            merged_groups.append(current)
+
+    text_lines, merged_blocks = [], []
+    # Keep work proportional to the document, even on densely printed pages.
+    for group in merged_groups[:128]:
+        left = min(item["x"] for item in group) * width
+        top = min(item["y"] for item in group) * height
+        right = max(item["x"] + item["width"] for item in group) * width
+        bottom = max(item["y"] + item["height"] for item in group) * height
+        pad_x = max(3, int((bottom - top) * 0.22))
+        pad_y = max(3, int((bottom - top) * 0.20))
+        x1 = max(0, int(left) - pad_x)
+        y1 = max(0, int(top) - pad_y)
+        x2 = min(width, int(np.ceil(right)) + pad_x)
+        y2 = min(height, int(np.ceil(bottom)) + pad_y)
+        crop = pixels[y1:y2, x1:x2]
+        if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 12:
+            continue
+        try:
+            # RapidOCR 1.4.x exposes use_det/use_cls per call. Detection is
+            # deliberately disabled because this crop is already a single word.
+            recognized_rows, _elapsed = engine(crop, use_det=False, use_cls=False, use_rec=True)
+        except Exception as exc:
+            logger.debug("RapidOCR merged-fragment recognition failed: %s", exc)
+            continue
+        for result in recognized_rows or []:
+            if not result or len(result) < 2:
+                continue
+            recognized = normalize_ocr_text(result[0]).strip()
+            if not recognized:
+                continue
+            try:
+                confidence = max(0.0, min(1.0, float(result[1] or 0)))
+            except (TypeError, ValueError):
+                confidence = 0.0
+            merged_blocks.append({
+                "text": recognized,
+                "x": x1 / max(1, width),
+                "y": y1 / max(1, height),
+                "width": (x2 - x1) / max(1, width),
+                "height": (y2 - y1) / max(1, height),
+                "confidence": confidence,
+            })
+            text_lines.append(recognized)
+
+    return normalize_ocr_text("\\n".join(text_lines)), merged_blocks
+
 def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str, list[dict]]:
     """Run one Tesseract layout pass and convert word boxes into line blocks."""
     import pytesseract
@@ -281,6 +394,28 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
                     logger.debug("OCR preprocessing variant %s failed: %s", variant_name, exc)
         except Exception as exc:
             logger.debug("Could not build dot-matrix OCR variants: %s", exc)
+
+    best = max(candidates, key=lambda item: item[3]["score"], default=None)
+    needs_retry = (
+        best is None
+        or best[3]["confidence"] < 0.90
+        or best[3]["mixed_script_ratio"] >= 0.02
+        or best[3]["latin_only_ratio"] >= 0.08
+    )
+    if engine is not None and needs_retry:
+        try:
+            merged_text, merged_blocks = _rapid_recognize_merged_fragments(
+                engine, pixels, (best[2] if best else []), width, height
+            )
+            if merged_text and merged_blocks:
+                candidates.append((
+                    "RapidOCR PP-OCRv5 · merged word fragments",
+                    merged_text,
+                    merged_blocks,
+                    _ocr_quality(merged_text, merged_blocks),
+                ))
+        except Exception as exc:
+            logger.debug("RapidOCR merged-word recovery failed: %s", exc)
 
     best = max(candidates, key=lambda item: item[3]["score"], default=None)
     needs_tesseract = (
