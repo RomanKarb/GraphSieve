@@ -228,6 +228,7 @@ class ModuleRegistry:
   self.install_state_path=self.path.parent/'module-install-state.json'
   self.install_state=self._load_install_state()
   self.install_lock=threading.RLock()
+  self._last_ollama_health_error=None
   self.state=self._load()
  def model_path(self,key):
   if key != 'rapidocr_cyrillic':raise ValueError('Unknown local model')
