@@ -1915,6 +1915,46 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
     ]}
 
 
+@router.post('/media/{file_id}/ocr/rescan')
+def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    """Re-run only OCR for a single image, without restarting the AI pipeline."""
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Файл не найден')
+    if media.media_type!='image':
+        raise HTTPException(415,'Повторное OCR поддерживается только для изображений.')
+    if media_adult_state(db,media,actor,_current_session(request))!='safe':
+        raise HTTPException(404,'OCR недоступен или заблокирован.')
+    source=Path(media.path)
+    if not source.is_file():
+        raise HTTPException(410,'Исходный файл недоступен.')
+    from app.services.analysis import extract_ocr_blocks_detailed, normalize_ocr_text
+    text,status,message,blocks=extract_ocr_blocks_detailed(str(source))
+    if status!='completed':
+        raise HTTPException(503,message or 'Не удалось выполнить OCR.')
+    media.ocr_text=normalize_ocr_text(text)
+    db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id==file_id).delete(synchronize_session=False)
+    for block in blocks:
+        db.add(MediaOCRBlock(
+            media_id=file_id,
+            text=normalize_ocr_text(block.get('text'))[:4000],
+            x=float(block.get('x') or 0),
+            y=float(block.get('y') or 0),
+            width=float(block.get('width') or 0),
+            height=float(block.get('height') or 0),
+            confidence=float(block.get('confidence') or 0),
+        ))
+    db.commit()
+    saved_blocks=db.scalars(select(MediaOCRBlock).where(
+        MediaOCRBlock.media_id==file_id
+    ).order_by(MediaOCRBlock.id).limit(5000)).all()
+    return {'ok':True,'media_id':file_id,'status':status,'message':message,'text':media.ocr_text,
+            'width':media.width,'height':media.height,'blocks':[
+                {'id':b.id,'text':b.text,'x':b.x,'y':b.y,'width':b.width,'height':b.height,'confidence':b.confidence}
+                for b in saved_blocks
+            ]}
+
+
 @router.get('/media/{file_id}/preview')
 def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     """Return a compact cached preview without decoding large RAW files in model-sized memory."""
