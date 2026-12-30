@@ -18,6 +18,28 @@ update_handoff = importlib.util.module_from_spec(_HANDOFF_SPEC)
 _HANDOFF_SPEC.loader.exec_module(update_handoff)
 
 
+class OllamaSupervisorTests(unittest.TestCase):
+    def test_loopback_health_check_bypasses_system_proxies(self):
+        response = mock.MagicMock()
+        response.status = 200
+        opener = mock.Mock()
+        opener.open.return_value = response
+
+        with mock.patch("service.urllib.request.build_opener", return_value=opener) as build_opener:
+            self.assertTrue(service.health_ok("http://127.0.0.1:11434/api/tags"))
+
+        proxy_handler = build_opener.call_args.args[0]
+        self.assertIsInstance(proxy_handler, service.urllib.request.ProxyHandler)
+        self.assertEqual(proxy_handler.proxies, {})
+        opener.open.assert_called_once()
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 3.0)
+
+    def test_supervisor_does_not_spawn_or_own_ollama_serve(self):
+        source = Path(service.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('subprocess.Popen([ollama_exe, "serve"]', source)
+        self.assertNotIn("Ollama (started by GraphSieve)", source)
+
+
 class HandoffProcessTests(unittest.TestCase):
     def test_current_process_is_detected_as_alive(self):
         self.assertTrue(update_handoff.process_alive(os.getpid()))
