@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from datetime import datetime
-from sqlalchemy import String, Text, DateTime, Integer, Float, Boolean, ForeignKey, UniqueConstraint, LargeBinary
+from sqlalchemy import String, Text, DateTime, Integer, Float, Boolean, ForeignKey, UniqueConstraint, LargeBinary, Index
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.database import Base
 
@@ -24,7 +24,14 @@ class Catalog(Base):
 
 class MediaFile(Base):
     __tablename__ = "media_files"
-    __table_args__ = (UniqueConstraint("path", name="uq_media_path"),)
+    __table_args__ = (
+        UniqueConstraint("path", name="uq_media_path"),
+        Index("ix_media_created_type_status", "created_at", "media_type", "status"),
+        Index("ix_media_type_nsfw_created", "media_type", "is_nsfw", "created_at"),
+        Index("ix_media_status_created", "status", "created_at"),
+        Index("ix_media_nsfw_created", "is_nsfw", "created_at"),
+        Index("ix_media_path_status", "path", "status"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     path: Mapped[str] = mapped_column(String(4096), index=True)
     name: Mapped[str] = mapped_column(String(512))

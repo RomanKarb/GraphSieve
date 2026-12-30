@@ -16,6 +16,7 @@ from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
 from app.services.content_access import current_session_id, media_adult_state, group_adult_state, safe_media_payload, _has_adult_marker
+from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, mark_graph_resync_queued, rebuild_graph_background
 from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
 from app.services.discovery import discovery
 from app.services.modules import module_registry
@@ -455,6 +456,81 @@ def system_info():
     except Exception: pass
     return {"data_dir":str(data),"qdrant_mode":processor.vectors.mode,"qdrant_collection":processor.vectors.collection_name,"graph":processor.graph.overview(),"disk":{"total":total,"used":used,"free":free},
         "hardware":hardware,"ollama_url":settings.ollama_url,"qdrant_local":settings.qdrant_local}
+
+@router.get('/system/database-performance', dependencies=[Depends(require_admin)])
+def get_database_performance_settings(actor:User=Depends(require_admin)):
+    return {
+        "settings": load_database_settings(),
+        "storage": database_storage_stats(),
+        "graph_resync": graph_resync_status(),
+    }
+
+
+@router.post('/system/database-performance', dependencies=[Depends(require_admin)])
+def update_database_performance_settings(payload:dict, actor:User=Depends(require_admin)):
+    try:
+        updated = save_database_settings(payload)
+        # Apply a changed cache_size to new SQLite connections immediately.
+        from app.db.database import engine
+        engine.dispose()
+        warning = ""
+        try:
+            processor.vectors.apply_collection_settings()
+        except Exception as exc:
+            warning = f"Настройки сохранены, но параметры коллекции Qdrant применятся при следующем подключении: {exc}"
+        return {
+            "settings": updated,
+            "storage": database_storage_stats(),
+            "warning": warning,
+        }
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post('/system/database-performance/optimize', dependencies=[Depends(require_admin)])
+def optimize_database_performance(actor:User=Depends(require_admin)):
+    if processor.running:
+        raise HTTPException(409, "Перед обслуживанием баз данных приостанови обработку медиа.")
+    try:
+        from app.services.graph_intelligence import graph_intelligence
+        if graph_intelligence.status().get("active"):
+            raise HTTPException(409, "Дождись завершения построения AI-графа перед обслуживанием баз данных.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    try:
+        result = optimize_database_storage()
+        return result
+    except Exception as exc:
+        raise HTTPException(503, f"Не удалось выполнить обслуживание БД: {exc}") from exc
+
+
+@router.get('/system/database-performance/graph-resync', dependencies=[Depends(require_admin)])
+def get_database_graph_resync_status(actor:User=Depends(require_admin)):
+    return graph_resync_status()
+
+
+@router.post('/system/database-performance/graph-resync', dependencies=[Depends(require_admin)])
+def start_database_graph_resync(background_tasks:BackgroundTasks, actor:User=Depends(require_admin)):
+    current = graph_resync_status()
+    if current.get("running"):
+        return {"started": False, "message": "Синхронизация графа уже выполняется.", "status": current}
+    try:
+        from app.services.graph_intelligence import graph_intelligence
+        if graph_intelligence.status().get("active"):
+            raise HTTPException(409, "Сначала останови построение AI-графа.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    if processor.running:
+        raise HTTPException(409, "Сначала приостанови обработку медиа, чтобы граф и SQLite не менялись одновременно.")
+    if not mark_graph_resync_queued():
+        return {"started": False, "message": "Синхронизация графа уже выполняется.", "status": graph_resync_status()}
+    background_tasks.add_task(rebuild_graph_background)
+    return {"started": True, "message": "Пересинхронизация Kùzu с SQLite запущена.", "status": graph_resync_status()}
+
 
 @router.get('/system/service')
 def system_service():
@@ -1367,6 +1443,13 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
         processor.graph.clear_ai_clusters_for_catalog_paths([root])
+        # Reconcile the remaining graph against authoritative SQLite state.
+        # This also removes orphaned multimodal nodes after the last file link
+        # disappears (people, places, folders, groups, audio and transcript nodes).
+        valid_media_ids=db.scalars(select(MediaFile.id)).all()
+        valid_catalog_paths=db.scalars(select(Catalog.path)).all()
+        cleanup=processor.graph.prune_orphaned(valid_media_ids,valid_catalog_paths)
+        logger.info("Catalog %s graph cleanup completed: %s",catalog_id,cleanup)
     except Exception as exc:
         logger.warning("AI graph cleanup for catalog %s failed: %s", catalog_id, exc)
     watcher.refresh()
@@ -3795,6 +3878,10 @@ async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:Use
 @router.get('/search')
 async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,group_id:int|None=None,
                  request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    search_config = load_database_settings()
+    search_mode = search_config["search_mode"]
+    source_weights = search_config["weights"]
+    score_threshold = float(search_config["score_threshold"])
     term=q.strip()
     if len(term)<2:
         raise HTTPException(400,'Запрос должен содержать минимум два символа')
@@ -3838,7 +3925,11 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         set(_russian_stem(token) for token in re.findall(r'[^\W_]+',value.casefold(),flags=re.UNICODE)).issubset(query_stems)
     ]
 
-    entity_terms=[p.name for p in matched_people]+[g.name for g in matched_groups]+[c.name for c in matched_catalogs]+matched_locations
+    entity_terms=(
+        [p.name for p in matched_people]+[g.name for g in matched_groups]+
+        [c.name for c in matched_catalogs]+matched_locations
+        if search_mode != "wide" else []
+    )
     entity_stems=set()
     for entity in entity_terms:
         entity_stems.update(
@@ -3859,14 +3950,14 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     if len(core)<2:
         core=q.strip()
     core_pattern=f'%{core}%'
-    if matched_people:
+    if matched_people and search_mode != "wide":
         profile_ids=[p.id for p in matched_people]
         person_media=select(FaceRegion.file_id).where(FaceRegion.profile_id.in_(profile_ids))
         stmt=stmt.where(MediaFile.id.in_(person_media))
-    if matched_groups:
+    if matched_groups and search_mode != "wide":
         ids=[g.id for g in matched_groups]
         stmt=stmt.where(MediaFile.id.in_(select(GroupFile.file_id).where(GroupFile.group_id.in_(ids))))
-    if matched_catalogs:
+    if matched_catalogs and search_mode != "wide":
         folder_filters=[]
         for catalog in matched_catalogs:
             root=str(catalog.path or '').rstrip('/\\')
@@ -3874,7 +3965,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                 folder_filters.extend([MediaFile.path==root,MediaFile.path.like(root+os.sep+'%'),MediaFile.path.like(root+'/%')])
         if folder_filters:
             stmt=stmt.where(or_(*folder_filters))
-    if matched_locations:
+    if matched_locations and search_mode != "wide":
         location_filters=[]
         for value in matched_locations:
             pattern=f'%{value}%'
@@ -3907,25 +3998,90 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             except Exception:
                 segment_rows=[]
 
-    fts_rows=[]
+    fts_rows_by_source={"name_path":[],"ocr":[],"transcript":[],"vision":[]}
     if tokens:
         try:
-            fts_query=' OR '.join('"'+token.replace('"','""')+'"' for token in tokens)
-            fts_rows=db.execute(
-                sql_text("SELECT rowid, bm25(media_search_fts) FROM media_search_fts "
-                         "WHERE media_search_fts MATCH :query ORDER BY bm25(media_search_fts) LIMIT 250"),
-                {"query":fts_query}
-            ).all()
+            # FTS5 column filters keep the source weights independent instead of
+            # giving every hit from OCR, speech and vision the same fixed score.
+            fts_columns={
+                "name_path":("name","path"),
+                "ocr":("ocr_text",),
+                "transcript":("transcript",),
+                "vision":("description",),
+            }
+            for source, columns in fts_columns.items():
+                source_query=" OR ".join(
+                    f'{column} : "'+token.replace('"','""')+'"'
+                    for column in columns for token in tokens
+                )
+                rows=db.execute(
+                    sql_text("SELECT rowid, bm25(media_search_fts) FROM media_search_fts "
+                             "WHERE media_search_fts MATCH :query ORDER BY bm25(media_search_fts) LIMIT 250"),
+                    {"query":source_query}
+                ).all()
+                fts_rows_by_source[source]=[int(row[0]) for row in rows]
         except Exception:
-            fts_rows=[]
+            fts_rows_by_source={"name_path":[],"ocr":[],"transcript":[],"vision":[]}
+
+    # Strict mode keeps exact database/text filters only. Wide mode expands the
+    # semantic candidate pool; hybrid uses the balanced default candidate count.
+    vector_filter=None
+    try:
+        # Apply the same explicit and entity filters before approximate-nearest-neighbour
+        # search, so Qdrant does not return large numbers of candidates that SQLite drops.
+        from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
+        must_conditions=[]
+        selected_type=kind if kind in ("image","video") else ("video" if inferred_video else None)
+        if selected_type:
+            must_conditions.append(FieldCondition(key="media_type",match=MatchValue(value=selected_type)))
+        if year:
+            must_conditions.append(FieldCondition(key="year",match=MatchValue(value=int(year))))
+        if group_id:
+            must_conditions.append(FieldCondition(key="groups[].id",match=MatchValue(value=str(group_id))))
+        if search_mode != "wide":
+            if matched_people:
+                must_conditions.append(FieldCondition(
+                    key="people[].id",match=MatchAny(any=[str(person.id) for person in matched_people])
+                ))
+            if matched_groups:
+                must_conditions.append(FieldCondition(
+                    key="groups[].id",match=MatchAny(any=[str(group.id) for group in matched_groups])
+                ))
+            # Catalog matching is path-prefix based in SQLite and can include
+            # nested roots; do not narrow ANN candidates by an exact catalog label.
+        location_conditions=[]
+        if search_mode != "wide" and matched_locations and len(matched_locations) <= 100:
+            # Avoid silently narrowing results if the archive has many distinct
+            # location labels; SQLite retains the authoritative complete filter.
+            location_values=matched_locations
+            location_conditions=[
+                FieldCondition(key=field,match=MatchAny(any=location_values))
+                for field in ("country","region","city","location_label")
+            ]
+        if location_conditions:
+            # Nested should filter makes one location match mandatory while
+            # preserving OR semantics across country/region/city/label fields.
+            must_conditions.append(Filter(should=location_conditions))
+        if must_conditions:
+            vector_filter=Filter(must=must_conditions)
+    except Exception:
+        # Keep semantic search available if an optional Qdrant filter cannot be built
+        # (for example, when a library is connected to an older remote server).
+        vector_filter=None
 
     vector_scores={}
-    try:
-        vector=await OllamaService().embed(core[:4000])
-        points=processor.vectors.search(vector,100)
-        vector_scores={int(point.id):float(getattr(point,'score',0) or 0) for point in points if str(point.id).isdigit()}
-    except Exception:
-        pass
+    if search_mode != "strict":
+        try:
+            vector=await OllamaService().embed(core[:4000])
+            vector_limit=240 if search_mode == "wide" else 100
+            points=processor.vectors.search(vector,vector_limit,query_filter=vector_filter)
+            vector_scores={
+                int(point.id):float(getattr(point,'score',0) or 0)
+                for point in points
+                if str(point.id).isdigit() and float(getattr(point,'score',0) or 0) >= score_threshold
+            }
+        except Exception:
+            pass
 
     # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and Qdrant all vote.
     score_map={}
@@ -3933,28 +4089,43 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         for index,item in enumerate(rows):
             item_id=int(item if isinstance(item,(int,str)) else item.id)
             score_map[item_id]=score_map.get(item_id,0.0)+weight/(60.0+index+1)
-    lexical_ranked=sorted(lexical,key=lambda f:(
-        0 if core.casefold() in (f.name or '').casefold() else
-        1 if core.casefold() in (f.path or '').casefold() else
-        2 if core.casefold() in (f.transcript or '').casefold() else 3
-    ))
+    lexical_ranked=sorted(
+        [item for item in lexical if
+         core.casefold() in (item.name or '').casefold() or core.casefold() in (item.path or '').casefold()],
+        key=lambda f:(
+            0 if core.casefold() in (f.name or '').casefold() else 1
+        )
+    )
     add_ranked(lexical_ranked,1.3)
-    add_ranked([int(row[0]) for row in fts_rows],1.0)
+    add_ranked(fts_rows_by_source["name_path"],1.3)
+    # Rank independent FTS columns and LIKE fallbacks with the same source
+    # weights so the sliders materially change the relative contribution.
+    ocr_rows=db.scalars(stmt.where(MediaFile.ocr_text.ilike(core_pattern)).limit(250)).unique().all()
+    vision_rows=db.scalars(stmt.where(or_(
+        MediaFile.description.ilike(core_pattern), MediaFile.tags.ilike(core_pattern)
+    )).limit(250)).unique().all()
+    add_ranked(fts_rows_by_source["ocr"],source_weights["ocr"])
+    add_ranked([item.id for item in ocr_rows],source_weights["ocr"])
+    add_ranked(fts_rows_by_source["transcript"],source_weights["whisper"])
     best_segments={}
     for segment in segment_rows:
         current=best_segments.get(segment.media_id)
         if current is None or segment.start_seconds<current.start_seconds:
             best_segments[segment.media_id]=segment
-    add_ranked(list(best_segments.keys()),1.5)
-    add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),1.0)
-    graph_entity_ids=processor.graph.search_media_by_entities(
-        person_ids=[str(person.id) for person in matched_people],
-        group_ids=[str(group.id) for group in matched_groups if group.kind=='semantic'],
-        location_names=matched_locations,
-        folder_names=[catalog.name for catalog in matched_catalogs],
-        limit=500,
-    )
-    add_ranked(graph_entity_ids,0.9)
+    add_ranked(list(best_segments.keys()),source_weights["whisper"])
+    add_ranked(fts_rows_by_source["vision"],source_weights["vision"])
+    add_ranked([item.id for item in vision_rows],source_weights["vision"] * 0.6)
+    add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),source_weights["vision"])
+    graph_entity_ids=[]
+    if search_mode != "strict":
+        graph_entity_ids=processor.graph.search_media_by_entities(
+            person_ids=[str(person.id) for person in matched_people],
+            group_ids=[str(group.id) for group in matched_groups if group.kind=='semantic'],
+            location_names=matched_locations,
+            folder_names=[catalog.name for catalog in matched_catalogs],
+            limit=500 if search_mode == "hybrid" else 1000,
+        )
+        add_ranked(graph_entity_ids,source_weights["graph"])
 
     found={f.id:f for f in lexical}
     candidate_ids=set(score_map)
@@ -3964,12 +4135,13 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
         found.update({f.id:f for f in rows})
     seed_ids=list(found.keys())[:40]
-    graph_ids=processor.graph.related_media(seed_ids,limit=120) if seed_ids else []
+    graph_ids=(processor.graph.related_media(seed_ids,limit=240 if search_mode == "wide" else 120)
+               if seed_ids and search_mode != "strict" else [])
     graph_ids=[item_id for item_id in graph_ids if item_id not in found]
     if graph_ids:
         graph_rows=db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all()
         found.update({f.id:f for f in graph_rows})
-        add_ranked(graph_ids,0.45)
+        add_ranked(graph_ids,source_weights["graph"] * 0.5)
     # Legacy media imported before timestamped segment storage is still seekable.
     from types import SimpleNamespace
     for media_item in found.values():
@@ -4021,6 +4193,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         "semantic_enabled":bool(vector_scores),"fts_enabled":bool(fts_rows),
         "lexical_count":len(lexical),"vector_count":len(vector_scores),
         "graph_count":len(graph_ids),"transcript_count":len(best_segments),
+        "search_tuning":{"mode":search_mode,"score_threshold":score_threshold,"weights":source_weights},
         "detected_filters":{
             "media_type":"video" if inferred_video else kind,
             "people":[p.name for p in matched_people],

@@ -960,12 +960,23 @@ class ProcessingPipelineMixin:
                                  "energy":context_media.audio_energy if context_media else 0,
                                  "has_vocals":bool(context_media.audio_has_vocals) if context_media else False},
                         "catalog":catalog_name,"folder":folder,"folder_path":folder["path"],
+                        "folder_name":folder.get("name") or Path(folder["path"]).name,
+                        "media_type":context_media.media_type if context_media else ("audio" if ext in AUDIO else "video" if ext in VIDEO else "image"),
+                        "is_nsfw":bool(context_media.is_nsfw) if context_media else False,
+                        "year":(
+                            context_media.taken_at.year if context_media and context_media.taken_at else
+                            datetime.fromtimestamp(float(context_media.mtime or 0)).year if context_media and context_media.mtime is not None else
+                            context_media.created_at.year if context_media and context_media.created_at else None
+                        ),
                         "description":description[:4000],"ocr_text":ocr[:8000],
                         "transcript":transcript[:8000],"transcript_segments":transcript_segments[:200],
                         "people":rich_people,"people_names":people_names,
+                        "people_ids":[str(item["id"]) for item in rich_people],
                         "groups":rich_groups,"group_names":group_names,
+                        "group_ids":[str(item["id"]) for item in rich_groups],
                         "ai_groups":[item["name"] for item in rich_groups if item["kind"]=="semantic"],
                         "location":location,"country":location["country"],"region":location["region"],
+                        "location_region":location["region"],
                         "city":location["city"],"location_label":location["label"],
                         "gps_lat":location["lat"],"gps_lon":location["lon"],
                         "taken_at":context_media.taken_at.isoformat() if context_media and context_media.taken_at else "",
@@ -1031,25 +1042,27 @@ class ProcessingPipelineMixin:
                 raise RuntimeError(
                     f"Kuzu GraphStore недоступен: {getattr(self.graph, 'error', '') or 'соединение не установлено'}"
                 )
-            self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
-            for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
-            self.graph.add_multimodal_context(
-                str(file_id),
-                people=rich_people,
-                location=location,
-                folder=folder,
-                groups=rich_groups,
-                media_type=ai_media_type,
-                transcript_segments=transcript_segments,
-            )
-            if ext in AUDIO:
-                with SessionLocal() as audio_db:
-                    audio_media=audio_db.get(MediaFile,file_id)
-                    if audio_media:
-                        self.graph.add_audio_context(
-                            str(file_id), artist=audio_media.audio_artist,
-                            genre=audio_media.audio_genre, mood=audio_media.audio_mood,
-                        )
+            with self.graph.transaction():
+                self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
+                for group_id,group_name in group_links:
+                    self.graph.add_group_link(str(file_id),str(group_id),group_name)
+                self.graph.add_multimodal_context(
+                    str(file_id),
+                    people=rich_people,
+                    location=location,
+                    folder=folder,
+                    groups=rich_groups,
+                    media_type=ai_media_type,
+                    transcript_segments=transcript_segments,
+                )
+                if ext in AUDIO:
+                    with SessionLocal() as audio_db:
+                        audio_media=audio_db.get(MediaFile,file_id)
+                        if audio_media:
+                            self.graph.add_audio_context(
+                                str(file_id), artist=audio_media.audio_artist,
+                                genre=audio_media.audio_genre, mood=audio_media.audio_mood,
+                            )
         except Exception as exc:
             raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
