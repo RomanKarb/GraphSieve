@@ -98,6 +98,7 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
             result = await service.describe_image("sample.jpg")
         self.assertEqual(result["description"], "Человек стоит у дома.")
         service.generate.assert_awaited_once()
+        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
         service.chat.assert_awaited_once()
         chat_messages = service.chat.await_args.args[0]
         self.assertEqual(chat_messages[0]['role'], 'user')
