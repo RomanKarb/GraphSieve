@@ -3988,12 +3988,53 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
 
     # Strict mode keeps exact database/text filters only. Wide mode expands the
     # semantic candidate pool; hybrid uses the balanced default candidate count.
+    vector_filter=None
+    try:
+        # Apply the same explicit and entity filters before approximate-nearest-neighbour
+        # search, so Qdrant does not return large numbers of candidates that SQLite drops.
+        from qdrant_client.models import Filter, FieldCondition, MatchValue, MatchAny
+        must_conditions=[]
+        selected_type=kind if kind in ("image","video") else ("video" if inferred_video else None)
+        if selected_type:
+            must_conditions.append(FieldCondition(key="media_type",match=MatchValue(value=selected_type)))
+        if year:
+            must_conditions.append(FieldCondition(key="year",match=MatchValue(value=int(year))))
+        if group_id:
+            must_conditions.append(FieldCondition(key="group_ids",match=MatchValue(value=str(group_id))))
+        if search_mode != "wide":
+            if matched_people:
+                must_conditions.append(FieldCondition(
+                    key="people_ids",match=MatchAny(any=[str(person.id) for person in matched_people])
+                ))
+            if matched_groups:
+                must_conditions.append(FieldCondition(
+                    key="group_ids",match=MatchAny(any=[str(group.id) for group in matched_groups])
+                ))
+            if matched_catalogs:
+                must_conditions.append(FieldCondition(
+                    key="catalog",match=MatchAny(any=[catalog.name for catalog in matched_catalogs])
+                ))
+            if matched_locations:
+                matched_regions=set(db.scalars(
+                    select(MediaFile.location_region).where(MediaFile.location_region.in_(matched_locations))
+                ).all())
+                if matched_regions:
+                    must_conditions.append(FieldCondition(
+                        key="location_region",match=MatchAny(any=sorted(matched_regions))
+                    ))
+        if must_conditions:
+            vector_filter=Filter(must=must_conditions)
+    except Exception:
+        # Keep semantic search available if an optional Qdrant filter cannot be built
+        # (for example, when a library is connected to an older remote server).
+        vector_filter=None
+
     vector_scores={}
     if search_mode != "strict":
         try:
             vector=await OllamaService().embed(core[:4000])
             vector_limit=240 if search_mode == "wide" else 100
-            points=processor.vectors.search(vector,vector_limit)
+            points=processor.vectors.search(vector,vector_limit,query_filter=vector_filter)
             vector_scores={
                 int(point.id):float(getattr(point,'score',0) or 0)
                 for point in points
