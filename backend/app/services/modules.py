@@ -31,7 +31,7 @@ MODULES = {
 RAPIDOCR_CYRILLIC_MODEL_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile.onnx'
 RAPIDOCR_CYRILLIC_MODEL_SHA256 = '1efb65bdc460af1c0e8733d005b20952b17ca5aac10ddb56c968333791c5eaa3'
 RAPIDOCR_CYRILLIC_DICT_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile/cyrillic_dict.txt'
-RAPIDOCR_CYRILLIC_DICT_SHA256 = '77d16690e6b3f16c2c907a7dcfe1c3722169fd22913fcfe84ee54069b8e5798d'
+RAPIDOCR_CYRILLIC_DICT_SHA256 = '369a82c6c8c479784a5d726448b83b1eafb5fef0a4129a5eaa3929625ddcd132'
 
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 PIP_ALLOWLIST.update({'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0'})
