@@ -739,8 +739,29 @@ class OllamaService:
                 if not self._is_missing_endpoint(native_error):
                     raise
                 native_empty=f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
+            openai_messages=[]
+            for message in messages:
+                message_content=message.get('content') or ''
+                message_images=message.get('images') or []
+                if message_images or isinstance(message_content,list):
+                    content_parts=[]
+                    if isinstance(message_content,list):
+                        content_parts.extend(message_content)
+                    elif str(message_content).strip():
+                        content_parts.append({'type':'text','text':str(message_content)})
+                    for encoded_image in message_images:
+                        image_value=str(encoded_image or '').strip()
+                        if not image_value:
+                            continue
+                        image_url=image_value if image_value.startswith(('data:','http://','https://')) else f'data:image/jpeg;base64,{image_value}'
+                        content_parts.append({'type':'image_url','image_url':{'url':image_url}})
+                    message_content=content_parts
+                openai_messages.append({
+                    'role':message.get('role') or 'user',
+                    'content':message_content,
+                })
             response=await client.post(f'{self.base}/v1/chat/completions',json={
-                'model':selected_model,'messages':messages,'stream':False,
+                'model':selected_model,'messages':openai_messages,'stream':False,
                 'temperature':float(chat_options.get('temperature',0.2)),
             })
             response.raise_for_status()
