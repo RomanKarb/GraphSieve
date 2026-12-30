@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     enable_perceptual_hash: bool = True
     enable_nudenet: bool = False
     nudenet_threshold: float = 0.78
+    nsfw_score_threshold: int = 60
+    enable_ollama_nsfw_review: bool = True
+    nsfw_ollama_full_check: bool = False
+    enable_reverse_geocoding: bool = False
     enable_siglip: bool = False
     siglip_model: str = "google/siglip-base-patch16-256-multilingual"
     siglip_device: str = "auto"

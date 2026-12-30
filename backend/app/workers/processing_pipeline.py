@@ -5,9 +5,10 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
-from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
+from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
+from app.services.multimodal import parse_transcript_segments
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
@@ -301,7 +302,8 @@ class ProcessingPipelineMixin:
             return False
         try:
             from app.services.modules import module_registry
-            return module_registry.is_enabled('tesseract')
+            import importlib.util
+            return module_registry.is_enabled('tesseract') or importlib.util.find_spec("rapidocr_onnxruntime") is not None
         except Exception:
             return False
 
@@ -404,6 +406,20 @@ class ProcessingPipelineMixin:
                 media.duration=float(meta.get('duration') or 0)
                 media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
                 media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+                if (
+                    settings.enable_reverse_geocoding and media.gps_lat is not None and
+                    media.gps_lon is not None and not media.location_label
+                ):
+                    try:
+                        from app.services.geocoding import reverse_geocode
+                        geodata=await asyncio.to_thread(reverse_geocode,media.gps_lat,media.gps_lon)
+                        if geodata:
+                            media.location_country=geodata.get("country","")
+                            media.location_region=geodata.get("region","")
+                            media.location_city=geodata.get("city","")
+                            media.location_label=geodata.get("label","")
+                    except Exception as geocode_error:
+                        logger.warning("Reverse geocoding skipped for media %s: %s",file_id,geocode_error)
                 await self._pause_checkpoint()
             else:
                 meta={'taken_at':media.taken_at,'duration':media.duration,'width':media.width,
@@ -452,7 +468,7 @@ class ProcessingPipelineMixin:
             self._finish_stage_slice(file_id, job_id, 1)
             return
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
-        transcript=''; thumbnail=''; ocr=''; faces=[]
+        transcript=''; thumbnail=''; ocr=''; ocr_blocks=[]; faces=[]
         if ext in IMAGE:
             if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
@@ -475,7 +491,7 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         ocr_label="OCR — выполнение" if self._ocr_is_enabled() else "OCR отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-                ocr, ocr_status, ocr_message = await asyncio.to_thread(extract_ocr_detailed,path)
+                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,path)
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
@@ -498,6 +514,14 @@ class ProcessingPipelineMixin:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
                         evidence_media.ocr_text=ocr or ""
+                        evidence_db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id==file_id).delete(synchronize_session=False)
+                        for block in ocr_blocks:
+                            evidence_db.add(MediaOCRBlock(
+                                media_id=file_id, text=str(block.get("text") or "")[:4000],
+                                x=float(block.get("x") or 0), y=float(block.get("y") or 0),
+                                width=float(block.get("width") or 0), height=float(block.get("height") or 0),
+                                confidence=float(block.get("confidence") or 0),
+                            ))
                         if settings.enable_face_detection:
                             persist_face_detections(evidence_db, file_id, faces)
                         evidence_db.commit()
@@ -523,6 +547,7 @@ class ProcessingPipelineMixin:
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
                         "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "media_type":media.ai_media_type or ("видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
@@ -578,6 +603,9 @@ class ProcessingPipelineMixin:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
                         evidence_media.transcript=transcript or ""
+                        evidence_db.query(TranscriptSegment).filter(TranscriptSegment.media_id==file_id).delete(synchronize_session=False)
+                        for segment in parse_transcript_segments(file_id, transcript):
+                            evidence_db.add(TranscriptSegment(**segment))
                         evidence_db.commit()
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
@@ -602,6 +630,7 @@ class ProcessingPipelineMixin:
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
                         "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "media_type":media.ai_media_type or ("видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
@@ -627,6 +656,7 @@ class ProcessingPipelineMixin:
                 media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
+                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('видеозапись' if ext in VIDEO else 'фото'))[:80]
                 media.thumbnail=thumbnail
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
@@ -725,11 +755,61 @@ class ProcessingPipelineMixin:
                     raise RuntimeError(
                         f"Qdrant недоступен: {getattr(self.vectors, 'mode', 'клиент не инициализирован')}"
                     )
-                vector=await self.ai.embed(all_text[:16000])
-                if not vector:
-                    raise RuntimeError("Embedding-модель вернула пустой вектор.")
                 await self._pause_checkpoint()
-                self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
+                with SessionLocal() as context_db:
+                    context_media=context_db.get(MediaFile,file_id)
+                    people_rows=context_db.scalars(
+                        select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
+                        .where(FaceRegion.file_id==file_id,FaceProfile.name!='').distinct()
+                    ).all()
+                    linked_rows=context_db.scalars(
+                        select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)
+                    ).all()
+                    rich_people=[{"id":str(person.id),"name":person.name} for person in people_rows]
+                    rich_groups=[{"id":str(group.id),"name":group.name,"kind":group.kind} for group in linked_rows]
+                    location={
+                        "country":context_media.location_country if context_media else "",
+                        "region":context_media.location_region if context_media else "",
+                        "city":context_media.location_city if context_media else "",
+                        "label":context_media.location_label if context_media else "",
+                        "lat":context_media.gps_lat if context_media else None,
+                        "lon":context_media.gps_lon if context_media else None,
+                    }
+                    transcript_segments=parse_transcript_segments(file_id,transcript)
+                    ai_media_type=str(result.get("media_type") or ("видеозапись" if ext in VIDEO else "фото"))
+                    folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
+                    people_names=[item["name"] for item in rich_people]
+                    group_names=[item["name"] for item in rich_groups]
+                    enriched_text="\n".join(filter(None,[
+                        all_text,
+                        "Люди: "+", ".join(people_names) if people_names else "",
+                        "Место: "+", ".join(str(location.get(key) or "") for key in ("country","region","city","label")) if any(location.get(key) for key in ("country","region","city","label")) else "",
+                        "Группы: "+", ".join(group_names) if group_names else "",
+                        "Тип: "+ai_media_type,
+                    ]))
+                    payload={
+                        "path":path,"name":name,"type":'video' if ext in VIDEO else 'image',
+                        "media_type":ai_media_type,"tags":result.get('tags') or [],
+                        "catalog":catalog_name,"folder":folder,"folder_path":folder["path"],
+                        "description":description[:4000],"ocr_text":ocr[:8000],
+                        "transcript":transcript[:8000],"transcript_segments":transcript_segments[:200],
+                        "people":rich_people,"people_names":people_names,
+                        "groups":rich_groups,"group_names":group_names,
+                        "ai_groups":[item["name"] for item in rich_groups if item["kind"]=="semantic"],
+                        "location":location,"country":location["country"],"region":location["region"],
+                        "city":location["city"],"location_label":location["label"],
+                        "gps_lat":location["lat"],"gps_lon":location["lon"],
+                        "taken_at":context_media.taken_at.isoformat() if context_media and context_media.taken_at else "",
+                        "season":(
+                            "зима" if context_media and context_media.taken_at and context_media.taken_at.month in (12,1,2) else
+                            "весна" if context_media and context_media.taken_at and context_media.taken_at.month in (3,4,5) else
+                            "лето" if context_media and context_media.taken_at and context_media.taken_at.month in (6,7,8) else
+                            "осень" if context_media and context_media.taken_at else ""
+                        ),
+                    }
+                vector=await self.ai.embed(enriched_text[:24000])
+                await self._pause_checkpoint()
+                self.vectors.upsert(file_id,vector,payload)
                 await self._apply_semantic_groups(file_id,vector)
                 await self._pause_checkpoint()
             except ProcessingYield:
@@ -750,6 +830,30 @@ class ProcessingPipelineMixin:
     
     
 
+        if 'rich_people' not in locals():
+            with SessionLocal() as context_db:
+                context_media=context_db.get(MediaFile,file_id)
+                people_rows=context_db.scalars(
+                    select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
+                    .where(FaceRegion.file_id==file_id,FaceProfile.name!='').distinct()
+                ).all()
+                linked_rows=context_db.scalars(
+                    select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)
+                ).all()
+                rich_people=[{"id":str(person.id),"name":person.name} for person in people_rows]
+                rich_groups=[{"id":str(group.id),"name":group.name,"kind":group.kind} for group in linked_rows]
+                location={
+                    "country":context_media.location_country if context_media else "",
+                    "region":context_media.location_region if context_media else "",
+                    "city":context_media.location_city if context_media else "",
+                    "label":context_media.location_label if context_media else "",
+                    "lat":context_media.gps_lat if context_media else None,
+                    "lon":context_media.gps_lon if context_media else None,
+                }
+                transcript_segments=parse_transcript_segments(file_id,transcript)
+                ai_media_type=str(result.get("media_type") or ("видеозапись" if ext in VIDEO else "фото"))
+                folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
+
         with SessionLocal() as stage_db:
             stage_media=stage_db.get(MediaFile,file_id)
             if stage_media: self._stage(stage_db,job_id,stage_media,'graph',92)
@@ -760,6 +864,15 @@ class ProcessingPipelineMixin:
                 )
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
+            self.graph.add_multimodal_context(
+                str(file_id),
+                people=rich_people,
+                location=location,
+                folder=folder,
+                groups=rich_groups,
+                media_type=ai_media_type,
+                transcript_segments=transcript_segments,
+            )
         except Exception as exc:
             raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
