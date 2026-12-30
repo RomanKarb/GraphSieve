@@ -39,6 +39,11 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_ollama_models.py" -v
+      - name: Run realtime WebSocket backpressure tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_realtime.py" -v
       - name: Run offline Kuzu path migration tests (no Kuzu engine required)
         env:
           PYTHONPATH: backend
