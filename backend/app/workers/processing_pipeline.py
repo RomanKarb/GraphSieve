@@ -741,12 +741,19 @@ class ProcessingPipelineMixin:
                 )
                 summary = {}
                 try:
-                    raw_summary = await self.ai.generate(prompt,thinking_role='summarization')
-                    parsed = self.ai.parse_json(raw_summary)
-                    if isinstance(parsed,dict):
+                    raw_summary = await self.ai.generate(
+                        prompt,
+                        thinking_role="summarization",
+                        options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 384},
+                        response_format="json",
+                        stream_context={"media_id": file_id, "file_name": name, "is_final": True},
+                    )
+                    parsed = self.ai.parse_json(raw_summary, strict=True)
+                    if isinstance(parsed, dict):
                         summary = parsed
+                    self.ai.trace("-> JSON сводки аудио распарсен успешно", media_id=file_id, file_name=name)
                 except Exception as summary_error:
-                    logger.info("Audio LLM summary skipped for %s: %s",name,summary_error)
+                    logger.exception("Audio LLM summary skipped for %s: %s", name, summary_error)
                 tags = summary.get('tags') if isinstance(summary.get('tags'),list) else []
                 combined_tags = tags + (audio_features.get('tags') or [])
                 tags = list(dict.fromkeys([str(tag).strip()[:80] for tag in combined_tags if str(tag).strip()]))[:24]
