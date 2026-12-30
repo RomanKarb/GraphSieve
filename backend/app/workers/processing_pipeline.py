@@ -315,7 +315,8 @@ class ProcessingPipelineMixin:
             from app.services.modules import module_registry
             import importlib.util
             return module_registry.is_enabled('tesseract') or importlib.util.find_spec("rapidocr_onnxruntime") is not None
-        except Exception:
+        except Exception as exc:
+            logger.warning("OCR availability probe failed; OCR will be treated as disabled.", exc_info=True)
             return False
 
     @staticmethod
@@ -327,6 +328,7 @@ class ProcessingPipelineMixin:
                 return False
             return module_registry.is_enabled(engine)
         except Exception:
+            logger.warning("Whisper availability probe failed; Whisper will be treated as disabled.", exc_info=True)
             return False
 
     def _release_whisper_model(self):
@@ -338,13 +340,13 @@ class ProcessingPipelineMixin:
             import gc
             gc.collect()
         except Exception:
-            pass
+            logger.debug("Python garbage collection after Whisper release failed.", exc_info=True)
         try:
             import torch
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:
-            pass
+            logger.debug("CUDA cache cleanup after Whisper release failed.", exc_info=True)
 
     def _thumbnail_image(self, path, file_id):
         return create_media_thumbnail(path, file_id, max_side=640, quality=82)
@@ -655,6 +657,11 @@ class ProcessingPipelineMixin:
                 if not isinstance(audio_features, dict):
                     audio_features = {}
             except Exception:
+                logger.warning(
+                    "Stored audio_features JSON is invalid for media_id=%s; recomputing acoustic analysis.",
+                    file_id,
+                    exc_info=True,
+                )
                 audio_features = {}
             if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
@@ -1118,7 +1125,10 @@ class ProcessingPipelineMixin:
             from app.services.realtime import hub
             hub.publish_threadsafe({'type':'library.changed','reason':'media-analysis-complete','catalogs':[],'files':[{'id':file_id,'path':path,'name':name,'media_type':'audio' if ext in AUDIO else 'video' if ext in VIDEO else 'image'}]})
         except Exception:
-            pass
+            logger.exception(
+                "Media analysis committed but library.changed realtime notification failed: media_id=%s file=%s",
+                file_id, name,
+            )
 
     def _check_stop_boundary(self):
         # Stop means: finish the current stage safely and then stop before starting another file.
@@ -1137,6 +1147,11 @@ class ProcessingPipelineMixin:
                 if root not in path.resolve().parents:
                     continue
             except Exception:
+                logger.debug(
+                    "Could not resolve folder membership for media path=%s catalog_id=%s",
+                    media.path, catalog.id,
+                    exc_info=True,
+                )
                 continue
             for folder in path.resolve().parents:
                 if folder == root:
