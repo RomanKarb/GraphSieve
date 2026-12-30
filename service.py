@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import ipaddress
 import zipfile
 import urllib.request
 import shutil
@@ -15,7 +16,6 @@ from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
@@ -131,8 +131,19 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
 
 
 def health_ok(url: str) -> bool:
+    """Probe local services directly; system HTTP_PROXY must not intercept loopback."""
     try:
-        with urlopen(url, timeout=1.0) as response:
+        host = (urlparse(url).hostname or "").casefold()
+        is_loopback = host == "localhost"
+        try:
+            is_loopback = is_loopback or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if is_loopback else urllib.request.build_opener()
+        )
+        with opener.open(url, timeout=3.0) as response:
             return response.status == 200
     except Exception:
         return False
@@ -463,13 +474,11 @@ def serve() -> int:
     watchdog_stop_file = SERVICE_DIR / "watchdog.stop"
     watchdog_stop_file.unlink(missing_ok=True)
     state_file = SERVICE_DIR / "state.json"
-    for log_name in ("service.log", "backend.log", "frontend.log", "watchdog.log", "ollama.log"):
+    for log_name in ("service.log", "backend.log", "frontend.log", "watchdog.log"):
         rotate_log(SERVICE_DIR / log_name)
     manager_log = (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1)
     backend_log = (SERVICE_DIR / "backend.log").open("a", encoding="utf-8", buffering=1)
     frontend_log = (SERVICE_DIR / "frontend.log").open("a", encoding="utf-8", buffering=1)
-    ollama_log = None
-    managed_ollama: subprocess.Popen | None = None
     pid_file.write_text(str(os.getpid()), encoding="ascii")
     base_env = os.environ.copy()
     base_env["ROSH_PROJECT_ROOT"] = str(ROOT)
@@ -495,15 +504,7 @@ def serve() -> int:
     update_snapshot: dict | None = None
     update_version: str | None = None
     try:
-        if not health_ok("http://127.0.0.1:11434/api/tags"):
-            ollama_exe = shutil.which("ollama") or shutil.which("ollama.exe")
-            if ollama_exe:
-                ollama_log = (SERVICE_DIR / "ollama.log").open("a", encoding="utf-8", buffering=1)
-                managed_ollama = subprocess.Popen([ollama_exe, "serve"], cwd=str(ROOT), env=base_env,
-                    stdin=subprocess.DEVNULL, stdout=ollama_log, stderr=subprocess.STDOUT,
-                    creationflags=flags)
-                manager_log.write(f"[{utc_now()}] started managed Ollama pid={managed_ollama.pid}\n")
-                manager_log.flush()
+        # Ollama is an independently managed local service. GraphSieve only connects to it.
 
         while True:
             if recovery_enabled() and (watchdog_process is None or watchdog_process.poll() is not None):
@@ -587,7 +588,7 @@ def serve() -> int:
                 state = {
                     "running": True, "manager_pid": os.getpid(),
                     "backend_pid": children["backend"].pid, "frontend_pid": children["frontend"].pid,
-                    "ollama_pid": managed_ollama.pid if managed_ollama else None,
+                    "ollama_pid": None,
                     "started_at": utc_now(), "updated_at": utc_now(), "lan_enabled": cfg["lan_enabled"],
                     "stopping": False, "restart_requested": False,
                     "client_port": client_port, "api_port": api_port,
@@ -725,8 +726,6 @@ def serve() -> int:
             if stop_file.exists() or UPDATE_REQUEST.exists() or watchdog_stop_file.exists():
                 stop_child(watchdog_process, "watchdog", manager_log)
                 (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
-        if managed_ollama is not None:
-            stop_child(managed_ollama, "Ollama (started by GraphSieve)", manager_log)
         pid_file.unlink(missing_ok=True)
         state = {}
         try:
@@ -738,8 +737,6 @@ def serve() -> int:
         manager_log.write(f"[{utc_now()}] GraphSieve supervisor stopped\n")
         manager_log.flush()
         backend_log.close(); frontend_log.close()
-        if ollama_log is not None:
-            ollama_log.close()
         manager_log.close()
     return 0
 
