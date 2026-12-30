@@ -3054,6 +3054,8 @@ def _friendly_ollama_pull_error(exc: Exception) -> str:
     """Turn low-level DNS/network failures into actionable Russian UI messages."""
     raw = str(exc or '').strip()
     lowered = raw.casefold()
+    if raw.startswith(('Не удалось подключиться к серверу', 'Не удалось подключиться к серверу загрузки', 'Истекло время ожидания')):
+        return raw
     dns_markers = (
         'no such host', 'getaddrinfo failed', 'name or service not known',
         'temporary failure in name resolution', 'nodename nor servname',
@@ -3066,7 +3068,7 @@ def _friendly_ollama_pull_error(exc: Exception) -> str:
         return 'Истекло время ожидания ответа Ollama. Проверьте соединение и повторите попытку.'
     if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)):
         return 'Не удалось подключиться к серверу Ollama. Проверьте, запущена ли Ollama, и адрес сервера.'
-    safe = ' '.join(raw.replace('\\r', ' ').replace('\\n', ' ').split())
+    safe = ' '.join(raw.split())
     if not safe:
         safe = 'Неизвестная ошибка.'
     return f'Ошибка Ollama: {safe[:500]}'
@@ -3211,6 +3213,8 @@ async def pull_model(payload:dict):
         latest.update({'status':'error','error':friendly_error})
         await hub.publish({'type':'model.pull.failed',**latest})
         raise HTTPException(502,f'Не удалось скачать модель {name}: {friendly_error}')
+
+
 @router.post('/models/unload')
 async def unload_model(payload:dict):
     name=str(payload.get('name','')).strip()
