@@ -107,6 +107,37 @@ class PytorchCudaStackTests(unittest.TestCase):
         self.assertIn('https://pypi.org/simple', command)
         self.assertIn('torchaudio==2.8.0', command)
 
+    def test_pytorch_gpu_install_also_has_a_managed_onnxruntime_cuda_package(self):
+        self.assertIn('onnxruntime-gpu==1.20.1', modules.PIP_ALLOWLIST)
+        self.assertEqual(
+            modules.MODULES['rapidocr_cuda']['packages'],
+            ['onnxruntime-gpu==1.20.1'],
+        )
+
+    def test_existing_cuda_execution_provider_is_not_reinstalled(self):
+        with (
+            patch.object(modules, '_onnxruntime_providers',
+                         return_value=(['CUDAExecutionProvider', 'CPUExecutionProvider'], '1.20.1')),
+            patch.object(modules, '_run_python_package_manager') as run,
+        ):
+            providers = modules._ensure_onnxruntime_cuda('python')
+        self.assertEqual(providers[0], 'CUDAExecutionProvider')
+        run.assert_not_called()
+
+    def test_cpu_onnxruntime_is_replaced_by_the_pinned_gpu_wheel(self):
+        with (
+            patch.object(modules, '_onnxruntime_providers', side_effect=[
+                (['CPUExecutionProvider'], '1.20.1'),
+                (['CUDAExecutionProvider', 'CPUExecutionProvider'], '1.20.1'),
+            ]),
+            patch.object(modules, '_run_python_package_manager',
+                         return_value=subprocess.CompletedProcess(args=['pip'], returncode=0, stdout='ok', stderr='')) as run,
+        ):
+            providers = modules._ensure_onnxruntime_cuda('python')
+        self.assertEqual(providers[0], 'CUDAExecutionProvider')
+        self.assertEqual(run.call_args_list[0].args[:2], ('uninstall', ['onnxruntime']))
+        self.assertEqual(run.call_args_list[1].args[:2], ('install', ['onnxruntime-gpu==1.20.1']))
+
     def test_post_install_probe_imports_and_logs_all_three_packages(self):
         source = Path(modules.__file__).read_text(encoding='utf-8')
         self.assertIn('import json, torch, torchvision, torchaudio', source)
