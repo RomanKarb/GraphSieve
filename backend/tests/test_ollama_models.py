@@ -534,6 +534,37 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(chr(96) * 3, payload["options"]["stop"])
         self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 20.0)
 
+    async def test_vision_think_mode_true_is_sent_to_ollama_and_system_prompt(self):
+        lines = [
+            json.dumps({"response": '{"description":"room","scene":"home"}'}),
+        ]
+        client_context, fake_client, response = self._fake_stream_client(lines)
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service._model_supports_thinking = AsyncMock(return_value=False)
+        request_context = {"media_id": 42, "file_name": "thinking.jpg"}
+
+        with patch.object(settings, "vision_thinking", True), patch(
+            "app.services.ai.httpx.AsyncClient", return_value=client_context
+        ):
+            result = await service.generate(
+                "Return a JSON object",
+                model="qwen3-vl:8b",
+                options={"num_predict": 1500},
+                thinking_role="vision",
+                response_format="json",
+                stream_context=request_context,
+            )
+
+        self.assertIn('"description":"room"', result)
+        payload = fake_client.request[2]
+        self.assertIs(payload["think"], True)
+        self.assertEqual(payload["options"]["num_predict"], 1500)
+        self.assertIn("не более 2–3 коротких предложений", payload["system"])
+        self.assertNotIn("/no_think", payload["system"])
+        service._model_supports_thinking.assert_not_awaited()
+
     async def test_native_done_true_breaks_without_waiting_for_server_connection_close(self):
         lines = [
             json.dumps({"response": '{"description":"done"}', "done": True, "eval_count": 12}),
@@ -710,6 +741,8 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_complete_json_detector_accepts_finished_root_and_rejects_partial(self):
         self.assertTrue(_complete_json_object('{"description":"room"}'))
         self.assertTrue(_complete_json_object('{"description":"room"}   \n\n'))
+        self.assertTrue(_complete_json_object('<think>analysis</think>{"description":"room"}'))
+        self.assertFalse(_complete_json_object('<think>unfinished analysis'))
         self.assertFalse(_complete_json_object('{"description":"room"'))
         self.assertFalse(_complete_json_object('ordinary text'))
 
