@@ -524,6 +524,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
                 "Return a JSON object",
                 model="qwen3-vl:8b",
                 options={"num_ctx": 9999, "num_predict": 8192},
+                thinking_role="vision",
                 thinking_override=False,
                 response_format="json",
                 stream_context={"media_id": 41, "file_name": "sample.jpg"},
