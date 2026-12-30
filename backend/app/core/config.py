@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     # Bounded source render for Vision, SigLIP and local NSFW scoring.
     vision_image_size: int = 1024
     text_model: str = "qwen2.5:7b"
+    # Empty keeps backward compatibility by using text_model for chat/self-healing.
+    chat_model: str = ""
     embedding_model: str = "nomic-embed-text"
     whisper_model: str = "small"
     video_frame_interval: int = 12
