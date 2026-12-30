@@ -70,6 +70,7 @@ MODULES = {
  'kuzu': {'title':'Kuzu Graph DB','kind':'python','binary':'','imports':['kuzu'],'package':'kuzu','removable':True},
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':True},
  'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision','torchaudio'],'package':'torch','packages':['torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0'],'install':'Совместимый PyTorch 2.8.0 + TorchVision 0.23.0 + TorchAudio 2.8.0 (CUDA 12.6).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
+ 'rapidocr_cuda': {'title':'RapidOCR GPU backend (ONNX Runtime CUDA)','kind':'python','binary':'','imports':['onnxruntime'],'package':'onnxruntime-gpu','packages':['onnxruntime-gpu==1.20.1'],'install':'ONNX Runtime GPU 1.20.1 · CUDA 12.x · cuDNN 9 · CUDAExecutionProvider для RapidOCR.','removable':False},
  'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
  'rawpy': {'title':'RAW photo decoder (LibRaw)','kind':'python','binary':'','imports':['rawpy'],'package':'rawpy','install':'LibRaw decoder for camera RAW previews.','removable':True},
@@ -84,7 +85,10 @@ RAPIDOCR_CYRILLIC_DICT_URL = 'https://raw.githubusercontent.com/PaddlePaddle/Pad
 RAPIDOCR_CYRILLIC_DICT_SHA256 = 'db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba'
 
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
-PIP_ALLOWLIST.update({'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0'})
+PIP_ALLOWLIST.update({
+ 'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0',
+ 'onnxruntime','onnxruntime==1.20.1','onnxruntime-gpu==1.20.1',
+})
 
 def _pytorch_install_packages(python_executable: str) -> list[str]:
  """Return one resolver transaction for the CUDA 12.6 PyTorch stack.
@@ -104,6 +108,76 @@ def _pytorch_install_packages(python_executable: str) -> list[str]:
  if whisperx_present or project_declares_whisperx:
   packages.append('faster-whisper>=1.2.0')
  return packages
+
+
+def _onnxruntime_providers(python_executable: str) -> tuple[list[str], str]:
+ """Read ONNX Runtime providers in the exact backend Python environment."""
+ probe = subprocess.run(
+  [python_executable, '-c', "import json,onnxruntime as ort; print(json.dumps({'version':ort.__version__,'providers':ort.get_available_providers()}))"],
+  capture_output=True, text=True, timeout=30, cwd=str(_project_root())
+ )
+ if probe.returncode != 0:
+  return [], (probe.stderr or probe.stdout or 'ONNX Runtime не импортируется')[-1200:]
+ try:
+  payload=json.loads(probe.stdout.strip().splitlines()[-1])
+  return list(payload.get('providers') or []), str(payload.get('version') or '')
+ except Exception as exc:
+  return [], f'Не удалось разобрать сведения ONNX Runtime: {exc}'
+
+
+def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
+ """Replace a legacy CPU ONNX Runtime install with the pinned CUDA wheel and verify its provider."""
+ def say(message):
+  if log: log(message)
+ providers, version = _onnxruntime_providers(python_executable)
+ if 'CUDAExecutionProvider' in providers:
+  say(f'ONNX Runtime {version}: CUDAExecutionProvider уже доступен.')
+  return providers
+
+ say(f'ONNX Runtime {version or "не установлен"} не содержит CUDAExecutionProvider. Подготавливаю GPU wheel 1.20.1.')
+ # The CPU and GPU wheels write into the same onnxruntime Python namespace.
+ # Remove the CPU distribution first; never leave both distributions installed.
+ removed=_run_python_package_manager(
+  'uninstall', ['onnxruntime'], 300, log, python_executable=python_executable
+ )
+ if removed.returncode != 0:
+  raise RuntimeError(
+   'Не удалось удалить старую CPU-сборку ONNX Runtime. '
+   'Закрой GraphSieve и повтори установку после перезапуска backend. '
+   + (removed.stderr or removed.stdout or '')[-1200:]
+  )
+
+ installed=_run_python_package_manager(
+  'install', ['onnxruntime-gpu==1.20.1'], 1800, log,
+  python_executable=python_executable
+ )
+ if installed.returncode != 0:
+  # Restore a usable CPU runtime rather than leaving the backend without OCR.
+  _run_python_package_manager(
+   'install', ['onnxruntime==1.20.1'], 900, log,
+   python_executable=python_executable
+  )
+  raise RuntimeError(
+   'Не удалось установить onnxruntime-gpu==1.20.1; возвращена CPU-сборка ONNX Runtime. '
+   + (installed.stderr or installed.stdout or '')[-1600:]
+  )
+
+ providers, version = _onnxruntime_providers(python_executable)
+ if 'CUDAExecutionProvider' not in providers:
+  _run_python_package_manager(
+   'uninstall', ['onnxruntime-gpu==1.20.1'], 300, log,
+   python_executable=python_executable
+  )
+  _run_python_package_manager(
+   'install', ['onnxruntime==1.20.1'], 900, log,
+   python_executable=python_executable
+  )
+  raise RuntimeError(
+   'GPU wheel установлен, но CUDAExecutionProvider не появился в runtime. '
+   'Проверь CUDA 12.x, cuDNN 9, драйвер NVIDIA и Visual C++ Runtime.'
+  )
+ say(f'ONNX Runtime {version}: доступен {", ".join(providers)}. Перезапусти GraphSieve для загрузки CUDA DLL.')
+ return providers
 
 
 def _project_root() -> Path:
@@ -293,6 +367,11 @@ class ModuleRegistry:
   except Exception:return False
  def _check(self,key,meta,deep=False):
   custom=self.state.get('paths',{}).get(key)
+  if key=='rapidocr_cuda':
+   providers,version=_onnxruntime_providers(self._module_python(key))
+   ok='CUDAExecutionProvider' in providers
+   detail=f'ONNX Runtime {version or "недоступен"} · '+(', '.join(providers) if providers else 'CUDA provider отсутствует')
+   return ok,(self._module_python(key) if ok else ''),detail
   if key=='rapidocr_cyrillic':
    model=self.model_path(key)
    dictionary=self.model_dictionary_path(key)
@@ -476,6 +555,13 @@ class ModuleRegistry:
   if not meta:raise ValueError('Unknown module')
   def say(message):
    if log: log(message)
+  if key == 'rapidocr_cuda':
+   providers=_ensure_onnxruntime_cuda(self._module_python(key),say)
+   if 'CUDAExecutionProvider' not in providers:
+    raise RuntimeError('ONNX Runtime GPU backend не прошёл проверку CUDAExecutionProvider.')
+   if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
+   self._save()
+   return self.scan()
   if key == 'rapidocr_cyrillic':
    model_path=self.model_path(key)
    dictionary_path=self.model_dictionary_path(key)
