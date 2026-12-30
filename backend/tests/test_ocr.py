@@ -21,6 +21,10 @@ class OCRTests(unittest.TestCase):
         self.assertGreaterEqual(prepared.size[0], image.size[0])
         self.assertGreaterEqual(prepared.size[1], image.size[1])
 
+    def test_very_small_scans_are_also_upscaled_for_ocr(self):
+        image = Image.new("RGB", (400, 500), "white")
+        self.assertGreaterEqual(max(_ensure_ocr_resolution(image).size), 1280)
+
 
 if __name__ == "__main__":
     unittest.main()
