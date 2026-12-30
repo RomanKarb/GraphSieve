@@ -5,7 +5,7 @@
 The AI queue is a catalog-wide staged pipeline. It does not finish all seven stages for one file while the remaining files are still at stage 1. Instead, it holds a durable barrier at each stage:
 
 1. **Metadata** — media metadata, capture date, dimensions, GPS and catalog context.
-2. **Local preparation** — image thumbnails; video speech transcription when the configured Whisper engine is enabled.
+2. **Local preparation** — image and video thumbnails; video speech transcription when the configured Whisper engine is enabled.
 3. **OCR and face regions** — OCR for images or extracted video frames, plus optional anonymous face-region detection.
 4. **Ollama Vision** — visual descriptions and the final media summary.
 5. **Grouping and events** — rule/folder/date relationships and optional Ollama-assisted topic groups.
