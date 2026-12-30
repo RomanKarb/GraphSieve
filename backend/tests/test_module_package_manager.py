@@ -42,3 +42,70 @@ def test_unknown_package_is_rejected_before_subprocess():
 def test_pyscenedetect_does_not_pull_a_conflicting_opencv_wheel():
     assert modules.MODULES['pyscenedetect']['package'] == 'scenedetect'
     assert 'scenedetect[opencv]' not in modules.PIP_ALLOWLIST
+
+
+import tempfile
+import unittest
+
+
+class PytorchCudaStackTests(unittest.TestCase):
+    def test_pinned_stack_adds_faster_whisper_when_whisperx_is_installed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = root / 'backend'
+            backend.mkdir()
+            (backend / 'requirements.txt').write_text('whisperx==3.8.6\\n', encoding='utf-8')
+            with patch.object(modules, '_project_root', return_value=root), \\
+                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                     args=['python'], returncode=0, stdout='1\\n', stderr=''
+                 )):
+                packages = modules._pytorch_install_packages('python')
+        self.assertEqual(packages, [
+            'torch==2.8.0',
+            'torchvision==0.23.0',
+            'torchaudio==2.8.0',
+            'faster-whisper>=1.2.0',
+        ])
+
+    def test_pinned_stack_without_whisperx_still_installs_all_three_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'backend').mkdir()
+            with patch.object(modules, '_project_root', return_value=root), \\
+                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                     args=['python'], returncode=0, stdout='0\\n', stderr=''
+                 )):
+                packages = modules._pytorch_install_packages('python')
+        self.assertEqual(packages, [
+            'torch==2.8.0', 'torchvision==0.23.0', 'torchaudio==2.8.0'
+        ])
+
+
+    def test_pinned_torch_stack_uses_pip_with_extra_pypi_index(self):
+        fake = subprocess.CompletedProcess(args=['pip'], returncode=0, stdout='ok', stderr='')
+        with patch.object(modules.subprocess, 'run', return_value=fake) as run, \\
+             patch.object(modules, '_stream_process', return_value=fake) as stream:
+            result = modules._run_python_package_manager(
+                'install',
+                ['torch==2.8.0', 'torchvision==0.23.0', 'torchaudio==2.8.0'],
+                60,
+                log=lambda _line: None,
+                index_url='https://download.pytorch.org/whl/cu126',
+                python_executable='python',
+            )
+        self.assertEqual(result.returncode, 0)
+        command = stream.call_args.args[0]
+        self.assertIn('--index-url', command)
+        self.assertIn('https://download.pytorch.org/whl/cu126', command)
+        self.assertIn('--extra-index-url', command)
+        self.assertIn('https://pypi.org/simple', command)
+        self.assertIn('torchaudio==2.8.0', command)
+
+    def test_post_install_probe_imports_and_logs_all_three_packages(self):
+        source = Path(modules.__file__).read_text(encoding='utf-8')
+        self.assertIn('import json, torch, torchvision, torchaudio', source)
+        self.assertIn('torchaudio.__version__', source)
+
+
+if __name__ == '__main__':
+    unittest.main()
