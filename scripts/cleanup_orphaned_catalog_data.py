@@ -139,16 +139,21 @@ def remove_derived_indexes(media_rows: list[MediaFile]) -> tuple[int, int, list[
             if len(warnings) < 10:
                 warnings.append("Qdrant не подключился; удаление векторных точек не подтверждено.")
 
-    if graph_ready and media_rows:
+    if graph_ready:
         try:
-            graph.delete_media_batch([int(media.id) for media in media_rows])
+            # Compare the complete graph against the current SQLite source of truth.
+            # This also removes Kuzu leftovers when the catalog/media rows were
+            # already deleted by an older cleanup run.
+            with SessionLocal() as db:
+                valid_media_ids = db.scalars(select(MediaFile.id)).all()
+                valid_catalog_paths = db.scalars(select(Catalog.path)).all()
+            graph.prune_orphaned(valid_media_ids, valid_catalog_paths)
         except Exception as exc:
-            graph_errors = len(media_rows)
-            warnings.append(f"Пакетная очистка Kuzu не выполнена: {exc}")
-    elif not graph_ready:
-        graph_errors = len(media_rows)
-        if media_rows:
-            warnings.append("Kuzu не подключился; удаление узлов графа не подтверждено.")
+            graph_errors = 1
+            warnings.append(f"Очистка осиротевшего графа Kuzu не выполнена: {exc}")
+    else:
+        graph_errors = 1
+        warnings.append("Kuzu не подключился; очистка осиротевших узлов графа не подтверждена.")
 
     return vector_errors, graph_errors, warnings
 
@@ -263,8 +268,7 @@ def main() -> int:
         return 2
 
     if not rows and not preview["catalog_id"]:
-        print("No matching indexed data or catalog row found.")
-        return 0
+        print("No matching SQLite rows or catalog entry. The apply step will still reconcile Kuzu against the current library and remove orphaned graph nodes.")
 
     result = apply_cleanup(root, preview)
     print("\nCleanup finished.")
