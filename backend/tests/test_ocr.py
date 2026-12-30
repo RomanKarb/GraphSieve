@@ -45,8 +45,10 @@ class OCRTests(unittest.TestCase):
     def test_workload_presets_select_fast_balanced_and_maximum_ocr_profiles(self):
         from app.services.analysis import _ocr_workload_profile
 
-        original = settings.workload_preset
+        original_preset = settings.workload_preset
+        original_profile = settings.ocr_profile
         try:
+            settings.ocr_profile = "auto"
             settings.workload_preset = "quiet"
             self.assertEqual(_ocr_workload_profile(), "fast")
             settings.workload_preset = "balanced"
@@ -55,8 +57,13 @@ class OCRTests(unittest.TestCase):
             self.assertEqual(_ocr_workload_profile(), "maximum")
             settings.workload_preset = "media_server"
             self.assertEqual(_ocr_workload_profile(), "fast")
+            settings.ocr_profile = "maximum"
+            self.assertEqual(_ocr_workload_profile(), "maximum")
+            settings.ocr_profile = "fast"
+            self.assertEqual(_ocr_workload_profile(), "fast")
         finally:
-            settings.workload_preset = original
+            settings.workload_preset = original_preset
+            settings.ocr_profile = original_profile
 
     def test_fast_screen_skips_photograph_without_loading_high_resolution_original(self):
         import numpy as np
