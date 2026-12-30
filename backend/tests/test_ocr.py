@@ -14,27 +14,110 @@ from app.services.media_preview import limit_image
 
 
 class OCRTests(unittest.TestCase):
-    def test_rapidocr_uses_the_matching_dictionary_and_expanded_detection_boxes(self):
+    def test_rapidocr_v3_uses_the_cyrillic_pair_and_bounded_cuda_configuration(self):
         from app.services import analysis
         captured = {}
 
         class FakeRapidOCR:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+            def __init__(self, params=None, **kwargs):
+                captured.update(params or {})
 
         with (
             patch.object(analysis, "_RAPID_OCR", None),
+            patch.object(analysis, "_RAPID_OCR_DEVICE", None),
             patch.object(analysis.module_registry, "model_path", return_value=Path("model.onnx")),
             patch.object(analysis.module_registry, "model_dictionary_path", return_value=Path("cyrillic_dict.txt")),
             patch.object(analysis.module_registry, "ocr_assets_valid", return_value=True),
-            patch.dict(sys.modules, {"rapidocr_onnxruntime": SimpleNamespace(RapidOCR=FakeRapidOCR)}),
+            patch.dict(sys.modules, {"rapidocr": SimpleNamespace(RapidOCR=FakeRapidOCR)}),
         ):
-            analysis._rapid_ocr_engine()
+            analysis._rapid_ocr_engine(use_cuda=False)
 
-        self.assertEqual(captured["rec_model_path"], "model.onnx")
-        self.assertEqual(captured["rec_keys_path"], "cyrillic_dict.txt")
-        self.assertEqual(captured["det_limit_side_len"], 4096)
-        self.assertGreaterEqual(captured["det_unclip_ratio"], 1.8)
+        self.assertEqual(captured["Rec.model_path"], "model.onnx")
+        self.assertEqual(captured["Rec.rec_keys_path"], "cyrillic_dict.txt")
+        self.assertEqual(captured["Rec.ocr_version"], "PP-OCRv5")
+        self.assertEqual(captured["Rec.lang_type"], "ru")
+        self.assertEqual(captured["Det.limit_side_len"], 1280)
+        self.assertEqual(captured["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
+        self.assertEqual(captured["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
+        self.assertFalse(captured["EngineConfig.onnxruntime.use_cuda"])
+        self.assertEqual(captured["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
+
+    def test_workload_presets_select_fast_balanced_and_maximum_ocr_profiles(self):
+        from app.services.analysis import _ocr_workload_profile
+
+        original = settings.workload_preset
+        try:
+            settings.workload_preset = "quiet"
+            self.assertEqual(_ocr_workload_profile(), "fast")
+            settings.workload_preset = "balanced"
+            self.assertEqual(_ocr_workload_profile(), "balanced")
+            settings.workload_preset = "server_full"
+            self.assertEqual(_ocr_workload_profile(), "maximum")
+            settings.workload_preset = "media_server"
+            self.assertEqual(_ocr_workload_profile(), "fast")
+        finally:
+            settings.workload_preset = original
+
+    def test_fast_screen_skips_photograph_without_loading_high_resolution_original(self):
+        import numpy as np
+        from app.services import analysis
+
+        image = np.full((900, 1280, 3), 180, dtype=np.uint8)
+        engine_calls = []
+        image_calls = []
+
+        class FakeEngine:
+            def __call__(self, pixels, **kwargs):
+                engine_calls.append(kwargs)
+                return SimpleNamespace(boxes=np.empty((0, 4, 2), dtype=np.float32))
+
+        previous_enabled = settings.enable_ocr
+        previous_preset = settings.workload_preset
+        try:
+            settings.enable_ocr = True
+            settings.workload_preset = "balanced"
+            with (
+                patch.object(analysis, "_ocr_pixels", side_effect=lambda path, profile: (
+                    image_calls.append(profile) or (image, 1280, 900)
+                )),
+                patch.object(analysis, "_ocr_cuda_decision", return_value=(False, False)),
+                patch.object(analysis, "_rapid_ocr_engine", return_value=FakeEngine()),
+                patch.object(analysis, "_set_rapid_ocr_det_limit"),
+            ):
+                text, status, message, blocks = analysis._extract_ocr_blocks_detailed_impl("photo.jpg")
+        finally:
+            settings.enable_ocr = previous_enabled
+            settings.workload_preset = previous_preset
+
+        self.assertEqual((text, status, blocks), ("", "skipped", []))
+        self.assertIn("быстрым скринингом", message)
+        self.assertEqual(image_calls, ["ocr_fast"])
+        self.assertEqual(engine_calls, [{"use_det": True, "use_cls": False, "use_rec": False}])
+
+    def test_document_gate_requires_a_real_text_footprint(self):
+        from app.services.analysis import _looks_like_document
+
+        self.assertFalse(_looks_like_document(1, 0.001))
+        self.assertFalse(_looks_like_document(3, 0.001))
+        self.assertTrue(_looks_like_document(6, 0.012))
+        self.assertTrue(_looks_like_document(2, 0.035))
+
+    def test_rapidocr_v3_output_is_converted_to_normalized_blocks(self):
+        import numpy as np
+        from app.services.analysis import _rapid_result_to_blocks
+
+        result = SimpleNamespace(
+            boxes=np.asarray([[[10, 20], [110, 20], [110, 60], [10, 60]]], dtype=np.float32),
+            txts=("КУПОН",),
+            scores=(0.97,),
+        )
+        text, blocks = _rapid_result_to_blocks(result, width=200, height=100)
+
+        self.assertEqual(text, "КУПОН")
+        self.assertEqual(len(blocks), 1)
+        self.assertAlmostEqual(blocks[0]["x"], 0.05)
+        self.assertAlmostEqual(blocks[0]["width"], 0.50)
+        self.assertAlmostEqual(blocks[0]["confidence"], 0.97)
 
     def test_ocr_quality_penalizes_mixed_latin_cyrillic_garbage(self):
         from app.services.analysis import _ocr_quality
