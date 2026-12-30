@@ -101,7 +101,18 @@ def ensure_list_of_str(value, *, max_items=24, max_length=160) -> list[str]:
         output, seen = [], set()
         for item in values:
             if isinstance(item, dict):
-                candidate = next((item.get(key) for key in ("name", "label", "tag", "text", "value", "object", "title") if item.get(key) is not None), item)
+                candidate = next(
+                    (item.get(key) for key in ("name", "label", "tag", "text", "value", "object", "title") if item.get(key) is not None),
+                    None,
+                )
+                if candidate is None:
+                    # Detector coordinates are not semantic objects/tags.
+                    coordinate_keys = {"position", "bbox", "bbox_2d", "coordinates", "center", "x", "y"}
+                    if coordinate_keys.intersection(item.keys()):
+                        continue
+                    candidate = next((part for part in item.values() if isinstance(part, str)), None)
+                    if candidate is None:
+                        continue
             else:
                 candidate = item
             text = ensure_str(candidate, max_length=max_length)
