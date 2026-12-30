@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Hierarchical AI knowledge graph
+
+The Knowledge Graph page uses a lazy, hierarchical view instead of rendering a flat SVG containing hundreds or thousands of file nodes.
+
+## Structure
+
+- Level 0: a catalog root.
+- Level 1: AI-generated semantic categories.
+- Level 2: AI-generated subcategories.
+- Leaves: media files linked to a subcategory.
+
+Kuzu stores the group nodes and their relationships. Media records remain authoritative in SQLite; the hierarchy stores their Kuzu media IDs and display metadata.
+
+## AI construction
+
+The builder uses the configured Ollama text model. It classifies completed, present, non-hidden, non-adult media in batches of 48 using filename, parent folder, description, tags, detected objects, EXIF date, transcript, and OCR text. Model output is validated against the batch IDs. Missing or malformed assignments fall back to tags, scene, or folder metadata so a failed JSON response cannot silently drop a file from the graph.
+
+The durable `knowledge_graph_build_state` row records totals, processed items, the current catalog, the last processed media ID, the selected model, and the build mode. The worker checks for a stop request between AI batches. A stopped or interrupted run can resume from its last committed batch.
+
+## Operations
+
+- **Build AI graph**: rebuild the hierarchy from scratch.
+- **Add new files**: incremental mode. Existing file links are skipped; new completed media are classified and added to matching groups.
+- **Continue**: resume a stopped or interrupted build.
+- **Stop**: stop at the next batch boundary; the current AI request is allowed to finish.
+- **Clean old nodes**: compare Kuzu media/catalog/AI-group nodes with SQLite records and remove orphaned graph data.
+
+Original photos and videos are never deleted by graph cleanup.
+
+## Scalability
+
+The API returns only the current branch, defaulting to 48 child groups or files per request. It does not construct an all-library node/edge payload. Opening a group requests that group's children and its first page of media only.
