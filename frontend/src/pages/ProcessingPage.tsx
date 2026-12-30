@@ -112,8 +112,12 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
  };
  const retryError=async(id:number)=>{
-  try{await api.retryJob(id);notify('AI-задача поставлена повторно');await openErrors('ai');load()}
-  catch(e:any){notify(e.message)}
+  try{
+   const result=await api.retryJob(id);
+   notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/7`);
+   if(errorOpen)await openErrors('ai');
+   await load();
+  }catch(e:any){notify(e.message)}
  };
  const retryAllHashes=async()=>{
   try{const r=await api.retryFailedHashes();notify(r.message);await openErrors('hash');load()}
