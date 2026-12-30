@@ -30,7 +30,7 @@ class ProcessingReset(Exception):
 
 _STAGE_PROGRESS = {
     "metadata": (1, "Метаданные и дата съёмки"),
-    "preprocessing": (2, "Локальная подготовка изображения"),
+    "preprocessing": (2, "Создание миниатюры"),
     "transcription": (2, "Whisper — субтитры с таймкодами"),
     "video_frames": (3, "Извлечение кадров видео"),
     "ocr": (3, "OCR — распознавание текста"),
@@ -714,6 +714,30 @@ class Processor:
             im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
         return target.name
 
+    def _thumbnail_video(self, path, file_id):
+        """Create a lightweight poster frame before video scene/OCR analysis."""
+        from app.services.modules import module_registry
+        ffmpeg = module_registry.binary_path("ffmpeg", "ffmpeg")
+        thumb_dir = resolve_data_path(settings.data_dir) / "thumbnails"
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        target = thumb_dir / f"{file_id}.jpg"
+        command = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", "0", "-i", str(path), "-frames:v", "1",
+            "-vf", "scale=720:-2", "-q:v", "4", str(target),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"FFmpeg не смог создать миниатюру видео: {exc}") from exc
+        if result.returncode != 0 or not target.is_file() or target.stat().st_size <= 0:
+            detail = (result.stderr or result.stdout or "FFmpeg не создал JPEG-кадр").strip()[-1200:]
+            raise RuntimeError(f"Не удалось создать миниатюру видео: {detail}")
+        return target.name
+
     async def process(self, file_id, job_id, start_stage=1, end_stage=7):
         start_stage = max(1, min(7, int(start_stage or 1)))
         end_stage = max(start_stage, min(7, int(end_stage or 7)))
@@ -881,16 +905,25 @@ class Processor:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                        whisper_label="Создание миниатюры видео и Whisper" if self._whisper_is_enabled() else "Создание миниатюры видео; Whisper отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+                thumbnail = await asyncio.to_thread(self._thumbnail_video, path, file_id)
+                with SessionLocal() as preview_db:
+                    preview_media = preview_db.get(MediaFile, file_id)
+                    if preview_media:
+                        preview_media.thumbnail = thumbnail
+                        preview_db.commit()
                 try:
                     transcript=await self._transcribe(path)
                 finally:
                     await asyncio.to_thread(self._release_whisper_model)
                 if self._whisper_is_enabled():
-                    whisper_result_label = "Whisper завершён — речь распознана" if transcript else "Whisper завершён — речь не обнаружена"
+                    whisper_result_label = (
+                        "Миниатюра видео готова; Whisper завершён — речь распознана"
+                        if transcript else "Миниатюра видео готова; Whisper завершён — речь не обнаружена"
+                    )
                 else:
-                    whisper_result_label = "Whisper отключён — пропуск"
+                    whisper_result_label = "Миниатюра видео готова; Whisper отключён — пропуск"
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
