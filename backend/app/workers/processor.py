@@ -441,6 +441,19 @@ class Processor:
                         with SessionLocal() as db:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
                             active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
+                            stage_index = int(
+                                (self.current or {}).get("stage_index")
+                                or _STAGE_PROGRESS.get(active_stage, (1, ""))[0]
+                            )
+                            if active_stage not in _STAGE_PROGRESS:
+                                if stage_index == 2 and media and media.extension in VIDEO:
+                                    active_stage = "transcription"
+                                else:
+                                    active_stage = {
+                                        1: "metadata", 2: "preprocessing", 3: "ocr",
+                                        4: "visual_analysis", 5: "grouping",
+                                        6: "embedding", 7: "graph",
+                                    }.get(stage_index, "metadata")
                             error_text = str(exc)[:4000]
                             lowered_error = error_text.casefold()
                             is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
@@ -458,7 +471,6 @@ class Processor:
                                 media.status='queued' if job and job.status=='queued' else 'error'
                                 media.error=error_text
                                 media.stage=f"resume:{stage_index}" if job and job.status=='queued' else active_stage
-                            stage_index = int((self.current or {}).get("stage_index") or _STAGE_PROGRESS.get(active_stage, (1, ""))[0])
                             stage_record = db.scalar(select(ProcessingStageRecord).where(
                                 ProcessingStageRecord.job_id == job_id,
                                 ProcessingStageRecord.stage_index == stage_index
