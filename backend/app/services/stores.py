@@ -196,6 +196,25 @@ class GraphStore:
         except Exception as exc:
             self.error=str(exc)
 
+    def delete_media_batch(self, media_ids, batch_size=400):
+        """Remove media nodes and all inbound/outbound graph edges in bounded batches."""
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        ids=sorted({self._esc(value) for value in (media_ids or []) if str(value or "").strip()})
+        deleted=0
+        for start_index in range(0,len(ids),max(1,min(1000,int(batch_size)))):
+            batch=ids[start_index:start_index+max(1,min(1000,int(batch_size)))]
+            id_list="["+",".join("'" + value + "'" for value in batch)+"]"
+            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+                self.conn.execute(
+                    f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {id_list} DELETE r"
+                )
+            self.conn.execute(
+                f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {id_list} DELETE r"
+            )
+            self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {id_list} DELETE m")
+            deleted+=len(batch)
+        return deleted
+
     def remove_group_link(self, media_id, group_id):
         if not self.conn: return
         mid=self._esc(media_id); gid=self._esc(group_id)
