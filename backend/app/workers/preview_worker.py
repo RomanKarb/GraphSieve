@@ -51,7 +51,7 @@ class PreviewOCRRebuildWorker:
     def _increment(self, **values: Any) -> None:
         with self._lock:
             for key, value in values.items():
-                if key in {"processed", "thumbnail_errors", "ocr_errors"}:
+                if key in {"processed", "thumbnail_errors", "ocr_errors", "ocr_skipped"}:
                     self._state[key] += int(value)
                 else:
                     self._state[key] = value

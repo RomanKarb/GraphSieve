@@ -37,7 +37,7 @@ class MediaImageProfileTests(unittest.TestCase):
             settings.vision_image_size = 1024
             try:
                 payload = prepare_media_image_bytes(source, "vision")
-                self.assertTrue(payload.startswith(b"\\xff\\xd8"))
+                self.assertTrue(payload.startswith(bytes((0xFF, 0xD8))))
                 self.assertEqual(list(Path(tmp).iterdir()), [source])
             finally:
                 settings.vision_image_size = original
