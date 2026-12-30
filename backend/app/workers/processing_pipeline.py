@@ -652,10 +652,16 @@ class ProcessingPipelineMixin:
                         "stage_index": int(stage_index),
                     },
                 )
+                raw = ensure_str(raw, max_length=24000)
+                if not raw:
+                    raise ValueError("Chat-модель вернула пустой ответ.")
                 parsed = self.ai.parse_json(raw, strict=False)
                 parsed_description = ensure_str(parsed.get("description")) if isinstance(parsed, dict) else ""
-                if not parsed_description:
-                    raise ValueError("Chat-модель не вернула восстанавливаемое поле description.")
+                parse_level = ensure_str(parsed.get("_parse_level")) if isinstance(parsed, dict) else ""
+                if not parsed_description or parse_level in {"", "empty", "plain_text"}:
+                    raise ValueError(
+                        f"Chat-модель не вернула восстанавливаемый JSON (parse_level={parse_level or 'unknown'})."
+                    )
 
                 repaired = normalize_llm_payload(
                     parsed,
