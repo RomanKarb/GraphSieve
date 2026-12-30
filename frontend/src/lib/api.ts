@@ -143,6 +143,8 @@ export const api = {
   retryFailedHashes: () => request<any>('/queue/hash/retry-failed', { method: 'POST' }),
   buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
   processingCapabilities: () => request<any>('/processing/capabilities'),
+  processingStageSummary: (catalog_id?: number) => request<any>(`/processing/stage-summary${catalog_id ? `?catalog_id=${catalog_id}` : ''}`),
+  restartFromStage: (catalog_id: number, stage_index: number) => request<any>(`/processing/catalogs/${catalog_id}/restart-from-stage`, { method: 'POST', body: JSON.stringify({ stage_index }) }),
   processingCatalogs: () => request<any>('/processing/catalogs'),
   restartCurrentAnalysis: (job_id: number) => request<any>('/processing/restart-current', { method: 'POST', body: JSON.stringify({ job_id }) }),
   catalogProcessingAction: (id: number, action: 'start'|'pause'|'cancel') => request<any>(`/processing/catalogs/${id}/${action}`, { method: 'POST' }),

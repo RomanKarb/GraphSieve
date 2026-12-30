@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, ProcessingStageRecord, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
 from app.services.ai import OllamaService
 from app.services.stores import GraphStore
@@ -2130,6 +2130,210 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
         'file_id':current['file_id'],
         'file':current['name'],
         'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/7."
+    }
+
+
+_PROCESSING_STAGES = [
+    (1, "Метаданные и дата съёмки"),
+    (2, "Подготовка / Whisper для видео"),
+    (3, "Кадры видео и OCR"),
+    (4, "Ollama Vision и итоговая сводка"),
+    (5, "Группировка и события"),
+    (6, "Семантический индекс"),
+    (7, "Граф связей"),
+]
+_STAGE_INDEX_BY_KEY = {
+    "metadata": 1, "preprocessing": 2, "transcription": 2,
+    "video_frames": 3, "ocr": 3, "visual_analysis": 4,
+    "summarization": 4, "grouping": 5, "embedding": 6,
+    "graph": 7, "completed": 7,
+}
+
+
+@router.get('/processing/stage-summary')
+def processing_stage_summary(
+    catalog_id: int | None = Query(None, ge=1),
+    actor: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Return real per-stage counters from durable stage records and latest jobs."""
+    if catalog_id is not None:
+        catalog = db.get(Catalog, catalog_id)
+        if not catalog:
+            raise HTTPException(404, "Каталог не найден.")
+        if actor.role != "owner" and _has_adult_marker(catalog.path, catalog.name):
+            raise HTTPException(403, "Нет доступа к этому каталогу.")
+        scope_filter = catalog_path_filter(db, catalog_id)
+    else:
+        scope_filter = None
+
+    latest_jobs = (
+        select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+        .group_by(Job.file_id).subquery()
+    )
+    query = (
+        select(MediaFile, Job)
+        .outerjoin(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
+        .outerjoin(Job, Job.id == latest_jobs.c.job_id)
+        .where(MediaFile.is_missing.is_(False))
+    )
+    if scope_filter is not None:
+        query = query.where(scope_filter)
+    if catalog_id is None and actor.role != "owner":
+        # Do not expose protected catalog rows in an account-wide summary.
+        protected_catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        allowed_filters = [catalog_path_filter(db, item.id) for item in protected_catalogs
+                           if not _has_adult_marker(item.path, item.name)]
+        if allowed_filters:
+            query = query.where(or_(*allowed_filters))
+        else:
+            query = query.where(False)
+    rows = db.execute(query).all()
+    job_ids = [int(job.id) for _media, job in rows if job is not None]
+    record_map = {}
+    if job_ids:
+        records = []
+        # Keep the query below SQLite's variable limit for large photo libraries.
+        for offset in range(0, len(job_ids), 500):
+            batch_ids = job_ids[offset:offset + 500]
+            records.extend(db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id.in_(batch_ids)
+            )).all())
+        record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+
+    stage_output = []
+    total = len(rows)
+    for index, label in _PROCESSING_STAGES:
+        counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+        error_samples = []
+        for media, job in rows:
+            status = "pending"
+            record = record_map.get((int(job.id), index)) if job else None
+            if record:
+                status = record.status if record.status in counts else "pending"
+            elif job and job.status == "completed":
+                # Jobs created before durable stage history are not proof that optional
+                # OCR/Whisper actually ran; keep them visibly unverified.
+                status = "unverified"
+            elif job:
+                stage_key = str(job.stage or "")
+                resume_index = int(stage_key.split(":", 1)[1]) if stage_key.startswith("resume:") and stage_key.split(":", 1)[1].isdigit() else 0
+                current_stage = _STAGE_INDEX_BY_KEY.get(stage_key, _STAGE_INDEX_BY_KEY.get(str(media.stage or ""), 0))
+                if resume_index:
+                    status = "unverified" if index < resume_index else "pending"
+                elif current_stage:
+                    if index < current_stage:
+                        status = "unverified"
+                    elif index == current_stage:
+                        status = "processing" if job.status == "processing" else "failed" if job.status == "error" else "pending"
+                elif job.status == "error":
+                    status = "failed" if index == 1 else "unverified"
+            counts[status] += 1
+            if status == "failed" and len(error_samples) < 3:
+                error_samples.append({
+                    "file": media.name,
+                    "message": (record.message if record else (job.error if job else ""))[:500],
+                })
+        processed = counts["completed"] + counts["skipped"]
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
+        stage_output.append({
+            "index": index, "key": f"stage_{index}", "label": label,
+            "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
+            "processed": processed, "verified": processed, "unverified": counts["unverified"],
+            "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
+            "errors": counts["failed"], "error_samples": error_samples,
+            "progress": round(processed * 100 / total) if total else 100,
+        })
+    current = processor.current or {}
+    return {
+        "catalog_id": catalog_id,
+        "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
+        "total_files": total,
+        "stages": stage_output,
+        "current": {key: value for key, value in current.items() if key not in {"resources"}},
+    }
+
+
+@router.post('/processing/catalogs/{catalog_id}/restart-from-stage')
+def restart_catalog_from_stage(
+    catalog_id: int,
+    payload: dict,
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    catalog = db.get(Catalog, catalog_id)
+    if not catalog:
+        raise HTTPException(404, "Каталог не найден.")
+    try:
+        stage_index = int(payload.get("stage_index", 0))
+    except (TypeError, ValueError):
+        stage_index = 0
+    if stage_index < 1 or stage_index > 7:
+        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 7.")
+
+    active = processor.current or {}
+    if active.get("job_id") and int(active.get("catalog_id") or 0) == catalog_id:
+        raise HTTPException(409, "Сначала дождись завершения текущего AI-файла или поставь каталог на паузу.")
+    scope_filter = catalog_path_filter(db, catalog_id)
+    media_rows = db.scalars(select(MediaFile).where(
+        scope_filter, MediaFile.is_missing.is_(False)
+    ).order_by(MediaFile.id.asc())).all()
+    queued = 0
+    progress_by_stage = {1: 0, 2: 12, 3: 28, 4: 48, 5: 62, 6: 70, 7: 86}
+    for media in media_rows:
+        job = db.scalar(select(Job).where(Job.file_id == media.id).order_by(Job.id.desc()).limit(1))
+        if job is not None and job.status == "processing":
+            continue
+        if job is None:
+            job = Job(file_id=media.id, status="queued", stage=f"resume:{stage_index}")
+            db.add(job)
+            db.flush()
+        else:
+            job.status = "queued"
+            job.stage = f"resume:{stage_index}"
+            job.error = ""
+            job.attempts = 0
+            job.retry_after = None
+            job.lease_until = None
+            job.worker_id = ""
+            job.heartbeat_at = datetime.utcnow()
+        media.status = "queued"
+        media.stage = f"resume:{stage_index}"
+        media.progress = progress_by_stage[stage_index]
+        media.error = ""
+        # Retain earlier outputs and invalidate stage results from the selected point onward.
+        stage_records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id == job.id
+        )).all()
+        existing_indexes = set()
+        for record in stage_records:
+            existing_indexes.add(int(record.stage_index))
+            if record.stage_index < stage_index:
+                if record.status in {"pending", "processing"}:
+                    record.status = "unverified"
+                    record.completed_at = None
+                    record.message = "Предыдущий этап не перезапускался; сохранённый результат не проверен."
+            else:
+                db.delete(record)
+        for previous_index in range(1, stage_index):
+            if previous_index not in existing_indexes:
+                db.add(ProcessingStageRecord(
+                    job_id=job.id, file_id=media.id, stage_index=previous_index,
+                    stage_key="legacy_unverified", status="unverified",
+                    message="Этап пропущен при продолжении; результат сохранён, но не проверен."
+                ))
+        queued += 1
+    db.commit()
+    processing_scope.set_active_catalog_id(catalog_id)
+    hash_worker.resume()
+    hash_worker.wake()
+    processor.resume()
+    if queued:
+        processor.start()
+    return {
+        "ok": True, "catalog_id": catalog_id, "stage_index": stage_index,
+        "queued": queued,
+        "message": f"В очередь поставлено {queued} файлов. Продолжение начнётся с этапа {stage_index}/7; предыдущие результаты сохранены."
     }
 
 
