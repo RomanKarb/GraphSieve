@@ -1032,7 +1032,13 @@ class Processor:
                 stage_media=stage_db.get(MediaFile,file_id)
                 if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
             try:
+                if not getattr(self.vectors, "client", None):
+                    raise RuntimeError(
+                        f"Qdrant недоступен: {getattr(self.vectors, 'mode', 'клиент не инициализирован')}"
+                    )
                 vector=await self.ai.embed(all_text[:16000])
+                if not vector:
+                    raise RuntimeError("Embedding-модель вернула пустой вектор.")
                 await self._pause_checkpoint()
                 self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
                 await self._apply_semantic_groups(file_id,vector)
@@ -1059,6 +1065,10 @@ class Processor:
             stage_media=stage_db.get(MediaFile,file_id)
             if stage_media: self._stage(stage_db,job_id,stage_media,'graph',92)
         try:
+            if not getattr(self.graph, "conn", None):
+                raise RuntimeError(
+                    f"Kuzu GraphStore недоступен: {getattr(self.graph, 'error', '') or 'соединение не установлено'}"
+                )
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
         except Exception as exc:
