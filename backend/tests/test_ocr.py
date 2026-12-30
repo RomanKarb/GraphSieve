@@ -142,6 +142,23 @@ class OCRTests(unittest.TestCase):
         image = Image.new("RGB", (400, 500), "white")
         self.assertEqual(_ensure_ocr_resolution(image).size, (400, 500))
 
+    def test_jpeg_ticket_is_not_halved_by_decoder_draft_before_ocr_resize(self):
+        from app.services.media_preview import open_media_image
+
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / "ticket.jpg"
+            source = Image.new("RGB", (1544, 4277), "white")
+            source.save(source_path, format="JPEG", quality=96)
+            source.close()
+
+            prepared = open_media_image(source_path, "ocr")
+            try:
+                self.assertEqual(prepared.height, 2560)
+                self.assertGreaterEqual(prepared.width, 900)
+                self.assertLessEqual(prepared.width * prepared.height, 4_000_000)
+            finally:
+                prepared.close()
+
     def test_ocr_caps_long_edge_and_total_pixels(self):
         image = Image.new("RGB", (4000, 3000), "white")
         prepared = _ensure_ocr_resolution(image)
