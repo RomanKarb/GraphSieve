@@ -142,6 +142,8 @@ async def stop_graph_build():
 
 @router.post("/graph/cleanup", dependencies=[Depends(require_admin)])
 def cleanup_graph_orphans(db=Depends(get_db)):
+    if graph_intelligence.status().get("active"):
+        raise HTTPException(409, "Сначала останови AI-построение графа, затем запускай очистку.")
     graph = _graph()
     media_ids = db.scalars(select(MediaFile.id)).all()
     catalog_paths = db.scalars(select(Catalog.path)).all()
