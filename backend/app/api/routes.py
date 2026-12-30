@@ -2203,6 +2203,21 @@ def processing_stage_summary(
 
     stage_output = []
     total = len(rows)
+    unattributed_errors = []
+    unattributed_error_count = 0
+    known_recorded_jobs = {
+        job_id for job_id, _stage_index in record_map
+    }
+    for _media, job in rows:
+        if job is not None and job.status == "error" and int(job.id) not in known_recorded_jobs:
+            unattributed_error_count += 1
+            if len(unattributed_errors) < 10:
+                unattributed_errors.append({
+                    "file": _media.name,
+                    "stage": job.stage or "unknown",
+                    "message": str(job.error or "Нет текста ошибки")[:700],
+                })
+
     for index, label in _PROCESSING_STAGES:
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         error_samples = []
@@ -2211,28 +2226,23 @@ def processing_stage_summary(
             record = record_map.get((int(job.id), index)) if job else None
             if record:
                 status = record.status if record.status in counts else "pending"
-            elif job and job.status == "completed":
-                # Jobs created before durable stage history are not proof that optional
-                # OCR/Whisper actually ran; keep them visibly unverified.
-                status = "unverified"
-            elif job:
+            elif job and job.status == "queued":
                 stage_key = str(job.stage or "")
                 resume_index = int(stage_key.split(":", 1)[1]) if stage_key.startswith("resume:") and stage_key.split(":", 1)[1].isdigit() else 0
-                current_stage = _STAGE_INDEX_BY_KEY.get(stage_key, _STAGE_INDEX_BY_KEY.get(str(media.stage or ""), 0))
                 if resume_index:
                     status = "unverified" if index < resume_index else "pending"
-                elif current_stage:
-                    if index < current_stage:
-                        status = "unverified"
-                    elif index == current_stage:
-                        status = "processing" if job.status == "processing" else "failed" if job.status == "error" else "pending"
-                elif job.status == "error":
-                    status = "failed" if index == 1 else "unverified"
+                else:
+                    status = "pending"
+            elif job and job.status in {"completed", "processing", "error"}:
+                # The legacy Job.stage column is overwritten with "error" or
+                # "retry_wait" on failures; it cannot tell which pipeline step
+                # actually failed. Only a durable ProcessingStageRecord is proof.
+                status = "unverified"
             counts[status] += 1
             if status == "failed" and len(error_samples) < 3:
                 error_samples.append({
                     "file": media.name,
-                    "message": (record.message if record else (job.error if job else ""))[:500],
+                    "message": (record.message if record else "")[:500],
                 })
         processed = counts["completed"] + counts["skipped"]
         remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
@@ -2250,6 +2260,7 @@ def processing_stage_summary(
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
         "total_files": total,
         "stages": stage_output,
+        "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
     }
 

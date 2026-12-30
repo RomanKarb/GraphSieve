@@ -823,15 +823,20 @@ function Processing({status,notify}:any){
  const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/currentStageTotal*100)):0;
  const stageIsAi=!!(current.job_id&&current.stage&&current.stage!=='hashing');
  const stageIsHash=current.stage==='hashing'||(!stageIsAi&&!!hash.running);
- const stageTitle=stageIsAi
-  ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
-  : stageIsHash?'Этап 1 · Индексация и хеширование':'Индексация и AI-обработка';
- const stageDescription=stageIsAi
-  ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · Файл: ${current.name||current.path||'—'} · Всего файлов: ${activeCatalog?.total??'—'}`
-  : stageIsHash
-   ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
-   : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
- const stageBadge=paused?'На паузе':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
+ const stageIsOllama=current.stage==='waiting_for_ollama';
+ const stageTitle=stageIsOllama
+  ? 'Ollama недоступна — AI-очередь приостановлена'
+  : stageIsAi
+   ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
+   : stageIsHash?'Этап 1 · Индексация и хеширование':'Индексация и AI-обработка';
+ const stageDescription=stageIsOllama
+  ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
+  : stageIsAi
+   ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · Файл: ${current.name||current.path||'—'} · Всего файлов: ${activeCatalog?.total??'—'}`
+   : stageIsHash
+    ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
+    : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
+ const stageBadge=paused?'На паузе':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
  const stageBadgeClass=paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  const refreshStageSummary=async(catalogId:number)=>{
@@ -1033,10 +1038,24 @@ function Processing({status,notify}:any){
        {catalogs.map((item:any)=><option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
      </label>
+     {!!stageSummary?.current?.warning&&<div className="hint-box" style={{marginBottom:14,alignItems:'flex-start',border:'1px solid rgba(239,68,68,.35)',background:'rgba(239,68,68,.07)'}}>
+      <AlertCircle size={16}/>
+      <div><b>{stageSummary.current.stage_label||'Ошибка Ollama'}</b><div style={{marginTop:4,overflowWrap:'anywhere'}}>{stageSummary.current.warning}</div></div>
+     </div>}
      <div className="hint-box" style={{marginBottom:14}}>
       <b>{stageSummary?.total_files??'—'}</b>
       <span>Файлов в выбранном каталоге · сводка обновляется каждые 5 секунд.</span>
      </div>
+     {!!stageSummary?.unattributed_errors?.count&&<div className="hint-box" style={{marginBottom:14,alignItems:'flex-start',border:'1px solid rgba(245,158,11,.35)',background:'rgba(245,158,11,.07)'}}>
+      <AlertCircle size={16}/>
+      <div style={{minWidth:0}}>
+       <b>{stageSummary.unattributed_errors.count} старых ошибок без достоверного этапа</b>
+       <div style={{marginTop:4}}>Старая очередь перезаписывала номер шага при переводе задачи в статус «Ошибка». Поэтому эти ошибки не приписываются этапу 1 или любому другому без подтверждения.</div>
+       {(stageSummary.unattributed_errors.items||[]).slice(0,5).map((item:any,index:number)=><div key={index} style={{marginTop:7,fontSize:11,overflowWrap:'anywhere'}}>
+        <b>{item.file}</b> · сохранённый этап: {item.stage}<br/>{item.message}
+       </div>)}
+      </div>
+     </div>}
      {stageSummaryLoading&&!stageSummary?<div className="photos-loading">Загружаю статистику…</div>:<div style={{display:'grid',gap:9}}>
       {(stageSummary?.stages||[]).map((stage:any)=>(
        <button key={stage.index} type="button" onClick={()=>setSelectedStage(Number(stage.index))}

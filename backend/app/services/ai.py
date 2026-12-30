@@ -18,6 +18,33 @@ class OllamaService:
             if self.base.casefold().endswith('/api'):
                 self.base=self.base[:-4]
         except Exception: pass
+    def refresh_base(self) -> str:
+        """Pick up URL changes made in settings/modules after service initialization."""
+        value = settings.ollama_url
+        try:
+            from app.services.modules import module_registry
+            registry_path = getattr(module_registry, "path", None)
+            # If no persisted module settings exist, use settings loaded from model_config.json.
+            # Otherwise the module settings file is the user's explicit override.
+            if registry_path and Path(registry_path).is_file():
+                value = module_registry.state.get("ollama_url") or value
+        except Exception:
+            pass
+        normalized = str(value or "http://127.0.0.1:11434").strip().rstrip("/")
+        if normalized.casefold().endswith("/api"):
+            normalized = normalized[:-4]
+        self.base = normalized
+        return self.base
+
+    @staticmethod
+    def _is_model_not_found(exc: httpx.HTTPStatusError) -> bool:
+        if exc.response.status_code != 404:
+            return False
+        body = (exc.response.text or "").casefold()
+        return "model" in body and any(
+            phrase in body for phrase in ("not found", "does not exist", "pull it", "pull the model")
+        )
+
     @staticmethod
     def _is_missing_endpoint(exc: httpx.HTTPStatusError) -> bool:
         """Distinguish a missing API route from Ollama's 'model not found' 404."""
@@ -96,6 +123,7 @@ class OllamaService:
 
     async def preflight(self, model: str | None = None):
         """Verify the configured Ollama API and selected model before resuming AI work."""
+        self.refresh_base()
         try:
             installed = await self.models()
         except Exception as exc:
@@ -144,15 +172,26 @@ class OllamaService:
                 self.api_compatibility='native-generate'
                 return response.json().get('response','')
             except httpx.HTTPStatusError as exc:
-                if not self._is_missing_endpoint(exc):
-                    body=(exc.response.text or "").strip()[:1200]
-                    if exc.response.status_code == 404:
-                        raise RuntimeError(
-                            f"Ollama вернула HTTP 404 для модели '{selected_model}' на {self.base}/api/generate. "
-                            f"Ответ сервера: {body or 'пустой ответ'}. Проверь наличие модели через настройки → AI-модели."
-                        ) from exc
+                body=(exc.response.text or "").strip()[:1200]
+                if self._is_model_not_found(exc):
+                    try:
+                        available = await self.models()
+                        available_names = sorted({
+                            str(item.get("name") or item.get("model") or "")
+                            for item in available if isinstance(item, dict)
+                        })
+                    except Exception:
+                        available_names = []
                     raise RuntimeError(
-                        f"Ollama API {self.base}/api/generate вернул HTTP {exc.response.status_code}: {body}"
+                        f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
+                        f"Ответ: {body or 'HTTP 404'}. "
+                        f"Установленные модели: {', '.join(available_names[:20]) or 'не удалось получить список'}. "
+                        "Установи эту модель или выбери установленную в «AI-модели»."
+                    ) from exc
+                if not self._is_missing_endpoint(exc):
+                    raise RuntimeError(
+                        f"Ollama API {self.base}/api/generate вернул HTTP {exc.response.status_code}: "
+                        f"{body or 'сервер не передал пояснение'}"
                     ) from exc
                 native_status = exc.response.status_code
 
@@ -172,10 +211,15 @@ class OllamaService:
                 self.api_compatibility='native-chat-fallback'
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as exc:
-                if not self._is_missing_endpoint(exc):
-                    body=(exc.response.text or "").strip()[:1200]
+                body=(exc.response.text or "").strip()[:1200]
+                if self._is_model_not_found(exc):
                     raise RuntimeError(
-                        f"Ollama API {self.base}/api/chat вернул HTTP {exc.response.status_code}: {body}"
+                        f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. Ответ: {body}"
+                    ) from exc
+                if not self._is_missing_endpoint(exc):
+                    raise RuntimeError(
+                        f"Ollama API {self.base}/api/chat вернул HTTP {exc.response.status_code}: "
+                        f"{body or 'сервер не передал пояснение'}"
                     ) from exc
                 chat_status = exc.response.status_code
 
@@ -195,12 +239,14 @@ class OllamaService:
                 response=await client.post(f'{self.base}/v1/chat/completions',json=openai_payload)
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
+                body=(exc.response.text or "").strip()[:1200]
                 raise RuntimeError(
-                    f'Ollama не предоставляет рабочий endpoint генерации. '
+                    f'Ollama не предоставляет рабочий endpoint генерации для модели "{selected_model}". '
                     f'/api/generate вернул HTTP {native_status}; '
                     f'/api/chat вернул HTTP {chat_status}; '
                     f'/v1/chat/completions вернул HTTP {exc.response.status_code}. '
-                    f'Проверь URL Ollama: {self.base}'
+                    f'Последний ответ сервера: {body or "без тела ответа"}. '
+                    f'Проверь, что {self.base} — адрес именно Ollama, а не другого сервиса.'
                 ) from exc
             self.api_compatibility='openai-chat-fallback'
             return response.json().get('choices',[{}])[0].get('message',{}).get('content','')

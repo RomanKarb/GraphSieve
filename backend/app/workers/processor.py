@@ -59,6 +59,7 @@ class Processor:
         self._event_loop = None
         self.ollama_blocked_reason = ""
         self.ollama_retry_at = 0.0
+        self.ollama_preflight_at = 0.0
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -203,21 +204,45 @@ class Processor:
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
-                if self.ollama_blocked_reason:
-                    if asyncio.get_running_loop().time() < self.ollama_retry_at:
-                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
-                                        "stage_label": "Ожидание восстановления Ollama",
-                                        "warning": self.ollama_blocked_reason}
-                        await asyncio.sleep(1.0)
-                        continue
+                loop_now = asyncio.get_running_loop().time()
+                # Validate Ollama before starting any AI task. Otherwise a missing
+                # model can fail hundreds of files one by one with opaque HTTP 404s.
+                with SessionLocal() as availability_db:
+                    pending_query = select(Job.id).where(
+                        Job.status == "queued",
+                        or_(Job.retry_after.is_(None), Job.retry_after <= datetime.utcnow())
+                    )
+                    availability_scope = catalog_path_filter(
+                        availability_db, processing_scope.get_active_catalog_id()
+                    )
+                    if availability_scope is not None:
+                        pending_query = pending_query.join(
+                            MediaFile, Job.file_id == MediaFile.id
+                        ).where(availability_scope)
+                    has_pending_ai = availability_db.scalar(pending_query.limit(1)) is not None
+
+                if has_pending_ai and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
+                    self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
+                                    "stage_label": "Ожидание восстановления Ollama",
+                                    "warning": self.ollama_blocked_reason}
+                    await asyncio.sleep(1.0)
+                    continue
+
+                if has_pending_ai and loop_now >= self.ollama_preflight_at:
                     try:
-                        for model_name in dict.fromkeys((settings.vision_model, settings.text_model, settings.embedding_model)):
-                            await self.ai.preflight(model_name)
+                        # Vision and text generation are required to analyse media.
+                        # Embeddings are optional; their failure is recorded at stage 6
+                        # and must not stop the primary OCR/Whisper/Vision pipeline.
+                        for model_name in dict.fromkeys((settings.vision_model, settings.text_model)):
+                            if model_name:
+                                await self.ai.preflight(model_name)
                         self.ollama_blocked_reason = ""
                         self.ollama_retry_at = 0.0
+                        self.ollama_preflight_at = asyncio.get_running_loop().time() + 300.0
                     except Exception as exc:
                         self.ollama_blocked_reason = str(exc)[:1000]
                         self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
+                        self.ollama_preflight_at = self.ollama_retry_at
                         self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
                                         "stage_label": "Ollama недоступна — AI-очередь приостановлена",
                                         "warning": self.ollama_blocked_reason}
@@ -285,7 +310,7 @@ class Processor:
                             active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
                             error_text = str(exc)[:4000]
                             lowered_error = error_text.casefold()
-                            is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and ("404" in lowered_error or "not found" in lowered_error or "endpoint" in lowered_error)
+                            is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
                             if is_ollama_failure:
                                 self.ollama_blocked_reason = error_text[:1000]
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
@@ -733,10 +758,7 @@ class Processor:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
                         self._stage(stage_db,job_id,stage_media,'embedding',78,stage_label=f"Embeddings ошибка — {str(exc)[:300]}")
-                lowered_error=str(exc).casefold()
-                if any(token in lowered_error for token in ("/api/embed", "/v1/embeddings", "ollama")) and ("404" in lowered_error or "not found" in lowered_error or "endpoint" in lowered_error):
-                    self.ollama_blocked_reason=str(exc)[:1000]
-                    self.ollama_retry_at=asyncio.get_running_loop().time()+60.0
+
     
     
 
