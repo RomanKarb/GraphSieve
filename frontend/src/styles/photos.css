@@ -43,3 +43,128 @@
 @media(max-width:650px){.audio-player-card{width:94%;flex-direction:column;align-items:stretch;gap:16px;padding:16px}.audio-player-cover{width:100%;max-width:210px;align-self:center}.audio-player-content h3{font-size:16px}.audio-player-content audio{margin-top:14px}}
 
 .viewer-ocr-text{white-space:pre-line;overflow-wrap:anywhere;line-height:1.55}
+
+
+/* Deterministic square-cell Bento grid used by gallery and timeline. */
+.bento-grid.photo-mosaic {
+  display: grid;
+  grid-template-columns: repeat(var(--bento-columns, 5), minmax(0, 1fr));
+  grid-auto-rows: var(--bento-cell-size, 160px);
+  grid-auto-flow: dense;
+  gap: var(--bento-gap, 6px);
+  width: 100%;
+  min-width: 0;
+  columns: auto;
+  column-gap: normal;
+}
+
+.bento-grid-item {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+
+.bento-grid .photo-tile {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 9px;
+  background: #171d29;
+  text-align: left;
+  transition: filter .2s ease;
+}
+
+.bento-grid .photo-tile:hover {
+  transform: none;
+  filter: brightness(1.06);
+  z-index: 1;
+}
+
+.bento-grid .photo-tile-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  aspect-ratio: auto;
+  overflow: hidden;
+  background: #171d29;
+}
+
+.bento-grid .photo-tile-image img,
+.bento-grid .lazy-photo-host,
+.bento-grid .lazy-photo-host img,
+.bento-grid .lazy-photo-placeholder,
+.bento-grid .thumb-placeholder {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.bento-grid .photo-tile-image img {
+  object-fit: cover;
+  object-position: 50% 50%;
+  transition: filter .2s ease;
+}
+
+.bento-grid .photo-tile-caption {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: block;
+  padding: 25px 8px 7px;
+  overflow: hidden;
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.25;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: linear-gradient(transparent, #05070ce8);
+  pointer-events: none;
+}
+
+.bento-grid .photo-video-mark,
+.bento-grid .photo-audio-mark {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  bottom: auto;
+  z-index: 2;
+}
+
+.photo-day {
+  margin-top: 21px;
+  margin-bottom: 27px;
+}
+
+.photo-day > header {
+  margin-bottom: 11px;
+}
+
+.photo-day h3 {
+  font-size: 16px;
+  text-transform: capitalize;
+}
+
+@media (max-width: 1024px) {
+  .bento-grid.photo-mosaic { --bento-gap: 6px; }
+}
+
+@media (max-width: 650px) {
+  .bento-grid.photo-mosaic { --bento-gap: 5px; }
+  .bento-grid .photo-tile { border-radius: 6px; }
+  .bento-grid .photo-tile-caption { padding: 22px 6px 6px; font-size: 9px; }
+}
