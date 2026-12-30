@@ -1615,6 +1615,76 @@ def rebuild_missing_hashes(
     }
 
 
+@router.get('/queue/hash-jobs')
+def hash_jobs(
+    offset:int=Query(0,ge=0),
+    limit:int=Query(100,ge=1,le=500),
+    status_filter:str|None=None,
+    catalog_id:int|None=Query(None,ge=1),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Return paginated hash-queue details for the processing dashboard."""
+    allowed_statuses={None,'pending','processing','done','failed','cancelled'}
+    if status_filter not in allowed_statuses:
+        raise HTTPException(400,'Недопустимый статус задания хеширования.')
+
+    query=select(HashJob).join(MediaFile,MediaFile.id==HashJob.file_id).where(
+        MediaFile.is_missing.is_(False)
+    )
+    if catalog_id is not None:
+        catalog=db.get(Catalog,catalog_id)
+        if not catalog:
+            raise HTTPException(404,'Каталог не найден.')
+        if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
+            raise HTTPException(403,'Нет доступа к этому каталогу.')
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            query=query.where(scope_filter)
+    elif actor.role!='owner':
+        protected_catalogs=db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        allowed_filters=[
+            catalog_path_filter(db,item.id)
+            for item in protected_catalogs
+            if not _has_adult_marker(item.path,item.name)
+        ]
+        if allowed_filters:
+            query=query.where(or_(*allowed_filters))
+        else:
+            query=query.where(False)
+    if status_filter:
+        query=query.where(HashJob.status==status_filter)
+
+    filtered=query.subquery()
+    total=int(db.scalar(select(func.count()).select_from(filtered)) or 0)
+    rows=db.execute(
+        query.order_by(HashJob.id.desc()).offset(offset).limit(limit)
+    ).all()
+    items=[]
+    for job, in rows:
+        media=db.get(MediaFile,job.file_id)
+        if not media:
+            continue
+        state=media_adult_state(db,media,actor,_current_session(request))
+        if state=='forbidden':
+            continue
+        items.append({
+            'id':job.id,'file_id':job.file_id,
+            'file':'Контент 18+' if state=='locked' else media.name,
+            'path':'' if state=='locked' else media.path,
+            'status':job.status,'stage':'hashing',
+            'error':'' if state=='locked' else job.error,
+            'attempts':job.attempts,
+            'updated_at':job.updated_at.isoformat() if job.updated_at else None,
+        })
+    return {
+        'items':items,'total':total,'offset':offset,'limit':limit,
+        'has_more':offset+len(rows)<total,
+        'status_filter':status_filter,'catalog_id':catalog_id,
+    }
+
+
 @router.get('/queue/hash-errors')
 def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     total=int(db.scalar(select(func.count(HashJob.id)).where(HashJob.status=='failed')) or 0)
