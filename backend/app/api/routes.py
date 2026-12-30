@@ -4010,7 +4010,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         if year:
             must_conditions.append(FieldCondition(key="year",match=MatchValue(value=int(year))))
         if group_id:
-            must_conditions.append(FieldCondition(key="group_ids",match=MatchValue(value=str(group_id))))
+            must_conditions.append(FieldCondition(key="groups[].id",match=MatchValue(value=str(group_id))))
         if search_mode != "wide":
             if matched_people:
                 must_conditions.append(FieldCondition(
