@@ -36,7 +36,48 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(captured["det_limit_side_len"], 2560)
         self.assertGreaterEqual(captured["det_unclip_ratio"], 1.8)
 
-    @unittest.skipUnless(os.environ.get("GRAPHSIEVE_OCR_INTEGRATION") == "1", "requires the verified local RapidOCR model pair")
+    def test_ocr_quality_penalizes_mixed_latin_cyrillic_garbage(self):
+        from app.services.analysis import _ocr_quality
+
+        clean = _ocr_quality("КОНТРОЛЬНЫЙ КУПОН ЭЛЕКТРОННЫЙ", [
+            {"text": "КОНТРОЛЬНЫЙ КУПОН ЭЛЕКТРОННЫЙ", "confidence": 0.91}
+        ])
+        mixed = _ocr_quality("ЭNEKTPOHHEIИ IPEEдHи дUKUNEHT", [
+            {"text": "ЭNEKTPOHHEIИ IPEEдHи дUKUNEHT", "confidence": 0.99}
+        ])
+
+        self.assertEqual(clean["mixed_script_ratio"], 0.0)
+        self.assertGreater(mixed["mixed_script_ratio"], 0.0)
+        self.assertGreater(clean["score"], mixed["score"])
+
+    def test_dot_matrix_preprocessing_variants_keep_bounded_source_dimensions(self):
+        import numpy as np
+        from app.services.analysis import _ocr_preprocessing_variants
+
+        pixels = np.full((96, 320, 3), 255, dtype=np.uint8)
+        pixels[20:24, 20:24] = 0
+        original = pixels.copy()
+        variants = _ocr_preprocessing_variants(pixels)
+
+        self.assertEqual([name for name, _ in variants], ["adaptive-clahe", "dot-matrix-close"])
+        for _name, variant in variants:
+            self.assertEqual(variant.shape, pixels.shape)
+            self.assertEqual(variant.dtype, np.uint8)
+        self.assertTrue(np.array_equal(pixels, original))
+
+    def test_managed_ocr_pair_uses_ppocrv5_model_and_dictionary(self):
+        from app.services.modules import module_registry
+
+        self.assertEqual(
+            module_registry.model_path("rapidocr_cyrillic").name,
+            "cyrillic_PP-OCRv5_rec_mobile.onnx",
+        )
+        self.assertEqual(
+            module_registry.model_dictionary_path("rapidocr_cyrillic").name,
+            "ppocrv5_cyrillic_dict.txt",
+        )
+
+    @unittest.skipUnless(os.environ.get("GRAPHSIEVE_OCR_INTEGRATION") == "1", "requires the verified local RapidOCR PP-OCRv5 model pair")
     def test_real_rapidocr_recognizes_generated_cyrillic_ticket_without_latin_or_lost_letters(self):
         from PIL import ImageDraw, ImageFont
         from app.services.analysis import extract_ocr_blocks_detailed
