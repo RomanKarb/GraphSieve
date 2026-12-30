@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Local module discovery and safe project-environment management."""
 from __future__ import annotations
-import importlib.util, json, os, shutil, subprocess, sys, urllib.request, zipfile, tempfile, hashlib, threading, logging
+import importlib.util, json, os, shutil, subprocess, sys, urllib.request, urllib.error, zipfile, tempfile, hashlib, threading, logging
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 from app.core.config import settings, resolve_data_path
@@ -352,8 +352,11 @@ class ModuleRegistry:
      connection_error=str(exc)
     if connected:
      ok=True;source='HTTP service';path=configured_url
-    elif connection_error:
+    if connection_error and connection_error != self._last_ollama_health_error:
      logger.warning('Ollama health-check failed at %s: %s',configured_url,connection_error)
+    elif connected and self._last_ollama_health_error:
+     logger.info('Ollama health-check recovered at %s',configured_url)
+    self._last_ollama_health_error=connection_error or None
    disabled=key in self.state.get('disabled',[])
    item={'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))}
    if key=='ollama':
