@@ -654,7 +654,19 @@ function SettingsPage({notify,currentUser}:any){
     </>}
     {settingsSubTab==='server'&&<>
     <div className="section-row"><div><h3>Состояние системы</h3><p>Ресурсы и внутренние хранилища.</p></div></div>
-    <div className="settings-list"><div className="settings-card"><div><b>Векторная база</b><p>{info?.qdrant_mode||'Проверка…'}</p></div><code>{info?.qdrant_local?'Embedded Qdrant':'Qdrant HTTP'}</code></div><div className="settings-card"><div><b>Графовая база</b><p>{info?.graph?.available?'Kuzu подключена':'Kuzu недоступна'}</p></div><code>{info?.graph?.error||'Граф знаний'}</code></div><div className="settings-card"><div><b>Свободное место на диске данных</b><p>{info?.disk?formatBytes(info.disk.free):'—'}</p></div><code>{info?.disk?formatBytes(info.disk.total):'—'} всего</code></div></div>
+    <div className="settings-list">
+     <div className="settings-card"><div><b>Векторная база</b><p>{info?.qdrant_mode||'Проверка…'}</p></div><code>{info?.qdrant_local?'Embedded Qdrant':'Qdrant HTTP'}</code></div>
+     <div className="settings-card">
+      <div>
+       <b>Графовая база</b>
+       <p>{info?.graph?.available?(info.graph.warning?'Kuzu подключена · старый каталог сохранён':'Kuzu подключена'):'Kuzu недоступна'}</p>
+       {info?.graph?.warning&&<small className="module-hint" style={{display:'block',marginTop:6,whiteSpace:'normal'}}>{info.graph.warning}</small>}
+       {!info?.graph?.available&&info?.graph?.error&&<small className="service-error" style={{display:'block',marginTop:6,whiteSpace:'normal'}}>{info.graph.error}</small>}
+      </div>
+      <code>{info?.graph?.database_path||'Граф знаний'}</code>
+     </div>
+     <div className="settings-card"><div><b>Свободное место на диске данных</b><p>{info?.disk?formatBytes(info.disk.free):'—'}</p></div><code>{info?.disk?formatBytes(info.disk.total):'—'} всего</code></div>
+    </div>
 
     <div className="section-row"><div><h3>Фоновая работа GraphSieve</h3><p>Управление службой приложения.</p></div></div>
     <div className="settings-card update-settings-card"><div className="service-control-copy"><b>Обновления GraphSieve</b><p>Проверка GitHub выполняется автоматически раз в час. Версия установлена: {updatePrefs.current_version||'—'}.</p><small>Источник: RomanKarb/GraphSieve · version.json</small></div><div className="update-controls"><label className="update-toggle"><span>Проверять обновления</span><span className="switch-control"><input type="checkbox" checked={!!updatePrefs.enabled} onChange={e=>setUpdatePrefs((v:any)=>({...v,enabled:e.target.checked}))} aria-label="Проверять обновления"/><span/></span></label><label className="update-mode-control">Режим<select value={updatePrefs.mode||'ask'} onChange={e=>setUpdatePrefs((v:any)=>({...v,mode:e.target.value}))}><option value="ask">Спрашивать перед обновлением</option><option value="auto">Автообновление через 5 минут</option></select></label><div className="inline-actions"><button className="subtle-btn" onClick={async()=>{setUpdateBusy(true);try{const result=await api.checkUpdatesNow();setUpdateCheck(result);if(result.available){setUpdatePrefs((v:any)=>({...v,available_update:result.manifest}));notify(result.message)}else notify(result.message)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>{updateBusy?'Проверяю…':'Проверить сейчас'}</button><button className="primary-btn" onClick={saveUpdatePrefs} disabled={updateBusy}>{updateBusy?'Сохраняю…':'Сохранить'}</button>{updatePrefs.available_update&&<button className="primary-btn" onClick={async()=>{if(!await askConfirm('Установить обновление GraphSieve? Служба временно перезапустится.'))return;setUpdateBusy(true);try{const result=await api.applyUpdate();notify(result.message||'Обновление запущено');window.setTimeout(()=>window.location.reload(),8000)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>Установить {updatePrefs.available_update.version}</button>}</div>{updateCheck&&<small>{updateCheck.message}</small>}</div></div>
