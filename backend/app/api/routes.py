@@ -2540,13 +2540,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         hash_stage_name=str(hash_current.get('stage') or '')
         ai_is_current=(
             int(ai_catalog_id or 0)==catalog.id
-            and bool(ai_current.get('job_id'))
             and processor.running
             and not processor.paused
-            and ai_stage_name not in {
-                'stage_blocked','stage_retry_wait','stage_barrier_wait',
-                'waiting_for_resources','waiting_for_ollama','waiting_for_hashes',
-            }
+            and ai_stage_name not in {'stage_blocked','stage_retry_wait'}
         )
         hash_is_current=(
             int(hash_catalog_id or 0)==catalog.id
