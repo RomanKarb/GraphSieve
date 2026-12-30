@@ -13,6 +13,8 @@ export type BentoMediaItem = {
   id?: number | string;
   width?: number | null;
   height?: number | null;
+  visual_width?: number | null;
+  visual_height?: number | null;
   media_type?: string;
   face_count?: number | null;
   face_regions?: BentoFaceRegion[] | null;
@@ -42,39 +44,47 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-/** Pick a square-cell footprint from the original media dimensions. */
+function getVisualDimensions(item: BentoMediaItem): { width: number; height: number } {
+  const visualWidth = Number(item.visual_width);
+  const visualHeight = Number(item.visual_height);
+  return {
+    width: visualWidth > 0 ? visualWidth : Number(item.width) || 0,
+    height: visualHeight > 0 ? visualHeight : Number(item.height) || 0,
+  };
+}
+
+/** Pick a square-cell footprint from EXIF-corrected, visually displayed dimensions. */
 export function getPreferredBentoSpan(item: BentoMediaItem, index: number, columns: number): BentoSpan {
   const columnCount = clamp(Math.floor(columns || 5), 3, 5);
-  const width = Number(item.width) || 0;
-  const height = Number(item.height) || 0;
+  const { width, height } = getVisualDimensions(item);
   const ratio = width > 0 && height > 0 ? width / height : 1;
 
   if (item.media_type === 'audio' || width <= 0 || height <= 0) {
     return { columnSpan: 1, rowSpan: 1 };
   }
 
-  if (ratio >= 2.6) {
-    const requested = ratio >= 3.35 ? 4 : 3;
-    return { columnSpan: Math.min(columnCount, requested), rowSpan: 1 };
+  if (ratio >= 2.4) {
+    return { columnSpan: Math.min(columnCount, ratio >= 3.25 ? 4 : 3), rowSpan: 1 };
   }
 
-  if (ratio >= 1.35) {
-    if (ratio < 1.72) return { columnSpan: Math.min(columnCount, 3), rowSpan: 2 };
-    if (ratio >= 2.25) return { columnSpan: Math.min(columnCount, 3), rowSpan: 1 };
+  if (ratio > 1.25) {
+    if (ratio >= 1.48 && ratio <= 1.78 && columnCount >= 3) {
+      return { columnSpan: 3, rowSpan: 2 };
+    }
     return { columnSpan: 2, rowSpan: 1 };
   }
 
-  if (ratio >= 0.8) {
-    const accent = Boolean(item.is_favorite) || index % 17 === 7;
+  if (ratio >= 0.85) {
+    const accent = Boolean(item.is_favorite) || index % 19 === 8;
     return accent ? { columnSpan: 2, rowSpan: 2 } : { columnSpan: 1, rowSpan: 1 };
   }
 
-  if (ratio >= 0.45) {
-    const portrait = ratio >= 0.58 && (Number(item.face_count) > 0 || index % 7 === 3);
-    return portrait ? { columnSpan: 2, rowSpan: 3 } : { columnSpan: 1, rowSpan: 2 };
+  if (ratio >= 0.5) {
+    const accent = Boolean(item.is_favorite) || (Number(item.face_count) > 0 && index % 11 === 4);
+    return accent ? { columnSpan: 2, rowSpan: 3 } : { columnSpan: 1, rowSpan: 2 };
   }
 
-  return { columnSpan: 1, rowSpan: ratio >= 0.27 ? 3 : 4 };
+  return { columnSpan: 1, rowSpan: ratio < 0.36 ? 3 : 2 };
 }
 
 function isFree(occupied: boolean[][], row: number, column: number): boolean {
@@ -105,8 +115,7 @@ function markRect(occupied: boolean[][], row: number, column: number, span: Bent
 }
 
 function tileAspectPenalty<T extends BentoMediaItem>(item: T, span: BentoSpan): number {
-  const width = Number(item.width) || 0;
-  const height = Number(item.height) || 0;
+  const { width, height } = getVisualDimensions(item);
   if (width <= 0 || height <= 0) return 0;
   return Math.abs(Math.log((span.columnSpan / span.rowSpan) / (width / height)));
 }
@@ -130,6 +139,12 @@ function closeBottomEdge<T extends BentoMediaItem>(
     for (const placement of placements) {
       if (expanded.has(placement)) continue;
       if (bottomRow < placement.row || bottomRow >= placement.row + placement.rowSpan) continue;
+
+      const { width: sourceWidth, height: sourceHeight } = getVisualDimensions(placement.item);
+      const sourceRatio = sourceWidth > 0 && sourceHeight > 0 ? sourceWidth / sourceHeight : 1;
+      const expandedRatio = (placement.columnSpan + 1) / placement.rowSpan;
+      // Do not widen portrait, square, or narrow-document cards just to fill an edge.
+      if (sourceRatio < 1.25 && expandedRatio > sourceRatio * 1.35) continue;
 
       let direction: 'left' | 'right' | null = null;
       const rightEdge = placement.column + placement.columnSpan;
@@ -214,6 +229,7 @@ export function packBentoItems<T extends BentoMediaItem>(
       const unused = remaining - candidate.span.columnSpan;
       const score =
         unused * 8 +
+        (unused === 1 ? 12 : 0) +
         offset * 0.28 +
         tileAspectPenalty(candidate.item, candidate.span) * 0.16 -
         (unused === 0 ? 2 : 0);
@@ -275,8 +291,7 @@ export function estimateBentoRows(items: readonly BentoMediaItem[], columns: num
 /** Face-aware focus for mild object-cover cropping. Face boxes are source-pixel coordinates. */
 export function getBentoObjectPosition(item: BentoMediaItem): string {
   const regions = Array.isArray(item.face_regions) ? item.face_regions : [];
-  const imageWidth = Number(item.width) || 0;
-  const imageHeight = Number(item.height) || 0;
+  const { width: imageWidth, height: imageHeight } = getVisualDimensions(item);
   if (!regions.length || imageWidth <= 0 || imageHeight <= 0) return '50% 50%';
 
   let totalWeight = 0;
@@ -332,7 +347,7 @@ export function BentoGrid<T extends BentoMediaItem>({
   renderItem,
   getKey,
   className = '',
-  gap = 6,
+  gap = 5,
 }: BentoGridProps<T>) {
   const host = useRef<HTMLDivElement | null>(null);
   const [metrics, setMetrics] = useState({ columns: 5, cellSize: 160 });

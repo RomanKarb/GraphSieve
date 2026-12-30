@@ -108,7 +108,7 @@ def safe_media_payload(media, state: str) -> dict:
             "media_type": media.media_type, "size": 0, "status": "locked", "stage": "locked",
             "progress": 0, "description": "", "transcript": "", "ocr_text": "", "tags": [],
             "objects": [], "scene": "", "thumbnail": "", "taken_at": None, "date_source": "",
-            "duration": 0, "width": 0, "height": 0, "gps_lat": None, "gps_lon": None,
+            "duration": 0, "width": 0, "height": 0, "visual_width": 0, "visual_height": 0, "gps_lat": None, "gps_lon": None,
             "face_count": 0, "duplicate_of": None, "sha256": None, "error": "",
             "content_url": None, "thumbnail_url": None, "is_adult": True, "adult_locked": True,
             "adult_classification": "hidden",

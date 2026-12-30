@@ -33,27 +33,43 @@ def extract_image_metadata(path: str):
             with rawpy.imread(path) as raw:
                 result['width'] = int(raw.sizes.width)
                 result['height'] = int(raw.sizes.height)
+                raw_orientation = 1
                 try:
                     from io import BytesIO
-                    from PIL import Image
+                    from PIL import Image, ImageOps
                     thumb = raw.extract_thumb()
                     if thumb.format == rawpy.ThumbFormat.JPEG:
                         with Image.open(BytesIO(thumb.data)) as preview:
                             exif = preview.getexif()
+                            raw_orientation = int(exif.get(274) or 1)
                             raw_date = exif.get(36867) or exif.get(306)
                             if raw_date:
                                 result['taken_at'] = _parse_date(raw_date)
                                 result['date_source'] = 'raw_embedded_exif'
+                            oriented_preview = ImageOps.exif_transpose(preview)
+                            try:
+                                if raw_orientation in (5, 6, 7, 8):
+                                    result['width'], result['height'] = result['height'], result['width']
+                            finally:
+                                if oriented_preview is not preview:
+                                    oriented_preview.close()
                 except Exception:
                     pass
+                if raw_orientation not in (5, 6, 7, 8) and int(getattr(raw.sizes, 'flip', 0) or 0) in (5, 6, 7, 8):
+                    result['width'], result['height'] = result['height'], result['width']
             return result
         except Exception:
             pass
     try:
-        from PIL import Image, ExifTags
+        from PIL import Image, ImageOps
         with Image.open(path) as im:
-            result['width'], result['height'] = im.size
             exif = im.getexif()
+            oriented = ImageOps.exif_transpose(im)
+            try:
+                result['width'], result['height'] = oriented.size
+            finally:
+                if oriented is not im:
+                    oriented.close()
             raw = exif.get(36867) or exif.get(306)
             if raw:
                 result['taken_at'] = _parse_date(raw)

@@ -128,6 +128,8 @@ export const api = {
   hiddenMedia: (page=1) => request<any>(`/media?page=${page}&limit=48&hidden=true`),
   mediaForDate: (date: string) => request<any>(`/media?date=${encodeURIComponent(date)}&limit=100`),
   mediaDetail: (id:number) => request<any>(`/media/${id}`),
+  mediaDimensionsStatus: () => request<any>('/maintenance/media-dimensions'),
+  startMediaDimensionsRepair: () => request<any>('/maintenance/media-dimensions', { method: 'POST' }),
   ocrBlocks: (id:number) => request<any>(`/media/${id}/ocr-blocks`),
   rescanOcr: (id:number) => request<any>(`/media/${id}/ocr/rescan`, { method: 'POST' }),
   previewOcrRebuildStatus: () => request<any>('/maintenance/previews-ocr'),

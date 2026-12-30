@@ -356,7 +356,7 @@ def media_dict(f, adult_state: str = "safe"):
         "location_city":getattr(f,"location_city",""),
         "location_label":getattr(f,"location_label",""),
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
-        "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
+        "duration":f.duration,"width":f.width,"height":f.height,"visual_width":f.width,"visual_height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "is_raw":bool(getattr(f,"is_raw",False)),
         "audio_title":getattr(f,"audio_title",""),"audio_artist":getattr(f,"audio_artist",""),
         "audio_album":getattr(f,"audio_album",""),"audio_genre":getattr(f,"audio_genre",""),
@@ -1087,6 +1087,108 @@ async def vector_reindex_start():
         raise HTTPException(503,'Qdrant недоступен. Установи зависимости и перезапусти приложение.')
     _vector_reindex_task=asyncio.create_task(_run_vector_reindex())
     return {"started":True,"model":settings.embedding_model,"message":"Перестроение векторов запущено в фоне"}
+
+
+# Existing libraries need a one-time EXIF-aware dimension and thumbnail backfill.
+_media_dimensions_task: asyncio.Task | None = None
+_media_dimensions_state = {
+    "running": False, "processed": 0, "total": 0, "updated": 0,
+    "thumbnails": 0, "skipped": 0, "errors": 0, "last_error": "",
+}
+
+
+def _recalculate_media_dimensions_sync():
+    from app.services.metadata import extract_image_metadata
+    from app.services.media_preview import create_media_thumbnail
+
+    _media_dimensions_state.update({
+        "running": True, "processed": 0, "total": 0, "updated": 0,
+        "thumbnails": 0, "skipped": 0, "errors": 0, "last_error": "",
+    })
+    with SessionLocal() as db:
+        _media_dimensions_state["total"] = db.scalar(
+            select(func.count(MediaFile.id)).where(
+                MediaFile.media_type == "image",
+                MediaFile.is_missing.is_(False),
+            )
+        ) or 0
+
+    last_id = 0
+    batch_size = 80
+    while True:
+        with SessionLocal() as db:
+            batch = db.scalars(
+                select(MediaFile)
+                .where(
+                    MediaFile.media_type == "image",
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.id > last_id,
+                )
+                .order_by(MediaFile.id)
+                .limit(batch_size)
+            ).all()
+            if not batch:
+                break
+
+            for media in batch:
+                last_id = media.id
+                source = Path(media.path)
+                if not source.is_file():
+                    _media_dimensions_state["skipped"] += 1
+                    _media_dimensions_state["processed"] += 1
+                    continue
+                try:
+                    metadata = extract_image_metadata(str(source))
+                    width = int(metadata.get("width") or 0)
+                    height = int(metadata.get("height") or 0)
+                    if width <= 0 or height <= 0:
+                        raise ValueError("Не удалось определить визуальные размеры изображения.")
+                    media.width = width
+                    media.height = height
+                    _media_dimensions_state["updated"] += 1
+                    try:
+                        media.thumbnail = create_media_thumbnail(source, media.id, max_side=640, quality=82)
+                        _media_dimensions_state["thumbnails"] += 1
+                    except Exception as thumbnail_error:
+                        _media_dimensions_state["errors"] += 1
+                        _media_dimensions_state["last_error"] = str(thumbnail_error)[:500]
+                        logger.warning("Не удалось обновить миниатюру медиа %s: %s", media.id, thumbnail_error)
+                except Exception as exc:
+                    _media_dimensions_state["errors"] += 1
+                    _media_dimensions_state["last_error"] = str(exc)[:500]
+                    logger.warning("Не удалось пересчитать размеры медиа %s: %s", media.id, exc)
+                finally:
+                    _media_dimensions_state["processed"] += 1
+
+            db.commit()
+
+
+async def _run_media_dimensions_repair():
+    try:
+        await asyncio.to_thread(_recalculate_media_dimensions_sync)
+    except Exception as exc:
+        _media_dimensions_state["last_error"] = str(exc)[:500]
+        logger.exception("Ошибка пересчёта EXIF-размеров медиатеки")
+    finally:
+        _media_dimensions_state["running"] = False
+
+
+@router.get('/maintenance/media-dimensions', dependencies=[Depends(require_admin)])
+def media_dimensions_repair_status(actor: User = Depends(require_admin)):
+    return dict(_media_dimensions_state)
+
+
+@router.post('/maintenance/media-dimensions', dependencies=[Depends(require_admin)])
+async def start_media_dimensions_repair(actor: User = Depends(require_admin)):
+    global _media_dimensions_task
+    if _media_dimensions_task and not _media_dimensions_task.done():
+        return {"started": False, "status": dict(_media_dimensions_state)}
+    _media_dimensions_state.update({
+        "running": True, "processed": 0, "total": 0, "updated": 0,
+        "thumbnails": 0, "skipped": 0, "errors": 0, "last_error": "",
+    })
+    _media_dimensions_task = asyncio.create_task(_run_media_dimensions_repair())
+    return {"started": True, "status": dict(_media_dimensions_state)}
 
 
 def _scan_catalog_sync(catalog_id: int):
