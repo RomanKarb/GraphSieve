@@ -120,10 +120,23 @@ class Processor(ProcessingPipelineMixin):
         if active_catalog_id is not None and (self.current or {}).get("file_id") is not None and current_catalog_id != active_catalog_id:
             raise ProcessingYield("Оператор переключил активный каталог")
 
+        pause_logged = False
         while self.paused and not self.stop_requested:
             self._check_reset_request()
             if self.current is not None:
                 self.current = {**self.current, "waiting_for_pause": True}
+                if not pause_logged:
+                    pause_logged = True
+                    logger.warning(
+                        "AI queue entered an operator pause checkpoint: media_id=%s file=%s stage=%s",
+                        self.current.get("file_id"), self.current.get("name"), self.current.get("stage"),
+                    )
+                    self.ai.trace(
+                        "-> Конвейер ожидает снятия паузы",
+                        media_id=self.current.get("file_id"),
+                        file_name=self.current.get("name"),
+                        stage=self.current.get("stage"),
+                    )
             await asyncio.sleep(0.25)
             self._check_reset_request()
             active_catalog_id = processing_scope.get_active_catalog_id()
@@ -132,6 +145,13 @@ class Processor(ProcessingPipelineMixin):
                 raise ProcessingYield("Оператор переключил активный каталог")
         if self.current is not None and self.current.get("waiting_for_pause"):
             self.current = {key: value for key, value in self.current.items() if key != "waiting_for_pause"}
+            if pause_logged:
+                self.ai.trace(
+                    "-> Пауза снята, продолжаю обработку файла",
+                    media_id=self.current.get("file_id"),
+                    file_name=self.current.get("name"),
+                    stage=self.current.get("stage"),
+                )
 
     def reset_current_file(self, job_id: int, file_id: int) -> None:
         """Clear partial AI products and put this exact file back at queue start."""
