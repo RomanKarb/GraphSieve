@@ -1168,15 +1168,19 @@ class ProcessingPipelineMixin:
         )
         try:
             raw = await self.ai.generate(
-                prompt, thinking_role='grouping',
-                stream_context={'media_id': file_id, 'file_name': file_name, 'is_final': True},
+                prompt,
+                thinking_role="grouping",
+                options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 256},
+                response_format="json",
+                stream_context={"media_id": file_id, "file_name": file_name, "is_final": True},
             )
-            start, end = raw.find('{'), raw.rfind('}') + 1
-            data = json.loads(raw[start:end]) if start >= 0 and end > start else None
-            if not isinstance(data, dict) or not isinstance(data.get('groups'), list):
+            data = self.ai.parse_json(raw, strict=True)
+            if not isinstance(data.get("groups"), list):
                 raise ValueError("Текстовая модель вернула некорректный JSON групп.")
             suggestions = data["groups"]
+            self.ai.trace("-> JSON групп распарсен успешно", media_id=file_id, file_name=file_name)
         except Exception as exc:
+            logger.exception("AI grouping failed for media_id=%s file=%s", file_id, file_name)
             raise RuntimeError(f"Этап 5/7: AI-группировка не завершена: {exc}") from exc
         with SessionLocal() as db:
             auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
