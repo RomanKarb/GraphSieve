@@ -280,7 +280,7 @@ def _catalog_for_path(path: str, catalogs: list) -> tuple[str, str]:
 
 def rebuild_graph_from_sqlite() -> dict[str, Any]:
     """Rebuild graph entities and edges from authoritative SQLite rows in bounded batches."""
-    from sqlalchemy import select
+    from sqlalchemy import func, select
     from app.db.database import SessionLocal
     from app.db.models import (
         Catalog, Event, FaceProfile, FaceRegion, Group, GroupFile, MediaEvent,
@@ -296,7 +296,7 @@ def rebuild_graph_from_sqlite() -> dict[str, Any]:
     batch_size = int(config["batch_size"])
     with SessionLocal() as db:
         catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.path)).all()
-        total = int(db.scalar(select(__import__("sqlalchemy").func.count(MediaFile.id)).where(MediaFile.is_missing.is_(False))) or 0)
+        total = int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.is_missing.is_(False))) or 0)
         valid_ids = db.scalars(select(MediaFile.id).where(MediaFile.is_missing.is_(False))).all()
         valid_catalog_paths = [item.path for item in catalogs]
 
