@@ -552,6 +552,7 @@ class OllamaService:
 
         async def consume_openai(client, url: str, request_payload: dict, *, stop_on_json: bool = False):
             stream_state["done"] = False
+            stream_state["done_reason"] = None
             stream_state["json_closed_early"] = False
             stream_state["eval_count"] = 0
             stream_state["output_chunks"] = 0
@@ -1241,16 +1242,22 @@ class OllamaService:
             min(max_tokens, int(chat_options.get("num_predict") or default_tokens)),
         )
         chat_messages = [dict(message) for message in messages]
-        if think is False:
+        if think is not None:
             system_message = next(
                 (message for message in chat_messages if message.get("role") == "system"),
                 None,
             )
+            instruction = (
+                "Внутри блока <think> думай максимально сжато "
+                "(не более 2–3 коротких предложений), не повторяйся "
+                "и сразу выводи финальный JSON."
+                if think else "/no_think"
+            )
             if system_message is None:
-                chat_messages.insert(0, {"role": "system", "content": "/no_think"})
+                chat_messages.insert(0, {"role": "system", "content": instruction})
             else:
                 system_message["content"] = (
-                    str(system_message.get("content") or "").rstrip() + "\n/no_think"
+                    str(system_message.get("content") or "").rstrip() + "\n" + instruction
                 )
         stop_sequences = chat_options.get("stop") or []
         if isinstance(stop_sequences, str):
