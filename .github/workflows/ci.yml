@@ -27,13 +27,18 @@ jobs:
         run: python -m compileall -q service.py watchdog.py scripts backend/app desktop/windows
       - name: Run updater security tests
         run: python -m unittest discover -s tests -v
-      - name: Install lightweight face-test dependencies
-        run: python -m pip install "numpy<2" Pillow==11.1.0 sqlalchemy==2.0.40 pydantic-settings==2.8.1 opencv-python-headless==4.10.0.84
+      - name: Install lightweight backend-test dependencies
+        run: python -m pip install "numpy<2" Pillow==11.1.0 sqlalchemy==2.0.40 pydantic-settings==2.8.1 opencv-python-headless==4.10.0.84 httpx
       - name: Run offline face-engine tests (no ONNX download)
         env:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_face_*.py" -v
+      - name: Run offline Ollama model tests (no network access)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_ollama_models.py" -v
 
   frontend-build:
     name: Frontend production build (Node 22)
