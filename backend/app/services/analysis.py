@@ -287,6 +287,7 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
         best is None
         or best[3]["confidence"] < 0.90
         or best[3]["mixed_script_ratio"] >= 0.02
+        or best[3]["latin_only_ratio"] >= 0.08
     )
     tesseract_error = ""
     if needs_tesseract:
