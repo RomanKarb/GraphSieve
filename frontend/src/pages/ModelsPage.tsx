@@ -139,10 +139,10 @@ export function Models({Empty,formatBytes}:any){
    return <article className="model-config recommended-model-card" key={item.key}>
     <span>{item.label}</span><small>{item.hint}</small><b>{item.name}</b>
     <div className="inline-actions">
-     {local?<span className="badge completed">✓ Модель установлена</span>:<span className="badge queued">Не установлена</span>}
-     {local
+     {!data.connected?<span className="badge">Статус недоступен</span>:local?<span className="badge completed">✓ Модель установлена</span>:<span className="badge queued">Не установлена</span>}
+     {data.connected&&local
       ?!selected&&<button className="subtle-btn" onClick={()=>chooseRecommended(item.key,canonical)} disabled={pulling}>Выбрать</button>
-      :<button className="subtle-btn" onClick={()=>startPull(item.name,item.key)} disabled={!data.connected||pulling}>{pulling&&modelKey(activePull)===modelKey(item.name)?'Проверка…':'Скачать'}</button>}
+      :data.connected&&!local&&<button className="subtle-btn" onClick={()=>startPull(item.name,item.key)} disabled={pulling}>{pulling&&modelKey(activePull)===modelKey(item.name)?'Проверка…':'Скачать'}</button>}
     </div>
     {selected&&<small className="muted">Уже назначена для этой роли</small>}
    </article>;
@@ -154,10 +154,10 @@ export function Models({Empty,formatBytes}:any){
    return <div className="model-config" key={key}>
     <span>{label}</span><small>{desc}</small>
     <select value={selectedName||''} onChange={e=>updateConfig(key,e.target.value)}>
-     <option value={selectedName||''}>{cfg[key]||'Модель не выбрана'} {selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
+     <option value={selectedName||''}>{cfg[key]||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
      {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(cfg[key])).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
     </select>
-    {selectedModel?<span className="badge completed">✓ Модель установлена</span>:<button className="subtle-btn" disabled={!data.connected||pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
+    {selectedModel?<span className="badge completed">✓ Модель установлена</span>:!data.connected?<span className="badge">Статус недоступен · нет соединения</span>:<button className="subtle-btn" disabled={pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
    </div>;
   })}
    <label className="model-config"><span>Whisper</span><small>Распознавание речи · Faster-Whisper CPU int8</small><select value={cfg.whisper_model} onChange={e=>updateConfig('whisper_model',e.target.value)}>{['tiny','base','small','medium','large-v3','large-v3-turbo','distil-large-v3'].map(m=><option key={m}>{m}</option>)}</select></label>
