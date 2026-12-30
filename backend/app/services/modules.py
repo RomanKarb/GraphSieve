@@ -87,7 +87,7 @@ RAPIDOCR_CYRILLIC_DICT_SHA256 = 'db40aa52ceb112055be80c694afdf655d5d2c4f78737045
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 PIP_ALLOWLIST.update({
  'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0',
- 'onnxruntime','onnxruntime==1.20.1','onnxruntime-gpu==1.20.1',
+ 'onnxruntime','onnxruntime==1.20.1','onnxruntime-gpu','onnxruntime-gpu==1.20.1',
 })
 
 def _pytorch_install_packages(python_executable: str) -> list[str]:
@@ -165,7 +165,7 @@ def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
  providers, version = _onnxruntime_providers(python_executable)
  if 'CUDAExecutionProvider' not in providers:
   _run_python_package_manager(
-   'uninstall', ['onnxruntime-gpu==1.20.1'], 300, log,
+   'uninstall', ['onnxruntime-gpu'], 300, log,
    python_executable=python_executable
   )
   _run_python_package_manager(
