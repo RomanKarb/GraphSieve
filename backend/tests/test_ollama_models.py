@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from app.services.ai import (
+    OllamaService,
+    normalize_ollama_model_name,
+    ollama_error_message,
+    ollama_model_matches,
+)
+
+
+class OllamaModelNameTests(unittest.TestCase):
+    def test_latest_tag_matches_untagged_name_in_both_directions(self):
+        self.assertEqual(normalize_ollama_model_name("nomic-embed-text:latest"), "nomic-embed-text")
+        self.assertTrue(ollama_model_matches("nomic-embed-text:latest", "nomic-embed-text"))
+        self.assertTrue(ollama_model_matches("nomic-embed-text", "nomic-embed-text:latest"))
+
+    def test_explicit_non_latest_tags_remain_distinct(self):
+        self.assertTrue(ollama_model_matches("llama3:8b", "llama3:8b"))
+        self.assertFalse(ollama_model_matches("llama3:8b", "llama3:70b"))
+
+    def test_name_matching_is_case_insensitive_and_trimmed(self):
+        self.assertTrue(ollama_model_matches("  Nomic-Embed-Text:latest ", "nomic-embed-text"))
+
+
+class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preflight_accepts_installed_latest_alias(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text:latest"}])
+
+        result = await service.preflight("nomic-embed-text")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["models"], ["nomic-embed-text:latest"])
+        service.refresh_base.assert_called_once()
+
+    async def test_preflight_accepts_bare_installed_name_for_latest_config(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text"}])
+
+        result = await service.preflight("nomic-embed-text:latest")
+
+        self.assertTrue(result["ok"])
+
+
+class OllamaNetworkMessageTests(unittest.TestCase):
+    def test_dns_errors_are_translated_to_actionable_russian_message(self):
+        message = ollama_error_message(
+            RuntimeError("lookup registry.ollama.ai: no such host")
+        )
+        self.assertIn("DNS", message)
+        self.assertIn("VPN", message)
+
+    def test_connection_errors_do_not_expose_transport_traceback(self):
+        message = ollama_error_message(RuntimeError("Не удалось подключиться к серверу Ollama."))
+        self.assertEqual(message, "Не удалось подключиться к серверу Ollama.")
+
+
+if __name__ == "__main__":
+    unittest.main()

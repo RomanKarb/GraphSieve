@@ -5,6 +5,45 @@ from pathlib import Path
 import httpx
 from app.core.config import settings
 
+
+def normalize_ollama_model_name(name: str | None) -> str:
+    """Canonicalize model names so an omitted tag equals Ollama's :latest tag."""
+    value = str(name or "").strip().casefold()
+    if value.endswith(":latest"):
+        value = value[:-7]
+    return value
+
+
+def ollama_model_matches(installed_name: str | None, requested_name: str | None) -> bool:
+    """Compare model names case-insensitively, including bare-name/:latest aliases."""
+    expected = normalize_ollama_model_name(requested_name)
+    return bool(expected) and normalize_ollama_model_name(installed_name) == expected
+
+def ollama_error_message(exc: Exception) -> str:
+    """Convert low-level Ollama connection and registry failures into useful Russian messages."""
+    raw = str(exc or "").strip()
+    lowered = raw.casefold()
+    if raw.startswith(("Не удалось подключиться к серверу", "Истекло время ожидания")):
+        return raw
+    dns_markers = (
+        "no such host", "getaddrinfo failed", "name or service not known",
+        "temporary failure in name resolution", "nodename nor servname",
+        "lookup registry.", "dns resolution", "name resolution",
+    )
+    timeout_markers = ("timed out", "timeout", "i/o timeout", "deadline exceeded")
+    network_markers = (
+        "all connection attempts failed", "connection refused", "connection reset",
+        "connecterror", "network is unreachable", "failed to establish a new connection",
+    )
+    if any(marker in lowered for marker in dns_markers):
+        return "Не удалось подключиться к серверу загрузки моделей Ollama (проверьте интернет, DNS или VPN)."
+    if isinstance(exc, httpx.TimeoutException) or any(marker in lowered for marker in timeout_markers):
+        return "Истекло время ожидания ответа Ollama. Проверьте соединение и повторите попытку."
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)) or any(marker in lowered for marker in network_markers):
+        return "Не удалось подключиться к серверу Ollama. Проверьте, запущена ли Ollama, и адрес сервера."
+    safe = " ".join(raw.split()) or "Неизвестная ошибка."
+    return f"Ошибка Ollama: {safe[:500]}"
+
 class OllamaService:
     def __init__(self):
         self.base=settings.ollama_url.rstrip('/')
@@ -131,16 +170,15 @@ class OllamaService:
                 f"Не удалось получить список моделей Ollama с {self.base}/api/tags. "
                 f"Проверь, что Ollama запущена и URL содержит только схему, хост и порт. Причина: {exc}"
             ) from exc
-        names = {
+        names = [
             str(item.get("name") or item.get("model") or "").strip()
             for item in installed if isinstance(item, dict)
-        }
-        names.discard("")
+        ]
+        names = [name for name in names if name]
         if not names:
             raise RuntimeError(f"Ollama доступна по адресу {self.base}, но не установлено ни одной модели. Установи Vision-модель в разделе «AI-модели».")
         selected = str(model or settings.vision_model or "").strip()
-        selected_aliases = {selected, f"{selected}:latest"} if selected else set()
-        if selected and not (selected_aliases & names):
+        if selected and not any(ollama_model_matches(name, selected) for name in names):
             raise RuntimeError(
                 f"Модель Ollama '{selected}' не установлена. Доступные модели: "
                 + ", ".join(sorted(names)[:20])
