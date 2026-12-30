@@ -23,7 +23,7 @@ export function PhotoViewer({items,selected,onClose,onSelect,onHide,canManage,on
  const index=items.findIndex((x:any)=>x.id===selected.id);const [info,setInfo]=useState(true);const [zoom,setZoom]=useState(1);const touchStart=useRef(0);const videoRef=useRef<HTMLVideoElement|null>(null);
  const [ocrBlocks,setOcrBlocks]=useState<any[]>([]);const [showOcr,setShowOcr]=useState(false);
  useEffect(()=>{let active=true;setOcrBlocks([]);setShowOcr(false);if(selected.media_type!=='image')return()=>{active=false};api.ocrBlocks(Number(selected.id)).then((result:any)=>{if(active)setOcrBlocks(Array.isArray(result.blocks)?result.blocks:[])}).catch(()=>{});return()=>{active=false}},[selected.id,selected.media_type]);
- const copyOcr=()=>{const value=String(selected.ocr_text||ocrBlocks.map((block:any)=>block.text).join('\\n'));if(value&&navigator.clipboard?.writeText)void navigator.clipboard.writeText(value).catch(()=>{})};
+ const copyOcr=()=>{const value=String(selected.ocr_text||ocrBlocks.map((block:any)=>block.text).join('\n'));if(value&&navigator.clipboard?.writeText)void navigator.clipboard.writeText(value).catch(()=>{})};
  const move=(step:number)=>{const next=items[index+step];if(next)onSelect(next)};
  useEffect(()=>{const key=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose();if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1);if(e.key==='i')setInfo(v=>!v)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[index,items]);
  useEffect(()=>setZoom(1),[selected.id]);
