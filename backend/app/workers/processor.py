@@ -933,7 +933,8 @@ class Processor:
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
                 media.thumbnail=thumbnail
-                media.face_count=len(faces)
+                if start_stage <= 3:
+                    media.face_count=len(faces)
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
                 adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
