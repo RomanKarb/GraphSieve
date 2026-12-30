@@ -282,30 +282,25 @@ class GraphIntelligence:
                                 "summary": item["subcategory_summary"] or f"Подгруппа «{subcategory}»",
                                 "parent": category_id,
                             }
+                    for cluster_id, item in categories.items():
+                        graph.upsert_ai_cluster(
+                            cluster_id, item["name"], item["summary"], level=1,
+                            parent_id=root_id, catalog_path=catalog.path,
+                        )
+                    for cluster_id, item in subcategories.items():
+                        graph.upsert_ai_cluster(
+                            cluster_id, item["name"], item["summary"], level=2,
+                            parent_id=item["parent"], catalog_path=catalog.path,
+                        )
+                    # Create the hierarchy before linking leaf files to their subgroups.
+                    for media in rows:
+                        item = assignments[media.id]
+                        subcategory_id = _cluster_id(
+                            catalog.id, 2, item["category"], item["subcategory"]
+                        )
                         graph.link_ai_media(
                             subcategory_id, media.id, media.path, media.name,
                             item["reason"] or media.description or "",
-                        )
-                    for cluster_id, item in categories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=1,
-                            parent_id=root_id, catalog_path=catalog.path,
-                        )
-                    for cluster_id, item in subcategories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=2,
-                            parent_id=item["parent"], catalog_path=catalog.path,
-                        )
-                    # Relationships are idempotent and can safely be replayed after interruption.
-                    for cluster_id, item in categories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=1,
-                            parent_id=root_id, catalog_path=catalog.path,
-                        )
-                    for cluster_id, item in subcategories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=2,
-                            parent_id=item["parent"], catalog_path=catalog.path,
                         )
                     cursor = int(rows[-1].id)
                     with SessionLocal() as db:
