@@ -754,6 +754,7 @@ class OllamaService:
 
         async def on_fragment(fragment: str, is_thinking: bool = False):
             nonlocal first_token_at
+            fragment = ensure_str(fragment)
             if not fragment:
                 return
             if first_token_at is None:
