@@ -277,7 +277,8 @@ class Processor(ProcessingPipelineMixin):
                 if has_pending_ai and model_stage_required and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
                     self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
                                     "stage_label": "Ожидание восстановления Ollama",
-                                    "warning": self.ollama_blocked_reason}
+                                    "warning": self.ollama_blocked_reason,
+                                    "catalog_id": active_catalog_id}
                     await asyncio.sleep(1.0)
                     continue
 
@@ -301,7 +302,8 @@ class Processor(ProcessingPipelineMixin):
                         self.ollama_preflight_at = self.ollama_retry_at
                         self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
                                         "stage_label": "Ollama недоступна — AI-очередь приостановлена",
-                                        "warning": self.ollama_blocked_reason}
+                                        "warning": self.ollama_blocked_reason,
+                                        "catalog_id": active_catalog_id}
                         await asyncio.sleep(2.0)
                         continue
                 needs_model_resources = (
@@ -557,7 +559,10 @@ class Processor(ProcessingPipelineMixin):
                                 error_text,
                                 exc_info=(type(exc), exc, exc.__traceback__),
                             )
-                if not ((self.current or {}).get("stage") in {"stage_retry_wait", "stage_blocked"}):
+                if not ((self.current or {}).get("stage") in {
+                    "stage_retry_wait", "stage_blocked", "stage_queue_wait",
+                    "stage_barrier_wait", "catalog_completed",
+                }):
                     self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
