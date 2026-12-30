@@ -18,6 +18,8 @@ from app.services.metadata import extract_image_metadata
 
 class MediaImageProfileTests(unittest.TestCase):
     def test_profile_limits_are_explicit_and_bounded(self):
+        self.assertEqual(image_profile_limits("ocr_fast"), (1280, 1_638_400, 90))
+        self.assertEqual(image_profile_limits("ocr_balanced"), (3072, 6_000_000, 94))
         self.assertEqual(image_profile_limits("ocr"), (4096, 8_000_000, 95))
         self.assertEqual(image_profile_limits("faces"), (2048, 4_000_000, 92))
         self.assertEqual(image_profile_limits("thumbnail"), (640, 640 * 640, 82))
@@ -29,6 +31,25 @@ class MediaImageProfileTests(unittest.TestCase):
                 self.assertEqual(image_profile_limits("vision"), (size, size * size, 90))
         finally:
             settings.vision_image_size = original
+
+    def test_fast_ocr_profile_caps_screening_raster_at_1280px_and_1_6mp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "photo.jpg"
+            Image.new("RGB", (6000, 4000), "white").save(source, "JPEG")
+            image = open_media_image(source, "ocr_fast")
+            self.assertLessEqual(max(image.size), 1280)
+            self.assertLessEqual(image.width * image.height, 1_638_400)
+            image.close()
+
+    def test_balanced_ocr_profile_keeps_a_narrow_ticket_within_6mp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "ticket.jpg"
+            Image.new("RGB", (1544, 4277), "white").save(source, "JPEG")
+            image = open_media_image(source, "ocr_balanced")
+            self.assertLessEqual(max(image.size), 4096)
+            self.assertLessEqual(image.width * image.height, 6_000_000)
+            self.assertGreater(image.height, 3800)
+            image.close()
 
     def test_exif_orientation_is_applied_before_dimensions_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
