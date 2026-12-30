@@ -17,6 +17,7 @@ from app.db.database import SessionLocal
 from app.db.models import Catalog, KnowledgeGraphBuildState, MediaFile
 from app.services.ai import OllamaService
 from app.services.content_access import _has_adult_marker
+from app.services.database_performance import load_database_settings
 from app.workers.processor import processor
 
 
@@ -62,7 +63,7 @@ def _catalog_media_query(catalog: Catalog, cursor: int):
             MediaFile.is_hidden.is_(False),
         )
         .order_by(MediaFile.id.asc())
-        .limit(_BATCH_SIZE)
+        .limit(max(16, min(128, int(load_database_settings().get("batch_size", _BATCH_SIZE)))))
     )
 
 
@@ -327,33 +328,35 @@ class GraphIntelligence:
                                 "summary": item["subcategory_summary"] or f"Подгруппа «{subcategory}»",
                                 "parent": category_id,
                             }
-                    for cluster_id, item in categories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=1,
-                            parent_id=root_id, catalog_path=catalog.path,
+                    # Persist each hierarchy batch as one Kùzu transaction. The batch
+                    # size follows the database profile selected in system settings.
+                    with graph.transaction():
+                        for cluster_id, item in categories.items():
+                            graph.upsert_ai_cluster(
+                                cluster_id, item["name"], item["summary"], level=1,
+                                parent_id=root_id, catalog_path=catalog.path,
+                            )
+                        for cluster_id, item in subcategories.items():
+                            graph.upsert_ai_cluster(
+                                cluster_id, item["name"], item["summary"], level=2,
+                                parent_id=item["parent"], catalog_path=catalog.path,
+                            )
+                        graph.link_ai_media_batch(
+                            [
+                                {
+                                    "cluster_id": _cluster_id(
+                                        catalog.id, 2, assignments[media.id]["category"],
+                                        assignments[media.id]["subcategory"],
+                                    ),
+                                    "media_id": media.id,
+                                    "path": media.path,
+                                    "name": media.name,
+                                    "description": assignments[media.id]["reason"] or media.description or "",
+                                }
+                                for media in rows
+                            ],
+                            catalog_path=catalog.path,
                         )
-                    for cluster_id, item in subcategories.items():
-                        graph.upsert_ai_cluster(
-                            cluster_id, item["name"], item["summary"], level=2,
-                            parent_id=item["parent"], catalog_path=catalog.path,
-                        )
-                    # Create the hierarchy before linking leaf files to their subgroups.
-                    graph.link_ai_media_batch(
-                        [
-                            {
-                                "cluster_id": _cluster_id(
-                                    catalog.id, 2, assignments[media.id]["category"],
-                                    assignments[media.id]["subcategory"],
-                                ),
-                                "media_id": media.id,
-                                "path": media.path,
-                                "name": media.name,
-                                "description": assignments[media.id]["reason"] or media.description or "",
-                            }
-                            for media in rows
-                        ],
-                        catalog_path=catalog.path,
-                    )
                     for media in rows:
                         catalog_linked_ids.add(int(media.id))
                     cursor = next_cursor
