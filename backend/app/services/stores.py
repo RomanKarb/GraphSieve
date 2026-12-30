@@ -291,6 +291,19 @@ class GraphStore:
             rows.append({"id":row[0],"name":row[1],"path":row[2],"description":row[3]})
         return rows
 
+    def ai_linked_media_ids(self):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        result=self.conn.execute(
+            "MATCH (:AICluster)-[:CONTAINS_MEDIA]->(m:Media) RETURN DISTINCT m.id"
+        )
+        values=set()
+        while result.has_next():
+            row=result.get_next()
+            if row and row[0] is not None:
+                try: values.add(int(row[0]))
+                except (TypeError,ValueError): pass
+        return values
+
     def ai_cluster_media_count(self, cluster_id):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         cid=self._esc(cluster_id)
@@ -322,11 +335,30 @@ class GraphStore:
             if path.casefold() not in valid_paths:
                 escaped=self._esc(path)
                 self.conn.execute(
-                    f"MATCH (c:CatalogNode {{path:'{escaped}'}}) "
-                    "OPTIONAL MATCH (m:Media)-[r:IN_CATALOG]->(c) DELETE r"
+                    f"MATCH (m:Media)-[r:IN_CATALOG]->(c:CatalogNode {{path:'{escaped}'}}) DELETE r"
                 )
                 self.conn.execute(f"MATCH (c:CatalogNode {{path:'{escaped}'}}) DELETE c")
                 removed_catalogs+=1
+
+        # Remove AI-generated hierarchy belonging to catalogs that no longer exist.
+        result=self.conn.execute("MATCH (g:AICluster) RETURN g.id, g.catalog_path")
+        stale_clusters=[]
+        while result.has_next():
+            row=result.get_next()
+            if row and str(row[1] or "").casefold() not in valid_paths:
+                stale_clusters.append(str(row[0]))
+        for cluster_id in stale_clusters:
+            escaped=self._esc(cluster_id)
+            self.conn.execute(
+                f"MATCH (g:AICluster {{id:'{escaped}'}})-[r:CONTAINS_MEDIA]->() DELETE r"
+            )
+            self.conn.execute(
+                f"MATCH (g:AICluster {{id:'{escaped}'}})-[r:CONTAINS_CLUSTER]->() DELETE r"
+            )
+            self.conn.execute(
+                f"MATCH ()-[r:CONTAINS_CLUSTER]->(g:AICluster {{id:'{escaped}'}}) DELETE r"
+            )
+            self.conn.execute(f"MATCH (g:AICluster {{id:'{escaped}'}}) DELETE g")
 
         # Delete isolated semantic nodes left behind after their last media link.
         orphan_specs=(("Topic","name","ABOUT"),("EventNode","id","IN_EVENT"),
@@ -355,7 +387,7 @@ class GraphStore:
                     self.conn.execute(f"MATCH (n:{label}) WHERE {where} DELETE n")
                     removed_other+=1
         return {"removed_media":len(stale),"removed_catalogs":removed_catalogs,
-                "removed_orphan_nodes":removed_other}
+                "removed_ai_clusters":len(stale_clusters),"removed_orphan_nodes":removed_other}
 
     def overview(self):
         if not self.conn: return {"available": False, "error": self.error, "nodes": [], "edges": []}
@@ -370,5 +402,6 @@ class GraphStore:
             dates = scalar("MATCH (d:DateNode) RETURN count(d)")
             places = scalar("MATCH (p:PlaceNode) RETURN count(p)")
             objects = scalar("MATCH (o:ObjectNode) RETURN count(o)")
-            return {"available": True, "media_nodes": media, "topic_nodes": topics, "catalog_nodes": catalogs, "group_nodes": groups, "date_nodes": dates, "place_nodes": places, "object_nodes": objects, "nodes": [], "edges": []}
+            ai_clusters = scalar("MATCH (g:AICluster) RETURN count(g)")
+            return {"available": True, "media_nodes": media, "topic_nodes": topics, "catalog_nodes": catalogs, "group_nodes": groups, "date_nodes": dates, "place_nodes": places, "object_nodes": objects, "ai_cluster_nodes": ai_clusters, "nodes": [], "edges": []}
         except Exception as exc: return {"available": True, "error": str(exc), "nodes": [], "edges": []}
