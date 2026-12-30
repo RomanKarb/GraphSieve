@@ -19,8 +19,8 @@ class _FakeConnection:
         self.database = database
         self.statements = []
 
-    def execute(self, statement):
-        self.statements.append(statement)
+    def execute(self, statement, parameters=None):
+        self.statements.append((statement, parameters))
         return _EmptyResult()
 
 
@@ -86,6 +86,56 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
             summary = graph.overview()
             self.assertTrue(summary["available"])
             self.assertIn("перестройте граф", summary["warning"].lower())
+
+    def test_media_strings_are_passed_as_bound_parameters(self):
+        graph = GraphStore()
+        connection = _FakeConnection(None)
+        graph.conn = connection
+        graph.add_media(
+            41,
+            r"C:\\Архив\\МЖД 2023\\РЖД 'BALKONER'.jpg",
+            'Поезд "Ласточка"',
+            "Текст с 'кавычками' и \\ обратным слэшем",
+            "МЖД 2023",
+            r"C:\\Архив\\МЖД 2023",
+            ["РЖД", "вокзал"],
+        )
+
+        media_merge, parameters = connection.statements[0]
+        self.assertIn("$id", media_merge)
+        self.assertIn("$path", media_merge)
+        self.assertNotIn("BALKONER", media_merge)
+        self.assertEqual(parameters["path"], r"C:\\Архив\\МЖД 2023\\РЖД 'BALKONER'.jpg")
+        self.assertEqual(parameters["name"], 'Поезд "Ласточка"')
+        self.assertEqual(parameters["description"], "Текст с 'кавычками' и \\ обратным слэшем")
+        self.assertTrue(all(isinstance(statement, str) for statement, _params in connection.statements))
+        self.assertTrue(all(params is None or isinstance(params, dict) for _statement, params in connection.statements))
+
+    def test_transient_write_conflict_is_retried_with_short_jitter(self):
+        class ConflictOnceConnection(_FakeConnection):
+            def __init__(self, database):
+                super().__init__(database)
+                self.fail_once = True
+
+            def execute(self, statement, parameters=None):
+                self.statements.append((statement, parameters))
+                if self.fail_once:
+                    self.fail_once = False
+                    raise RuntimeError("Write-write conflict of updating the same row")
+                return _EmptyResult()
+
+        graph = GraphStore()
+        connection = ConflictOnceConnection(None)
+        graph.conn = connection
+        with patch("app.services.stores.time.sleep") as sleep:
+            graph.add_group_link(41, 5, 'Группа "РЖД"')
+
+        self.assertEqual(len(connection.statements), 3)
+        sleep.assert_called_once()
+        delay = sleep.call_args.args[0]
+        self.assertGreaterEqual(delay, 0.05)
+        self.assertLessEqual(delay, 0.15)
+        self.assertEqual(connection.statements[0][1]["name"], 'Группа "РЖД"')
 
     def test_existing_fallback_directory_is_not_deleted_or_overwritten(self):
         with tempfile.TemporaryDirectory() as temp_dir:
