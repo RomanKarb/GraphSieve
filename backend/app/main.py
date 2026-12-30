@@ -125,6 +125,13 @@ def migrate_existing_database():
             "CREATE INDEX IF NOT EXISTS ix_transcript_segments_media_id ON transcript_segments(media_id)",
             "CREATE INDEX IF NOT EXISTS ix_media_files_nsfw_final_score ON media_files(nsfw_final_score)",
             "CREATE INDEX IF NOT EXISTS ix_media_files_is_raw ON media_files(is_raw)",
+            "CREATE INDEX IF NOT EXISTS ix_media_created_type_status ON media_files(created_at, media_type, status)",
+            "CREATE INDEX IF NOT EXISTS ix_media_type_nsfw_created ON media_files(media_type, is_nsfw, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_media_status_created ON media_files(status, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_media_nsfw_created ON media_files(is_nsfw, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_group_files_group_file ON group_files(group_id, file_id)",
+            "CREATE INDEX IF NOT EXISTS ix_media_events_file_event ON media_events(file_id, event_id)",
+            "CREATE INDEX IF NOT EXISTS ix_transcript_media_start ON transcript_segments(media_id, start_seconds)",
         ):
             try:
                 conn.execute(text(index_sql))
@@ -374,6 +381,11 @@ async def shutdown():
     watcher.stop()
     if processor.running:
         processor.stop()
+    try:
+        # Drain the bounded Qdrant upsert buffer before closing the local service.
+        processor.vectors.flush()
+    except Exception as exc:
+        print(f'[GraphSieve] Qdrant flush during shutdown failed: {exc}')
 
 
 @app.websocket('/ws/status')
