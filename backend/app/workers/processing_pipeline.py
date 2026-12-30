@@ -1267,8 +1267,17 @@ class ProcessingPipelineMixin:
             rows = db.execute(
                 select(
                     MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.tags,
-                    MediaFile.semantic_note, MediaFile.ai_media_type, MediaFile.is_adult,
-                ).where(MediaFile.is_missing.is_(False)).order_by(MediaFile.id)
+                    MediaFile.semantic_note, MediaFile.ai_media_type, MediaFile.is_adult, MediaFile.description,
+                ).where(
+                    MediaFile.is_missing.is_(False),
+                    or_(
+                        MediaFile.semantic_note != "",
+                        MediaFile.description != "",
+                        MediaFile.tags != "[]",
+                        MediaFile.transcript != "",
+                        MediaFile.ocr_text != "",
+                    ),
+                ).order_by(MediaFile.id)
             ).all()
 
             folder_counts = Counter()
@@ -1296,7 +1305,7 @@ class ProcessingPipelineMixin:
             catalog_roots.sort(reverse=True)
 
             for row in rows:
-                media_id, path, name, raw_tags, note, media_type, is_adult = row
+                media_id, path, name, raw_tags, note, media_type, is_adult, old_description = row
                 if bool(is_adult):
                     continue
                 total += 1
@@ -1317,7 +1326,7 @@ class ProcessingPipelineMixin:
                 except (TypeError, ValueError):
                     media_tags = []
                 clean_tags = [str(value).strip().casefold() for value in media_tags if str(value).strip()]
-                clean_note = str(note or "").strip()
+                clean_note = " ".join(str(note or old_description or "").split())[:500]
                 for tag in clean_tags:
                     tag_counts[tag] += 1
                 if clean_note:
@@ -1403,7 +1412,7 @@ class ProcessingPipelineMixin:
                     options={
                         "temperature": 0.2,
                         "num_ctx": 8192,
-                        "num_predict": 2200 if bool(getattr(settings, "grouping_thinking", False)) else 1200,
+                        "num_predict": 3500 if bool(getattr(settings, "grouping_thinking", False)) else 3000,
                         "repeat_penalty": 1.2,
                         "repeat_last_n": 128,
                     },
