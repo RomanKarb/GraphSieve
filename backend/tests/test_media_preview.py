@@ -18,7 +18,7 @@ from app.services.metadata import extract_image_metadata
 
 class MediaImageProfileTests(unittest.TestCase):
     def test_profile_limits_are_explicit_and_bounded(self):
-        self.assertEqual(image_profile_limits("ocr"), (2048, 4_000_000, 92))
+        self.assertEqual(image_profile_limits("ocr"), (4096, 8_000_000, 95))
         self.assertEqual(image_profile_limits("faces"), (2048, 4_000_000, 92))
         self.assertEqual(image_profile_limits("thumbnail"), (640, 640 * 640, 82))
         self.assertEqual(image_profile_limits("lightbox"), (2048, 4_000_000, 92))
