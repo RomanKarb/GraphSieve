@@ -41,6 +41,38 @@ class OCRTests(unittest.TestCase):
         self.assertFalse(captured["EngineConfig.onnxruntime.use_cuda"])
         self.assertEqual(captured["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"], 0)
 
+    def test_cuda_policy_prefers_gpu_in_balanced_and_is_strict_in_gpu_mode(self):
+        from app.services import analysis
+        from app.services.resource_scheduler import scheduler
+
+        previous_mode = settings.compute_device_mode
+        previous_dll_handles = analysis._OCR_DLL_HANDLES
+        try:
+            settings.compute_device_mode = "balanced"
+            with (
+                patch.object(analysis, "_OCR_DLL_HANDLES", []),
+                patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                    get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                )}),
+                patch.object(scheduler, "snapshot", return_value=SimpleNamespace(
+                    gpu_total_mb=6144, gpu_used_mb=2048
+                )),
+            ):
+                self.assertEqual(analysis._ocr_cuda_decision(), (True, False))
+
+            settings.compute_device_mode = "gpu"
+            with (
+                patch.object(analysis, "_OCR_DLL_HANDLES", []),
+                patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
+                    get_available_providers=lambda: ["CPUExecutionProvider"]
+                )}),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "CUDAExecutionProvider"):
+                    analysis._ocr_cuda_decision()
+        finally:
+            settings.compute_device_mode = previous_mode
+            analysis._OCR_DLL_HANDLES = previous_dll_handles
+
     def test_workload_presets_select_fast_balanced_and_maximum_ocr_profiles(self):
         from app.services.analysis import _ocr_workload_profile
 
@@ -79,9 +111,11 @@ class OCRTests(unittest.TestCase):
 
         previous_enabled = settings.enable_ocr
         previous_preset = settings.workload_preset
+        previous_profile = settings.ocr_profile
         try:
             settings.enable_ocr = True
             settings.workload_preset = "balanced"
+            settings.ocr_profile = "auto"
             with (
                 patch.object(analysis, "_ocr_pixels", side_effect=lambda path, profile: (
                     image_calls.append(profile) or (image, 1280, 900)
@@ -94,6 +128,7 @@ class OCRTests(unittest.TestCase):
         finally:
             settings.enable_ocr = previous_enabled
             settings.workload_preset = previous_preset
+            settings.ocr_profile = previous_profile
 
         self.assertEqual((text, status, blocks), ("", "skipped", []))
         self.assertIn("быстрым скринингом", message)
