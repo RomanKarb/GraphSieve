@@ -389,7 +389,12 @@ class OllamaService:
         )
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
-        generation_options["num_ctx"] = 2048
+        if thinking_role == "vision":
+            generation_options["num_ctx"] = max(8192, int(generation_options.get("num_ctx") or 0))
+            generation_options["repeat_penalty"] = 1.25
+            generation_options["repeat_last_n"] = 128
+        else:
+            generation_options.setdefault("num_ctx", 2048)
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
@@ -623,20 +628,11 @@ class OllamaService:
                         thinking_supported = await self._model_supports_thinking(client, selected_model)
                         thinking = requested_thinking and thinking_supported
                     if thinking_role == "vision":
-                        if thinking:
-                            default_tokens = 1500
-                            max_tokens = 1500
-                        elif thinking_override is False:
-                            # One compact retry may use a slightly larger budget,
-                            # while keeping the reasoning channel disabled.
-                            default_tokens = 1024
-                            max_tokens = 1024
-                        else:
-                            default_tokens = 768
-                            max_tokens = 768
+                        default_tokens = 2200 if thinking else 1200
+                        max_tokens = 2200 if thinking else 1200
                     else:
                         default_tokens = 512
-                        max_tokens = 512
+                        max_tokens = 4096
                     requested_tokens = int(generation_options.get("num_predict") or default_tokens)
                     generation_options["num_predict"] = max(32, min(max_tokens, requested_tokens))
                     request_started_at = time.monotonic()
@@ -864,7 +860,7 @@ class OllamaService:
             del image_bytes
 
             vision_thinking = bool(getattr(settings, "vision_thinking", False))
-            first_attempt_tokens = 1500 if vision_thinking else 768
+            first_attempt_tokens = 2200 if vision_thinking else 1200
             self.trace(
                 "-> Прочитан Think Mode из актуальных runtime settings",
                 media_id=media_id,
@@ -876,29 +872,32 @@ class OllamaService:
 
             base_prompt = (
                 "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
-                "Поля: description (1–3 содержательных предложения о видимой сцене), objects (массив конкретных объектов), "
-                "tags (3–8 коротких тегов), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, "
-                "пейзаж, мем, игровой скриншот, фото, видео), visible_text (только уверенно читаемый текст), "
-                "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, обычная одежда, "
-                "медицинские/художественные изображения сами по себе не считаются 18+), adult_confidence (число 0..1), "
-                "adult_reason (коротко по-русски). Если сцена простая, всё равно заполни description и scene. "
-                "Не возвращай пустой объект и не используй Markdown. Учитывай имя файла и контекст каталога как подсказки, "
-                "но не считай их доказательством содержимого. Не называй людей по имени, не угадывай точное место и дату. "
-                "Отделяй факт от предположения. Не выдумывай детали, которых нельзя уверенно увидеть. "
-                "Возвращай компактные значения без длинных списков.\n"
+                "Поля: description (живое содержательное описание в 3–5 предложениях: действие, передний и задний план, "
+                "обстановка, освещение/время суток/погода только если различимы, настроение, заметные детали одежды, техники "
+                "или интерьера и контекст происходящего), objects (массив из 3–8 коротких названий объектов без координат, "
+                "bbox_2d, position и числовых массивов), tags (6–12 точных поисковых тегов), scene (краткая тема сцены), "
+                "semantic_note (одна короткая фраза о месте, событии или теме для смысловой группировки архива), "
+                "media_type (один тип: скриншот, документ, портрет, пейзаж, мем, игровой скриншот, фото, видео), "
+                "visible_text (только уверенно читаемый текст), adult_content (true только при явной наготе/сексуальном "
+                "контенте для взрослых; купальники, обычная одежда, медицинские/художественные изображения сами по себе "
+                "не считаются 18+), adult_confidence (число 0..1), adult_reason (коротко по-русски). "
+                "Не начинай описание с канцелярских фраз «На изображении представлено/видно». Не повторяй один объект "
+                "несколько раз и не описывай его расположение координатами. Не возвращай пустой объект и не используй Markdown. "
+                "Учитывай имя файла и папку как подсказку, но не как доказательство. Не называй людей по имени, не угадывай "
+                "точное место и дату. Отделяй факт от предположения, не выдумывай невидимые детали.\\n"
                 f"Контекст из имени и пути файла: {context or Path(path).name}"
             )
             compact_retry_instruction = (
-                "Предыдущий ответ не поместился в лимит или не образовал валидный JSON. "
-                "Ответь максимально кратко и ёмко, сократи description до 1–2 коротких предложений, "
-                "оставь только самые важные объекты и 3–5 тегов, не повторяй инструкции. "
-                "Верни только компактный валидный JSON-объект с закрывающей фигурной скобкой.\n\n"
+                "Предыдущая генерация оборвалась или вернула невалидный JSON. Сожми ответ без потери главного: "
+                "ровно 2 коротких предложения в description, не более 4 объектов (только названия, никаких координат "
+                "или position/bbox), 3–5 тегов и одна короткая semantic_note. Видимый текст оставь только если он "
+                "действительно читается. Не дублируй объекты. Верни только полный валидный JSON с закрывающей скобкой.\\n\\n"
             )
 
             for attempt in range(2):
                 is_retry = attempt == 1
                 prompt = (compact_retry_instruction + base_prompt) if is_retry else base_prompt
-                num_predict = 1024 if is_retry else first_attempt_tokens
+                num_predict = (1200 if is_retry else first_attempt_tokens) if (not vision_thinking or is_retry) else first_attempt_tokens
                 attempt_context = {
                     "media_id": media_id,
                     "file_name": file_label,
@@ -922,9 +921,11 @@ class OllamaService:
                         settings.vision_model,
                         [encoded],
                         options={
-                            "temperature": 0.1,
-                            "num_ctx": 2048,
+                            "temperature": 0.2,
+                            "num_ctx": 8192,
                             "num_predict": num_predict,
+                            "repeat_penalty": 1.25,
+                            "repeat_last_n": 128,
                         },
                         thinking_role="vision",
                         stream_context=attempt_context,
