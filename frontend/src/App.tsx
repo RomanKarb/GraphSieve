@@ -402,6 +402,18 @@ function Gallery({notify,currentUser}:any){
  useEffect(()=>{setBusy(true);setItems([]);load(1).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))},[type]);
  useEffect(()=>{const onChange=()=>load(1).catch(()=>{});window.addEventListener('rosh:library-changed',onChange);return()=>window.removeEventListener('rosh:library-changed',onChange)},[type,q]);
  useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then(setSelected).catch(()=>{})},[selected?.id]);
+ useEffect(()=>{
+   const params=new URLSearchParams(window.location.search);
+   const mediaId=Number(params.get('faceMediaId'));
+   if(!mediaId)return;
+   let active=true;
+   const seekTo=Math.max(0,Number(params.get('t')||0));
+   api.mediaDetail(mediaId).then((media:any)=>{
+     if(active&&media)setSelected({...media,seek_to:seekTo});
+     if(active)window.history.replaceState({},'',window.location.pathname);
+   }).catch((error:any)=>notify(error.message||'Не удалось открыть выбранное медиа.'));
+   return()=>{active=false};
+ },[]);
  const more=async()=>{if(scrollFast||loadingMore||page>=pages)return;setLoadingMore(true);try{await load(page+1,true)}catch(e:any){notify(e.message)}finally{setLoadingMore(false)}};
  useEffect(()=>{const node=document.getElementById('photo-load-sentinel');if(!node||page>=pages)return;const io=new IntersectionObserver(es=>{if(es.some(x=>x.isIntersecting)&&!scrollFast)more()},{rootMargin:'850px'});io.observe(node);return()=>io.disconnect()},[page,pages,loadingMore,scrollFast]);
  const toggleFavorite=async(f:any)=>{try{const next=!f.is_favorite;await api.setMediaFavorite(f.id,next);const updated={...f,is_favorite:next};setItems(v=>v.map(x=>x.id===f.id?updated:x));setSelected(updated);notify(next?'Добавлено в избранное':'Удалено из избранного')}catch(e:any){notify(e.message)}};

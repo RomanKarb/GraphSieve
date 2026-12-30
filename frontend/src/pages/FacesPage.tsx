@@ -495,7 +495,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                   {mode === 'faces' ? (
                     <img className="faces-region-image" src={region.thumbnail_url} alt={region.name} loading="lazy" />
                   ) : (
-                    <a className="faces-full-media" href={region.content_url ? region.content_url + (region.media_type === 'video' && region.frame_time != null ? '#t=' + region.frame_time : '') : '#'} target="_blank" rel="noreferrer">
+                    <a className="faces-full-media" href={'/gallery?faceMediaId=' + region.file_id + '&t=' + (region.media_type === 'video' && region.frame_time != null ? region.frame_time : 0)} target="_blank" rel="noreferrer">
                       {region.media_thumbnail_url
                         ? <img src={region.media_thumbnail_url} alt={region.name} loading="lazy" />
                         : <div className="faces-media-placeholder"><ImageIcon size={24} /></div>}
