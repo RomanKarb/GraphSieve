@@ -227,7 +227,7 @@ def _rapid_ocr_engine():
         _RAPID_OCR = RapidOCR(
             rec_model_path=str(model_path),
             rec_keys_path=str(dictionary_path),
-            det_limit_side_len=2560,
+            det_limit_side_len=4096,
             det_unclip_ratio=OCR_DET_UNCLIP_RATIO,
         )
         return _RAPID_OCR
