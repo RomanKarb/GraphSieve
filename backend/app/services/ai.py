@@ -394,28 +394,56 @@ class OllamaService:
         token_tail = deque(maxlen=12)
         response_parts: list[str] = []
         succeeded = False
+        request_started_at = time.monotonic()
+        first_token_at: float | None = None
+        stream_state = {
+            "done": False,
+            "done_reason": None,
+            "eval_count": 0,
+            "output_chunks": 0,
+            "json_closed_early": False,
+        }
 
         async def publish(kind: str, **fields):
             if not stream_context:
                 return
             try:
                 from app.services.realtime import hub
-                await hub.publish({
-                    "type": f"ollama.generation.{kind}",
-                    "media_id": media_id,
-                    "file_name": file_name,
-                    "generation_started_at": started_at,
-                    "started_at": started_at,
-                    "is_final": is_final,
-                    **fields,
-                })
+                await asyncio.wait_for(
+                    hub.publish({
+                        "type": f"ollama.generation.{kind}",
+                        "media_id": media_id,
+                        "file_name": file_name,
+                        "generation_started_at": started_at,
+                        "started_at": started_at,
+                        "is_final": is_final,
+                        **fields,
+                    }),
+                    timeout=2.5,
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                # A disconnected UI must never fail local media analysis.
-                pass
+                # Realtime delivery is observational only; it must never hold inference.
+                logger.exception(
+                    "Ollama realtime event delivery failed: kind=%s media_id=%s file=%s",
+                    kind, media_id, file_name,
+                )
 
         async def on_fragment(fragment: str, is_thinking: bool = False):
+            nonlocal first_token_at
             if not fragment:
                 return
+            if first_token_at is None:
+                first_token_at = time.monotonic()
+                self.trace(
+                    "-> Получен первый токен",
+                    media_id=media_id,
+                    file_name=file_name,
+                    ttft_seconds=round(first_token_at - request_started_at, 3),
+                    thinking=is_thinking,
+                )
+            stream_state["output_chunks"] += 1
             if is_thinking:
                 token_tail.append(fragment)
             else:
@@ -428,7 +456,7 @@ class OllamaService:
                 tail="".join(token_tail),
             )
 
-        async def consume_native(client, url: str, request_payload: dict, mode: str):
+        async def consume_native(client, url: str, request_payload: dict, mode: str, *, stop_on_json: bool = False):
             async with client.stream("POST", url, json=request_payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -439,6 +467,9 @@ class OllamaService:
                     try:
                         item = json.loads(line)
                     except (TypeError, ValueError):
+                        logger.warning("Ollama stream returned malformed NDJSON: %r", line[:500])
+                        continue
+                    if not isinstance(item, dict):
                         continue
                     if item.get("error"):
                         raise RuntimeError(str(item["error"]))
@@ -449,7 +480,31 @@ class OllamaService:
                         message = item.get("message") or {}
                         await on_fragment(str(message.get("thinking") or ""), True)
                         await on_fragment(str(message.get("content") or ""), False)
-                    if item.get("done"):
+
+                    if item.get("done") is True:
+                        stream_state["done"] = True
+                        stream_state["done_reason"] = item.get("done_reason")
+                        stream_state["eval_count"] = int(item.get("eval_count") or stream_state["output_chunks"])
+                        self.trace(
+                            "-> Получен done=True",
+                            media_id=media_id,
+                            file_name=file_name,
+                            tokens=stream_state["eval_count"],
+                            elapsed_seconds=round(time.monotonic() - request_started_at, 3),
+                            done_reason=stream_state["done_reason"],
+                        )
+                        break
+
+                    # A structured Vision response is complete as soon as the root
+                    # object closes. Do not spend the remaining token budget on spaces.
+                    if stop_on_json and _complete_json_object("".join(response_parts)):
+                        stream_state["json_closed_early"] = True
+                        self.trace(
+                            "-> Получен полный JSON-объект; закрываю stream без ожидания хвостовых пробелов",
+                            media_id=media_id,
+                            file_name=file_name,
+                            output_chunks=stream_state["output_chunks"],
+                        )
                         break
             return "".join(response_parts)
 
@@ -462,24 +517,53 @@ class OllamaService:
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
-                    if not data or data == "[DONE]":
+                    if not data:
                         continue
+                    if data == "[DONE]":
+                        stream_state["done"] = True
+                        self.trace(
+                            "-> Получен done=True ([DONE])",
+                            media_id=media_id,
+                            file_name=file_name,
+                            tokens=stream_state["output_chunks"],
+                            elapsed_seconds=round(time.monotonic() - request_started_at, 3),
+                        )
+                        break
                     try:
                         item = json.loads(data)
-                        delta = (item.get("choices") or [{}])[0].get("delta") or {}
+                        choice = (item.get("choices") or [{}])[0]
+                        delta = choice.get("delta") or {}
                     except (TypeError, ValueError, IndexError):
+                        logger.warning("Ollama OpenAI stream returned malformed SSE data: %r", data[:500])
                         continue
                     await on_fragment(str(delta.get("reasoning_content") or delta.get("thinking") or ""), True)
                     await on_fragment(str(delta.get("content") or ""), False)
+                    if choice.get("finish_reason") is not None:
+                        stream_state["done"] = True
+                        self.trace(
+                            "-> Получен terminal finish_reason",
+                            media_id=media_id,
+                            file_name=file_name,
+                            finish_reason=choice.get("finish_reason"),
+                            elapsed_seconds=round(time.monotonic() - request_started_at, 3),
+                        )
+                        break
             return "".join(response_parts)
 
         await publish("started", model=selected_model)
         try:
-            async with _OLLAMA_INFERENCE_SEMAPHORE:
-                async with self._http_client(httpx.Timeout(600.0, connect=15.0)) as client:
+            async with _ollama_inference_slot():
+                async with self._http_client(httpx.Timeout(connect=15.0, read=20.0, write=30.0, pool=15.0)) as client:
                     thinking_supported = await self._model_supports_thinking(client, selected_model)
                     thinking = requested_thinking and thinking_supported
-                    generation_options["num_predict"] = max(64, min(1200, int(generation_options.get("num_predict") or (1200 if thinking else 400))))
+                    request_started_at = time.monotonic()
+                    self.trace(
+                        "-> Старт запроса в Ollama для файла",
+                        media_id=media_id,
+                        file_name=file_name,
+                        model=selected_model,
+                        response_format=response_format or "text",
+                    )
                     system_prompt = "/no_think" if not thinking else ""
                     payload = {
                         "model": selected_model,
