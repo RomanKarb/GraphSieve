@@ -1730,6 +1730,15 @@ class OllamaService:
                     if not self._is_missing_endpoint(native_error):
                         raise
                     native_empty = f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
+                except (ValueError, TypeError, AttributeError) as native_parse_error:
+                    native_empty = (
+                        "HTTP 200, но тело /api/chat имеет невалидную JSON-структуру: "
+                        + ensure_str(native_parse_error, max_length=400)
+                    )
+                    logger.warning(
+                        "Ollama /api/chat returned malformed JSON; trying OpenAI-compatible fallback: model=%s error=%s",
+                        selected_model, native_parse_error, exc_info=True,
+                    )
 
                 openai_messages = []
                 for message in chat_messages:
@@ -1797,7 +1806,13 @@ class OllamaService:
                     json=openai_payload,
                 )
                 response.raise_for_status()
-                openai_body = response.json()
+                try:
+                    openai_body = response.json()
+                except (ValueError, TypeError) as openai_parse_error:
+                    raise RuntimeError(
+                        "Ollama OpenAI-compatible Chat endpoint вернул невалидный JSON: "
+                        + ensure_str(openai_parse_error, max_length=400)
+                    ) from openai_parse_error
                 if not isinstance(openai_body, dict):
                     openai_body = {}
                 choices = openai_body.get("choices") or []
