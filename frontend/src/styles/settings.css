@@ -496,3 +496,13 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 }
 
 
+
+
+/* Compact independent Thinking Mode switches on the model configuration page. */
+.thinking-toggle-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;margin:12px 0 18px}
+.thinking-toggle{min-width:0;min-height:74px;padding:13px 15px}
+.thinking-toggle>span{display:flex;flex-direction:column;gap:5px;min-width:0;flex:1}
+.thinking-toggle b{font-size:11px}
+.thinking-toggle small{font-size:10px;line-height:1.45}
+.thinking-toggle .switch-control{flex:0 0 44px}
+@media(max-width:850px){.thinking-toggle-grid{grid-template-columns:1fr}}

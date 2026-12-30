@@ -7,7 +7,11 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/rosh_memory.db"
     ollama_url: str = "http://127.0.0.1:11434"
     # Release the last-used model from RAM/VRAM shortly after inference.
-    ollama_keep_alive: str = "30s"
+    ollama_keep_alive: str = "15m"
+    # Independent inference reasoning policies for each workload.
+    vision_thinking: bool = False
+    assistant_thinking: bool = True
+    grouping_thinking: bool = False
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "media_memory"
     qdrant_local: bool = True

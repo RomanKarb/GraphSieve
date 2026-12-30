@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2,AlertCircle,Cpu,Shield} from 'lucide-react';
+import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2,AlertCircle,Cpu,Shield,Terminal} from 'lucide-react';
 import {api} from '../lib/api';
 
+function formatEta(seconds:number){
+ const value=Math.max(0,Math.round(Number(seconds)||0));
+ if(value<60)return `${value} с`;
+ const minutes=Math.floor(value/60),remaining=value%60;
+ if(minutes<60)return `${minutes} мин ${remaining} с`;
+ const hours=Math.floor(minutes/60),rest=minutes%60;
+ return `${hours} ч ${rest} мин`;
+}
 function statusLabel(value:string){
  const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
@@ -39,7 +47,70 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const [selectedStage,setSelectedStage]=useState(1);
  const [stageSummaryLoading,setStageSummaryLoading]=useState(false);
  const [stageRestartBusy,setStageRestartBusy]=useState(false);
+ const [ollamaTail,setOllamaTail]=useState('');
+ const [ollamaStartedAt,setOllamaStartedAt]=useState<number|null>(null);
+ const [ollamaFileName,setOllamaFileName]=useState('');
+ const [ollamaFullOpen,setOllamaFullOpen]=useState(false);
+ const [ollamaFullOutput,setOllamaFullOutput]=useState('');
+ const [ollamaDurations,setOllamaDurations]=useState<number[]>([]);
+ const [ollamaNow,setOllamaNow]=useState(Date.now());
+ const ollamaMediaIdRef=useRef<number|string|null>(null);
+ const ollamaCurrentFileKeyRef=useRef('');
+ const ollamaStartedRef=useRef<number|null>(null);
+ const ollamaFullOpenRef=useRef(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
+ useEffect(()=>{
+  const onOllamaEvent=(event:Event)=>{
+   const data=(event as CustomEvent).detail||{};
+   if(data.type==='ollama.generation.started'){
+    const incomingId=data.media_id??null;
+    const isNewFile=incomingId!==null&&incomingId!==ollamaMediaIdRef.current;
+    if(isNewFile){
+     ollamaMediaIdRef.current=incomingId;
+     ollamaStartedRef.current=null;
+     setOllamaTail('');
+     setOllamaFullOutput('');
+     setOllamaFullOpen(false);
+     ollamaFullOpenRef.current=false;
+    }
+    const started=Number(data.started_at||data.generation_started_at||0)*1000||Date.now();
+    if(ollamaStartedRef.current===null){
+     ollamaStartedRef.current=started;
+     setOllamaStartedAt(started);
+    }
+    setOllamaFileName(data.file_name||'');
+   }else if(data.type==='ollama.generation.token'){
+    setOllamaTail(String(data.tail||data.token||'').slice(-1200));
+    if(ollamaFullOpenRef.current){
+     const fragment=(data.thinking?'[THINKING] ':'')+String(data.token||'');
+     setOllamaFullOutput(previous=>(previous+fragment).slice(-200000));
+    }
+   }else if(data.type==='ollama.generation.completed'&&data.is_final){
+    const duration=ollamaStartedRef.current!==null
+     ?Math.max(0,(Date.now()-ollamaStartedRef.current)/1000)
+     :Math.max(0,Number(data.elapsed_seconds||0));
+    setOllamaDurations(previous=>[...previous,duration].filter(value=>value>0).slice(-30));
+    ollamaStartedRef.current=null;
+    setOllamaStartedAt(null);
+    ollamaFullOpenRef.current=false;
+    setOllamaFullOpen(false);
+    setOllamaFullOutput('');
+   }else if(data.type==='ollama.generation.failed'){
+    ollamaStartedRef.current=null;
+    setOllamaStartedAt(null);
+    ollamaFullOpenRef.current=false;
+    setOllamaFullOpen(false);
+    setOllamaFullOutput('');
+   }
+  };
+  window.addEventListener('rosh:ollama-generation',onOllamaEvent);
+  return()=>window.removeEventListener('rosh:ollama-generation',onOllamaEvent);
+ },[]);
+ useEffect(()=>{
+  if(ollamaStartedAt===null)return;
+  const timer=window.setInterval(()=>setOllamaNow(Date.now()),250);
+  return()=>window.clearInterval(timer);
+ },[ollamaStartedAt]);
  useEffect(()=>{
   if(!errorOpen)return;
   const previousOverflow=document.body.style.overflow;
@@ -243,11 +314,30 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  // Per-catalog processing status is refreshed by /processing/catalogs and is
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
+ const currentFileKey=String(current.media_id??current.file_id??current.path??current.name??current.job_id??'');
+ useEffect(()=>{
+  if(!currentFileKey)return;
+  if(ollamaCurrentFileKeyRef.current&&ollamaCurrentFileKeyRef.current!==currentFileKey){
+   setOllamaTail('');
+   setOllamaFullOutput('');
+   setOllamaFullOpen(false);
+   ollamaFullOpenRef.current=false;
+  }
+  ollamaCurrentFileKeyRef.current=currentFileKey;
+ },[currentFileKey]);
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
  const liveStage=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
   ?(liveStageSummary.data?.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
   :null;
  const liveStageName=current.stage_label||liveStage?.label||statusLabel(current.stage);
+ const ollamaAverage=ollamaDurations.length
+  ?ollamaDurations.reduce((sum,value)=>sum+value,0)/ollamaDurations.length
+  :0;
+ const ollamaElapsed=ollamaStartedAt!==null
+  ?Math.max(0,(ollamaNow-ollamaStartedAt)/1000)
+  :(ollamaDurations.length?ollamaDurations[ollamaDurations.length-1]:0);
+ const ollamaRemaining=Number(liveStage?.remaining??activeCatalog?.ai_queued??0);
+ const ollamaEta=ollamaAverage>0&&ollamaRemaining>0?formatEta(ollamaAverage*ollamaRemaining):'—';
  const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
@@ -390,6 +480,23 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    </div>}
    {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
    {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
+   {stageIsAi&&<div className="ollama-live-widget">
+    <div className="ollama-live-heading">
+     <div><b>{ollamaFileName||current.name||'Текущий файл'}</b><small>Потоковая генерация Ollama · {ollamaStartedAt!==null?'генерация выполняется':'ожидание генерации'}</small></div>
+     <div className="ollama-live-stats">
+      <span>Текущий файл: <b>{ollamaElapsed.toFixed(1)}с</b></span>
+      <span>{ollamaAverage>0?`~${ollamaAverage.toFixed(1)}с/файл · Осталось: ~${ollamaEta}`:'Собираю статистику скорости · ETA появится после первых файлов'}</span>
+     </div>
+    </div>
+    <div className="ollama-token-tail"><span>OLLAMA</span><code>{ollamaTail||'Ожидаю токены текущего файла…'}</code></div>
+    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=true;setOllamaFullOutput('');setOllamaFullOpen(true)}}><Terminal size={14}/> Полный вывод ИИ</button></div>
+    {ollamaFullOpen&&createPortal(<div className="ollama-output-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget){ollamaFullOpenRef.current=false;setOllamaFullOpen(false);setOllamaFullOutput('')}}}>
+     <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
+      <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current.name||'Текущий файл'} · поток существует только в памяти этой страницы</small></div><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=false;setOllamaFullOpen(false);setOllamaFullOutput('')}}><X size={15}/> Закрыть</button></header>
+      <pre>{ollamaFullOutput||'Поток начнёт отображаться с момента открытия окна.'}</pre>
+     </section>
+    </div>,document.body)}
+   </div>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
     <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}

@@ -67,3 +67,27 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
 }
 
 
+
+
+/* Live Ollama streaming: bounded token tail and ephemeral full-output dialog. */
+.ollama-live-widget{display:flex;flex-direction:column;gap:10px;margin-top:12px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--accent) 25%,var(--border));border-radius:13px;background:color-mix(in srgb,var(--panel) 92%,var(--accent) 8%);min-width:0}
+.ollama-live-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap}
+.ollama-live-heading>div:first-child{display:flex;flex-direction:column;gap:3px;min-width:0}
+.ollama-live-heading b{font-size:11px;color:var(--text);overflow-wrap:anywhere}
+.ollama-live-heading small{font-size:9px;color:var(--muted)}
+.ollama-live-stats{display:flex;gap:12px;flex-wrap:wrap;justify-content:flex-end;color:var(--muted);font-size:10px}
+.ollama-live-stats b{color:var(--accent);font-variant-numeric:tabular-nums}
+.ollama-token-tail{display:flex;align-items:flex-start;gap:10px;min-width:0;padding:9px 10px;border-radius:9px;background:rgba(5,9,16,.48);border:1px solid var(--border)}
+.ollama-token-tail>span{flex:0 0 auto;color:var(--accent);font-size:9px;font-weight:800;letter-spacing:.08em}
+.ollama-token-tail code{min-width:0;max-height:54px;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--text);font-size:10px;line-height:1.55}
+.ollama-live-actions{display:flex;justify-content:flex-end}
+.ollama-live-actions button{display:inline-flex;align-items:center;gap:7px}
+.ollama-output-backdrop{position:fixed;inset:0;z-index:1200;display:grid;place-items:center;padding:20px;background:rgba(4,8,15,.78);backdrop-filter:blur(8px)}
+.ollama-output-modal{display:flex;flex-direction:column;width:min(900px,100%);max-height:min(82vh,760px);overflow:hidden;border:1px solid var(--border);border-radius:16px;background:var(--panel);box-shadow:0 24px 80px rgba(0,0,0,.4)}
+.ollama-output-modal header{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:15px 17px;border-bottom:1px solid var(--border)}
+.ollama-output-modal header>div{display:flex;flex-direction:column;gap:4px;min-width:0}
+.ollama-output-modal header b{font-size:13px}
+.ollama-output-modal header small{font-size:10px;color:var(--muted)}
+.ollama-output-modal header button{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
+.ollama-output-modal pre{margin:0;padding:17px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);font:11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(max-width:650px){.ollama-live-heading{display:block}.ollama-live-stats{justify-content:flex-start;margin-top:8px}.ollama-output-backdrop{padding:9px}.ollama-output-modal{max-height:90vh}}

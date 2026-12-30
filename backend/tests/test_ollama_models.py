@@ -48,6 +48,45 @@ class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
 
 
+class OllamaThinkingOutputTests(unittest.TestCase):
+    def test_parse_json_discards_think_blocks(self):
+        raw = '<think>Reasoning must not reach the JSON parser.</think>\\n{"description":"Семейный снимок","tags":["семья"]}'
+        parsed = OllamaService.parse_json(raw)
+        self.assertEqual(parsed["description"], "Семейный снимок")
+        self.assertEqual(parsed["tags"], ["семья"])
+
+
+class OllamaThinkingCapabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_thinking_capability_is_read_from_show_metadata(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json = Mock(return_value={"thinking": {"values": [False, True]}})
+        client = Mock()
+        client.post = AsyncMock(return_value=response)
+
+        supported = await service._model_supports_thinking(client, "custom-qwen")
+
+        self.assertTrue(supported)
+        client.post.assert_awaited_once_with(
+            "http://127.0.0.1:11434/api/show", json={"model": "custom-qwen"}
+        )
+
+    async def test_explicit_no_thinking_capability_overrides_model_name(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json = Mock(return_value={"thinking": {"values": [False]}})
+        client = Mock()
+        client.post = AsyncMock(return_value=response)
+
+        supported = await service._model_supports_thinking(client, "qwen3:8b")
+
+        self.assertFalse(supported)
+
+
 class OllamaNetworkMessageTests(unittest.TestCase):
     def test_dns_errors_are_translated_to_actionable_russian_message(self):
         message = ollama_error_message(

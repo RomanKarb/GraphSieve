@@ -304,7 +304,8 @@ class GraphIntelligence:
                     raw = await ai.generate(
                         _prompt(catalog, rows, existing_categories),
                         model=settings.text_model,
-                        options={"temperature": 0.1},
+                        options={"temperature": 0.2},
+                        thinking_role="grouping",
                     )
                     assignments = _parse_assignments(raw, rows)
                     categories: dict[str, dict] = {}
