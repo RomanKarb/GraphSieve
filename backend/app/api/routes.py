@@ -3988,17 +3988,30 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             except Exception:
                 segment_rows=[]
 
-    fts_rows=[]
+    fts_rows_by_source={"name_path":[],"ocr":[],"transcript":[],"vision":[]}
     if tokens:
         try:
-            fts_query=' OR '.join('"'+token.replace('"','""')+'"' for token in tokens)
-            fts_rows=db.execute(
-                sql_text("SELECT rowid, bm25(media_search_fts) FROM media_search_fts "
-                         "WHERE media_search_fts MATCH :query ORDER BY bm25(media_search_fts) LIMIT 250"),
-                {"query":fts_query}
-            ).all()
+            # FTS5 column filters keep the source weights independent instead of
+            # giving every hit from OCR, speech and vision the same fixed score.
+            fts_columns={
+                "name_path":("name","path"),
+                "ocr":("ocr_text",),
+                "transcript":("transcript",),
+                "vision":("description",),
+            }
+            for source, columns in fts_columns.items():
+                source_query=" OR ".join(
+                    f'{column} : "'+token.replace('"','""')+'"'
+                    for column in columns for token in tokens
+                )
+                rows=db.execute(
+                    sql_text("SELECT rowid, bm25(media_search_fts) FROM media_search_fts "
+                             "WHERE media_search_fts MATCH :query ORDER BY bm25(media_search_fts) LIMIT 250"),
+                    {"query":source_query}
+                ).all()
+                fts_rows_by_source[source]=[int(row[0]) for row in rows]
         except Exception:
-            fts_rows=[]
+            fts_rows_by_source={"name_path":[],"ocr":[],"transcript":[],"vision":[]}
 
     # Strict mode keeps exact database/text filters only. Wide mode expands the
     # semantic candidate pool; hybrid uses the balanced default candidate count.
@@ -4066,26 +4079,31 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         for index,item in enumerate(rows):
             item_id=int(item if isinstance(item,(int,str)) else item.id)
             score_map[item_id]=score_map.get(item_id,0.0)+weight/(60.0+index+1)
-    lexical_ranked=sorted(lexical,key=lambda f:(
-        0 if core.casefold() in (f.name or '').casefold() else
-        1 if core.casefold() in (f.path or '').casefold() else
-        2 if core.casefold() in (f.transcript or '').casefold() else 3
-    ))
+    lexical_ranked=sorted(
+        [item for item in lexical if
+         core.casefold() in (item.name or '').casefold() or core.casefold() in (item.path or '').casefold()],
+        key=lambda f:(
+            0 if core.casefold() in (f.name or '').casefold() else 1
+        )
+    )
     add_ranked(lexical_ranked,1.3)
-    # Independent OCR and scene/description ranks let users tune the four
-    # semantic sources without changing exact name/path matching.
+    add_ranked(fts_rows_by_source["name_path"],1.3)
+    # Rank independent FTS columns and LIKE fallbacks with the same source
+    # weights so the sliders materially change the relative contribution.
     ocr_rows=db.scalars(stmt.where(MediaFile.ocr_text.ilike(core_pattern)).limit(250)).unique().all()
     vision_rows=db.scalars(stmt.where(or_(
         MediaFile.description.ilike(core_pattern), MediaFile.tags.ilike(core_pattern)
     )).limit(250)).unique().all()
-    add_ranked([int(row[0]) for row in fts_rows],1.0)
+    add_ranked(fts_rows_by_source["ocr"],source_weights["ocr"])
     add_ranked([item.id for item in ocr_rows],source_weights["ocr"])
+    add_ranked(fts_rows_by_source["transcript"],source_weights["whisper"])
     best_segments={}
     for segment in segment_rows:
         current=best_segments.get(segment.media_id)
         if current is None or segment.start_seconds<current.start_seconds:
             best_segments[segment.media_id]=segment
     add_ranked(list(best_segments.keys()),source_weights["whisper"])
+    add_ranked(fts_rows_by_source["vision"],source_weights["vision"])
     add_ranked([item.id for item in vision_rows],source_weights["vision"] * 0.6)
     add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),source_weights["vision"])
     graph_entity_ids=[]
