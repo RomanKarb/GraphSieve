@@ -1154,7 +1154,7 @@ class OllamaService:
             logger.warning("%s", error)
             return {
                 "description": "", "objects": [], "tags": [], "scene": "",
-                "media_type": "", "visible_text": "", "adult_content": False,
+                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
                 "adult_confidence": 0.0, "adult_reason": "",
             }
         try:
@@ -1166,7 +1166,7 @@ class OllamaService:
                 raise ValueError("Корневой JSON-ответ Ollama должен быть объектом.")
             for key, default in [
                 ("description", ""), ("objects", []), ("tags", []), ("scene", ""),
-                ("media_type", ""), ("visible_text", ""), ("adult_content", False),
+                ("semantic_note", ""), ("media_type", ""), ("visible_text", ""), ("adult_content", False),
                 ("adult_confidence", 0.0), ("adult_reason", ""),
             ]:
                 data.setdefault(key, default)
@@ -1180,7 +1180,7 @@ class OllamaService:
                 raise
             return {
                 "description": text, "objects": [], "tags": [], "scene": "",
-                "media_type": "", "visible_text": "", "adult_content": False,
+                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
                 "adult_confidence": 0.0, "adult_reason": "",
             }
     async def embed(self, text: str, model: str | None = None):
