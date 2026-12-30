@@ -72,6 +72,19 @@ export function Models({Empty,formatBytes}:any){
    if(d.status==='error')setPulling(false);
   }
  };window.addEventListener('rosh:model-pull',onPull);return()=>{window.removeEventListener('rosh:model-pull',onPull);if(hideTimer)window.clearTimeout(hideTimer)}},[activePull,activePullRole]);
+ const save=async()=>{
+  setSaving(true);
+  try{
+   const saved=await api.saveModelConfig(cfg);
+   setCfg(saved);
+   setConfigDirty(false);
+   setMessage('Настройки сохранены');
+  }catch(e:any){
+   setMessage(e.message);
+  }finally{
+   setSaving(false);
+  }
+ };
  const startPull=async(name:string,roleKey?:string)=>{
   const model=name.trim();if(!model)return;
   setActivePull(model);setActivePullRole(roleKey||null);setPulling(true);
@@ -141,7 +154,7 @@ export function Models({Empty,formatBytes}:any){
    return <div className="model-config" key={key}>
     <span>{label}</span><small>{desc}</small>
     <select value={selectedName||''} onChange={e=>updateConfig(key,e.target.value)}>
-     <option value={cfg[key]||''}>{cfg[key]||'Модель не выбрана'} {selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
+     <option value={selectedName||''}>{cfg[key]||'Модель не выбрана'} {selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
      {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(cfg[key])).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
     </select>
     {selectedModel?<span className="badge completed">✓ Модель установлена</span>:<button className="subtle-btn" disabled={!data.connected||pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
