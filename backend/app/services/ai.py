@@ -764,6 +764,7 @@ class OllamaService:
                                 'media_id': media_id, 'file_name': file_name or Path(path).name,
                                 'is_final': False,
                             },
+                            response_format="json",
                         )
                     else:
                         # Try the non-streaming chat API first. Some Ollama builds
@@ -773,6 +774,7 @@ class OllamaService:
                                 [{'role':'user','content':prompt,'images':[encoded]}],
                                 model=settings.vision_model, think=False,
                                 options={'temperature':0.1,'num_ctx':2048,'num_predict':512},
+                                response_format="json",
                             )
                         except Exception as chat_error:
                             last_error=str(chat_error)[:1000]
@@ -795,6 +797,7 @@ class OllamaService:
                                     'is_final': is_final,
                                 },
                                 thinking_override=False,
+                                response_format="json",
                             )
                 except Exception as attempt_error:
                     last_error=str(attempt_error)[:1000]
@@ -804,7 +807,22 @@ class OllamaService:
                     )
                     last_raw=""
 
-                result = self.parse_json(last_raw)
+                try:
+                    result = self.parse_json(last_raw, strict=True)
+                    self.trace(
+                        "-> JSON распарсен успешно",
+                        media_id=media_id,
+                        file_name=file_name or Path(path).name,
+                        response_chars=len(str(last_raw or "")),
+                        attempt=attempt + 1,
+                    )
+                except Exception as parse_error:
+                    last_error = str(parse_error)[:1000]
+                    logger.exception(
+                        "Ollama Vision JSON parse failed: media_id=%s file=%s attempt=%s",
+                        media_id, file_name or Path(path).name, attempt + 1,
+                    )
+                    continue
                 meaningful = any((
                     str(result.get("description") or "").strip(),
                     str(result.get("scene") or "").strip(),
@@ -857,7 +875,7 @@ class OllamaService:
                 options={'temperature': 0.2, 'num_ctx': 2048, 'num_predict': 384},
                 thinking_role='vision',
             )
-            data = self.parse_json(raw)
+            data = self.parse_json(raw, strict=True)
             score = data.get("nsfw_score", data.get("score"))
             if score is None:
                 if '"adult_content"' not in raw and "'adult_content'" not in raw:
@@ -884,18 +902,44 @@ class OllamaService:
                 gc.collect()
 
     @staticmethod
-    def parse_json(raw:str):
-        if not raw: return {'description':'','objects':[],'tags':[],'scene':'','visible_text':''}
-        # Qwen3/Qwen3.5 may prepend private reasoning; never feed it to JSON parsing.
-        raw = re.sub(r'(?is)<think>.*?</think>', '', str(raw)).strip()
+    def parse_json(raw: str, *, strict: bool = False):
+        text = re.sub(r"(?is)<think>.*?</think>", "", str(raw or "")).strip()
+        if not text:
+            error = ValueError("Ollama вернула пустой ответ вместо JSON.")
+            if strict:
+                raise error
+            logger.warning("%s", error)
+            return {
+                "description": "", "objects": [], "tags": [], "scene": "",
+                "media_type": "", "visible_text": "", "adult_content": False,
+                "adult_confidence": 0.0, "adult_reason": "",
+            }
         try:
-            start=raw.find('{'); end=raw.rfind('}')+1
-            data=json.loads(raw[start:end]) if start>=0 and end>start else None
-            if isinstance(data,dict):
-                for key,default in [('description',''),('objects',[]),('tags',[]),('scene',''),('media_type',''),('visible_text',''),('adult_content',False),('adult_confidence',0.0),('adult_reason','')]: data.setdefault(key,default)
-                return data
-        except Exception: pass
-        return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','media_type':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
+            start = text.find("{")
+            if start < 0:
+                raise ValueError("В ответе Ollama не найден JSON-объект.")
+            data, _end = json.JSONDecoder().raw_decode(text, start)
+            if not isinstance(data, dict):
+                raise ValueError("Корневой JSON-ответ Ollama должен быть объектом.")
+            for key, default in [
+                ("description", ""), ("objects", []), ("tags", []), ("scene", ""),
+                ("media_type", ""), ("visible_text", ""), ("adult_content", False),
+                ("adult_confidence", 0.0), ("adult_reason", ""),
+            ]:
+                data.setdefault(key, default)
+            return data
+        except Exception as exc:
+            logger.warning(
+                "Ollama JSON parsing failed (strict=%s, response_chars=%s): %s",
+                strict, len(text), exc, exc_info=True,
+            )
+            if strict:
+                raise
+            return {
+                "description": text, "objects": [], "tags": [], "scene": "",
+                "media_type": "", "visible_text": "", "adult_content": False,
+                "adult_confidence": 0.0, "adult_reason": "",
+            }
     async def embed(self,text:str,model:str|None=None):
         self.base = self.refresh_base()
         selected_model=model or settings.embedding_model
