@@ -2550,13 +2550,45 @@ def processing_stage_summary(
         for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
     }
 
-    face_done = face_counts.get("completed", 0)
-    face_processing = face_counts.get("processing", 0)
-    face_errors = face_counts.get("error", 0)
-    # A file without a FaceScanJob has not been analyzed yet. Include it in the
-    # remaining/queued figures instead of treating an empty queue as 100% done.
-    face_untracked = max(0, face_total - sum(face_counts.values()))
-    face_pending = face_counts.get("pending", 0) + face_untracked + face_counts.get("cancelled", 0)
+    scan_file_states = db.execute(
+        select(FaceScanJob.file_id, FaceScanJob.status)
+        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+        .where(*face_media_filters, *( [scope_filter] if scope_filter is not None else [] ))
+    ).all()
+    detected_file_ids = set(db.scalars(
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "detected")
+        .where(scope_filter) if scope_filter is not None else
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "detected")
+    ).all())
+    region_error_file_ids = set(db.scalars(
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "error")
+        .where(scope_filter) if scope_filter is not None else
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "error")
+    ).all())
+    scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
+    scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
+    face_processing_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "processing"}
+    # A detection pass alone is not full completion: any un-vectorized or failed
+    # SFace region keeps its source file unfinished in stage 8.
+    face_error_file_ids = scan_error_file_ids | region_error_file_ids
+    face_done_file_ids = {
+        file_id for file_id, status in scan_status_by_file.items()
+        if status == "completed"
+        and file_id not in detected_file_ids
+        and file_id not in region_error_file_ids
+    }
+    face_done = len(face_done_file_ids)
+    face_processing = len(face_processing_file_ids)
+    face_errors = len(face_error_file_ids)
+    face_pending = max(0, face_total - face_done - face_processing - face_errors)
     face_status = face_worker.status()
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
@@ -2854,10 +2886,16 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'ai_current_file':ai_current.get('name') if ai_is_current else '',
             'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
         })
+    current_payload={k:v for k,v in display_current.items() if k not in {'resources'}}
+    if current_payload:
+        current_payload['stage_total']=8
+    ai_current_payload={k:v for k,v in ai_current.items() if k not in {'resources'}}
+    if ai_current_payload:
+        ai_current_payload['stage_total']=8
     return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
-            'current':{k:v for k,v in display_current.items() if k not in {'resources'}},
+            'current':current_payload,
             'current_catalog':({'id':current_catalog.id,'name':current_catalog.name,'path':current_catalog.path} if current_catalog else None),
-            'ai_current':{k:v for k,v in ai_current.items() if k not in {'resources'}},
+            'ai_current':ai_current_payload,
             'hash_current':{k:v for k,v in hash_current.items() if k not in {'resources'}},
             'paused':bool(processor.paused or hash_worker.paused)}
 
