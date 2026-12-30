@@ -33,18 +33,17 @@ def _ensure_ocr_resolution(image):
 
 
 def _ocr_pixels(path: str):
-    """Encode the original/RAW as bounded JPEG-92 entirely in memory for OCR."""
+    """Decode a bounded original/RAW raster without a lossy JPEG round-trip."""
     import numpy as np
-    from io import BytesIO
-    from PIL import Image, ImageEnhance, ImageOps
-    from app.services.media_preview import prepare_media_image_bytes
-    encoded = prepare_media_image_bytes(path, "ocr")
-    with Image.open(BytesIO(encoded)) as image:
-        rgb = image.convert("RGB")
+    from PIL import ImageEnhance, ImageOps
+    from app.services.media_preview import open_media_image
+
+    with open_media_image(path, "ocr") as source:
+        rgb = source.convert("RGB")
         gray = rgb.convert("L")
         low, high = gray.getextrema()
         gray.close()
-        # Only stretch genuinely low-dynamic-range scans; preserve already crisp originals.
+        # Preserve normal scans; stretch only genuinely flat/low-contrast images.
         if high - low < 200:
             enhanced = ImageOps.autocontrast(rgb, cutoff=0.5)
             rgb.close()
@@ -53,8 +52,140 @@ def _ocr_pixels(path: str):
         rgb.close()
         pixels = np.array(sharpened, copy=True)
         sharpened.close()
-    del encoded
     return pixels, int(pixels.shape[1]), int(pixels.shape[0])
+
+
+def _ocr_preprocessing_variants(pixels):
+    """Create bounded alternatives for faded/dot-matrix print; never mutate source pixels."""
+    import cv2
+    import numpy as np
+
+    gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    adaptive = cv2.adaptiveThreshold(
+        clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9
+    )
+    # A 2x2 close reconnects small separated printer dots without using a
+    # broad dilation that can merge neighbouring glyphs.
+    ink = cv2.bitwise_not(adaptive)
+    closed_ink = cv2.morphologyEx(
+        ink, cv2.MORPH_CLOSE, np.ones((2, 2), dtype=np.uint8), iterations=1
+    )
+    closed = cv2.bitwise_not(closed_ink)
+    variants = [
+        ("adaptive-clahe", cv2.cvtColor(adaptive, cv2.COLOR_GRAY2RGB)),
+        ("dot-matrix-close", cv2.cvtColor(closed, cv2.COLOR_GRAY2RGB)),
+    ]
+    del gray, clahe, adaptive, ink, closed_ink, closed
+    return variants
+
+
+def _ocr_quality(text: str, blocks: list[dict]) -> dict:
+    """Score OCR output using confidence and mixed-script corruption signals."""
+    tokens = re.findall(r"[A-Za-zА-Яа-яЁё]+", str(text or ""))
+    mixed = sum(
+        bool(re.search(r"[A-Za-z]", token)) and bool(re.search(r"[А-Яа-яЁё]", token))
+        for token in tokens
+    )
+    mixed_ratio = mixed / max(1, len(tokens))
+    confidence_values = []
+    for block in blocks or []:
+        try:
+            confidence_values.append(max(0.0, min(1.0, float(block.get("confidence", 0.0)))))
+        except (TypeError, ValueError):
+            continue
+    mean_confidence = sum(confidence_values) / max(1, len(confidence_values))
+    score = mean_confidence - min(0.65, mixed_ratio * 0.70)
+    if len(re.sub(r"\s+", "", str(text or ""))) < 4:
+        score -= 0.30
+    return {
+        "score": score,
+        "confidence": mean_confidence,
+        "mixed_script_ratio": mixed_ratio,
+    }
+
+
+def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[dict]]:
+    blocks, text_lines = [], []
+    for item in result or []:
+        if not item or len(item) < 3:
+            continue
+        try:
+            polygon = item[0]
+            recognized = normalize_ocr_text(item[1]).strip()
+            confidence = float(item[2] or 0)
+            if not recognized:
+                continue
+            points = [(float(point[0]), float(point[1])) for point in polygon]
+            if not points:
+                continue
+            left, top = min(p[0] for p in points), min(p[1] for p in points)
+            right, bottom = max(p[0] for p in points), max(p[1] for p in points)
+        except (TypeError, ValueError, IndexError):
+            continue
+        left = max(0.0, min(float(width), left))
+        top = max(0.0, min(float(height), top))
+        right = max(left, min(float(width), right))
+        bottom = max(top, min(float(height), bottom))
+        blocks.append({
+            "text": recognized,
+            "x": left / max(1, width),
+            "y": top / max(1, height),
+            "width": (right - left) / max(1, width),
+            "height": (bottom - top) / max(1, height),
+            "confidence": max(0.0, min(1.0, confidence)),
+        })
+        text_lines.append(recognized)
+    return normalize_ocr_text("\n".join(text_lines)), blocks
+
+
+def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str, list[dict]]:
+    """Run one Tesseract layout pass and convert word boxes into line blocks."""
+    import pytesseract
+    from pytesseract import Output
+
+    data = pytesseract.image_to_data(
+        pixels, lang="rus+eng", config=config, output_type=Output.DICT
+    )
+    lines = {}
+    for index, value in enumerate(data.get("text", [])):
+        recognized = normalize_ocr_text(value).strip()
+        if not recognized:
+            continue
+        try:
+            confidence = max(0.0, min(1.0, float(data["conf"][index]) / 100.0))
+        except (TypeError, ValueError, KeyError):
+            confidence = 0.0
+        key = (
+            int(data["block_num"][index]),
+            int(data["par_num"][index]),
+            int(data["line_num"][index]),
+        )
+        line = lines.setdefault(key, {
+            "words": [], "left": [], "top": [], "right": [], "bottom": [], "confidence": []
+        })
+        line["words"].append(recognized)
+        left, top = int(data["left"][index]), int(data["top"][index])
+        line["left"].append(left)
+        line["top"].append(top)
+        line["right"].append(left + int(data["width"][index]))
+        line["bottom"].append(top + int(data["height"][index]))
+        line["confidence"].append(confidence)
+
+    blocks = []
+    for line in lines.values():
+        left, top = min(line["left"]), min(line["top"])
+        right, bottom = max(line["right"]), max(line["bottom"])
+        blocks.append({
+            "text": " ".join(line["words"]),
+            "x": max(0.0, min(1.0, left / max(1, width))),
+            "y": max(0.0, min(1.0, top / max(1, height))),
+            "width": max(0.0, min(1.0, (right - left) / max(1, width))),
+            "height": max(0.0, min(1.0, (bottom - top) / max(1, height))),
+            "confidence": sum(line["confidence"]) / max(1, len(line["confidence"])),
+        })
+    text = normalize_ocr_text("\n".join(block["text"] for block in blocks))
+    return text, blocks
 
 
 def _rapid_ocr_engine():
@@ -86,7 +217,7 @@ def _rapid_ocr_engine():
 
 
 def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[dict]]:
-    """Recognize Russian/English text and return normalized selectable rectangles."""
+    """Run Cyrillic PP-OCRv5, retry suspicious text with safe image variants and Tesseract."""
     if not settings.enable_ocr:
         return "", "skipped", "OCR отключён в настройках.", []
     try:
@@ -94,91 +225,106 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
     except Exception as exc:
         return "", "error", f"Не удалось открыть изображение для OCR: {exc}", []
 
+    candidates = []
     rapid_error = ""
+    engine = None
     try:
         engine = _rapid_ocr_engine()
         result, _elapsed = engine(pixels)
-        blocks, text_lines = [], []
-        for item in result or []:
-            if not item or len(item) < 3:
-                continue
-            polygon, recognized, confidence = item[0], normalize_ocr_text(item[1]).strip(), float(item[2] or 0)
-            if not recognized:
-                continue
-            points = [(float(point[0]), float(point[1])) for point in polygon]
-            left, top = min(p[0] for p in points), min(p[1] for p in points)
-            right, bottom = max(p[0] for p in points), max(p[1] for p in points)
-            # Keep expanded/unclipped detector geometry inside the source image.
-            left, top = max(0.0, min(float(width), left)), max(0.0, min(float(height), top))
-            right, bottom = max(left, min(float(width), right)), max(top, min(float(height), bottom))
-            blocks.append({
-                "text": recognized,
-                "x": left / max(1, width),
-                "y": top / max(1, height),
-                "width": (right - left) / max(1, width),
-                "height": (bottom - top) / max(1, height),
-                "confidence": max(0.0, min(1.0, float(confidence))),
-            })
-            text_lines.append(recognized)
-        return normalize_ocr_text("\n".join(text_lines)), "completed", "RapidOCR ONNX: Cyrillic PP-OCRv3 + cyrillic_dict.txt (rus+eng).", blocks
+        text, blocks = _rapid_result_to_blocks(result, width, height)
+        if text:
+            candidates.append(("RapidOCR PP-OCRv5 · original", text, blocks, _ocr_quality(text, blocks)))
     except Exception as exc:
         rapid_error = str(exc)
-        logger.warning("RapidOCR Cyrillic recognition unavailable; trying Tesseract fallback: %s", exc)
+        logger.warning("RapidOCR PP-OCRv5 failed; trying fallback OCR: %s", exc)
 
-    try:
-        import pytesseract
-        from pytesseract import Output
-        if not module_registry.is_enabled("tesseract"):
-            detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
-            return "", "unavailable", detail + "Модуль Tesseract отключён или не установлен.", []
-        configured = module_registry.state.get("paths", {}).get("tesseract")
-        if configured and Path(configured).is_file():
-            pytesseract.pytesseract.tesseract_cmd = configured
-        elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
-            pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
-        else:
-            binary = module_registry.binary_path("tesseract", "tesseract")
-            if not binary or not Path(binary).is_file():
-                detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
-                return "", "unavailable", detail + "Не найдены кириллическая модель RapidOCR или исполняемый файл Tesseract.", []
-            pytesseract.pytesseract.tesseract_cmd = binary
-        data = pytesseract.image_to_data(pixels, lang="rus+eng", output_type=Output.DICT)
-        lines = {}
-        for index, value in enumerate(data.get("text", [])):
-            recognized = normalize_ocr_text(value).strip()
-            if not recognized:
-                continue
-            try:
-                confidence = max(0.0, min(1.0, float(data["conf"][index]) / 100.0))
-            except (TypeError, ValueError, KeyError):
-                confidence = 0.0
-            key = (int(data["block_num"][index]), int(data["par_num"][index]), int(data["line_num"][index]))
-            line = lines.setdefault(key, {"words": [], "left": [], "top": [], "right": [], "bottom": [], "confidence": []})
-            line["words"].append(recognized)
-            left, top = int(data["left"][index]), int(data["top"][index])
-            line["left"].append(left)
-            line["top"].append(top)
-            line["right"].append(left + int(data["width"][index]))
-            line["bottom"].append(top + int(data["height"][index]))
-            line["confidence"].append(confidence)
-        blocks = []
-        for line in lines.values():
-            left, top = min(line["left"]), min(line["top"])
-            right, bottom = max(line["right"]), max(line["bottom"])
-            blocks.append({
-                "text": " ".join(line["words"]),
-                "x": max(0.0, min(1.0, left / max(1, width))),
-                "y": max(0.0, min(1.0, top / max(1, height))),
-                "width": max(0.0, min(1.0, (right - left) / max(1, width))),
-                "height": max(0.0, min(1.0, (bottom - top) / max(1, height))),
-                "confidence": sum(line["confidence"]) / max(1, len(line["confidence"])),
-            })
-        status_message = "Tesseract rus+eng." if not rapid_error else f"Tesseract rus+eng (fallback после RapidOCR: {rapid_error[:160]})."
-        return normalize_ocr_text("\n".join(block["text"] for block in blocks)), "completed", status_message, blocks
-    except Exception as exc:
-        detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
-        return "", "unavailable", detail + f"Для Tesseract необходимы языковые данные rus+eng: {exc}", []
+    best = max(candidates, key=lambda item: item[3]["score"], default=None)
+    needs_retry = (
+        best is None
+        or best[3]["confidence"] < 0.90
+        or best[3]["mixed_script_ratio"] >= 0.02
+    )
 
+    # Do not pay for extra inference on clean output. If the result looks like
+    # Latin/Cyrillic glyph confusion, retry with contrast-adaptive and dot-close
+    # views while keeping the exact same bounded dimensions.
+    if engine is not None and needs_retry:
+        try:
+            for variant_name, variant_pixels in _ocr_preprocessing_variants(pixels):
+                try:
+                    result, _elapsed = engine(variant_pixels)
+                    text, blocks = _rapid_result_to_blocks(result, width, height)
+                    if text:
+                        candidates.append((
+                            f"RapidOCR PP-OCRv5 · {variant_name}",
+                            text, blocks, _ocr_quality(text, blocks)
+                        ))
+                except Exception as exc:
+                    logger.debug("OCR preprocessing variant %s failed: %s", variant_name, exc)
+        except Exception as exc:
+            logger.debug("Could not build dot-matrix OCR variants: %s", exc)
+
+    best = max(candidates, key=lambda item: item[3]["score"], default=None)
+    needs_tesseract = (
+        best is None
+        or best[3]["confidence"] < 0.90
+        or best[3]["mixed_script_ratio"] >= 0.02
+    )
+    tesseract_error = ""
+    if needs_tesseract:
+        try:
+            import pytesseract
+            if module_registry.is_enabled("tesseract"):
+                configured = module_registry.state.get("paths", {}).get("tesseract")
+                if configured and Path(configured).is_file():
+                    pytesseract.pytesseract.tesseract_cmd = configured
+                elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
+                    pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+                else:
+                    binary = module_registry.binary_path("tesseract", "tesseract")
+                    if not binary or not Path(binary).is_file():
+                        raise RuntimeError("Не найден исполняемый файл Tesseract.")
+                    pytesseract.pytesseract.tesseract_cmd = binary
+
+                for psm in (6, 11):
+                    try:
+                        text, blocks = _tesseract_result(
+                            pixels, width, height, f"--oem 1 --psm {psm}"
+                        )
+                        if text:
+                            candidates.append((
+                                f"Tesseract rus+eng · PSM {psm}",
+                                text, blocks, _ocr_quality(text, blocks)
+                            ))
+                    except Exception as exc:
+                        tesseract_error = str(exc)
+            else:
+                tesseract_error = "Модуль Tesseract отключён."
+        except Exception as exc:
+            tesseract_error = str(exc)
+
+    best = max(candidates, key=lambda item: item[3]["score"], default=None)
+    if best is None:
+        details = "; ".join(part for part in (rapid_error, tesseract_error) if part)
+        return "", "unavailable", (
+            "Не удалось получить текст ни одним доступным OCR-движком. " + details
+        )[:1200], []
+
+    label, text, blocks, quality = best
+    warning = ""
+    if quality["confidence"] < 0.90 or quality["mixed_script_ratio"] >= 0.02:
+        warning = (
+            f" Предупреждение: результат сомнительный "
+            f"(уверенность {quality['confidence']:.2f}, "
+            f"смешанных алфавитов в словах {quality['mixed_script_ratio']:.0%}); "
+            "проверьте исходник или установите Tesseract."
+        )
+    return (
+        normalize_ocr_text(text),
+        "completed",
+        f"{label}; quality={quality['score']:.3f}.{warning}",
+        blocks,
+    )
 
 def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
     """Run bounded, Cyrillic-aware OCR and release per-image buffers immediately."""
