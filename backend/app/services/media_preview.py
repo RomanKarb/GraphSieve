@@ -81,9 +81,9 @@ def should_collect_image_garbage(path: str | Path) -> bool:
 def limit_image(image: Image.Image, profile: str = "vision") -> Image.Image:
     """Return a detached RGB image under both the profile's edge and pixel caps.
 
-    Images are only reduced, never enlarged. OCR receives an 8 MP / 4608 px
-    budget so long tickets retain their original glyph sampling; face and
-    vision consumers keep their stricter independent limits.
+    Images are only reduced, never enlarged. OCR has separate 1280 px screening,
+    3072 px balanced and 4096 px maximum profiles; face and vision consumers
+    keep their stricter independent limits.
     """
     max_side, max_pixels, _quality = image_profile_limits(profile)
     oriented = ImageOps.exif_transpose(image)
