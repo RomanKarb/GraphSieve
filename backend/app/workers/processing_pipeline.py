@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, func
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
@@ -216,13 +216,18 @@ class ProcessingPipelineMixin:
 
     def _catalog_stage_barrier(self, db, catalog_id):
         """Keep all files phase-aligned; retry failed files only after their stage's main pass ends."""
-        active_query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
-            Job.status.in_(("queued", "processing")),
-            MediaFile.is_missing.is_(False),
+        latest_jobs = select(func.max(Job.id).label("job_id")).group_by(Job.file_id).subquery()
+        active_query = (
+            select(Job)
+            .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+            .join(MediaFile, Job.file_id == MediaFile.id)
+            .where(Job.status.in_(("queued", "processing")), MediaFile.is_missing.is_(False))
         )
-        failed_query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
-            Job.status == "error",
-            MediaFile.is_missing.is_(False),
+        failed_query = (
+            select(Job)
+            .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+            .join(MediaFile, Job.file_id == MediaFile.id)
+            .where(Job.status == "error", MediaFile.is_missing.is_(False))
         )
         scope = catalog_path_filter(db, catalog_id)
         if scope is not None:
@@ -878,7 +883,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        all_text='\n'.join(x for x in [description, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = str(result.get('semantic_note') or '').strip()
+        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
@@ -933,7 +939,8 @@ class ProcessingPipelineMixin:
                 media=db.get(MediaFile,file_id)
                 tags=json.loads(media.tags or "[]")
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":tags, "scene":media.scene or "", "visible_text":media.ocr_text or "",
+                        "tags":tags, "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                        "visible_text":media.ocr_text or "",
                         "adult_content":bool(media.is_adult), "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
                 description=(media.description or '').strip()
@@ -947,7 +954,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        all_text='\n'.join(x for x in [description, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = str(result.get('semantic_note') or '').strip()
+        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
@@ -1277,12 +1285,30 @@ class ProcessingPipelineMixin:
                 "Природа и пейзажи": ("лес", "пейзаж", "море", "пляж", "река", "горы", "природа", "landscape", "forest"),
             }
 
+            catalog_roots = []
+            for catalog in db.scalars(select(Catalog)).all():
+                try:
+                    root = os.path.normcase(os.path.abspath(str(catalog.path or "")))
+                    if root:
+                        catalog_roots.append((len(root), root, str(catalog.name or Path(root).name)))
+                except (OSError, TypeError, ValueError):
+                    continue
+            catalog_roots.sort(reverse=True)
+
             for row in rows:
                 media_id, path, name, raw_tags, note, media_type, is_adult = row
                 if bool(is_adult):
                     continue
                 total += 1
+                normalized_path = os.path.normcase(os.path.abspath(str(path or "")))
                 parent = Path(str(path or '')).parent.name or "Без папки"
+                for _root_length, root_path, root_name in catalog_roots:
+                    try:
+                        if os.path.commonpath((normalized_path, root_path)) == root_path:
+                            parent = root_name
+                            break
+                    except (OSError, ValueError):
+                        continue
                 folder_counts[parent] += 1
                 try:
                     media_tags = json.loads(raw_tags or "[]")
@@ -1448,9 +1474,10 @@ class ProcessingPipelineMixin:
                 )
                 db.add(group)
                 db.flush()
-                for matched_id in matches:
-                    db.add(GroupFile(group_id=group.id, file_id=matched_id, source="archive-ai"))
-                created.append({"name": name, "files": len(matches)})
+                if settings.auto_fill_groups:
+                    for matched_id in matches:
+                        db.add(GroupFile(group_id=group.id, file_id=matched_id, source="archive-ai"))
+                created.append({"name": name, "files": len(matches) if settings.auto_fill_groups else 0})
 
             db.commit()
             self.ai.trace(
@@ -1656,6 +1683,7 @@ class ProcessingPipelineMixin:
                     "objects": [],
                     "tags": [],
                     "scene": "",
+                    "semantic_note": "",
                     "visible_text": ocr_context,
                     "adult_content": False,
                     "adult_confidence": 0.0,
