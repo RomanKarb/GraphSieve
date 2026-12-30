@@ -61,46 +61,51 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
   const onOllamaEvent=(event:Event)=>{
-   const data=(event as CustomEvent).detail||{};
-   if(data.type==='ollama.generation.started'){
-    const incomingId=data.media_id??null;
-    const isNewFile=incomingId!==null&&incomingId!==ollamaMediaIdRef.current;
-    if(isNewFile){
-     ollamaMediaIdRef.current=incomingId;
+   try{
+    const data=(event as CustomEvent<any>)?.detail||{};
+    if(data?.type==='ollama.generation.started'){
+     const incomingId=data?.media_id??null;
+     const isNewFile=incomingId!==null&&incomingId!==ollamaMediaIdRef.current;
+     if(isNewFile){
+      ollamaMediaIdRef.current=incomingId;
+      ollamaStartedRef.current=null;
+      setOllamaTail('');
+      const label=String(data?.file_name||'Текущий файл');
+      setOllamaFullOutput(`--- ${label} ---\\n`);
+     }
+     const started=Number(data?.started_at||data?.generation_started_at||0)*1000||Date.now();
+     if(ollamaStartedRef.current===null){
+      ollamaStartedRef.current=started;
+      setOllamaStartedAt(started);
+     }
+     setOllamaFileName(String(data?.file_name||''));
+    }else if(data?.type==='ollama.generation.token'){
+     const token=String(data?.token??'');
+     setOllamaTail(String(data?.tail??token).slice(-1200));
+     if(token){
+      const fragment=(data?.thinking?'[THINKING] ':'')+token;
+      setOllamaFullOutput(previous=>(String(previous||'')+fragment).slice(-400000));
+     }
+    }else if(data?.type==='ollama.generation.completed'&&data?.is_final){
+     const duration=ollamaStartedRef.current!==null
+      ?Math.max(0,(Date.now()-ollamaStartedRef.current)/1000)
+      :Math.max(0,Number(data?.elapsed_seconds||0));
+     setOllamaDurations(previous=>[...previous,duration].filter(value=>Number.isFinite(value)&&value>0).slice(-30));
      ollamaStartedRef.current=null;
-     setOllamaTail('');
-     setOllamaFullOutput('');
-     setOllamaFullOpen(false);
-     ollamaFullOpenRef.current=false;
+     setOllamaStartedAt(null);
+     setOllamaFullOutput(previous=>(String(previous||'')+'\\n\\n[Генерация завершена]').slice(-400000));
+     // Keep the dialog and buffer open: the final answer is often the most useful part.
+    }else if(data?.type==='ollama.generation.failed'){
+     ollamaStartedRef.current=null;
+     setOllamaStartedAt(null);
+     const error=String(data?.error||'Ollama завершила запрос ошибкой или HTTP 400 без подробного сообщения.');
+     setOllamaFullOutput(previous=>(String(previous||'')+`\\n\\n[Ошибка генерации: ${error}]`).slice(-400000));
+     setOllamaTail(previous=>(String(previous||'')||error).slice(-1200));
     }
-    const started=Number(data.started_at||data.generation_started_at||0)*1000||Date.now();
-    if(ollamaStartedRef.current===null){
-     ollamaStartedRef.current=started;
-     setOllamaStartedAt(started);
-    }
-    setOllamaFileName(data.file_name||'');
-   }else if(data.type==='ollama.generation.token'){
-    setOllamaTail(String(data.tail||data.token||'').slice(-1200));
-    if(ollamaFullOpenRef.current){
-     const fragment=(data.thinking?'[THINKING] ':'')+String(data.token||'');
-     setOllamaFullOutput(previous=>(previous+fragment).slice(-200000));
-    }
-   }else if(data.type==='ollama.generation.completed'&&data.is_final){
-    const duration=ollamaStartedRef.current!==null
-     ?Math.max(0,(Date.now()-ollamaStartedRef.current)/1000)
-     :Math.max(0,Number(data.elapsed_seconds||0));
-    setOllamaDurations(previous=>[...previous,duration].filter(value=>value>0).slice(-30));
-    ollamaStartedRef.current=null;
-    setOllamaStartedAt(null);
-    ollamaFullOpenRef.current=false;
-    setOllamaFullOpen(false);
-    setOllamaFullOutput('');
-   }else if(data.type==='ollama.generation.failed'){
-    ollamaStartedRef.current=null;
-    setOllamaStartedAt(null);
-    ollamaFullOpenRef.current=false;
-    setOllamaFullOpen(false);
-    setOllamaFullOutput('');
+   }catch(error){
+    console.error('GraphSieve: Ollama live output handler failed',error);
+    const message=error instanceof Error?error.message:String(error||'unknown error');
+    setOllamaFullOutput(previous=>(String(previous||'')+`\\n[Ошибка отображения потока: ${message}]`).slice(-400000));
    }
   };
   window.addEventListener('rosh:ollama-generation',onOllamaEvent);
@@ -505,13 +510,14 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      </div>
     </div>
     <div className="ollama-token-tail"><span>OLLAMA</span><code>{ollamaTail||'Ожидаю токены текущего файла…'}</code></div>
-    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=true;setOllamaFullOutput('');setOllamaFullOpen(true)}}><Terminal size={14}/> Полный вывод ИИ</button></div>
-    {ollamaFullOpen&&createPortal(<div className="ollama-output-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget){ollamaFullOpenRef.current=false;setOllamaFullOpen(false);setOllamaFullOutput('')}}}>
-     <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
-      <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current.name||'Текущий файл'} · поток существует только в памяти этой страницы</small></div><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=false;setOllamaFullOpen(false);setOllamaFullOutput('')}}><X size={15}/> Закрыть</button></header>
-      <pre>{ollamaFullOutput||'Поток начнёт отображаться с момента открытия окна.'}</pre>
-     </section>
-    </div>,document.body)}
+    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=true;setOllamaFullOpen(true)}}><Terminal size={14}/> Полный вывод ИИ</button></div>
+    {ollamaFullOpen&&typeof document!=='undefined'&&document.body&&createPortal(
+     <div className="ollama-output-backdrop" onMouseDown={e=>{try{if(e.target===e.currentTarget){ollamaFullOpenRef.current=false;setOllamaFullOpen(false)}}catch(error){console.error('GraphSieve: failed to close AI output dialog',error)}}}>
+      <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
+       <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current?.name||'Текущий файл'} · поток хранится в памяти страницы</small></div><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=false;setOllamaFullOpen(false)}}><X size={15}/> Закрыть</button></header>
+       <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
+      </section>
+     </div>,document.body)}
    </div>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
