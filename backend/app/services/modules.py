@@ -70,7 +70,7 @@ MODULES = {
  'kuzu': {'title':'Kuzu Graph DB','kind':'python','binary':'','imports':['kuzu'],'package':'kuzu','removable':True},
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':True},
  'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision','torchaudio'],'package':'torch','packages':['torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0'],'install':'Совместимый PyTorch 2.8.0 + TorchVision 0.23.0 + TorchAudio 2.8.0 (CUDA 12.6).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
- 'rapidocr_cuda': {'title':'RapidOCR GPU backend (ONNX Runtime CUDA)','kind':'python','binary':'','imports':['onnxruntime'],'package':'onnxruntime-gpu','packages':['onnxruntime-gpu==1.20.1'],'install':'ONNX Runtime GPU 1.20.1 · CUDA 12.x · cuDNN 9 · CUDAExecutionProvider для RapidOCR.','removable':False},
+ 'rapidocr_cuda': {'title':'RapidOCR GPU backend (ONNX Runtime CUDA)','kind':'python','binary':'','imports':['onnxruntime'],'package':'onnxruntime-gpu','packages':['onnxruntime-gpu==1.20.0'],'install':'ONNX Runtime GPU 1.20.0 · CUDA 12.x · cuDNN 9 · CUDAExecutionProvider для RapidOCR.','removable':False},
  'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
  'rawpy': {'title':'RAW photo decoder (LibRaw)','kind':'python','binary':'','imports':['rawpy'],'package':'rawpy','install':'LibRaw decoder for camera RAW previews.','removable':True},
@@ -87,7 +87,7 @@ RAPIDOCR_CYRILLIC_DICT_SHA256 = 'db40aa52ceb112055be80c694afdf655d5d2c4f78737045
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 PIP_ALLOWLIST.update({
  'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0',
- 'onnxruntime','onnxruntime==1.20.1','onnxruntime-gpu','onnxruntime-gpu==1.20.1',
+ 'onnxruntime','onnxruntime==1.20.1','onnxruntime-gpu','onnxruntime-gpu==1.20.0',
 })
 
 def _pytorch_install_packages(python_executable: str) -> list[str]:
@@ -134,7 +134,7 @@ def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
   say(f'ONNX Runtime {version}: CUDAExecutionProvider уже доступен.')
   return providers
 
- say(f'ONNX Runtime {version or "не установлен"} не содержит CUDAExecutionProvider. Подготавливаю GPU wheel 1.20.1.')
+ say(f'ONNX Runtime {version or "не установлен"} не содержит CUDAExecutionProvider. Подготавливаю GPU wheel 1.20.0.')
  # The CPU and GPU wheels write into the same onnxruntime Python namespace.
  # Remove the CPU distribution first; never leave both distributions installed.
  removed=_run_python_package_manager(
@@ -148,7 +148,7 @@ def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
   )
 
  installed=_run_python_package_manager(
-  'install', ['onnxruntime-gpu==1.20.1'], 1800, log,
+  'install', ['onnxruntime-gpu==1.20.0'], 1800, log,
   force_reinstall=True, python_executable=python_executable
  )
  if installed.returncode != 0:
@@ -158,7 +158,7 @@ def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
    python_executable=python_executable
   )
   raise RuntimeError(
-   'Не удалось установить onnxruntime-gpu==1.20.1; возвращена CPU-сборка ONNX Runtime. '
+   'Не удалось установить onnxruntime-gpu==1.20.0; возвращена CPU-сборка ONNX Runtime. '
    + (installed.stderr or installed.stdout or '')[-1600:]
   )
 
