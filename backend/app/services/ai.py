@@ -306,7 +306,8 @@ class OllamaService:
         encoded=base64.b64encode(buffer.getvalue()).decode('ascii')
         prompt=("Проанализируй изображение для личного архива. Отвечай по-русски строго JSON-объектом. "
                 "Поля: description (содержательное описание сцены), objects (массив объектов), "
-                "tags (короткие теги), scene (тип сцены), visible_text (только уверенно читаемый текст), "
+                "tags (короткие теги), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, пейзаж, мем, игровой скриншот, фото, видео), "
+                "visible_text (только уверенно читаемый текст), "
                 "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, "
                 "обычная одежда, медицинские/художественные изображения сами по себе не считаются 18+), "
                 "adult_confidence (число 0..1), adult_reason (коротко по-русски). "
@@ -328,6 +329,44 @@ class OllamaService:
                 "Этап 4/7 нельзя считать завершённым."
             )
         return result
+    async def classify_nsfw_image(self, path: str) -> dict:
+        """Return a calibrated 0..100 visual risk score and confidence for one frame."""
+        from PIL import Image, ImageOps
+        buffer = BytesIO()
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((1280, 1280))
+            if image.mode not in ("RGB", "L"):
+                image = image.convert("RGB")
+            image.save(buffer, format="JPEG", quality=82, optimize=True)
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        prompt = (
+            "Оцени только видимое содержание этого изображения для приватного архива. "
+            "Верни строго JSON: nsfw_score (0..100), confidence (0..1), category, reason. "
+            "category должна быть одной из safe, beach_sport, art, meme, erotic, explicit. "
+            "0 означает полностью безопасное содержание; 100 означает явную сексуальную наготу. "
+            "Не считай обычный пляж, купальники, спорт, медицинские изображения, картины, "
+            "скриншоты, мемы или обнажённые плечи явным контентом 18+. "
+            "Для эротики без явной наготы используй умеренный балл. "
+            "Высокий балл ставь только при однозначно видимом явном контенте. "
+            "confidence — уверенность именно в оценке."
+        )
+        raw = await self.generate(prompt, settings.vision_model, [encoded])
+        data = self.parse_json(raw)
+        score = data.get("nsfw_score", data.get("score"))
+        if score is None:
+            # Backward compatibility with older custom Vision responses.
+            if "adult_content" not in data:
+                raise RuntimeError("Ollama Vision не вернула nsfw_score.")
+            score = 90 if bool(data.get("adult_content")) else 0
+        confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
+        return {
+            "score": max(0.0, min(100.0, float(score))),
+            "confidence": max(0.0, min(1.0, float(confidence or 0))),
+            "category": str(data.get("category") or "unknown").strip().casefold(),
+            "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
+        }
+
     @staticmethod
     def parse_json(raw:str):
         if not raw: return {'description':'','objects':[],'tags':[],'scene':'','visible_text':''}
@@ -335,10 +374,10 @@ class OllamaService:
             start=raw.find('{'); end=raw.rfind('}')+1
             data=json.loads(raw[start:end]) if start>=0 and end>start else None
             if isinstance(data,dict):
-                for key,default in [('description',''),('objects',[]),('tags',[]),('scene',''),('visible_text',''),('adult_content',False),('adult_confidence',0.0),('adult_reason','')]: data.setdefault(key,default)
+                for key,default in [('description',''),('objects',[]),('tags',[]),('scene',''),('media_type',''),('visible_text',''),('adult_content',False),('adult_confidence',0.0),('adult_reason','')]: data.setdefault(key,default)
                 return data
         except Exception: pass
-        return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
+        return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','media_type':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
     async def embed(self,text:str,model:str|None=None):
         selected_model=model or settings.embedding_model
         async with httpx.AsyncClient(timeout=180) as client:

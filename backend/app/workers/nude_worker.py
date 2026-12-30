@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Persistent opt-in NudeNet evidence worker; it never runs the general AI pipeline."""
 from __future__ import annotations
-import hashlib, threading, time
+import asyncio, hashlib, threading, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from sqlalchemy import select, or_, func
@@ -9,6 +9,8 @@ from app.db.database import SessionLocal
 from app.db.models import NudeDetectionJob, MediaFile
 from app.core.config import settings, resolve_data_path
 from app.services.advanced_media import detect_nudity, scene_frames
+from app.services.multimodal import nudenet_risk_score, combine_nsfw_scores
+from app.services.ai import OllamaService
 from app.services.resource_scheduler import scheduler
 
 class NudeDetectionWorker:
@@ -30,7 +32,7 @@ class NudeDetectionWorker:
             rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done',MediaFile.adult_source!='reviewed')).all()
             count=0
             for media in rows:
-                fingerprint=hashlib.sha256(f'{media.content_fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
+                fingerprint=hashlib.sha256(f'{media.content_fingerprint}|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}'.encode()).hexdigest()
                 job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==media.id))
                 if job and job.status=='done' and job.model_fingerprint==fingerprint: continue
                 if job:
@@ -70,34 +72,89 @@ class NudeDetectionWorker:
                     path=media.path; size=media.size; mtime=media.mtime; kind=media.media_type; duration=float(media.duration or 0); content_fingerprint=media.content_fingerprint
                 stat=Path(path).stat()
                 if (stat.st_size,stat.st_mtime)!=(size,mtime): raise RuntimeError('Файл изменился после индексации; обнови каталог.')
-                results=[]
+                frame_dir=None
                 if kind=='image':
-                    with scheduler.inference_lock(): results=[detect_nudity(path,float(settings.nudenet_threshold))]
+                    frames=[(path,0.0)]
                 else:
                     frame_dir=resolve_data_path(settings.data_dir)/'frames'/'nudenet'/str(file_id)
                     frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(settings.video_frame_interval)),max_frames=min(16,max(1,int(settings.video_max_frames))),min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
-                    try:
-                        for frame_path,_stamp in frames:
-                            with scheduler.inference_lock(): results.append(detect_nudity(frame_path,float(settings.nudenet_threshold)))
-                    finally:
+                frame_votes=[]
+                try:
+                    for frame_path,stamp in frames:
+                        with scheduler.inference_lock():
+                            detector=detect_nudity(frame_path,float(settings.nudenet_threshold))
+                        detections=detector.get('detections',[]) or []
+                        nudenet_score=nudenet_risk_score(detections)
+                        llm_vote=None
+                        should_review=bool(
+                            settings.enable_ollama_nsfw_review and
+                            (settings.nsfw_ollama_full_check or 20.0 <= nudenet_score <= 75.0)
+                        )
+                        if should_review:
+                            try:
+                                with scheduler.inference_lock():
+                                    llm_vote=asyncio.run(OllamaService().classify_nsfw_image(frame_path))
+                            except Exception:
+                                # Keep the detector result if Ollama is offline or the Vision model is absent.
+                                llm_vote=None
+                        final_score=combine_nsfw_scores(
+                            nudenet_score,
+                            llm_vote.get('score') if llm_vote else None,
+                            llm_vote.get('confidence',0) if llm_vote else 0,
+                            llm_vote.get('category','') if llm_vote else '',
+                            full_check=bool(settings.nsfw_ollama_full_check),
+                        )
+                        frame_votes.append({
+                            'nudenet_score':nudenet_score,
+                            'llm_score':llm_vote.get('score') if llm_vote else None,
+                            'llm_confidence':llm_vote.get('confidence',0) if llm_vote else 0,
+                            'category':llm_vote.get('category','unknown') if llm_vote else 'unknown',
+                            'reason':llm_vote.get('reason','') if llm_vote else '',
+                            'final_score':final_score,
+                            'detector_confidence':float(detector.get('confidence') or 0),
+                            'detections':detections,
+                            'timestamp':float(stamp or 0),
+                        })
+                finally:
+                    if kind=='video':
                         for frame_path,_stamp in frames:
                             try: Path(frame_path).unlink(missing_ok=True)
                             except OSError: pass
-                        try: frame_dir.rmdir()
+                        try:
+                            if frame_dir: frame_dir.rmdir()
                         except OSError: pass
-                confidence=max((float(r.get('confidence') or 0) for r in results),default=0.0)
-                evidence=[item for r in results for item in r.get('detections',[])][:40]
-                fingerprint=hashlib.sha256(f'{content_fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
+                best_vote=max(frame_votes,key=lambda item:item['final_score'],default={
+                    'nudenet_score':0,'llm_score':None,'llm_confidence':0,'category':'unknown',
+                    'reason':'','final_score':0,'detector_confidence':0,'detections':[],
+                })
+                nudenet_score=max((v['nudenet_score'] for v in frame_votes),default=0.0)
+                llm_scores=[v['llm_score'] for v in frame_votes if v['llm_score'] is not None]
+                llm_score=max(llm_scores) if llm_scores else None
+                final_score=max((v['final_score'] for v in frame_votes),default=0.0)
+                confidence=max((v['detector_confidence'] for v in frame_votes),default=0.0)
+                evidence=[item for vote in frame_votes for item in vote['detections']][:40]
+                fingerprint=hashlib.sha256(f'{content_fingerprint}|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}'.encode()).hexdigest()
                 with SessionLocal() as db:
                     media=db.get(MediaFile,file_id); job=db.get(NudeDetectionJob,job_id)
                     if media:
                         media.adult_detector_confidence=confidence
-                        # Detector-only positives are always marked suspected and hidden; they are not called confirmed.
-                        if confidence>=float(settings.nudenet_threshold) and media.adult_source!='reviewed':
-                            media.is_adult=True; media.adult_classification='suspected'; media.adult_source='nudenet_suspected'
-                            media.adult_confidence=confidence
+                        media.nsfw_nudenet_score=nudenet_score
+                        media.nsfw_llm_score=float(llm_score or 0.0)
+                        media.nsfw_final_score=final_score
+                        media.nsfw_category=str(best_vote.get('category') or 'unknown')[:40]
+                        threshold=max(0.0,min(100.0,float(settings.nsfw_score_threshold)))
+                        protected_source=media.adult_source in {'reviewed','folder','group'}
+                        if not protected_source:
+                            media.is_nsfw=final_score>=threshold
+                            media.is_adult=media.is_nsfw
+                            media.adult_classification='confirmed' if (
+                                media.is_nsfw and float(best_vote.get('llm_confidence') or 0)>=0.90
+                            ) else ('suspected' if media.is_nsfw else 'safe')
+                            media.adult_source='hybrid_nsfw' if llm_score is not None else 'nudenet_score'
+                            media.adult_confidence=final_score/100.0
                             labels=', '.join(sorted({str(x.get('label') or '') for x in evidence if x.get('label')}))[:500]
-                            media.adult_reason=('NudeNet обнаружил признаки; требуется контекстная проверка. '+labels)[:1000]
+                            reason=str(best_vote.get('reason') or 'Совместная оценка локального детектора и Vision-модели.')
+                            media.adult_reason=(reason+' '+labels).strip()[:1000]
                     if job: job.status='done'; job.error=''; job.retry_after=None; job.model_fingerprint=fingerprint
                     db.commit()
             except Exception as exc:

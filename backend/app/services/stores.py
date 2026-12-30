@@ -143,6 +143,12 @@ class GraphStore:
                 "CREATE NODE TABLE IF NOT EXISTS DateNode(day STRING, PRIMARY KEY(day))",
                 "CREATE NODE TABLE IF NOT EXISTS PlaceNode(id STRING, lat DOUBLE, lon DOUBLE, PRIMARY KEY(id))",
                 "CREATE NODE TABLE IF NOT EXISTS ObjectNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS PersonNode(id STRING, name STRING, PRIMARY KEY(id))",
+                "CREATE NODE TABLE IF NOT EXISTS LocationNode(id STRING, country STRING, region STRING, city STRING, label STRING, lat DOUBLE, lon DOUBLE, PRIMARY KEY(id))",
+                "CREATE NODE TABLE IF NOT EXISTS FolderNode(path STRING, name STRING, PRIMARY KEY(path))",
+                "CREATE NODE TABLE IF NOT EXISTS AIGroupNode(id STRING, name STRING, PRIMARY KEY(id))",
+                "CREATE NODE TABLE IF NOT EXISTS MediaTypeNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS TranscriptSegmentNode(id STRING, start_seconds DOUBLE, end_seconds DOUBLE, text STRING, speaker STRING, PRIMARY KEY(id))",
                 "CREATE REL TABLE IF NOT EXISTS ABOUT(FROM Media TO Topic)",
                 "CREATE REL TABLE IF NOT EXISTS IN_CATALOG(FROM Media TO CatalogNode)",
                 "CREATE REL TABLE IF NOT EXISTS IN_EVENT(FROM Media TO EventNode)",
@@ -150,6 +156,12 @@ class GraphStore:
                 "CREATE REL TABLE IF NOT EXISTS TAKEN_ON(FROM Media TO DateNode)",
                 "CREATE REL TABLE IF NOT EXISTS AT_PLACE(FROM Media TO PlaceNode)",
                 "CREATE REL TABLE IF NOT EXISTS DEPICTS(FROM Media TO ObjectNode)",
+                "CREATE REL TABLE IF NOT EXISTS APPEARS_IN(FROM Media TO PersonNode)",
+                "CREATE REL TABLE IF NOT EXISTS AT_LOCATION(FROM Media TO LocationNode)",
+                "CREATE REL TABLE IF NOT EXISTS IN_FOLDER(FROM Media TO FolderNode)",
+                "CREATE REL TABLE IF NOT EXISTS IN_AI_GROUP(FROM Media TO AIGroupNode)",
+                "CREATE REL TABLE IF NOT EXISTS OF_TYPE(FROM Media TO MediaTypeNode)",
+                "CREATE REL TABLE IF NOT EXISTS HAS_TRANSCRIPT(FROM Media TO TranscriptSegmentNode)",
                 "CREATE NODE TABLE IF NOT EXISTS AICluster(id STRING, name STRING, summary STRING, level INT64, parent_id STRING, catalog_path STRING, PRIMARY KEY(id))",
                 "CREATE REL TABLE IF NOT EXISTS CONTAINS_CLUSTER(FROM AICluster TO AICluster)",
                 "CREATE REL TABLE IF NOT EXISTS CONTAINS_MEDIA(FROM AICluster TO Media)",
@@ -205,6 +217,87 @@ class GraphStore:
         mid=self._esc(media_id); gid=self._esc(group_id); name=self._esc(group_name)
         self.conn.execute(f"MERGE (g:GroupNode {{id:'{gid}'}}) SET g.name='{name}'")
         self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (g:GroupNode {{id:'{gid}'}}) MERGE (m)-[:IN_GROUP]->(g)")
+    def add_multimodal_context(self, media_id, *, people=None, location=None, folder=None,
+                               groups=None, media_type="", transcript_segments=None):
+        """Replace secondary knowledge links for one media item without rebuilding the graph."""
+        if not self.conn:
+            raise RuntimeError("Kuzu is not connected")
+        mid = self._esc(media_id)
+        for relation in ("APPEARS_IN", "AT_LOCATION", "IN_FOLDER", "IN_AI_GROUP", "OF_TYPE", "HAS_TRANSCRIPT"):
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
+
+        for person in people or []:
+            pid = self._esc(person.get("id"))
+            name = self._esc(person.get("name"))
+            if not pid or not name:
+                continue
+            self.conn.execute(f"MERGE (p:PersonNode {{id:'{pid}'}}) SET p.name='{name}'")
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (p:PersonNode {{id:'{pid}'}}) MERGE (m)-[:APPEARS_IN]->(p)")
+
+        location = location or {}
+        lat, lon = location.get("lat"), location.get("lon")
+        location_key = self._esc(
+            location.get("label") or location.get("city") or location.get("region") or
+            (f"{float(lat):.3f},{float(lon):.3f}" if lat is not None and lon is not None else "")
+        )
+        if location_key:
+            country = self._esc(location.get("country"))
+            region = self._esc(location.get("region"))
+            city = self._esc(location.get("city"))
+            label = self._esc(location.get("label") or location_key)
+            coords = ""
+            try:
+                if lat is not None and lon is not None:
+                    coords = f", lat={float(lat)}, lon={float(lon)}"
+            except (TypeError, ValueError):
+                coords = ""
+            self.conn.execute(
+                f"MERGE (l:LocationNode {{id:'{location_key}'}}) "
+                f"SET l.country='{country}', l.region='{region}', l.city='{city}', l.label='{label}'{coords}"
+            )
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (l:LocationNode {{id:'{location_key}'}}) MERGE (m)-[:AT_LOCATION]->(l)")
+
+        if folder and folder.get("path"):
+            folder_path = self._esc(folder["path"])
+            folder_name = self._esc(folder.get("name") or Path(str(folder["path"])).name)
+            self.conn.execute(f"MERGE (f:FolderNode {{path:'{folder_path}'}}) SET f.name='{folder_name}'")
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (f:FolderNode {{path:'{folder_path}'}}) MERGE (m)-[:IN_FOLDER]->(f)")
+
+        for group in groups or []:
+            gid, name = self._esc(group.get("id")), self._esc(group.get("name"))
+            if not gid or not name:
+                continue
+            self.conn.execute(f"MERGE (g:AIGroupNode {{id:'{gid}'}}) SET g.name='{name}'")
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (g:AIGroupNode {{id:'{gid}'}}) MERGE (m)-[:IN_AI_GROUP]->(g)")
+
+        kind = self._esc(media_type or "unknown")
+        self.conn.execute(f"MERGE (t:MediaTypeNode {{name:'{kind}'}})")
+        self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (t:MediaTypeNode {{name:'{kind}'}}) MERGE (m)-[:OF_TYPE]->(t)")
+
+        for segment in transcript_segments or []:
+            sid = self._esc(segment.get("id"))
+            if not sid:
+                continue
+            start = float(segment.get("start_seconds") or 0)
+            end = max(start, float(segment.get("end_seconds") or start))
+            content = self._esc(segment.get("text"))
+            speaker = self._esc(segment.get("speaker"))
+            self.conn.execute(
+                f"MERGE (s:TranscriptSegmentNode {{id:'{sid}'}}) "
+                f"SET s.start_seconds={start}, s.end_seconds={end}, s.text='{content}', s.speaker='{speaker}'"
+            )
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (s:TranscriptSegmentNode {{id:'{sid}'}}) MERGE (m)-[:HAS_TRANSCRIPT]->(s)")
+
+    def rename_person(self, profile_id, name, media_ids=None):
+        """Update a stable person node and attach all known profile media."""
+        if not self.conn:
+            return
+        pid, safe_name = self._esc(profile_id), self._esc(name)
+        self.conn.execute(f"MERGE (p:PersonNode {{id:'{pid}'}}) SET p.name='{safe_name}'")
+        for media_id in sorted({str(value) for value in (media_ids or [])}):
+            mid = self._esc(media_id)
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (p:PersonNode {{id:'{pid}'}}) MERGE (m)-[:APPEARS_IN]->(p)")
+
     def related_media(self, media_ids, limit=120):
         """Expand seed media through shared topics, catalogs, events and groups."""
         if not self.conn or not media_ids:
@@ -284,6 +377,7 @@ class GraphStore:
         gid=self._esc(group_id); name=self._esc(group_name)
         try:
             self.conn.execute(f"MATCH (g:GroupNode {{id:'{gid}'}}) SET g.name='{name}'")
+            self.conn.execute(f"MATCH (g:AIGroupNode {{id:'{gid}'}}) SET g.name='{name}'")
         except Exception as exc:
             self.error=str(exc)
     def delete_group_links(self, group_id):
