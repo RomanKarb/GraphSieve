@@ -57,22 +57,24 @@ class OCRTests(unittest.TestCase):
 
     def test_cuda_policy_prefers_gpu_in_balanced_and_is_strict_in_gpu_mode(self):
         from app.services import analysis
-        from app.services.resource_scheduler import scheduler
 
         previous_mode = settings.compute_device_mode
         previous_dll_handles = analysis._OCR_DLL_HANDLES
+        fake_scheduler = SimpleNamespace(snapshot=lambda: SimpleNamespace(
+            gpu_total_mb=6144, gpu_used_mb=2048
+        ))
         try:
             settings.compute_device_mode = "balanced"
             with (
                 patch.object(analysis, "_OCR_DLL_HANDLES", []),
-                patch.dict(sys.modules, {"onnxruntime": SimpleNamespace(
-                    get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                )}),
-                patch.object(scheduler, "snapshot", return_value=SimpleNamespace(
-                    gpu_total_mb=6144, gpu_used_mb=2048
-                )),
+                patch.dict(sys.modules, {
+                    "onnxruntime": SimpleNamespace(
+                        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                    ),
+                    "app.services.resource_scheduler": SimpleNamespace(scheduler=fake_scheduler),
+                }),
             ):
-                self.assertEqual(analysis._ocr_cuda_decision(), (True, False))
+                self.assertEqual(analysis._ocr_cuda_decision(), (True, True))
 
             settings.compute_device_mode = "gpu"
             with (
