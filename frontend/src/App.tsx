@@ -9,6 +9,7 @@ import {I18nProvider,useI18n} from './i18n';
 import {MapPage} from './pages/MapPage';
 import {Processing} from './pages/ProcessingPage';
 import {Models} from './pages/ModelsPage';
+import {Graph} from './pages/GraphPage';
 import {Page,PAGE_PATHS,LEGACY_PATHS,pageFromPath,nav,activePageTitle,pageSubtitle} from './navigation';
 import {clearPhotoImageCache,setPhotoImageCacheLimitMB,setMediaLoadingPaused,setMediaImageConcurrency,PhotoTiles,VirtualPhotoMonth,PhotoViewer} from './components/PhotoArchive';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
@@ -145,7 +146,7 @@ function AppShell(){
               <Route path="/chat" element={<Navigate to="/memory-chat" replace/>}/>
               <Route path="/processing" element={<Processing status={status} notify={notify} askConfirm={askConfirm} Empty={Empty} Stat={Stat}/>}/>
               <Route path="/models" element={<Models Empty={Empty} formatBytes={formatBytes}/>}/>
-              <Route path="/knowledge-graph" element={<Graph/>}/>
+              <Route path="/knowledge-graph" element={<Graph askConfirm={askConfirm}/>}/>
               <Route path="/memory-chat" element={<ChatPage notify={notify}/>}/>
               <Route path="/faces" element={<FacesPage notify={notify}/>}/>
               <Route path="/duplicates" element={<DuplicatesPage notify={notify} currentUser={user}/>}/>
@@ -498,161 +499,6 @@ function CalendarPage({currentUser}:any){
  const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';const favorite=async(f:any)=>{try{const next=!f.is_favorite;await api.setMediaFavorite(f.id,next);const updated={...f,is_favorite:next};setFiles(v=>v.map(x=>x.id===f.id?updated:x));setSelected(updated)}catch(e:any){}};
  const quick=(kind:string)=>{const now=new Date();let a=new Date(now),b=new Date(now);if(kind==='week'){a.setDate(now.getDate()-((now.getDay()+6)%7));b.setDate(a.getDate()+6)}if(kind==='month'){a=new Date(now.getFullYear(),now.getMonth(),1);b=new Date(now.getFullYear(),now.getMonth()+1,0)}if(kind==='year'){a=new Date(now.getFullYear(),0,1);b=new Date(now.getFullYear(),11,31)}const fmt=(d:Date)=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');setFrom(fmt(a));setTo(fmt(b));setYear(a.getFullYear());setMonth(a.getMonth());apply(fmt(a),fmt(b))};
  return <><div className="timeline-hero"><div><div className="eyebrow">ПОИСК ВО ВРЕМЕНИ</div><h2>Хронология</h2><p>{Object.values(days).reduce<number>((a,b)=>a+Number(b),0)} медиа за {year} год</p></div><div className="timeline-year"><button className="icon-btn" onClick={()=>setYear(v=>v-1)}><ChevronLeft/></button><b>{year}</b><button className="icon-btn" onClick={()=>setYear(v=>v+1)}><ChevronRight/></button></div></div><div className="timeline-layout"><section className="timeline-calendar panel"><header><button className="icon-btn" onClick={()=>setMonth(v=>(v+11)%12)}><ChevronLeft/></button><h3>{new Date(year,month,1).toLocaleDateString('ru-RU',{month:'long',year:'numeric'})}</h3><button className="icon-btn" onClick={()=>setMonth(v=>(v+1)%12)}><ChevronRight/></button></header><div className="timeline-month-picker">{['Янв','Фев','Мар','Апр','Май','Июн','Июл','Авг','Сен','Окт','Ноя','Дек'].map((m,i)=><button className={i===month?'active':''} onClick={()=>setMonth(i)} key={m}>{m}</button>)}</div><div className="timeline-days">{['П','В','С','Ч','П','С','В'].map((d,i)=><b key={i}>{d}</b>)}{Array.from({length:offset},(_,i)=><span key={'e'+i}/>)}{Array.from({length:count},(_,i)=>{const d=i+1,k=dateKey(d),n=days[k]||0,active=from&&to?k>=from&&k<=to:k===from;return <button key={d} className={(n?'has-media ':'')+(active?'selected':'')} onClick={()=>choose(k)} title={n?n+' медиа':k}>{d}{n>0&&<i/>}</button>})}</div><small className="timeline-legend">Точки отмечают дни с медиа. Выбери начало и конец диапазона.</small></section><section className="timeline-controls panel"><div className="eyebrow">ВЫБРАННЫЙ ПЕРИОД</div><h3>{from?from+(to?' — '+to:''): 'Все даты'}</h3><div className="timeline-range-inputs"><label>С<input type="date" value={from} onChange={e=>setFrom(e.target.value)}/></label><label>По<input type="date" value={to} onChange={e=>setTo(e.target.value)}/></label></div><div className="timeline-presets"><button onClick={()=>quick('today')}>Сегодня</button><button onClick={()=>quick('week')}>Неделя</button><button onClick={()=>quick('month')}>Месяц</button><button onClick={()=>quick('year')}>Год</button></div><div className="inline-actions"><button className="primary-btn" onClick={()=>apply()} disabled={(!from&&!to)||busy}>Показать медиа</button><button className="subtle-btn" onClick={()=>{setFrom('');setTo('');setFiles([])}}>Сбросить</button></div></section></div><div className="section-row"><div><h3>Медиа за период</h3><p>{busy?'Загружаю…':rangeTotal+' элементов · страница '+rangePage+' из '+rangePages}</p></div></div>{files.length?<PhotoTiles items={files} onOpen={setSelected}/>:!busy&&<Empty icon={CalendarDays} title="Выбери период" desc="Календарь показывает даты с медиа и позволяет задать произвольный диапазон."/>}{rangePage<rangePages&&<div className="pagination"><button className="subtle-btn" disabled={busy} onClick={()=>apply(from,to,rangePage+1,true)}>Загрузить следующие 48</button></div>}{selected&&<PhotoViewer items={files} selected={selected} onClose={()=>setSelected(null)} onSelect={setSelected} onHide={async(f:any)=>{try{await api.setMediaHidden(f.id,true);setFiles(v=>v.filter(x=>x.id!==f.id));setSelected(null)}catch(e:any){}}} onFavorite={canManage?favorite:undefined} canManage={canManage} formatBytes={formatBytes}/>}</>;
-}
-
-function Graph(){
- const [tree,setTree]=useState<any>(null);
- const [stack,setStack]=useState<any[]>([]);
- const [status,setStatus]=useState<any>({status:'idle',active:false,processed:0,total:0});
- const [busy,setBusy]=useState(false);
- const [message,setMessage]=useState('');
- const [pageOffset,setPageOffset]=useState(0);
- const current=stack.length?stack[stack.length-1]:null;
- const parentId=current?.id||'';
- const load=async(id=parentId,offset=0,append=false)=>{
-  const result=await api.graphHierarchy(id,offset,48);
-  setTree((previous:any)=>append&&previous?{
-   ...result,
-   children:[...(previous.children||[]),...(result.children||[])],
-   files:[...(previous.files||[]),...(result.files||[])],
-  }:result);
-  setPageOffset(offset);
-  return result;
- };
- const refreshStatus=async()=>{
-  try{
-   const next=await api.graphBuildStatus();
-   setStatus((previous:any)=>{
-    if(next.processed!==previous.processed || next.status!==previous.status) {
-     window.setTimeout(()=>load(parentId,0,false).catch(()=>{}),0);
-    }
-    return next;
-   });
-  }catch(e:any){setMessage(e.message||'Не удалось получить состояние построения графа.')}
- };
- useEffect(()=>{
-  const timer=window.setInterval(()=>{refreshStatus()},2500);
-  return()=>window.clearInterval(timer);
- },[parentId]);
- const runBuild=async(payload:{resume?:boolean;incremental?:boolean})=>{
-  setBusy(true);setMessage('');
-  try{
-   const result=await api.startGraphBuild(payload);
-   setMessage(result.message||'Построение запущено.');
-   await refreshStatus();
-  }catch(e:any){setMessage(e.message||'Не удалось запустить построение.')}
-  finally{setBusy(false)}
- };
- const stopBuild=async()=>{
-  setBusy(true);
-  try{const result=await api.stopGraphBuild();setMessage(result.message||'Останавливаю построение…');await refreshStatus()}
-  catch(e:any){setMessage(e.message||'Не удалось остановить построение.')}
-  finally{setBusy(false)}
- };
- const cleanup=async()=>{
-  if(!await askConfirm('Удалить из Kuzu узлы медиафайлов, каталогов и AI-групп, которых больше нет в библиотеке? Исходные файлы и актуальные записи не затрагиваются.'))return;
-  setBusy(true);
-  try{
-   const result=await api.cleanupGraph();
-   setMessage(`Очистка завершена: удалено медиа — ${result.removed_media||0}, каталогов — ${result.removed_catalogs||0}, AI-групп — ${result.removed_ai_clusters||0}, прочих узлов — ${result.removed_orphan_nodes||0}.`);
-   await load(parentId,0,false);
-  }catch(e:any){setMessage(e.message||'Не удалось очистить граф.')}
-  finally{setBusy(false)}
- };
- const cleanupLegacy=async()=>{
-  if(!await askConfirm('Удалить старый плоский граф из Kuzu: старые темы, каталоги, события, места, группы и связи. Медиаузлы, уже подключённые к новой AI-иерархии, и все AI-группы сохранятся. Оригинальные фото и видео не удаляются. Продолжить?'))return;
-  setBusy(true);
-  try{
-   const result=await api.cleanupLegacyGraph();
-   setMessage(`Старый плоский граф удалён: ${result.removed_legacy_nodes||0} старых узлов, включая ${result.removed_media_nodes||0} старых медиаузлов. Сохранено медиаузлов новой AI-иерархии: ${result.preserved_ai_media_nodes||0}. AI-групп осталось: ${result.remaining_ai_clusters||0}.`);
-   await load(parentId,0,false);
-  }catch(e:any){setMessage(e.message||'Не удалось удалить старый плоский граф.')}
-  finally{setBusy(false)}
- };
- const openGroup=(item:any)=>setStack((previous:any[])=>[...previous,item]);
- const goRoot=()=>setStack([]);
- const goBack=()=>setStack((previous:any[])=>previous.slice(0,-1));
- const canResume=['stopped','interrupted','error'].includes(status.status);
- const built=Number(tree?.overview?.ai_groups||0)>0;
- const children=tree?.children||[];
- const files=tree?.files||[];
- const hasMore=!!(tree?.has_more_children||tree?.has_more_files);
- const pct=Math.max(0,Math.min(100,Number(status.percent||0)));
- return <>
-  <div className="graph-intro graph-ai-intro">
-   <div>
-    <h2>Иерархический граф знаний</h2>
-    <p>AI группирует материалы по содержанию и метаданным. Открывай только нужные ветки — вся библиотека не загружается в браузер.</p>
-    <div className="graph-metrics">
-     <span><b>{tree?.overview?.media_nodes??0}</b> файлов в Kuzu</span>
-     <span><b>{tree?.overview?.ai_groups??0}</b> AI-групп</span>
-     <span><b>{tree?.total_children??0}</b> групп в этом разделе</span>
-     <span><b>{tree?.total_files??0}</b> файлов в этом разделе</span>
-    </div>
-   </div>
-   <div className="graph-ai-actions">
-    {status.active
-      ? <button className="subtle-btn danger-btn" onClick={stopBuild} disabled={busy}><Square size={15}/> Остановить</button>
-      : canResume
-       ? <button className="primary-btn" onClick={()=>runBuild({resume:true})} disabled={busy}><Play size={15}/> Продолжить</button>
-       : !built
-        ? <button className="primary-btn" onClick={()=>runBuild({})} disabled={busy}><Sparkles size={15}/> Построить AI-граф</button>
-        : <button className="primary-btn" onClick={()=>runBuild({incremental:true})} disabled={busy}><Sparkles size={15}/> Добавить новые файлы</button>}
-    {built&&!status.active&&<button className="subtle-btn" onClick={()=>runBuild({})} disabled={busy}><RefreshCw size={15}/> Перестроить полностью</button>}
-    <button className="subtle-btn" onClick={cleanupLegacy} disabled={busy||status.active}><Database size={15}/> Удалить старый плоский граф</button>
-    <button className="subtle-btn" onClick={cleanup} disabled={busy||status.active}><Database size={15}/> Очистить осиротевшие</button>
-    <button className="subtle-btn" onClick={()=>load(parentId,0,false)} disabled={busy}><RefreshCw size={15}/> Обновить</button>
-   </div>
-  </div>
-  {(status.active||status.status==='stopped'||status.status==='interrupted'||status.status==='error')&&
-   <div className="graph-build-status">
-    <div className="graph-build-status-top">
-     <b>{status.status==='running'?'AI строит иерархию':status.status==='stopped'?'Построение остановлено':status.status==='interrupted'?'Построение прервано перезапуском':status.status==='error'?'Ошибка построения':'Состояние графа'}</b>
-     <span>{status.processed||0} / {status.total||0} файлов · {pct}%</span>
-    </div>
-    <div className="progress-track"><i style={{width:`${pct}%`}}/></div>
-    <small>Каталогов обработано: {status.catalogs_processed||0} / {status.catalogs_total||0} · Модель: {status.model||'—'} · Режим: {status.mode==='incremental'?'добавление новых файлов':'полное построение'}</small>
-    {status.error&&<small className="service-error">{status.error}</small>}
-   </div>}
-  {message&&<div className="hint-box graph-ai-message">{message}</div>}
-  <div className="graph-breadcrumbs">
-   <button className="subtle-btn" onClick={goRoot} disabled={!stack.length}>Корень графа</button>
-   {stack.map((item:any,index:number)=><span key={item.id} className="graph-crumb">
-    <span>›</span><button className="subtle-btn" onClick={()=>setStack((previous:any[])=>previous.slice(0,index+1))}>{item.name}</button>
-   </span>)}
-   {stack.length>0&&<button className="subtle-btn" onClick={goBack}><ChevronLeft size={14}/> Назад</button>}
-  </div>
-  {current?.summary&&<div className="graph-current-summary"><b>{current.name}</b><span>{current.summary}</span></div>}
-  <div className="graph-tree-grid">
-   {children.map((item:any)=>(
-    <button type="button" className="graph-tree-card" key={item.id} onClick={()=>openGroup(item)}>
-     <span className="graph-tree-card-icon"><Network size={20}/></span>
-     <span className="graph-tree-card-body"><b>{item.name}</b><small>{item.summary||'AI-группа'}</small>
-      <span className="graph-tree-card-meta">{item.child_groups? `${item.child_groups} подгрупп`:''}{item.child_groups&&item.file_count?' · ':''}{item.file_count?`${item.file_count} файлов`:''}{!item.child_groups&&!item.file_count?'Открыть группу':''}</span>
-     </span>
-     <ChevronRight size={17}/>
-    </button>
-   ))}
-  </div>
-  {files.length>0&&<div className="graph-file-list">
-   <div className="graph-file-list-title"><b>Файлы в группе</b><span>{tree?.total_files??files.length}</span></div>
-   {files.map((item:any)=>(
-    <div className="graph-file-row" key={item.id}>
-     <span className="graph-file-icon">{item.media_type==='video'?<Video size={17}/>:<ImageIcon size={17}/>}</span>
-     <span className="graph-file-info"><b>{item.name}</b><small>{item.path}</small></span>
-     <a className="subtle-btn" href={`/api/media/${item.id}/content`} target="_blank" rel="noreferrer">Открыть</a>
-    </div>
-   ))}
-  </div>}
-  {hasMore&&<div className="graph-load-more">
-   <button className="subtle-btn" onClick={()=>load(parentId,pageOffset+48,true)} disabled={busy}>Загрузить ещё 48</button>
-  </div>}
-  {!children.length&&!files.length&&<div className="graph-empty graph-ai-empty">
-   {!built
-    ? <><Sparkles size={28}/><b>Граф ещё не построен</b><span>Запусти AI-построение. Группы будут создаваться по мере анализа каталогов.</span></>
-    : <><FolderOpen size={28}/><b>{current?'В этой группе пока нет дочерних узлов':'В библиотеке пока нет корневых AI-групп'}</b><span>{current?'Вернись на уровень выше или обнови построение.':'Добавь каталоги или запусти обновление графа.'}</span></>}
-  </div>}
- </>;
 }
 
 function AppearanceBackupSettings({notify}:any){
