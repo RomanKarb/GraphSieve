@@ -290,7 +290,7 @@ class Processor:
                         required_models = []
                         if stage_target >= 4 and settings.vision_model:
                             required_models.append(settings.vision_model)
-                        if stage_target >= 5 and settings.auto_create_groups and settings.text_model:
+                        if stage_target >= 4 and settings.text_model:
                             required_models.append(settings.text_model)
                         if stage_target >= 6 and settings.embedding_model:
                             required_models.append(settings.embedding_model)
