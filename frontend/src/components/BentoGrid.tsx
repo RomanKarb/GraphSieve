@@ -54,8 +54,7 @@ function getVisualDimensions(item: BentoMediaItem): { width: number; height: num
 }
 
 /** Pick a square-cell footprint from EXIF-corrected, visually displayed dimensions. */
-export function getPreferredBentoSpan(item: BentoMediaItem, index: number, columns: number): BentoSpan {
-  const columnCount = clamp(Math.floor(columns || 5), 3, 5);
+export function getPreferredBentoSpan(item: BentoMediaItem, _index: number, _columns: number): BentoSpan {
   const { width, height } = getVisualDimensions(item);
   const ratio = width > 0 && height > 0 ? width / height : 1;
 
@@ -63,28 +62,10 @@ export function getPreferredBentoSpan(item: BentoMediaItem, index: number, colum
     return { columnSpan: 1, rowSpan: 1 };
   }
 
-  if (ratio >= 2.4) {
-    return { columnSpan: Math.min(columnCount, ratio >= 3.25 ? 4 : 3), rowSpan: 1 };
-  }
-
-  if (ratio > 1.25) {
-    if (ratio >= 1.48 && ratio <= 1.78 && columnCount >= 3) {
-      return { columnSpan: 3, rowSpan: 2 };
-    }
-    return { columnSpan: 2, rowSpan: 1 };
-  }
-
-  if (ratio >= 0.85) {
-    const accent = Boolean(item.is_favorite) || index % 19 === 8;
-    return accent ? { columnSpan: 2, rowSpan: 2 } : { columnSpan: 1, rowSpan: 1 };
-  }
-
-  if (ratio >= 0.5) {
-    const accent = Boolean(item.is_favorite) || (Number(item.face_count) > 0 && index % 11 === 4);
-    return accent ? { columnSpan: 2, rowSpan: 3 } : { columnSpan: 1, rowSpan: 2 };
-  }
-
-  return { columnSpan: 1, rowSpan: ratio < 0.36 ? 3 : 2 };
+  // Keep the visual rhythm compact: tiles may use only 1x1, 2x1 or 1x2 cells.
+  if (ratio >= 1.45) return { columnSpan: 2, rowSpan: 1 };
+  if (ratio <= 0.72) return { columnSpan: 1, rowSpan: 2 };
+  return { columnSpan: 1, rowSpan: 1 };
 }
 
 function isFree(occupied: boolean[][], row: number, column: number): boolean {
@@ -140,6 +121,8 @@ function closeBottomEdge<T extends BentoMediaItem>(
       if (expanded.has(placement)) continue;
       if (bottomRow < placement.row || bottomRow >= placement.row + placement.rowSpan) continue;
 
+      // Only a square 1x1 item can grow, and only to a 2x1 landscape tile.
+      if (placement.columnSpan >= 2 || placement.rowSpan >= 2) continue;
       const { width: sourceWidth, height: sourceHeight } = getVisualDimensions(placement.item);
       const sourceRatio = sourceWidth > 0 && sourceHeight > 0 ? sourceWidth / sourceHeight : 1;
       const expandedRatio = (placement.columnSpan + 1) / placement.rowSpan;
@@ -328,9 +311,9 @@ export function getBentoObjectPosition(item: BentoMediaItem): string {
   );
 }
 
-function columnsForViewport(width: number): number {
-  if (width <= 650) return 3;
-  if (width <= 1024) return 4;
+export function columnsForViewport(width: number): number {
+  if (width < 640) return 3;
+  if (width < 1024) return 4;
   return 5;
 }
 
@@ -347,7 +330,7 @@ export function BentoGrid<T extends BentoMediaItem>({
   renderItem,
   getKey,
   className = '',
-  gap = 5,
+  gap = 6,
 }: BentoGridProps<T>) {
   const host = useRef<HTMLDivElement | null>(null);
   const [metrics, setMetrics] = useState({ columns: 5, cellSize: 160 });
