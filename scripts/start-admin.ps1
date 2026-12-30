@@ -264,7 +264,7 @@ try { & $venvPython $opencvCheckScript; $opencvCheckCode = $LASTEXITCODE }
 finally { Remove-Item -LiteralPath $opencvCheckScript -Force -ErrorAction SilentlyContinue }
 if ($opencvCheckCode -ne 0) {
     Write-Host 'Обнаружена несовместимая сборка OpenCV. Восстанавливаю закреплённый OpenCV 4.10…' -ForegroundColor Yellow
-    & $uvExe pip uninstall --python $venvPython opencv-python opencv-contrib-python opencv-contrib-python-headless opencv-python-headless
+    & $uvExe pip uninstall --python $venvPython -y opencv-python opencv-contrib-python opencv-contrib-python-headless opencv-python-headless
     if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Не удалось удалить конфликтующие OpenCV-пакеты из backend\.venv.' }
     & $uvExe pip install --python $venvPython opencv-python-headless==4.10.0.84
     if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Не удалось восстановить opencv-python-headless 4.10.0.84.' }
