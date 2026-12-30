@@ -22,6 +22,14 @@ if url.startswith("sqlite"):
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA temp_store=MEMORY")
+            # SQLite cache_size is per connection (negative values are kibibytes).
+            try:
+                from app.services.database_performance import load_database_settings
+                cache_mb = int(load_database_settings().get("sqlite_cache_mb", 64))
+                cache_mb = cache_mb if cache_mb in (32, 64, 128) else 64
+                cursor.execute(f"PRAGMA cache_size={-cache_mb * 1024}")
+            except Exception:
+                cursor.execute("PRAGMA cache_size=-65536")
             # WAL is persistent for the database; tolerate another process setting it first.
             try:
                 cursor.execute("PRAGMA journal_mode=WAL")
