@@ -383,12 +383,19 @@ class Processor(ProcessingPipelineMixin):
                         completed_job = completed_db.get(Job, job_id)
                         completed_media = completed_db.get(MediaFile, file_id)
                         if completed_job and completed_job.status == "completed":
+                            completed_name = completed_media.name if completed_media else Path(queued_path).name
                             logger.info(
                                 "Файл успешно обработан: %s (file_id=%s, job_id=%s, каталог=%s)",
-                                completed_media.name if completed_media else Path(queued_path).name,
+                                completed_name,
                                 file_id,
                                 job_id,
                                 queued_catalog_id,
+                            )
+                            self.ai.trace(
+                                "-> Записано в БД, перехожу к следующему файлу",
+                                media_id=file_id,
+                                file_name=completed_name,
+                                job_id=job_id,
                             )
                     # Preserve one stable catalog stage between files. Otherwise
                     # the UI sees current=None for a poll and incorrectly falls
