@@ -16,6 +16,7 @@ from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
 from app.services.content_access import current_session_id, media_adult_state, group_adult_state, safe_media_payload, _has_adult_marker
+from app.services.group_management import delete_all_groups as delete_all_groups_service
 from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, mark_graph_resync_queued, rebuild_graph_background
 from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
 from app.services.discovery import discovery
@@ -2505,70 +2506,9 @@ def delete_group(group_id:int,actor:User=Depends(require_admin),db:Session=Depen
 
 
 @router.delete('/groups')
-def delete_all_groups(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
-    """Delete every collection while preserving the original media and adult protections."""
-    groups = db.scalars(select(Group).order_by(Group.id)).all()
-    if not groups:
-        return {"ok": True, "deleted": 0, "protected_media": 0, "graph_cleanup_errors": 0}
-
-    group_ids = [group.id for group in groups]
-    adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-    adult_group_ids = [
-        group.id
-        for group in groups
-        if group.is_adult or any(
-            marker in " ".join((group.name or "", group.description or "", group.rules or "")).casefold()
-            for marker in adult_markers
-        )
-    ]
-
-    # Deleting a protected group must never make its media public. Preserve the
-    # same file-level adult marking performed by delete_group() before removing links.
-    protected_media_ids = set()
-    if adult_group_ids:
-        protected_media_ids = set(db.scalars(
-            select(GroupFile.file_id).where(GroupFile.group_id.in_(adult_group_ids))
-        ).all())
-    protected_media = 0
-    if protected_media_ids:
-        for media in db.scalars(
-            select(MediaFile).where(MediaFile.id.in_(protected_media_ids))
-        ).all():
-            if not media.is_adult:
-                media.is_adult = True
-                media.adult_classification = "confirmed"
-                media.adult_source = "group"
-                media.adult_confidence = 1.0
-                media.adult_reason = "Защита сохранена после удаления группы 18+."
-                protected_media += 1
-
-    # Delete dependent rows explicitly instead of relying on SQLite FK cascade settings.
-    db.query(GroupUnlock).filter(GroupUnlock.group_id.in_(group_ids)).delete(synchronize_session=False)
-    db.query(GroupPermission).filter(GroupPermission.group_id.in_(group_ids)).delete(synchronize_session=False)
-    db.query(GroupFile).filter(GroupFile.group_id.in_(group_ids)).delete(synchronize_session=False)
-    for group in groups:
-        db.delete(group)
-    db.commit()
-
-    # Graph storage is separate from SQLite. A graph cleanup failure must be visible,
-    # but must not roll back an already committed deletion or leave remaining groups.
-    graph_cleanup_errors = 0
-    for group_id in group_ids:
-        try:
-            processor.graph.delete_group_links(str(group_id))
-        except Exception:
-            graph_cleanup_errors += 1
-            logger.exception(
-                "Could not remove knowledge-graph links for deleted group_id=%s",
-                group_id,
-            )
-
-    return {
-        "ok": True,
-        "deleted": len(group_ids),
-        "protected_media": protected_media,
-        "graph_cleanup_errors": graph_cleanup_errors,
-    }
+def delete_all_groups_endpoint(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    """Delete every group; original media and file-level adult protections remain."""
+    return delete_all_groups_service(db, processor.graph.delete_group_links)
 
 
 @router.get('/groups/{group_id}/files')
