@@ -57,8 +57,8 @@ def _ocr_pixels(path: str, profile: str = "ocr"):
     return pixels, int(pixels.shape[1]), int(pixels.shape[0])
 
 
-def _ocr_preprocessing_variants(pixels):
-    """Create bounded alternatives for faded/dot-matrix print; never mutate source pixels."""
+def _ocr_preprocessing_variants(pixels, *, include_morphology: bool = True):
+    """Create bounded alternatives only for a low-confidence document, never for ordinary photos."""
     import cv2
     import numpy as np
 
@@ -72,18 +72,17 @@ def _ocr_preprocessing_variants(pixels):
     adaptive = cv2.adaptiveThreshold(
         clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block_size, 9
     )
-    # A 2x2 close reconnects small separated printer dots without using a
-    # broad dilation that can merge neighbouring glyphs.
-    ink = cv2.bitwise_not(adaptive)
-    closed_ink = cv2.morphologyEx(
-        ink, cv2.MORPH_CLOSE, np.ones((2, 2), dtype=np.uint8), iterations=1
-    )
-    closed = cv2.bitwise_not(closed_ink)
-    variants = [
-        ("adaptive-clahe", cv2.cvtColor(adaptive, cv2.COLOR_GRAY2RGB)),
-        ("dot-matrix-close", cv2.cvtColor(closed, cv2.COLOR_GRAY2RGB)),
-    ]
-    del gray, clahe, adaptive, ink, closed_ink, closed
+    variants = [("adaptive-clahe", cv2.cvtColor(adaptive, cv2.COLOR_GRAY2RGB))]
+    if include_morphology:
+        # Maximum mode only: a 2x2 close reconnects separated printer dots.
+        ink = cv2.bitwise_not(adaptive)
+        closed_ink = cv2.morphologyEx(
+            ink, cv2.MORPH_CLOSE, np.ones((2, 2), dtype=np.uint8), iterations=1
+        )
+        closed = cv2.bitwise_not(closed_ink)
+        variants.append(("dot-matrix-close", cv2.cvtColor(closed, cv2.COLOR_GRAY2RGB)))
+        del ink, closed_ink, closed
+    del gray, clahe, adaptive
     return variants
 
 
@@ -723,7 +722,21 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
             use_cuda = False
         text, blocks = _rapid_result_to_blocks(result, width, height)
     except Exception as exc:
-        return "", "error", f"Ошибка RapidOCR ({'CUDA' if use_cuda else 'CPU'}): {exc}"[:1200], []
+        if use_cuda and not strict_gpu:
+            logger.warning("CUDA OCR recognition failed; retrying the document once on CPU: %s", exc)
+            try:
+                with _RAPID_OCR_LOCK:
+                    _RAPID_OCR = None
+                    _RAPID_OCR_DEVICE = None
+                engine = _rapid_ocr_engine(use_cuda=False)
+                _set_rapid_ocr_det_limit(engine, detector_limit)
+                result = engine(pixels, use_det=True, use_cls=False, use_rec=True)
+                text, blocks = _rapid_result_to_blocks(result, width, height)
+                use_cuda = False
+            except Exception as cpu_exc:
+                return "", "error", f"Ошибка RapidOCR CUDA ({exc}); CPU fallback ({cpu_exc})"[:1200], []
+        else:
+            return "", "error", f"Ошибка RapidOCR ({'CUDA' if use_cuda else 'CPU'}): {exc}"[:1200], []
 
     candidates = []
     if text:
@@ -740,8 +753,8 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
     # Maximum is the only profile that runs both variants and Tesseract.
     if low_quality and profile in {"balanced", "maximum"}:
         try:
-            variants = _ocr_preprocessing_variants(pixels)
-            selected_variants = variants if profile == "maximum" else variants[:1]
+            variants = _ocr_preprocessing_variants(pixels, include_morphology=(profile == "maximum"))
+            selected_variants = variants
             for variant_name, variant_pixels in selected_variants:
                 try:
                     variant_result = engine(
