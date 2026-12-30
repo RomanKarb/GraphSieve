@@ -1773,32 +1773,37 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'summarization',60)
             prompt=(
                 "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
-                "description (3–5 предложений), tags (6–12 точных тегов), objects (только названия без координат), "
-                "scene, semantic_note (одна фраза о теме/событии), adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
+                "description (3–5 содержательных предложений о действии и развитии сцены), "
+                "tags (6–12 точных поисковых тегов), objects (до 8 названий без координат), "
+                "scene, semantic_note (одна короткая фраза о теме/событии), "
+                "adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
                 "adult_confidence (0..1), adult_reason. Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
-                +context
-                +"\\nКадры с таймкодами:\\n"+'\\n'.join(descriptions)
-                +"\\nРечь Whisper с таймкодами:\\n"+(transcript[:6000] or "[транскрипция не получена]")
-                +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:4000] or "[текст на кадрах не обнаружен]")
+                + context
+                + "\nКадры с таймкодами:\n" + "\n".join(descriptions[:15])
+                + "\nРечь Whisper с таймкодами:\n" + (transcript[:4000] or "[транскрипция не получена]")
+                + "\nТекст OCR с таймкодами:\n" + (ocr_context[:3000] or "[текст на кадрах не обнаружен]")
             )
             await self._pause_checkpoint()
+            summary_stream_context = {
+                "media_id": file_id,
+                "file_name": Path(path).name,
+                "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+            }
+            summary_options = {
+                "temperature": 0.2,
+                "num_ctx": 8192,
+                "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
+                "repeat_penalty": 1.25,
+                "repeat_last_n": 128,
+            }
             try:
                 raw = await self.ai.generate(
                     prompt,
                     thinking_role="vision",
-                    options={
-                        "temperature": 0.2,
-                        "num_ctx": 8192,
-                        "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
-                        "repeat_penalty": 1.25,
-                        "repeat_last_n": 128,
-                    },
+                    options=summary_options,
                     response_format="json",
-                    stream_context={
-                        "media_id": file_id, "file_name": Path(path).name,
-                        "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
-                    },
+                    stream_context=summary_stream_context,
                 )
             except Exception:
                 logger.exception(
@@ -1807,14 +1812,51 @@ class ProcessingPipelineMixin:
                 )
                 raise
             await self._pause_checkpoint()
+
+            retry_compact = summary_stream_context.get("done_reason") == "length"
+            summary = None
             try:
                 summary = self.ai.parse_json(raw, strict=True)
             except Exception:
-                logger.exception(
-                    "Video summary JSON parsing failed: media_id=%s file=%s frame_count=%s",
-                    file_id, Path(path).name, len(descriptions),
+                retry_compact = True
+                logger.warning(
+                    "Video summary JSON was incomplete; scheduling one compact retry: media_id=%s file=%s done_reason=%s",
+                    file_id, Path(path).name, summary_stream_context.get("done_reason"),
+                    exc_info=True,
                 )
-                raise
+
+            if retry_compact:
+                compact_prompt = (
+                    prompt
+                    + "\n\nПредыдущий ответ оборвался или не образовал полный JSON. Ответь максимально кратко: "
+                    "ровно 2 коротких предложения в description, не более 4 объектов (только названия), "
+                    "3–5 тегов и одна короткая semantic_note. Не повторяй объекты и не добавляй координаты. "
+                    "Верни только завершённый валидный JSON."
+                )
+                retry_context = {
+                    "media_id": file_id,
+                    "file_name": Path(path).name,
+                    "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+                }
+                try:
+                    retry_options = {**summary_options, "num_predict": 1200}
+                    retry_raw = await self.ai.generate(
+                        compact_prompt,
+                        thinking_role="vision",
+                        thinking_override=False,
+                        options=retry_options,
+                        response_format="json",
+                        stream_context=retry_context,
+                    )
+                    summary = self.ai.parse_json(retry_raw, strict=True)
+                except Exception as exc:
+                    logger.exception(
+                        "Video compact summary retry failed: media_id=%s file=%s retry_done_reason=%s",
+                        file_id, Path(path).name, retry_context.get("done_reason"),
+                    )
+                    raise RuntimeError(
+                        f"Сводка видео не завершена после одной компактной попытки: {exc}"
+                    ) from exc
             self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
             summary['transcript']=transcript
             summary['thumbnail']=thumb
