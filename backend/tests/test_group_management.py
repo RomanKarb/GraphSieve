@@ -3,12 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock
 
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
-from app.api import routes
+from app.services.group_management import delete_all_groups
 from app.db.database import Base
 from app.db.models import Group, GroupFile, MediaFile
 
@@ -23,7 +23,6 @@ class BulkGroupDeletionTests(unittest.TestCase):
         Base.metadata.create_all(self.engine)
         self.session_factory = sessionmaker(bind=self.engine, expire_on_commit=False)
         self.db = self.session_factory()
-        self.admin = SimpleNamespace(role="admin", id=1)
 
     def tearDown(self):
         self.db.close()
@@ -62,8 +61,8 @@ class BulkGroupDeletionTests(unittest.TestCase):
         ])
         self.db.commit()
 
-        with patch.object(routes.processor.graph, "delete_group_links") as delete_graph_links:
-            result = routes.delete_all_groups(actor=self.admin, db=self.db)
+        delete_graph_links = Mock()
+        result = delete_all_groups(self.db, delete_graph_links)
 
         self.assertEqual(result["deleted"], 2)
         self.assertEqual(result["protected_media"], 1)
@@ -81,8 +80,8 @@ class BulkGroupDeletionTests(unittest.TestCase):
         self.assertEqual(delete_graph_links.call_count, 2)
 
     def test_bulk_delete_with_no_groups_is_idempotent(self):
-        with patch.object(routes.processor.graph, "delete_group_links") as delete_graph_links:
-            result = routes.delete_all_groups(actor=self.admin, db=self.db)
+        delete_graph_links = Mock()
+        result = delete_all_groups(self.db, delete_graph_links)
 
         self.assertEqual(result, {
             "ok": True,
