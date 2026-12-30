@@ -144,14 +144,12 @@ def _decode_source(path: Path, profile: str = "vision") -> Image.Image:
                 max_side = OCR_NARROW_MAX_SIDE
             elif profile == "faces" and max(source.size) / max(1, min(source.size)) > 2.5:
                 max_side = FACE_NARROW_MAX_SIDE
-            # JPEG draft only supports coarse 1/2, 1/4 and 1/8 decoder scales.
-            # For normal document scans it can throw away 25-50% of the useful
-            # glyph pixels before the precise bounded LANCZOS resize below.
-            # Decode OCR sources up to 16 MP at native resolution; this is still
-            # a bounded ~48 MiB RGB raster at the threshold. Keep draft for huge
-            # camera images to avoid an unbounded full-resolution allocation.
+            # The fast screening pass is intentionally low-resolution: use JPEG
+            # draft decoding before RGB allocation, then resize precisely below.
+            # Document-only balanced/maximum passes retain native glyph pixels
+            # up to 16 MP; very large camera originals stay decoder-bounded.
             source_pixels = int(source.width) * int(source.height)
-            if not profile.startswith("ocr") or source_pixels > 16_000_000:
+            if profile == "ocr_fast" or not profile.startswith("ocr") or source_pixels > 16_000_000:
                 source.draft("RGB", (max_side, max_side))
         except Exception:
             pass
