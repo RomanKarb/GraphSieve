@@ -241,6 +241,18 @@ def graph_resync_status() -> dict[str, Any]:
         return dict(_GRAPH_RESYNC_STATE)
 
 
+def mark_graph_resync_queued() -> bool:
+    """Publish the queued state before the background task begins executing."""
+    with _GRAPH_LOCK:
+        if _GRAPH_RESYNC_STATE.get("running"):
+            return False
+        _GRAPH_RESYNC_STATE.update({
+            "running": True, "processed": 0, "total": 0, "error": "",
+            "started_at": datetime.utcnow().isoformat(), "finished_at": None,
+        })
+        return True
+
+
 def _json_list(value: Any) -> list:
     try:
         parsed = json.loads(value or "[]")
