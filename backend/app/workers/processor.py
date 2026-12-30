@@ -40,6 +40,7 @@ class Processor(ProcessingPipelineMixin):
         self.ollama_retry_at = 0.0
         self.ollama_preflight_at = 0.0
         self.cancelled_job_ids: set[int] = set()
+        self._last_logged_catalog_stage: tuple[int | None, int] | None = None
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -219,12 +220,20 @@ class Processor(ProcessingPipelineMixin):
                         "stage": "stage_blocked",
                         "stage_index": blocked_stage,
                         "stage_total": 7,
-                        "stage_label": f"Этап {blocked_stage}/7 заблокирован ошибкой",
-                        "warning": (
-                            f"{blocked_count} файл(ов) завершили этап {blocked_stage}/7 с ошибкой. "
-                            f"Этап {blocked_stage + 1}/7 не будет запущен, пока ошибки не исправлены."
-                        ),
+                        "progress": 0,
+                        "stage_label": f"Ошибка: этап {blocked_stage}/7 заблокирован",
+                        "job_id": stage_barrier.get("blocked_job_id"),
+                        "file_id": stage_barrier.get("blocked_file_id"),
+                        "name": stage_barrier.get("blocked_name", ""),
+                        "path": stage_barrier.get("blocked_path", ""),
                         "catalog_id": active_catalog_id,
+                        "error": stage_barrier.get("blocked_error", ""),
+                        "warning": (
+                            f"{stage_barrier.get('blocked_name', 'Файл')}: "
+                            f"{stage_barrier.get('blocked_error', 'Ошибка этапа')}. "
+                            f"Этап {blocked_stage + 1}/7 заблокирован до исправления ошибки."
+                        ),
+                        "blocked_count": blocked_count,
                     }
                     await asyncio.sleep(2.0)
                     continue
@@ -239,6 +248,14 @@ class Processor(ProcessingPipelineMixin):
                     await asyncio.sleep(1.0)
                     continue
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
+                stage_log_signature = (active_catalog_id, stage_target)
+                if stage_log_signature != self._last_logged_catalog_stage:
+                    logger.info(
+                        "Каталог %s: начат этап %s/7",
+                        active_catalog_id if active_catalog_id is not None else "без выбранного каталога",
+                        stage_target,
+                    )
+                    self._last_logged_catalog_stage = stage_log_signature
 
                 loop_now = asyncio.get_running_loop().time()
                 # Validate Ollama only after the catalog has completed local stages 1-3.
@@ -354,6 +371,17 @@ class Processor(ProcessingPipelineMixin):
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
                 try:
                     await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
+                    with SessionLocal() as completed_db:
+                        completed_job = completed_db.get(Job, job_id)
+                        completed_media = completed_db.get(MediaFile, file_id)
+                        if completed_job and completed_job.status == "completed":
+                            logger.info(
+                                "Файл успешно обработан: %s (file_id=%s, job_id=%s, каталог=%s)",
+                                completed_media.name if completed_media else Path(queued_path).name,
+                                file_id,
+                                job_id,
+                                queued_catalog_id,
+                            )
                 except asyncio.CancelledError:
                     # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
                     # for the entire media file. Preserve the current stage for resume.
@@ -439,13 +467,15 @@ class Processor(ProcessingPipelineMixin):
                             if is_ollama_failure:
                                 self.ollama_blocked_reason = error_text[:1000]
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
+                            retryable = bool(job and int(job.attempts or 0) < 3 and not is_ollama_failure)
+                            retry_delay = 0
                             if job:
-                                retryable = int(job.attempts or 0) < 3 and not is_ollama_failure
                                 job.status='queued' if retryable else 'error'
                                 job.error=error_text
                                 job.stage=f"resume:{stage_index}" if retryable else active_stage
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                                job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
+                                retry_delay = min(300, 15 * (2 ** max(0, int(job.attempts or 1) - 1))) if retryable else 0
+                                job.retry_after=datetime.utcnow()+timedelta(seconds=retry_delay) if retryable else None
                             if media:
                                 media.status='queued' if job and job.status=='queued' else 'error'
                                 media.error=error_text
@@ -459,7 +489,44 @@ class Processor(ProcessingPipelineMixin):
                                 stage_record.message = error_text
                                 stage_record.completed_at = None if job and job.status == 'queued' else datetime.utcnow()
                             db.commit()
-                self.current=None
+                        self.current = {
+                            "stage": "stage_retry_wait" if retryable else "stage_blocked",
+                            "stage_index": stage_index,
+                            "stage_total": 7,
+                            "progress": 0,
+                            "stage_label": (
+                                f"Ошибка этапа {stage_index}/7 · повтор через {retry_delay} сек."
+                                if retryable else f"Ошибка: этап {stage_index}/7 остановлен"
+                            ),
+                            "job_id": job_id,
+                            "file_id": file_id,
+                            "name": media.name if media else Path(queued_path).name,
+                            "path": media.path if media else queued_path,
+                            "catalog_id": queued_catalog_id,
+                            "error": error_text,
+                            "warning": error_text,
+                            "retry_after_seconds": retry_delay,
+                        }
+                        if retryable:
+                            logger.warning(
+                                "Ошибка обработки файла %s на этапе %s/7; попытка %s/3, повтор через %s сек.: %s",
+                                media.name if media else file_id,
+                                stage_index,
+                                int(job.attempts or 0) if job else 0,
+                                retry_delay,
+                                error_text,
+                                exc_info=(type(exc), exc, exc.__traceback__),
+                            )
+                        else:
+                            logger.error(
+                                "Обработка файла %s остановлена на этапе %s/7 после исчерпания попыток: %s",
+                                media.name if media else file_id,
+                                stage_index,
+                                error_text,
+                                exc_info=(type(exc), exc, exc.__traceback__),
+                            )
+                if not ((self.current or {}).get("stage") in {"stage_retry_wait", "stage_blocked"}):
+                    self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
         except asyncio.CancelledError:
