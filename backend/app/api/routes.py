@@ -457,6 +457,66 @@ def system_info():
     return {"data_dir":str(data),"qdrant_mode":processor.vectors.mode,"qdrant_collection":processor.vectors.collection_name,"graph":processor.graph.overview(),"disk":{"total":total,"used":used,"free":free},
         "hardware":hardware,"ollama_url":settings.ollama_url,"qdrant_local":settings.qdrant_local}
 
+@router.get('/system/database-performance', dependencies=[Depends(require_admin)])
+def get_database_performance_settings(actor:User=Depends(require_admin)):
+    return {
+        "settings": load_database_settings(),
+        "storage": database_storage_stats(),
+        "graph_resync": graph_resync_status(),
+    }
+
+
+@router.post('/system/database-performance', dependencies=[Depends(require_admin)])
+def update_database_performance_settings(payload:dict, actor:User=Depends(require_admin)):
+    try:
+        updated = save_database_settings(payload)
+        warning = ""
+        try:
+            processor.vectors.apply_collection_settings()
+        except Exception as exc:
+            warning = f"Настройки сохранены, но параметры коллекции Qdrant применятся при следующем подключении: {exc}"
+        return {
+            "settings": updated,
+            "storage": database_storage_stats(),
+            "warning": warning,
+        }
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post('/system/database-performance/optimize', dependencies=[Depends(require_admin)])
+def optimize_database_performance(actor:User=Depends(require_admin)):
+    try:
+        result = optimize_database_storage()
+        return result
+    except Exception as exc:
+        raise HTTPException(503, f"Не удалось выполнить обслуживание БД: {exc}") from exc
+
+
+@router.get('/system/database-performance/graph-resync', dependencies=[Depends(require_admin)])
+def get_database_graph_resync_status(actor:User=Depends(require_admin)):
+    return graph_resync_status()
+
+
+@router.post('/system/database-performance/graph-resync', dependencies=[Depends(require_admin)])
+def start_database_graph_resync(background_tasks:BackgroundTasks, actor:User=Depends(require_admin)):
+    current = graph_resync_status()
+    if current.get("running"):
+        return {"started": False, "message": "Синхронизация графа уже выполняется.", "status": current}
+    try:
+        from app.services.graph_intelligence import graph_intelligence
+        if graph_intelligence.status().get("active"):
+            raise HTTPException(409, "Сначала останови построение AI-графа.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    if processor.running:
+        raise HTTPException(409, "Сначала приостанови обработку медиа, чтобы граф и SQLite не менялись одновременно.")
+    background_tasks.add_task(rebuild_graph_background)
+    return {"started": True, "message": "Пересинхронизация Kùzu с SQLite запущена.", "status": graph_resync_status()}
+
+
 @router.get('/system/service')
 def system_service():
     state = _read_service_state()
