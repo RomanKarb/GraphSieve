@@ -538,6 +538,9 @@ const DATABASE_TUNING_DEFAULTS = {
   search_mode:'hybrid',score_threshold:0.30,
   weights:{whisper:1.5,ocr:1.0,vision:1.0,graph:0.9},
 };
+function DatabaseTuningRange(props:any){
+  return <label className="model-config"><span>{props.label}: {Number(props.value).toFixed(2)}</span><input className="range-control" type="range" min={props.min} max={props.max} step={props.step} value={props.value} onChange={e=>props.onChange(Number(e.target.value))}/><small>{props.description}</small></label>;
+}
 function DatabasePerformanceSettings({notify}:any){
   const [snapshot,setSnapshot]=useState<any>({settings:DATABASE_TUNING_DEFAULTS,storage:{}});
   const [sync,setSync]=useState<any>({running:false,processed:0,total:0,error:''});
@@ -596,7 +599,6 @@ function DatabasePerformanceSettings({notify}:any){
     ['Kùzu',storage.kuzu?.bytes,'Граф связей и сущностей'],
     ['Миниатюры',storage.thumbnails?.bytes,'Готовые превью медиа'],
   ];
-  const Range=(props:any)=><label className="model-config"><span>{props.label}: {Number(props.value).toFixed(2)}</span><input className="range-control" type="range" min={props.min} max={props.max} step={props.step} value={props.value} onChange={e=>props.onChange(Number(e.target.value))}/><small>{props.description}</small></label>;
   return <section className="database-performance-settings">
     <div className="section-row"><div><h3>Базы данных и производительность поиска</h3><p>Профили для обычной медиатеки и архивов от 100 000 файлов. Настройки применяются к новым операциям записи и поиска; существующие данные не пересоздаются автоматически.</p></div><button className="subtle-btn" onClick={()=>load().catch((e:any)=>setMessage(e.message))} disabled={!!busy}><RefreshCw size={14}/> Обновить</button></div>
     <div className="panel" style={{padding:18}}>
@@ -619,7 +621,7 @@ function DatabasePerformanceSettings({notify}:any){
       <b>Точная настройка гибридного поиска</b>
       <div className="preference-grid" style={{marginTop:14}}>
         <label>Режим поиска<select value={settings.search_mode} onChange={e=>setField('search_mode',e.target.value)}><option value="hybrid">Гибридный — граф + векторы + текст</option><option value="strict">Строгий — фильтры и текст</option><option value="wide">Широкий — больше смысловых совпадений</option></select><small>Строгий режим не добавляет векторные и графовые расширения. Широкий расширяет список кандидатов по смыслу.</small></label>
-        <div><Range label="Минимальный порог сходства" value={settings.score_threshold} min={0.20} max={0.80} step={0.01} onChange={(v:number)=>setField('score_threshold',v)} description="Векторные совпадения ниже этого порога исключаются из выдачи."/></div>
+        <div><DatabaseTuningRange label="Минимальный порог сходства" value={settings.score_threshold} min={0.20} max={0.80} step={0.01} onChange={(v:number)=>setField('score_threshold',v)} description="Векторные совпадения ниже этого порога исключаются из выдачи."/></div>
       </div>
       <div className="section-row" style={{marginTop:16}}><div><b>Приоритеты источников</b><p>Множители влияют на ранжирование результатов. 0 отключает вклад источника.</p></div></div>
       <div className="tuning-grid">
