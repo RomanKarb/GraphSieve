@@ -7,6 +7,7 @@ import os
 import re
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from app.core.config import settings
 from app.services.modules import module_registry
@@ -121,6 +122,24 @@ def _ocr_quality(text: str, blocks: list[dict]) -> dict:
         "mixed_script_ratio": mixed_ratio,
         "latin_only_ratio": latin_only_ratio,
     }
+
+
+def _rapid_recognize_screening_regions(engine, pixels, detection):
+    """Reuse Fast-Pass boxes; recognize their crops without paying for a second detector pass."""
+    boxes = getattr(detection, "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return SimpleNamespace(boxes=boxes, txts=(), scores=())
+
+    crops = engine.crop_text_regions(pixels, boxes)
+    if not crops:
+        return SimpleNamespace(boxes=boxes, txts=(), scores=())
+
+    recognition = engine.recognize_txt(crops)
+    return SimpleNamespace(
+        boxes=boxes,
+        txts=getattr(recognition, "txts", None) or (),
+        scores=getattr(recognition, "scores", None) or (),
+    )
 
 
 def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[dict]]:
@@ -709,7 +728,12 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
         else:
             pixels, width, height = _ocr_pixels(path, heavy_profile)
         _set_rapid_ocr_det_limit(engine, detector_limit)
-        result = engine(pixels, use_det=True, use_cls=False, use_rec=True)
+        if heavy_profile == "ocr_fast":
+            # The screening detector has already produced these boxes on this
+            # same raster. Reuse its crops; do not run the detector a second time.
+            result = _rapid_recognize_screening_regions(engine, pixels, detection)
+        else:
+            result = engine(pixels, use_det=True, use_cls=False, use_rec=True)
         if use_cuda and not _rapid_ocr_cuda_active(engine, require_rec=True):
             providers = _rapid_ocr_session_providers(engine, require_rec=True)
             message = f"RapidOCR recognition sessions are not using CUDAExecutionProvider: {providers}."
