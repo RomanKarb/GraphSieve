@@ -7,6 +7,7 @@ can import the backend without model weights.
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -218,22 +219,21 @@ def ensure_face_models(
 
 
 def decode_image(path: str | Path):
-    """Unicode-safe image decoding with a Pillow fallback."""
+    """Unicode-safe JPEG-92 decode from the bounded original/RAW in memory."""
     import cv2
+    from app.services.media_preview import prepare_media_image_bytes, should_collect_image_garbage
 
-    source = Path(path)
+    collect_large_image = should_collect_image_garbage(path)
+    encoded = prepare_media_image_bytes(path, "faces")
     try:
-        encoded = np.fromfile(str(source), dtype=np.uint8)
-        if encoded.size:
-            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-            if image is not None:
-                return image
-    except Exception:
-        pass
-    from PIL import Image
-    with Image.open(source) as image:
-        rgb = np.asarray(image.convert("RGB"))
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"OpenCV не смог декодировать подготовленное изображение: {Path(path).name}")
+        return image
+    finally:
+        del encoded
+        if collect_large_image:
+            gc.collect()
 
 
 def _write_jpeg(path: Path, image, quality: int = 90) -> None:
@@ -352,6 +352,10 @@ def detect_faces_detailed(
         return accepted, "completed", f"YuNet: обнаружено лиц после фильтрации — {len(accepted)}."
     except Exception as exc:
         return [], "error", f"Ошибка YuNet/SFace: {exc}"
+    finally:
+        from app.services.media_preview import should_collect_image_garbage
+        if should_collect_image_garbage(path):
+            gc.collect()
 
 
 def _iou(a, b) -> float:

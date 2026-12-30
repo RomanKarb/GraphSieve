@@ -21,16 +21,26 @@ def perceptual_hash(path: str) -> str | None:
 
 
 def detect_nudity(path: str, threshold: float = .72) -> dict[str, Any]:
-    """NudeNet body-region detector. It returns evidence, not an automatic legal/adult verdict."""
+    """Run NudeNet on a bounded in-memory source render, never on a grid thumbnail."""
     global _NUDE_DETECTOR
+    encoded = image = None
+    collect_large_image = False
     try:
+        from app.services.media_preview import prepare_media_image_bytes, should_collect_image_garbage
+        collect_large_image = should_collect_image_garbage(path)
         if not module_registry.is_enabled('nudenet'):
             return {'available': False, 'detections': [], 'confidence': 0.0, 'flagged': False, 'error': 'NudeNet отключён или не установлен.'}
+        import cv2
+        import numpy as np
+        encoded = prepare_media_image_bytes(path, "nudenet")
+        image = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"Не удалось декодировать ограниченный кадр для NudeNet: {Path(path).name}")
         from nudenet import NudeDetector
         with _NUDE_LOCK:
             if _NUDE_DETECTOR is None:
                 _NUDE_DETECTOR = NudeDetector()
-            detections = _NUDE_DETECTOR.detect(path)
+            detections = _NUDE_DETECTOR.detect(image)
         relevant = []
         for item in detections or []:
             score = float(item.get('score') or 0)
@@ -42,6 +52,11 @@ def detect_nudity(path: str, threshold: float = .72) -> dict[str, Any]:
                 'flagged': bool(relevant), 'reason': 'Локальный детектор обнаружил признаки; требуется контекстная проверка.' if relevant else ''}
     except Exception as exc:
         return {'available': False, 'detections': [], 'confidence': 0.0, 'flagged': False, 'error': str(exc)}
+    finally:
+        del encoded, image
+        if collect_large_image:
+            import gc
+            gc.collect()
 
 
 def scene_frames(video_path: str, output_dir: str, *, interval_seconds: int = 12,

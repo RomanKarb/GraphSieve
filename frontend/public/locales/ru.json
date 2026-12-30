@@ -4,6 +4,8 @@
     "app.name": "GraphSieve",
     "nav.overview": "Обзор",
     "nav.gallery": "Галерея",
+    "nav.hidden": "Скрытый альбом",
+    "nav.favorites": "Избранное",
     "nav.catalogs": "Каталоги",
     "nav.groups": "Группы",
     "nav.search": "Умный поиск",

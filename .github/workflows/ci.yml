@@ -68,6 +68,12 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_ocr.py" -v
 
+      - name: Run image profile, memory and thumbnail tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_media_preview.py" -v
+
   frontend-build:
     name: Frontend production build (Node 22)
     runs-on: ubuntu-latest

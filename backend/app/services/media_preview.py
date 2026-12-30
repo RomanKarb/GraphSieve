@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Memory-bounded previews for camera RAW and ordinary raster images."""
+"""Bounded in-memory image decoding for thumbnails and every AI image consumer."""
 from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import math
 
 from PIL import Image, ImageOps
 
@@ -12,108 +13,209 @@ from app.core.config import settings, resolve_data_path
 RAW_EXT = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw",
 }
+AI_IMAGE_SIZES = (768, 1024, 1280)
+OCR_FACE_MAX_SIDE = 2048
+OCR_FACE_NARROW_MAX_SIDE = 2560
+OCR_FACE_MAX_PIXELS = 4_000_000
 
 
 def _resampling():
     return getattr(Image, "Resampling", Image).LANCZOS
 
 
-def open_media_image(path: str | Path) -> Image.Image:
-    """Return a detached, orientation-corrected PIL image.
+def _vision_max_side() -> int:
+    try:
+        selected = int(getattr(settings, "vision_image_size", 1024))
+    except (TypeError, ValueError):
+        selected = 1024
+    return selected if selected in AI_IMAGE_SIZES else 1024
 
-    RAW files use LibRaw's embedded JPEG first (no full sensor development), then
-    a half-size postprocess. Ordinary images continue through Pillow/HEIF.
-    """
+
+def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
+    """Return (long-edge pixels, total pixels, in-memory JPEG quality)."""
+    if profile in {"ocr", "faces"}:
+        return OCR_FACE_MAX_SIDE, OCR_FACE_MAX_PIXELS, 92
+    if profile in {"vision", "siglip", "nudenet"}:
+        side = _vision_max_side()
+        return side, side * side, 90
+    if profile == "lightbox":
+        return OCR_FACE_MAX_SIDE, OCR_FACE_MAX_PIXELS, 92
+    if profile in {"thumbnail", "gallery"}:
+        return 512, 512 * 512, 80
+    raise ValueError(f"Неизвестный профиль изображения: {profile}")
+
+
+
+def should_collect_image_garbage(path: str | Path) -> bool:
+    """Avoid full GC on ordinary images; use it for RAW, >15 MiB or 4K+ sources."""
     source = Path(path)
     if source.suffix.lower() in RAW_EXT:
+        return True
+    try:
+        if source.stat().st_size > 15 * 1024 * 1024:
+            return True
+        # Reading the header only avoids decoding another full-resolution image.
+        with Image.open(source) as image:
+            width, height = image.size
+        return max(width, height) >= 3840 or width * height >= 8_000_000
+    except Exception:
+        return False
+
+
+def limit_image(image: Image.Image, profile: str = "vision") -> Image.Image:
+    """Return a detached RGB image under both the profile's edge and pixel caps.
+
+    Images are only reduced, never enlarged. Extremely elongated documents get a
+    2560px edge allowance while retaining the same 4 MP hard ceiling.
+    """
+    max_side, max_pixels, _quality = image_profile_limits(profile)
+    oriented = ImageOps.exif_transpose(image)
+    width, height = oriented.size
+    if width <= 0 or height <= 0:
+        raise ValueError("Исходное изображение имеет нулевой размер.")
+    edge_limit = max_side
+    if profile in {"ocr", "faces"} and max(width, height) / max(1, min(width, height)) > 2.5:
+        edge_limit = OCR_FACE_NARROW_MAX_SIDE
+    scale = min(
+        1.0,
+        edge_limit / max(width, height),
+        math.sqrt(max_pixels / float(width * height)),
+    )
+    if scale < 1.0:
+        target = (max(1, int(width * scale)), max(1, int(height * scale)))
+        oriented.thumbnail(target, _resampling())
+    # convert() detaches the image from the original decoder/file handle.
+    return oriented.convert("RGB")
+
+
+def _decode_source(path: Path, profile: str = "vision") -> Image.Image:
+    """Decode a source without ever trusting a RAW file's tiny embedded JPEG."""
+    if path.suffix.lower() in RAW_EXT:
         try:
             import rawpy
-            with rawpy.imread(str(source)) as raw:
-                try:
-                    thumb = raw.extract_thumb()
-                    if thumb.format == rawpy.ThumbFormat.JPEG:
-                        image = Image.open(BytesIO(thumb.data))
-                    else:
-                        image = Image.fromarray(thumb.data)
-                    image.load()
-                    return ImageOps.exif_transpose(image).convert("RGB")
-                except Exception:
-                    developed = raw.postprocess(
-                        use_camera_wb=True, half_size=True, no_auto_bright=True,
-                        output_bps=8,
-                    )
-                    return Image.fromarray(developed).convert("RGB")
-        except ImportError as exc:
-            # Some DNG/TIFF variants can still be opened by Pillow below.
-            raw_error = exc
+            with rawpy.imread(str(path)) as raw:
+                # Develop sensor data rather than using the camera's embedded
+                # low-resolution JPEG preview; half_size bounds LibRaw's RAM use.
+                developed = raw.postprocess(
+                    use_camera_wb=True, half_size=True, no_auto_bright=True,
+                    output_bps=8,
+                )
+            return Image.fromarray(developed).convert("RGB")
         except Exception as exc:
-            raw_error = exc
-        try:
-            with Image.open(source) as image:
-                image.load()
-                return ImageOps.exif_transpose(image).convert("RGB")
-        except Exception as image_error:
             raise RuntimeError(
-                f"Не удалось декодировать RAW {source.name}. Установи модуль rawpy "
-                f"(LibRaw). RAW-декодер: {raw_error}; Pillow: {image_error}"
-            ) from image_error
+                f"Не удалось проявить RAW {path.name}. Установи/проверь rawpy (LibRaw): {exc}"
+            ) from exc
+
 
     try:
         from pillow_heif import register_heif_opener
         register_heif_opener()
     except Exception:
         pass
-    with Image.open(source) as image:
-        image.load()
-        return ImageOps.exif_transpose(image).convert("RGB")
+    with Image.open(path) as source:
+        # JPEG draft asks the decoder to reduce its working raster before load().
+        # Other Pillow formats ignore draft and are bounded immediately afterwards.
+        try:
+            max_side, _max_pixels, _quality = image_profile_limits(profile)
+            if profile in {"ocr", "faces"} and max(source.size) / max(1, min(source.size)) > 2.5:
+                max_side = OCR_FACE_NARROW_MAX_SIDE
+            source.draft("RGB", (max_side, max_side))
+        except Exception:
+            pass
+        source.load()
+        return ImageOps.exif_transpose(source).convert("RGB")
 
 
-def _save_compact(image: Image.Image, target_base: Path, max_side: int, quality: int) -> str:
+def open_media_image(path: str | Path, profile: str = "vision") -> Image.Image:
+    """Decode an original/RAW and return its bounded, detached in-memory raster."""
+    source = Path(path)
+    image = _decode_source(source, profile)
+    return limit_image(image, profile)
+
+
+def prepare_media_image_bytes(path: str | Path, profile: str = "vision") -> bytes:
+    """Encode a bounded original/RAW render as an in-memory JPEG; no temp files."""
+    image = open_media_image(path, profile)
+    _max_side, _max_pixels, quality = image_profile_limits(profile)
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=False)
+    payload = buffer.getvalue()
+    buffer.close()
+    del image
+    return payload
+
+
+def _save_compact(image: Image.Image, target_base: Path, max_side: int = 512, quality: int = 80) -> str:
     target_base.parent.mkdir(parents=True, exist_ok=True)
-    image = image.copy()
-    image.thumbnail((max_side, max_side), _resampling())
-    if image.mode != "RGB":
-        image = image.convert("RGB")
-    # Keep the 360px gallery target while preferring a 35 KiB upper bound.
-    # Highly textured/noisy photos are progressively compressed; simple images
-    # can naturally be smaller than 15 KiB without introducing artificial data.
+    image = limit_image(image, "thumbnail")
+    if image.size != (max_side, max_side) and max_side != 512:
+        image.thumbnail((max_side, max_side), _resampling())
     webp_path = target_base.with_suffix(".webp")
     try:
-        for selected_quality in (quality, 66, 60, 54, 48, 42):
-            image.save(webp_path, "WEBP", quality=selected_quality, method=4)
-            if webp_path.stat().st_size <= 35 * 1024:
-                break
+        image.save(webp_path, "WEBP", quality=80, method=5)
         return webp_path.name
     except Exception:
-        # Pillow builds without WebP support retain the same strict pixel bound.
+        # Keep the requested pixel and quality targets if Pillow lacks WebP support.
         jpeg_path = target_base.with_suffix(".jpg")
-        for selected_quality in (quality, 66, 60, 54, 48, 42):
-            image.save(jpeg_path, "JPEG", quality=selected_quality, optimize=True, progressive=True)
-            if jpeg_path.stat().st_size <= 35 * 1024:
-                break
+        image.save(jpeg_path, "JPEG", quality=80, optimize=True, progressive=False)
         return jpeg_path.name
 
 
-def create_media_thumbnail(path: str | Path, media_id: int, max_side: int = 360, quality: int = 72) -> str:
-    """Create the gallery-sized compact WebP/JPEG thumbnail."""
-    image = open_media_image(path)
+def create_media_thumbnail(path: str | Path, media_id: int, max_side: int = 512, quality: int = 80) -> str:
+    """Create a compact 512px WebP gallery thumbnail from the original/RAW."""
+    image = open_media_image(path, "thumbnail")
+    if max_side != 512:
+        image.thumbnail((max_side, max_side), _resampling())
     target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
-    return _save_compact(image, target, max_side=max_side, quality=quality)
+    try:
+        return _save_compact(image, target, max_side=512, quality=80)
+    finally:
+        del image
 
 
-def create_analysis_preview(path: str | Path, media_id: int, max_side: int = 768) -> str:
-    """Create a small cached JPEG input for OCR, face detection and Vision."""
-    image = open_media_image(path)
-    target = resolve_data_path(settings.data_dir) / "analysis_previews" / f"{media_id}.jpg"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    image.thumbnail((max_side, max_side), _resampling())
-    image.save(target, "JPEG", quality=82, optimize=True, progressive=True)
-    return str(target)
+
+def create_media_thumbnail_from_bytes(data: bytes, media_id: int) -> str:
+    """Create a 512px WebP thumbnail from an in-memory image payload."""
+    with Image.open(BytesIO(data)) as source:
+        image = limit_image(source, "thumbnail")
+    target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
+    try:
+        return _save_compact(image, target, max_side=512, quality=80)
+    finally:
+        del image
 
 
-def save_cover_thumbnail(data: bytes, media_id: int, max_side: int = 360, quality: int = 72) -> str:
+def create_video_thumbnail(path: str | Path, media_id: int, frame_time: float = 0.2) -> str:
+    """Extract one 512px video poster to an FFmpeg pipe; do not create a temp JPEG."""
+    import subprocess
+    from app.services.modules import module_registry
+
+    ffmpeg = module_registry.binary_path("ffmpeg", "ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg не установлен: невозможно создать постер видео.")
+    command = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-ss", str(max(0.0, frame_time)),
+        "-i", str(path), "-frames:v", "1", "-an",
+        "-vf", "scale=512:512:force_original_aspect_ratio=decrease",
+        "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ]
+    completed = subprocess.run(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=90, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode != 0 or not completed.stdout:
+        detail = completed.stderr.decode("utf-8", errors="replace")[-1200:]
+        raise RuntimeError(f"FFmpeg не смог извлечь кадр видео: {detail or 'пустой JPEG-поток'}")
+    return create_media_thumbnail_from_bytes(completed.stdout, media_id)
+
+
+def save_cover_thumbnail(data: bytes, media_id: int, max_side: int = 512, quality: int = 80) -> str:
     """Decode bounded embedded album artwork and store it as a compact thumbnail."""
-    with Image.open(BytesIO(data)) as image:
-        image.load()
-        target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
-        return _save_compact(image, target, max_side=max_side, quality=quality)
+    with Image.open(BytesIO(data)) as source:
+        image = limit_image(source, "thumbnail")
+    target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
+    try:
+        return _save_compact(image, target, max_side=512, quality=80)
+    finally:
+        del image

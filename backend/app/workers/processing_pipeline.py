@@ -8,7 +8,7 @@ from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
 from app.services.audio_analysis import analyze_audio
-from app.services.media_preview import create_media_thumbnail, create_analysis_preview
+from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
 from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
 from app.services.multimodal import parse_transcript_segments
 from app.core.config import settings, resolve_data_path
@@ -340,34 +340,12 @@ class ProcessingPipelineMixin:
             pass
 
     def _thumbnail_image(self, path, file_id):
-        return create_media_thumbnail(path, file_id, max_side=360, quality=72)
-
-    def _analysis_image_path(self, path, file_id):
-        return create_analysis_preview(path, file_id, max_side=768)
+        return create_media_thumbnail(path, file_id, max_side=512, quality=80)
 
     def _thumbnail_video(self, path, file_id):
-        """Create a lightweight poster frame before video scene/OCR analysis."""
-        from app.services.modules import module_registry
-        ffmpeg = module_registry.binary_path("ffmpeg", "ffmpeg")
-        thumb_dir = resolve_data_path(settings.data_dir) / "thumbnails"
-        thumb_dir.mkdir(parents=True, exist_ok=True)
-        target = thumb_dir / f"{file_id}.jpg"
-        command = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-            "-ss", "0", "-i", str(path), "-frames:v", "1",
-            "-vf", "scale=720:-2", "-q:v", "4", str(target),
-        ]
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, timeout=60,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as exc:
-            raise RuntimeError(f"FFmpeg не смог создать миниатюру видео: {exc}") from exc
-        if result.returncode != 0 or not target.is_file() or target.stat().st_size <= 0:
-            detail = (result.stderr or result.stdout or "FFmpeg не создал JPEG-кадр").strip()[-1200:]
-            raise RuntimeError(f"Не удалось создать миниатюру видео: {detail}")
-        return target.name
+        """Create a bounded 512px WebP poster directly from an FFmpeg memory pipe."""
+        return create_video_thumbnail(path, file_id, frame_time=0.2)
+
 
     async def process(self, file_id, job_id, start_stage=1, end_stage=7):
         start_stage = max(1, min(7, int(start_stage or 1)))
@@ -488,13 +466,11 @@ class ProcessingPipelineMixin:
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; ocr_blocks=[]; faces=[]
         if ext in IMAGE:
-            analysis_path = path
             if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
                 thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
-                analysis_path=await asyncio.to_thread(self._analysis_image_path,path,file_id)
                 with SessionLocal() as preview_db:
                     preview_media=preview_db.get(MediaFile,file_id)
                     if preview_media:
@@ -502,7 +478,6 @@ class ProcessingPipelineMixin:
                         preview_db.commit()
             else:
                 thumbnail=media.thumbnail or ''
-                analysis_path=await asyncio.to_thread(self._analysis_image_path,path,file_id)
             if end_stage == 2:
                 self._finish_stage_slice(file_id, job_id, 2)
                 return
@@ -526,7 +501,7 @@ class ProcessingPipelineMixin:
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
-                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, analysis_path, media_id=file_id, frame_time=None)
+                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
                     if face_status != "completed":
                         raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
                 else:
@@ -563,7 +538,7 @@ class ProcessingPipelineMixin:
                     image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
                 with scheduler.inference_lock():
                     result=await self.ai.describe_image(
-                        analysis_path, context=image_context, media_id=file_id, file_name=name,
+                        path, context=image_context, media_id=file_id, file_name=name,
                         is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
                     )
                 await self._pause_checkpoint()
@@ -1079,7 +1054,7 @@ class ProcessingPipelineMixin:
             raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
         await self._pause_checkpoint()
-        # The 768px OCR/Vision input is an ephemeral working file, not a second archive.
+        # AI inputs are prepared in memory. Remove any legacy sidecar from older builds.
         if ext in IMAGE:
             try:
                 (resolve_data_path(settings.data_dir) / "analysis_previews" / f"{file_id}.jpg").unlink(missing_ok=True)
@@ -1325,14 +1300,8 @@ class ProcessingPipelineMixin:
                     persist_face_detections(face_db, file_id, video_faces)
                     face_db.commit()
 
-            # Generate the poster immediately; gallery/timeline do not wait for AI.
-            thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'
-            thumb_dir.mkdir(parents=True,exist_ok=True)
-            target=thumb_dir/f'{file_id}.jpg'
-            with Image.open(unique[0][0]) as image:
-                image.thumbnail((720,720))
-                image.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
-            thumb=target.name
+            # Generate the same 512px WebP gallery poster used by still images.
+            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=512, quality=80)
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
                 if preview_media:
