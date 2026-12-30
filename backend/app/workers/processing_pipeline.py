@@ -477,6 +477,337 @@ class ProcessingPipelineMixin:
             "blocked": False,
         }
 
+    async def _recover_failed_files(self, stage_index, failed_files, total_files, failure_ratio=0.0, catalog_id=None):
+        """Use the configured Chat model to repair exhausted per-file stages exactly once."""
+        from app.services.ai import (
+            ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
+            normalize_llm_payload, fallback_media_description, fallback_media_tags,
+        )
+
+        total_files = max(1, int(total_files or 1))
+        failure_ratio = float(failure_ratio or (len(failed_files) / total_files))
+        if failure_ratio > 0.5:
+            logger.error(
+                "Self-healing skipped: %.1f%% of catalog files failed at stage %s (%s/%s)",
+                failure_ratio * 100, stage_index, len(failed_files), total_files,
+            )
+            return {"recovered": 0, "failed": len(failed_files), "mass_failure": True}
+
+        chat_model = ensure_str(getattr(settings, "chat_model", "") or getattr(settings, "text_model", ""))
+        if not chat_model:
+            logger.error("Self-healing has no Chat model configured; using the normal strict/partial policy.")
+            return {"recovered": 0, "failed": len(failed_files), "mass_failure": False}
+
+        recovered_count = 0
+        failed_count = 0
+        now = datetime.utcnow()
+        self.current = {
+            **(self.current or {}),
+            "stage": "self_healing",
+            "stage_index": int(stage_index),
+            "stage_total": 7,
+            "progress": 0,
+            "catalog_id": catalog_id,
+            "stage_label": f"ИИ-восстановление ошибок · {len(failed_files)} файл(ов) · Chat: {chat_model}",
+            "recovery_total": len(failed_files),
+            "recovery_completed": 0,
+            "recovery_failed": 0,
+        }
+
+        for index, failed_item in enumerate(failed_files, start=1):
+            await self._pause_checkpoint()
+            job_id = int(failed_item.get("job_id") or 0)
+            file_id = int(failed_item.get("file_id") or 0)
+            if not job_id or not file_id:
+                failed_count += 1
+                continue
+
+            with SessionLocal() as db:
+                job = db.get(Job, job_id)
+                media = db.get(MediaFile, file_id)
+                record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index == int(stage_index),
+                ))
+                if not job or not media or not record:
+                    logger.error(
+                        "Self-healing skipped missing database rows: job_id=%s media_id=%s stage=%s",
+                        job_id, file_id, stage_index,
+                    )
+                    failed_count += 1
+                    continue
+                if ensure_str(record.recovery_status, "pending") not in {"", "pending"}:
+                    continue
+
+                record.recovery_status = "processing"
+                record.recovery_message = "Chat-модель анализирует сохранённые метаданные и исходный ответ."
+                record.updated_at = datetime.utcnow()
+                db.commit()
+
+                try:
+                    taken_at = media.taken_at.isoformat() if media.taken_at else ""
+                except Exception:
+                    taken_at = ""
+                try:
+                    audio_metadata = json.loads(media.audio_metadata or "{}")
+                    if not isinstance(audio_metadata, dict):
+                        audio_metadata = {}
+                except Exception:
+                    audio_metadata = {}
+                try:
+                    audio_features = json.loads(media.audio_features or "{}")
+                    if not isinstance(audio_features, dict):
+                        audio_features = {}
+                except Exception:
+                    audio_features = {}
+
+                context_data = {
+                    "file_name": ensure_str(media.name, max_length=512),
+                    "path": ensure_str(media.path, max_length=4096),
+                    "folder": Path(ensure_str(media.path)).parent.name,
+                    "media_type": ensure_str(media.media_type),
+                    "extension": ensure_str(media.extension),
+                    "date": taken_at,
+                    "width": ensure_float(media.width),
+                    "height": ensure_float(media.height),
+                    "duration_seconds": ensure_float(media.duration),
+                    "gps": {
+                        "latitude": ensure_float(media.gps_lat) if media.gps_lat is not None else None,
+                        "longitude": ensure_float(media.gps_lon) if media.gps_lon is not None else None,
+                    },
+                    "audio_metadata": audio_metadata,
+                    "audio_features": audio_features,
+                    "ocr_text": ensure_str(media.ocr_text, max_length=12000),
+                    "whisper_transcript": ensure_str(media.transcript, max_length=12000),
+                    "existing_description": ensure_str(media.description, max_length=6000),
+                    "existing_tags": ensure_list_of_str(media.tags, max_items=24, max_length=100),
+                    "existing_scene": ensure_str(media.scene, max_length=255),
+                    "existing_semantic_note": ensure_str(media.semantic_note, max_length=500),
+                    "vision_raw_response": ensure_str(media.ai_raw_response, max_length=16000),
+                    "stage_error": ensure_str(record.message or job.error, max_length=5000),
+                    "stage_index": int(stage_index),
+                    "stage_key": ensure_str(record.stage_key),
+                }
+
+            prompt = (
+                "Ты выполняешь восстановление одного повреждённого элемента медиаархива GraphSieve. "
+                "Нужно восстановить структуру и поисковые метаданные, а не придумывать содержимое. "
+                "Используй только переданные метаданные, OCR, транскрипцию Whisper, существующее описание "
+                "и сырой ответ Vision. Не утверждай, что видел изображение или кадры, если исходные данные "
+                "этого не подтверждают. Если визуальная информация отсутствует, честно сформулируй описание "
+                "по имени файла, каталогу, дате, OCR и аудио-контексту. "
+                "Верни только валидный JSON-объект со строковым description, массивами tags и objects, "
+                "строками scene, semantic_note, media_type, видимым текстом visible_text, булевым adult_content, "
+                "числом adult_confidence от 0 до 1 и строкой adult_reason. "
+                "Не возвращай координаты, bbox или Markdown. "
+                "Если значение неизвестно, используй пустую строку или пустой массив.\\n\\n"
+                "КОНТЕКСТ ФАЙЛА И ОШИБКИ:\\n"
+                + json.dumps(context_data, ensure_ascii=False, separators=(",", ":"))[:30000]
+                + "\\n\\nСОЗДАЙ НОРМАЛИЗОВАННЫЙ JSON ДЛЯ ИНДЕКСАЦИИ."
+            )
+
+            try:
+                raw = await self.ai.generate(
+                    prompt,
+                    model=chat_model,
+                    thinking_role="assistant",
+                    thinking_override=False,
+                    options={
+                        "temperature": 0.1,
+                        "num_ctx": 8192,
+                        "num_predict": 1400,
+                        "repeat_penalty": 1.15,
+                        "repeat_last_n": 96,
+                    },
+                    response_format="json",
+                    stream_context={
+                        "media_id": file_id,
+                        "file_name": context_data["file_name"],
+                        "is_final": True,
+                        "recovery": True,
+                        "stage_index": int(stage_index),
+                    },
+                )
+                parsed = self.ai.parse_json(raw, strict=False)
+                parsed_description = ensure_str(parsed.get("description")) if isinstance(parsed, dict) else ""
+                if not parsed_description:
+                    raise ValueError("Chat-модель не вернула восстанавливаемое поле description.")
+
+                repaired = normalize_llm_payload(
+                    parsed,
+                    file_name=context_data["file_name"],
+                    folder_name=context_data["folder"],
+                    date_text=context_data["date"],
+                    default_media_type=context_data["media_type"],
+                )
+                repaired["tags"] = ensure_list_of_str(repaired.get("tags"), max_items=24, max_length=100)
+                if not repaired["tags"]:
+                    repaired["tags"] = fallback_media_tags(context_data["file_name"], context_data["folder"])
+                repaired["objects"] = ensure_list_of_str(repaired.get("objects"), max_items=12, max_length=120)
+                repaired["adult_content"] = ensure_bool(repaired.get("adult_content"), False)
+                repaired["adult_confidence"] = ensure_float(repaired.get("adult_confidence"), 0.0, minimum=0.0, maximum=1.0)
+                repaired["_raw_response"] = ensure_str(raw, max_length=24000)
+                repaired["_quality"] = "recovered" if ensure_str(repaired.get("_quality")) != "partial" else "partial"
+
+                with SessionLocal() as db:
+                    job = db.get(Job, job_id)
+                    media = db.get(MediaFile, file_id)
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == job_id,
+                        ProcessingStageRecord.stage_index == int(stage_index),
+                    ))
+                    if not job or not media or not record:
+                        raise RuntimeError("Строки задания/медиа/журнала исчезли во время Chat-восстановления.")
+
+                    media.description = ensure_str(repaired.get("description"), fallback_media_description(
+                        context_data["file_name"], context_data["folder"], context_data["date"]
+                    ), 8000)
+                    media.tags = json.dumps(repaired["tags"], ensure_ascii=False)
+                    media.objects = json.dumps(repaired["objects"], ensure_ascii=False)
+                    media.scene = ensure_str(repaired.get("scene"), max_length=255)
+                    media.semantic_note = ensure_str(repaired.get("semantic_note"), max_length=500)
+                    media.ai_media_type = ensure_str(repaired.get("media_type") or context_data["media_type"], max_length=80)
+                    media.ocr_text = ensure_str(repaired.get("visible_text") or media.ocr_text, max_length=12000)
+                    media.adult_reason = ensure_str(repaired.get("adult_reason"), max_length=1000)
+                    media.adult_confidence = repaired["adult_confidence"]
+                    # Never downgrade a previously reviewed/protected adult classification.
+                    if media.adult_source != "reviewed" and repaired["adult_content"] and settings.auto_classify_adult:
+                        media.is_adult = True
+                        media.adult_classification = "suspected"
+                        media.adult_source = "ai_suspected"
+                    media.analysis_quality = ensure_str(repaired.get("_quality"), "recovered", 24)
+                    media.ai_raw_response = ensure_str(repaired.get("_raw_response"), max_length=24000)
+                    media.error = ""
+                    now = datetime.utcnow()
+
+                    # Embeddings and graph need one final real execution after metadata
+                    # repair. Earlier stages are considered repaired from the durable
+                    # Chat result; optional grouping can be skipped safely.
+                    rerun_same_stage = int(stage_index) in {6, 7}
+                    if rerun_same_stage:
+                        record.status = "failed"
+                        record.attempts = min(2, max(0, int(record.attempts or 0)))
+                        record.completed_at = now
+                        record.recovery_status = "recovered"
+                        record.recovery_message = "Chat восстановил метаданные; исходный этап запускается ещё один раз."
+                        next_stage = int(stage_index)
+                    else:
+                        record.status = "skipped" if int(stage_index) == 5 else "completed"
+                        record.completed_at = now
+                        record.recovery_status = "recovered"
+                        record.recovery_message = (
+                            "Chat восстановил метаданные; группировка пропущена." if int(stage_index) == 5
+                            else "Chat восстановил и сохранил метаданные; этап отмечен исправленным."
+                        )
+                        next_stage = min(7, int(stage_index) + 1)
+
+                    job.status = "queued"
+                    job.stage = f"resume:{next_stage}"
+                    job.error = ""
+                    job.attempts = 0
+                    job.retry_after = None
+                    job.lease_until = None
+                    job.worker_id = ""
+                    job.heartbeat_at = now
+                    media.status = "queued"
+                    media.stage = f"resume:{next_stage}"
+                    media.progress = max(0, (next_stage - 1) * 12)
+                    db.commit()
+
+                recovered_count += 1
+                logger.warning(
+                    "Self-healed media_id=%s job_id=%s stage=%s with Chat model=%s quality=%s",
+                    file_id, job_id, stage_index, chat_model, repaired.get("_quality"),
+                )
+            except asyncio.CancelledError:
+                with SessionLocal() as db:
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == job_id,
+                        ProcessingStageRecord.stage_index == int(stage_index),
+                    ))
+                    if record:
+                        record.recovery_status = "pending"
+                        record.recovery_message = "Chat-восстановление отменено при остановке воркера."
+                        db.commit()
+                raise
+            except Exception as exc:
+                error_trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                logger.exception(
+                    "Chat self-healing failed for media_id=%s job_id=%s stage=%s; applying strict/partial policy",
+                    file_id, job_id, stage_index,
+                )
+                with SessionLocal() as db:
+                    job = db.get(Job, job_id)
+                    media = db.get(MediaFile, file_id)
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == job_id,
+                        ProcessingStageRecord.stage_index == int(stage_index),
+                    ))
+                    if record:
+                        record.recovery_status = "failed"
+                        record.recovery_message = (
+                            f"{ensure_str(exc, max_length=2000)}\\n\\nTraceback:\\n{error_trace}"
+                        )[-12000:]
+                    if media:
+                        media.analysis_quality = "partial"
+                        if not ensure_str(media.description):
+                            media.description = fallback_media_description(
+                                media.name, Path(media.path).parent.name,
+                                media.taken_at.isoformat() if media.taken_at else "",
+                            )
+                        if not ensure_list_of_str(media.tags):
+                            media.tags = json.dumps(fallback_media_tags(media.name, Path(media.path).parent.name), ensure_ascii=False)
+                    if not bool(getattr(settings, "block_analysis_on_stage_errors", True)):
+                        now = datetime.utcnow()
+                        if record:
+                            record.status = "skipped"
+                            record.completed_at = now
+                            record.message = ensure_str(record.message or "Stage failed", max_length=16000)
+                        if job:
+                            if int(stage_index) >= 7:
+                                job.status = "completed"
+                                job.stage = "completed"
+                            else:
+                                job.status = "queued"
+                                job.stage = f"resume:{int(stage_index) + 1}"
+                            job.error = ensure_str(exc, max_length=4000)
+                            job.attempts = 0
+                            job.retry_after = None
+                            job.lease_until = None
+                            job.worker_id = ""
+                            job.heartbeat_at = now
+                        if media:
+                            if int(stage_index) >= 7:
+                                media.status = "completed"
+                                media.stage = "completed"
+                                media.progress = 100
+                            else:
+                                media.status = "queued"
+                                media.stage = f"resume:{int(stage_index) + 1}"
+                                media.progress = max(0, int(stage_index) * 12)
+                            media.error = ensure_str(exc, max_length=4000)
+                    db.commit()
+                failed_count += 1
+
+            self.current = {
+                **(self.current or {}),
+                "stage": "self_healing",
+                "stage_index": int(stage_index),
+                "stage_total": 7,
+                "catalog_id": catalog_id,
+                "recovery_total": len(failed_files),
+                "recovery_completed": index,
+                "recovery_failed": failed_count,
+                "progress": int(index / max(1, len(failed_files)) * 100),
+                "stage_label": f"ИИ-восстановление ошибок · обработано {index}/{len(failed_files)} · восстановлено {recovered_count}",
+            }
+
+        return {
+            "recovered": recovered_count,
+            "failed": failed_count,
+            "mass_failure": False,
+        }
+
     def _finish_stage_slice(self, file_id, job_id, stage_index):
         """Persist a successful stage and return the file to the queue for the next catalog phase."""
         with SessionLocal() as db:
