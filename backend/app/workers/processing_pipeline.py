@@ -1454,16 +1454,19 @@ class ProcessingPipelineMixin:
                 +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:12000] or "[текст на кадрах не обнаружен]")
             )
             await self._pause_checkpoint()
-            with scheduler.inference_lock():
-                raw=await self.ai.generate(
-                    prompt, thinking_role='vision',
-                    stream_context={
-                        'media_id': file_id, 'file_name': Path(path).name,
-                        'is_final': (end_stage < 5 or not bool(settings.auto_create_groups)),
-                    },
-                )
+            raw = await self.ai.generate(
+                prompt,
+                thinking_role="vision",
+                options={"temperature": 0.1, "num_ctx": 2048, "num_predict": 512},
+                response_format="json",
+                stream_context={
+                    "media_id": file_id, "file_name": Path(path).name,
+                    "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+                },
+            )
             await self._pause_checkpoint()
-            summary=self.ai.parse_json(raw)
+            summary = self.ai.parse_json(raw, strict=True)
+            self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
             summary['transcript']=transcript
             summary['thumbnail']=thumb
             summary['ocr_text']=ocr_context
