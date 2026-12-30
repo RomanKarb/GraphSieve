@@ -186,6 +186,65 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(image_calls, ["ocr_fast"])
         self.assertEqual(engine_calls, [{"use_det": True, "use_cls": False, "use_rec": False}])
 
+    def test_fast_profile_reuses_screening_boxes_without_a_second_detector_pass(self):
+        import numpy as np
+        from app.services import analysis
+
+        image = np.full((900, 1280, 3), 255, dtype=np.uint8)
+        boxes = np.asarray([
+            [[50, 100], [250, 100], [250, 140], [50, 140]],
+            [[50, 200], [220, 200], [220, 240], [50, 240]],
+            [[50, 300], [280, 300], [280, 340], [50, 340]],
+            [[50, 400], [240, 400], [240, 440], [50, 440]],
+        ], dtype=np.float32)
+        detector_calls = []
+        crop_calls = []
+        recognition_calls = []
+
+        class FakeEngine:
+            def __call__(self, pixels, **kwargs):
+                detector_calls.append(kwargs)
+                return SimpleNamespace(boxes=boxes)
+
+            def crop_text_regions(self, pixels, detected_boxes):
+                crop_calls.append(len(detected_boxes))
+                return [pixels[95:145, 45:285] for _ in detected_boxes]
+
+            def recognize_txt(self, crops):
+                recognition_calls.append(len(crops))
+                return SimpleNamespace(
+                    txts=("КОНТРОЛЬНЫЙ", "КУПОН", "ЭЛЕКТРОННЫЙ", "ПРОЕЗДНОЙ"),
+                    scores=(0.97, 0.98, 0.96, 0.97),
+                )
+
+        previous_enabled = settings.enable_ocr
+        previous_preset = settings.workload_preset
+        previous_profile = settings.ocr_profile
+        try:
+            settings.enable_ocr = True
+            settings.workload_preset = "media_server"
+            settings.ocr_profile = "fast"
+            with (
+                patch.object(analysis, "_ocr_pixels", return_value=(image, 1280, 900)) as open_image,
+                patch.object(analysis, "_ocr_cuda_decision", return_value=(False, False)),
+                patch.object(analysis, "_rapid_ocr_engine", return_value=FakeEngine()),
+                patch.object(analysis, "_set_rapid_ocr_det_limit"),
+            ):
+                text, status, message, blocks = analysis._extract_ocr_blocks_detailed_impl("ticket.png")
+        finally:
+            settings.enable_ocr = previous_enabled
+            settings.workload_preset = previous_preset
+            settings.ocr_profile = previous_profile
+
+        self.assertEqual(status, "completed", message)
+        self.assertEqual(text, "КОНТРОЛЬНЫЙ\nКУПОН\nЭЛЕКТРОННЫЙ\nПРОЕЗДНОЙ")
+        self.assertEqual(len(blocks), 4)
+        self.assertEqual(open_image.call_args_list[0].args[1], "ocr_fast")
+        self.assertEqual(len(open_image.call_args_list), 1)
+        self.assertEqual(detector_calls, [{"use_det": True, "use_cls": False, "use_rec": False}])
+        self.assertEqual(crop_calls, [4])
+        self.assertEqual(recognition_calls, [4])
+
     def test_document_gate_requires_a_real_text_footprint(self):
         from app.services.analysis import _looks_like_document
 
