@@ -28,7 +28,7 @@ scenedetect>=0.7.4,<0.8
 
 # Unified RapidOCR v3 + CUDA-enabled ONNX Runtime (CPU EP remains available for fallback).
 rapidocr==3.10.0
-onnxruntime-gpu==1.20.1
+onnxruntime-gpu==1.20.0
 
 # Lightweight audio metadata and bounded acoustic analysis
 mutagen>=1.47,<2
