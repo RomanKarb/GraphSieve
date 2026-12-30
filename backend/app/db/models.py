@@ -93,6 +93,7 @@ class MediaFile(Base):
     tags: Mapped[str] = mapped_column(Text, default="[]")
     objects: Mapped[str] = mapped_column(Text, default="[]")
     scene: Mapped[str] = mapped_column(String(255), default="")
+    semantic_note: Mapped[str] = mapped_column(Text, default="")
     face_count: Mapped[int] = mapped_column(Integer, default=0)
     is_adult: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     adult_classification: Mapped[str] = mapped_column(String(30), default="unknown")

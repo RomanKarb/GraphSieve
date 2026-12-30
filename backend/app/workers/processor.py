@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, hashlib, json, os, shutil, subprocess, logging, time
+import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -218,6 +218,20 @@ class Processor(ProcessingPipelineMixin):
                 active_catalog_id = processing_scope.get_active_catalog_id()
                 with SessionLocal() as gate_db:
                     stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+
+                if stage_barrier and stage_barrier.get("blocked"):
+                    self.current = {
+                        "stage": "stage_blocked",
+                        "stage_index": int(stage_barrier.get("stage_index") or 1),
+                        "stage_total": 7,
+                        "progress": 0,
+                        "stage_label": stage_barrier.get("stage_label") or "Этап заблокирован после трёх попыток",
+                        "catalog_id": active_catalog_id,
+                        "failed_files": stage_barrier.get("failed_files") or [],
+                        "error": "После трёх попыток остались файлы с ошибками. Следующие этапы остановлены настройкой.",
+                    }
+                    await asyncio.sleep(1.0)
+                    continue
 
                 # Hashing is an independent preparation queue. Drain it before
                 # starting another expensive AI file, without consulting VRAM.
@@ -522,71 +536,81 @@ class Processor(ProcessingPipelineMixin):
                                         4: "visual_analysis", 5: "grouping",
                                         6: "embedding", 7: "graph",
                                     }.get(stage_index, "metadata")
-                            error_text = str(exc)[:4000]
-                            lowered_error = error_text.casefold()
+                            error_summary = str(exc)[:4000]
+                            traceback_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                            error_text = (error_summary + "\n\nTraceback:\n" + traceback_text)[-16000:]
+                            lowered_error = error_summary.casefold()
                             is_vision_analysis_failure = (
                                 stage_index == 4 and isinstance(exc, VisionAnalysisError)
                             )
                             is_ollama_failure = (
-                                not is_vision_analysis_failure
-                                and any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings"))
+                                any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings"))
                                 and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
                             )
                             if is_ollama_failure:
-                                self.ollama_blocked_reason = error_text[:1000]
+                                self.ollama_blocked_reason = error_summary[:1000]
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
-                            retryable = bool(
-                                job
-                                and int(job.attempts or 0) < 3
-                                and not is_ollama_failure
-                                and not is_vision_analysis_failure
-                            )
-                            retry_delay = 0
-                            attempt_number = int(job.attempts or 0) if job else 0
-                            if job:
-                                job.status='queued' if retryable else 'error'
-                                job.error=error_text
-                                job.stage=f"resume:{stage_index}" if retryable else active_stage
-                                job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                                retry_delay = min(300, 15 * (2 ** max(0, attempt_number - 1))) if retryable else 0
-                                job.retry_after=datetime.utcnow()+timedelta(seconds=retry_delay) if retryable else None
-                            if media:
-                                media.status='queued' if job and job.status=='queued' else 'error'
-                                media.error=error_text
-                                media.stage=f"resume:{stage_index}" if job and job.status=='queued' else active_stage
                             stage_record = db.scalar(select(ProcessingStageRecord).where(
                                 ProcessingStageRecord.job_id == job_id,
                                 ProcessingStageRecord.stage_index == stage_index
                             ))
-                            if stage_record:
-                                stage_record.status = 'pending' if job and job.status == 'queued' else 'failed'
+                            stage_attempts = int(stage_record.attempts or 0) if stage_record else int(job.attempts or 0) if job else 0
+                            # Do not retry inline: mark this file failed and let the phase barrier
+                            # finish every peer before it requeues failed files (max 3 total attempts).
+                            if job:
+                                job.status = "error"
+                                job.error = error_text
+                                job.stage = active_stage
+                                job.lease_until = None
+                                job.retry_after = None
+                                job.heartbeat_at = datetime.utcnow()
+                            if media:
+                                media.status = "error"
+                                media.error = error_text
+                                media.stage = active_stage
+                            if stage_record is None and job is not None:
+                                # Keep failures retryable even if the stage journal itself
+                                # was missing/corrupt when the worker raised the exception.
+                                stage_record = ProcessingStageRecord(
+                                    job_id=job_id,
+                                    file_id=file_id,
+                                    stage_index=stage_index,
+                                    stage_key=active_stage,
+                                    status="failed",
+                                    message=error_text,
+                                    attempts=1,
+                                    started_at=datetime.utcnow(),
+                                    completed_at=datetime.utcnow(),
+                                )
+                                db.add(stage_record)
+                                stage_attempts = 1
+                            elif stage_record is not None:
+                                stage_record.status = "failed"
                                 stage_record.message = error_text
-                                stage_record.completed_at = None if job and job.status == 'queued' else datetime.utcnow()
+                                stage_record.completed_at = datetime.utcnow()
                             db.commit()
-                        if is_vision_analysis_failure:
-                            self.ai.trace(
-                                "-> Ошибка Vision записана в SQLite; файл пропущен, очередь продолжается",
-                                media_id=file_id,
-                                file_name=Path(queued_path).name,
-                                job_id=job_id,
-                                stage=stage_index,
-                                db_commit_seconds=round(time.monotonic() - db_write_started, 4),
-                                exact_error=error_text,
-                            )
+                            retryable = stage_attempts < 3
+                            retry_delay = 0
+                            attempt_number = stage_attempts
+                        self.ai.trace(
+                            "-> Ошибка этапа записана в SQLite; файл исключён из основного прохода",
+                            media_id=file_id,
+                            file_name=Path(queued_path).name,
+                            job_id=job_id,
+                            stage=stage_index,
+                            stage_attempt=attempt_number,
+                            db_commit_seconds=round(time.monotonic() - db_write_started, 4),
+                            exact_error=error_summary,
+                            traceback=traceback_text[-8000:],
+                        )
                         self.current = {
-                            "stage": (
-                                "stage_error_continue" if is_vision_analysis_failure
-                                else "stage_retry_wait" if retryable
-                                else "stage_blocked"
-                            ),
+                            "stage": "stage_error_continue",
                             "stage_index": stage_index,
-                            "stage_total": 8,
+                            "stage_total": 7,
                             "progress": 0,
                             "stage_label": (
-                                "Vision: файл отмечен ошибкой · перехожу к следующему"
-                                if is_vision_analysis_failure else
-                                f"Ошибка этапа {stage_index}/8 · повтор через {retry_delay} сек."
-                                if retryable else f"Ошибка: этап {stage_index}/8 остановлен"
+                                f"Этап {stage_index}/7: файл помечен ошибочным · продолжаю остальные файлы "
+                                f"(попытка {attempt_number}/3)"
                             ),
                             "job_id": job_id,
                             "file_id": file_id,
@@ -597,24 +621,15 @@ class Processor(ProcessingPipelineMixin):
                             "warning": error_text,
                             "retry_after_seconds": retry_delay,
                         }
-                        if retryable:
-                            logger.warning(
-                                "Ошибка обработки файла %s на этапе %s/8; попытка %s/3, повтор через %s сек.: %s",
-                                Path(queued_path).name or file_id,
-                                stage_index,
-                                attempt_number,
-                                retry_delay,
-                                error_text,
-                                exc_info=(type(exc), exc, exc.__traceback__),
-                            )
-                        else:
-                            logger.error(
-                                "Обработка файла %s остановлена на этапе %s/8 после исчерпания попыток: %s",
-                                Path(queued_path).name or file_id,
-                                stage_index,
-                                error_text,
-                                exc_info=(type(exc), exc, exc.__traceback__),
-                            )
+                        logger.error(
+                            "Файл %s завершил неудачную попытку %s/3 на этапе %s/7; основной проход продолжится. "
+                            "Полная ошибка и traceback сохранены в БД: %s",
+                            Path(queued_path).name or file_id,
+                            attempt_number,
+                            stage_index,
+                            error_summary,
+                            exc_info=(type(exc), exc, exc.__traceback__),
+                        )
                 finally:
                     if is_vision_analysis_failure:
                         self.ai.trace(

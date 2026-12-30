@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, func
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
@@ -111,10 +111,13 @@ class ProcessingPipelineMixin:
                 db.add(record)
             else:
                 record.stage_key = stage
+                if record.status == "failed":
+                    record.attempts = max(1, int(record.attempts or 0)) + 1
+                else:
+                    record.attempts = max(1, int(record.attempts or 0))
                 record.status = record_status
                 record.message = label
-                record.attempts = max(1, int(record.attempts or 0))
-                record.started_at = record.started_at or now
+                record.started_at = now
                 record.completed_at = now if record_status in {"skipped", "failed"} else None
         media.stage = stage
         media.progress = progress
@@ -212,21 +215,27 @@ class ProcessingPipelineMixin:
         return True
 
     def _catalog_stage_barrier(self, db, catalog_id):
-        """Return the earliest runnable stage; terminally failed files never block their peers.
-
-        A file in error remains visible in the library and stage summary, but it
-        is no longer runnable. It must not hold the catalog-wide phase barrier.
-        """
-        query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
-            Job.status.in_(("queued", "processing")),
-            MediaFile.is_missing.is_(False),
+        """Keep all files phase-aligned; retry failed files only after their stage's main pass ends."""
+        latest_jobs = select(func.max(Job.id).label("job_id")).group_by(Job.file_id).subquery()
+        active_query = (
+            select(Job)
+            .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+            .join(MediaFile, Job.file_id == MediaFile.id)
+            .where(Job.status.in_(("queued", "processing")), MediaFile.is_missing.is_(False))
+        )
+        failed_query = (
+            select(Job)
+            .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+            .join(MediaFile, Job.file_id == MediaFile.id)
+            .where(Job.status == "error", MediaFile.is_missing.is_(False))
         )
         scope = catalog_path_filter(db, catalog_id)
         if scope is not None:
-            query = query.where(scope)
-        jobs = db.scalars(query.order_by(Job.id)).all()
-        if not jobs:
-            return None
+            active_query = active_query.where(scope)
+            failed_query = failed_query.where(scope)
+        jobs = db.scalars(active_query.order_by(Job.id)).all()
+        failed_jobs = db.scalars(failed_query.order_by(Job.id)).all()
+
         migrated_legacy_records = False
         for job in jobs:
             media = db.get(MediaFile, job.file_id)
@@ -234,23 +243,104 @@ class ProcessingPipelineMixin:
                 migrated_legacy_records = True
         if migrated_legacy_records:
             db.commit()
-        records = db.scalars(select(ProcessingStageRecord).where(
-            ProcessingStageRecord.job_id.in_([int(job.id) for job in jobs])
-        )).all()
+
+        active_ids = [int(job.id) for job in jobs]
+        active_records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_(active_ids)
+        )).all() if active_ids else []
         records_by_job = {}
-        for record in records:
+        for record in active_records:
             records_by_job.setdefault(int(record.job_id), {})[int(record.stage_index)] = record
-        stages = {int(job.id): self._stage_index_for_job(job, records_by_job) for job in jobs}
-        target = min(stages.values())
+        stages = {
+            int(job.id): self._stage_index_for_job(job, records_by_job)
+            for job in jobs
+        }
+        target = min(stages.values()) if stages else None
+
+        # A failed record is retried only when no queued/processing file remains in
+        # that stage. This is the end-of-stage retry queue, not an inline file retry.
+        failed_ids = [int(job.id) for job in failed_jobs]
+        failed_records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_(failed_ids),
+            ProcessingStageRecord.status == "failed",
+        )).all() if failed_ids else []
+        failed_by_job = {}
+        for record in failed_records:
+            current = failed_by_job.get(int(record.job_id))
+            if current is None or int(record.stage_index) > int(current.stage_index):
+                failed_by_job[int(record.job_id)] = record
+
+        failures_by_stage = {}
+        job_by_id = {int(job.id): job for job in failed_jobs}
+        for job in failed_jobs:
+            record = failed_by_job.get(int(job.id))
+            if record is not None:
+                index = max(1, min(7, int(record.stage_index)))
+            else:
+                index = self._stage_index_for_job(job)
+            failures_by_stage.setdefault(index, []).append((job, record))
+
+        for failed_stage in sorted(failures_by_stage):
+            # A stage is still in its main pass while any active file is on it.
+            if target is not None and failed_stage >= target:
+                continue
+            candidates = failures_by_stage[failed_stage]
+            retry_candidates = [
+                (job, record) for job, record in candidates
+                if record is not None and int(record.attempts or 0) < 3
+            ]
+            if retry_candidates:
+                now = datetime.utcnow()
+                for job, record in retry_candidates:
+                    media = db.get(MediaFile, job.file_id)
+                    job.status = "queued"
+                    job.stage = f"resume:{failed_stage}"
+                    job.error = ""
+                    job.retry_after = None
+                    job.lease_until = None
+                    job.worker_id = ""
+                    job.heartbeat_at = now
+                    if media:
+                        media.status = "queued"
+                        media.stage = f"resume:{failed_stage}"
+                        media.progress = max(0, (failed_stage - 1) * 12)
+                        media.error = ""
+                db.commit()
+                logger.warning(
+                    "Stage %s end-of-pass retry: requeued %s failed file(s), max 3 attempts per file",
+                    failed_stage, len(retry_candidates),
+                )
+                return self._catalog_stage_barrier(db, catalog_id)
+
+            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
+                exhausted = [
+                    {"job_id": int(job.id), "file_id": int(job.file_id),
+                     "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                     "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                     "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
+                    for job, record in candidates
+                ]
+                return {
+                    "blocked": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": exhausted,
+                    "stage_label": f"Этап {failed_stage}/7 заблокирован: {len(exhausted)} файл(ов) не прошли 3 попытки",
+                }
+
+        if not jobs:
+            return None
+
         queued = [job for job in jobs if stages[int(job.id)] == target and job.status == "queued"]
         processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
-        # Terminal errors are deliberately absent from the query above.
-        # They remain visible on their file record but can never block peers.
         return {
             "stage_index": target,
             "queued_ids": [int(job.id) for job in queued],
             "processing_ids": [int(job.id) for job in processing],
             "stage_by_job": stages,
+            "blocked": False,
         }
 
     def _finish_stage_slice(self, file_id, job_id, stage_index):
@@ -462,7 +552,7 @@ class ProcessingPipelineMixin:
         if end_stage == 1:
             self._finish_stage_slice(file_id, job_id, 1)
             return
-        result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
+        result={"description":"","objects":[],"tags":[],"scene":"","semantic_note":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; ocr_blocks=[]; faces=[]
         if ext in IMAGE:
             if start_stage <= 2 and end_stage >= 2:
@@ -546,7 +636,7 @@ class ProcessingPipelineMixin:
                     ocr=str(result.get('visible_text') or '')
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -629,7 +719,7 @@ class ProcessingPipelineMixin:
                 ocr=result.pop('ocr_text','')
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -776,7 +866,7 @@ class ProcessingPipelineMixin:
                 }
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or media.audio_type or "аудио",
                         "visible_text":"", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -793,7 +883,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        all_text='\n'.join(x for x in [description, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = str(result.get('semantic_note') or '').strip()
+        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
@@ -808,6 +899,7 @@ class ProcessingPipelineMixin:
                 media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
+                media.semantic_note=str(result.get('semantic_note') or '').strip()[:500]
                 media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('аудио' if ext in AUDIO else 'видеозапись' if ext in VIDEO else 'фото'))[:80]
                 if ext in AUDIO:
                     media.audio_type=str(result.get('media_type') or media.audio_type or '')[:80]
@@ -847,7 +939,8 @@ class ProcessingPipelineMixin:
                 media=db.get(MediaFile,file_id)
                 tags=json.loads(media.tags or "[]")
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":tags, "scene":media.scene or "", "visible_text":media.ocr_text or "",
+                        "tags":tags, "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                        "visible_text":media.ocr_text or "",
                         "adult_content":bool(media.is_adult), "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
                 description=(media.description or '').strip()
@@ -861,7 +954,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        all_text='\n'.join(x for x in [description, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = str(result.get('semantic_note') or '').strip()
+        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
@@ -1160,80 +1254,273 @@ class ProcessingPipelineMixin:
                         media.adult_confidence=1.0; media.adult_reason='Материал входит в защищённую группу 18+.'
 
     async def _create_ai_groups(self, file_id, context, description, tags, file_name=''):
-        """Ask the local text model for at most two reusable topics; avoid one group per file."""
+        """Generate archive-level semantic collections from compact statistics, once per archive revision."""
         if not settings.auto_create_groups:
             return
-        # A fixed, broad taxonomy prevents the model from inventing hundreds of
-        # near-duplicate micro-groups (for example "grass", "trees", "leaves").
-        taxonomy = {
-            'Природа': 'Пейзажи, растения, леса, вода, погода и природные явления.',
-            'Люди и портреты': 'Люди, портреты, семейные и групповые фотографии.',
-            'Животные': 'Домашние и дикие животные, птицы и насекомые.',
-            'Город и архитектура': 'Улицы, здания, интерьеры общественных мест и городские виды.',
-            'Транспорт': 'Автомобили, мотоциклы, поезда, самолёты и другой транспорт.',
-            'Путешествия': 'Поездки, достопримечательности, отдых и туристические места.',
-            'Еда': 'Блюда, продукты, напитки и приготовление пищи.',
-            'Документы': 'Сканы, чеки, удостоверения, записи и рабочие документы.',
-            'Искусство': 'Картины, дизайн, музыка, сцена, творчество и визуальные работы.',
-            'Технологии': 'Компьютеры, гаджеты, техника и цифровые устройства.',
-            'Спорт': 'Спортивные занятия, соревнования, тренировки и инвентарь.',
-            'События': 'Праздники, встречи, концерты и значимые мероприятия.',
-            'Дом и интерьер': 'Домашняя обстановка, мебель, декор и бытовые пространства.',
-            'Работа и учёба': 'Рабочие процессы, занятия, лекции и учебные материалы.',
-        }
-        prompt = (
-            'Ты классификатор личной медиатеки. Выбери не более двух групп ТОЛЬКО из списка ниже. '
-            'Не создавай новые названия, подкатегории, группы по отдельным предметам, датам или именам. '
-            'Не создавай группу 18+: приватность обрабатывается отдельно. '
-            'Если ни одна группа не подходит, верни пустой массив. Верни строго JSON: '
-            '{"groups":[{"name":"точное название из списка","confidence":0.0}]}.\n'
-            + '\n'.join(f'- {name}: {description}' for name, description in taxonomy.items())
-            + f'\nКонтекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
-        )
-        try:
-            raw = await self.ai.generate(
-                prompt,
-                thinking_role="grouping",
-                options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 256},
-                response_format="json",
-                stream_context={"media_id": file_id, "file_name": file_name, "is_final": True},
-            )
-            data = self.ai.parse_json(raw, strict=True)
-            if not isinstance(data.get("groups"), list):
-                raise ValueError("Текстовая модель вернула некорректный JSON групп.")
-            suggestions = data["groups"]
-            self.ai.trace("-> JSON групп распарсен успешно", media_id=file_id, file_name=file_name)
-        except Exception as exc:
-            logger.exception("AI grouping failed for media_id=%s file=%s", file_id, file_name)
-            raise RuntimeError(f"Этап 5/7: AI-группировка не завершена: {exc}") from exc
+
+        import math
+        from collections import Counter
+        from app.db.models import Group, GroupFile
+
+        adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
         with SessionLocal() as db:
-            auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
-            for suggestion in suggestions[:2]:
-                if auto_count >= len(taxonomy) or not isinstance(suggestion, dict):
-                    break
-                name = str(suggestion.get('name') or '').strip()
-                if name not in taxonomy:
+            rows = db.execute(
+                select(
+                    MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.tags,
+                    MediaFile.semantic_note, MediaFile.ai_media_type, MediaFile.is_adult, MediaFile.description,
+                ).where(
+                    MediaFile.is_missing.is_(False),
+                    or_(
+                        MediaFile.semantic_note != "",
+                        MediaFile.description != "",
+                        MediaFile.tags != "[]",
+                        MediaFile.transcript != "",
+                        MediaFile.ocr_text != "",
+                    ),
+                ).order_by(MediaFile.id)
+            ).all()
+
+            folder_counts = Counter()
+            tag_counts = Counter()
+            theme_counts = Counter()
+            evidence = []
+            category_counts = Counter()
+            total = 0
+
+            category_patterns = {
+                "Скриншоты": ("скриншот", "screenshot", "screen capture", "игровой экран"),
+                "Портреты и люди": ("портрет", "люди", "человек", "семья", "персона", "portrait", "people"),
+                "Документы и чеки": ("документ", "чек", "квитанц", "паспорт", "договор", "скан", "document", "receipt"),
+                "Природа и пейзажи": ("лес", "пейзаж", "море", "пляж", "река", "горы", "природа", "landscape", "forest"),
+            }
+
+            catalog_roots = []
+            for catalog in db.scalars(select(Catalog)).all():
+                try:
+                    root = os.path.normcase(os.path.abspath(str(catalog.path or "")))
+                    if root:
+                        catalog_roots.append((len(root), root, str(catalog.name or Path(root).name)))
+                except (OSError, TypeError, ValueError):
                     continue
-                desc = taxonomy[name]
-                confidence = max(0.0, min(1.0, float(suggestion.get('confidence') or 0)))
-                if confidence < 0.78:
+            catalog_roots.sort(reverse=True)
+
+            for row in rows:
+                media_id, path, name, raw_tags, note, media_type, is_adult, old_description = row
+                if bool(is_adult):
                     continue
-                adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-                if any(marker in (name + ' ' + desc).casefold() for marker in adult_markers):
+                total += 1
+                normalized_path = os.path.normcase(os.path.abspath(str(path or "")))
+                parent = Path(str(path or '')).parent.name or "Без папки"
+                for _root_length, root_path, root_name in catalog_roots:
+                    try:
+                        if os.path.commonpath((normalized_path, root_path)) == root_path:
+                            parent = root_name
+                            break
+                    except (OSError, ValueError):
+                        continue
+                folder_counts[parent] += 1
+                try:
+                    media_tags = json.loads(raw_tags or "[]")
+                    if not isinstance(media_tags, list):
+                        media_tags = []
+                except (TypeError, ValueError):
+                    media_tags = []
+                clean_tags = [str(value).strip().casefold() for value in media_tags if str(value).strip()]
+                clean_note = " ".join(str(note or old_description or "").split())[:500]
+                for tag in clean_tags:
+                    tag_counts[tag] += 1
+                if clean_note:
+                    theme_counts[clean_note] += 1
+                searchable = " ".join((parent, str(name or ""), clean_note, " ".join(clean_tags))).casefold()
+                for category, markers in category_patterns.items():
+                    if any(marker in searchable for marker in markers):
+                        category_counts[category] += 1
+                evidence.append({
+                    "id": int(media_id),
+                    "path": str(path or ""),
+                    "folder": parent,
+                    "name": str(name or ""),
+                    "note": clean_note,
+                    "tags": clean_tags,
+                    "text": searchable,
+                })
+
+            if total < 8:
+                return
+            min_group_size = 8
+            max_groups = max(1, min(25, total // 10))
+            meaningful_share = max(min_group_size, math.ceil(total * 0.025))
+            statistics = {
+                "total_media": total,
+                "folders": [{"name": name, "files": count} for name, count in folder_counts.most_common(50)],
+                "top_tags": [
+                    {"tag": tag, "count": count}
+                    for tag, count in tag_counts.most_common(50) if count >= 2
+                ][:50],
+                "top_themes": [
+                    {"theme": theme, "count": count}
+                    for theme, count in theme_counts.most_common(50) if count >= 2
+                ][:50],
+                "evidence_based_categories": [
+                    {"name": name, "files": count}
+                    for name, count in category_counts.most_common()
+                    if count >= meaningful_share
+                ],
+                "target_groups": max_groups,
+                "minimum_files_per_group": min_group_size,
+            }
+            signature = hashlib.sha256(
+                json.dumps(statistics, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:24]
+            generation_marker = f"ai-archive:{signature}"
+
+            existing_archive_groups = db.scalars(
+                select(Group).where(
+                    Group.kind == "semantic",
+                    Group.is_auto_generated.is_(True),
+                    or_(
+                        Group.auto_created_from.like("ai-archive:%"),
+                        Group.auto_created_from == "ai",
+                    ),
+                )
+            ).all()
+            # This function is called from the per-file stage-5 worker. Generate
+            # one archive-level batch, not one LLM request for every subsequent file.
+            # Existing generated groups auto-fill new files through _apply_rule_groups;
+            # deleting the generated groups explicitly is the signal to build them again.
+            if existing_archive_groups:
+                return
+
+            prompt = (
+                "Ты архитектор смысловой структуры личного медиаархива. Предложи компактный набор полезных "
+                "тематических групп ТОЛЬКО по статистике реальных файлов ниже. Не используй общие шаблонные "
+                "категории, если они не подтверждены статистикой. Названия должны отражать реальные сюжеты, "
+                "события, места, маршруты, коллекции и повторяющиеся темы из папок, заметок и тегов. "
+                "Можно объединять разные формулировки одной темы, но не смешивай несвязанные сюжеты. "
+                f"Верни до {max_groups} групп; каждая должна покрывать минимум {min_group_size} файлов. "
+                "Ориентируйся примерно на одну группу на 8–15 тематически близких файлов. Не создавай мелкие "
+                "группы по 1–7 объектов, не дублируй пересекающиеся названия и не выдумывай места или события. "
+                "Системные категории из evidence_based_categories добавляй только при наличии указанной доли. "
+                "Для каждой группы верни JSON-поля: name, description (точное семантическое описание), "
+                "keywords (5–12 коротких поисковых выражений из статистики), threshold (0.25–0.75), "
+                "estimated_count (целое >= 8). Ключевые слова должны быть пригодны для поиска и автонаполнения. "
+                "Верни только JSON вида {\"groups\":[...]}.\n"
+                + json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
+            )
+            try:
+                raw = await self.ai.generate(
+                    prompt,
+                    thinking_role="grouping",
+                    options={
+                        "temperature": 0.2,
+                        "num_ctx": 8192,
+                        "num_predict": 3500 if bool(getattr(settings, "grouping_thinking", False)) else 3000,
+                        "repeat_penalty": 1.2,
+                        "repeat_last_n": 128,
+                    },
+                    response_format="json",
+                    stream_context={
+                        "media_id": file_id,
+                        "file_name": file_name or "archive-groups",
+                        "is_final": True,
+                    },
+                )
+                data = self.ai.parse_json(raw, strict=True)
+                suggestions = data.get("groups") if isinstance(data, dict) else None
+                if not isinstance(suggestions, list):
+                    raise ValueError("LLM вернула JSON без массива groups.")
+            except Exception as exc:
+                logger.exception(
+                    "Archive semantic group generation failed: media_id=%s archive_files=%s signature=%s",
+                    file_id, total, signature,
+                )
+                raise RuntimeError(f"Этап 5/7: генерация смысловых групп архива не завершена: {exc}") from exc
+
+            plans = []
+            for item in suggestions[:max_groups]:
+                if not isinstance(item, dict):
                     continue
-                folded = ' '.join(name.casefold().split())
-                groups = db.scalars(select(Group).where(Group.kind == 'semantic')).all()
-                existing = next((g for g in groups if ' '.join(g.name.casefold().split()) == folded), None)
-                if existing:
-                    group = existing
-                else:
-                    group = Group(name=name, description=desc or f'Автоматическая тематическая группа: {name}',
-                                  kind='semantic', rules='', auto_enabled=bool(settings.auto_fill_groups), threshold=0.82,
-                                  is_auto_generated=True, auto_created_from='ai')
-                    db.add(group); db.flush(); auto_count += 1
-                if settings.auto_fill_groups and group.auto_enabled and not db.scalar(select(GroupFile.id).where(GroupFile.group_id == group.id, GroupFile.file_id == file_id)):
-                    db.add(GroupFile(group_id=group.id, file_id=file_id, source='ai-group'))
+                name = " ".join(str(item.get("name") or "").split())[:120]
+                group_description = " ".join(str(item.get("description") or "").split())[:1200]
+                if not name or not group_description:
+                    continue
+                if any(marker in (name + " " + group_description).casefold() for marker in adult_markers):
+                    continue
+                keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
+                normalized_keywords = []
+                seen_keywords = set()
+                for keyword in keywords:
+                    value = " ".join(str(keyword or "").casefold().split())[:80]
+                    if len(value) < 3 or value in seen_keywords:
+                        continue
+                    seen_keywords.add(value)
+                    normalized_keywords.append(value)
+                if len(normalized_keywords) < 2:
+                    continue
+                try:
+                    threshold = max(0.25, min(0.75, float(item.get("threshold", 0.45))))
+                except (TypeError, ValueError):
+                    threshold = 0.45
+
+                group_terms = [name.casefold(), *normalized_keywords]
+                matches = []
+                for media in evidence:
+                    if any(marker in media["text"] for marker in adult_markers):
+                        continue
+                    hits = sum(1 for term in group_terms if term and term in media["text"])
+                    # Score against a bounded evidence quorum so 5–12 keywords
+                    # do not make real archive matches impossible.
+                    score = hits / max(1, min(4, len(group_terms)))
+                    if score >= threshold:
+                        matches.append(media["id"])
+                if len(matches) >= min_group_size:
+                    plans.append({
+                        "name": name,
+                        "description": group_description,
+                        "keywords": normalized_keywords,
+                        "threshold": threshold,
+                        "matches": matches,
+                    })
+
+            # Never remove the last good generated groups until the replacement
+            # generation and coverage checks have completed successfully.
+            for old_group in existing_archive_groups:
+                db.query(GroupFile).filter(GroupFile.group_id == old_group.id).delete(synchronize_session=False)
+                db.delete(old_group)
+            db.flush()
+
+            created = []
+            for plan in plans:
+                group = Group(
+                    name=plan["name"],
+                    description=plan["description"],
+                    kind="semantic",
+                    rules=" ".join(plan["keywords"]),
+                    auto_enabled=bool(settings.auto_fill_groups),
+                    threshold=plan["threshold"],
+                    is_auto_generated=True,
+                    auto_created_from=generation_marker,
+                )
+                db.add(group)
+                db.flush()
+                if settings.auto_fill_groups:
+                    for matched_id in plan["matches"]:
+                        db.add(GroupFile(group_id=group.id, file_id=matched_id, source="archive-ai"))
+                created.append({
+                    "name": plan["name"],
+                    "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
+                })
+
             db.commit()
+            self.ai.trace(
+                "-> Архивные смысловые группы созданы",
+                media_id=file_id,
+                file_name=file_name or "archive-groups",
+                archive_files=total,
+                groups=len(created),
+                groups_detail=created,
+                signature=signature,
+            )
 
     def _apply_rule_groups(self,db,media,text,tags):
         from app.db.models import Group, GroupFile
@@ -1428,6 +1715,7 @@ class ProcessingPipelineMixin:
                     "objects": [],
                     "tags": [],
                     "scene": "",
+                    "semantic_note": "",
                     "visible_text": ocr_context,
                     "adult_content": False,
                     "adult_confidence": 0.0,
@@ -1491,27 +1779,90 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'summarization',60)
             prompt=(
                 "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
-                "description, tags, objects, scene, adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
+                "description (3–5 содержательных предложений о действии и развитии сцены), "
+                "tags (6–12 точных поисковых тегов), objects (до 8 названий без координат), "
+                "scene, semantic_note (одна короткая фраза о теме/событии), "
+                "adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
                 "adult_confidence (0..1), adult_reason. Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
-                +context
-                +"\\nКадры с таймкодами:\\n"+'\\n'.join(descriptions)
-                +"\\nРечь Whisper с таймкодами:\\n"+(transcript[:18000] or "[транскрипция не получена]")
-                +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:12000] or "[текст на кадрах не обнаружен]")
+                + context
+                + "\nКадры с таймкодами:\n" + "\n".join(descriptions[:15])
+                + "\nРечь Whisper с таймкодами:\n" + (transcript[:4000] or "[транскрипция не получена]")
+                + "\nТекст OCR с таймкодами:\n" + (ocr_context[:3000] or "[текст на кадрах не обнаружен]")
             )
             await self._pause_checkpoint()
-            raw = await self.ai.generate(
-                prompt,
-                thinking_role="vision",
-                options={"temperature": 0.1, "num_ctx": 2048, "num_predict": 512},
-                response_format="json",
-                stream_context={
-                    "media_id": file_id, "file_name": Path(path).name,
+            summary_stream_context = {
+                "media_id": file_id,
+                "file_name": Path(path).name,
+                "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+            }
+            summary_options = {
+                "temperature": 0.2,
+                "num_ctx": 8192,
+                "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
+                "repeat_penalty": 1.25,
+                "repeat_last_n": 128,
+            }
+            try:
+                raw = await self.ai.generate(
+                    prompt,
+                    thinking_role="vision",
+                    options=summary_options,
+                    response_format="json",
+                    stream_context=summary_stream_context,
+                )
+            except Exception:
+                logger.exception(
+                    "Video summary generation failed: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
+                    file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
+                )
+                raise
+            await self._pause_checkpoint()
+
+            retry_compact = summary_stream_context.get("done_reason") == "length"
+            summary = None
+            try:
+                summary = self.ai.parse_json(raw, strict=True)
+            except Exception:
+                retry_compact = True
+                logger.warning(
+                    "Video summary JSON was incomplete; scheduling one compact retry: media_id=%s file=%s done_reason=%s",
+                    file_id, Path(path).name, summary_stream_context.get("done_reason"),
+                    exc_info=True,
+                )
+
+            if retry_compact:
+                compact_prompt = (
+                    prompt
+                    + "\n\nПредыдущий ответ оборвался или не образовал полный JSON. Ответь максимально кратко: "
+                    "ровно 2 коротких предложения в description, не более 4 объектов (только названия), "
+                    "3–5 тегов и одна короткая semantic_note. Не повторяй объекты и не добавляй координаты. "
+                    "Верни только завершённый валидный JSON."
+                )
+                retry_context = {
+                    "media_id": file_id,
+                    "file_name": Path(path).name,
                     "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
-                },
-            )
-            await self._pause_checkpoint()
-            summary = self.ai.parse_json(raw, strict=True)
+                }
+                try:
+                    retry_options = {**summary_options, "num_predict": 1200}
+                    retry_raw = await self.ai.generate(
+                        compact_prompt,
+                        thinking_role="vision",
+                        thinking_override=False,
+                        options=retry_options,
+                        response_format="json",
+                        stream_context=retry_context,
+                    )
+                    summary = self.ai.parse_json(retry_raw, strict=True)
+                except Exception as exc:
+                    logger.exception(
+                        "Video compact summary retry failed: media_id=%s file=%s retry_done_reason=%s",
+                        file_id, Path(path).name, retry_context.get("done_reason"),
+                    )
+                    raise RuntimeError(
+                        f"Сводка видео не завершена после одной компактной попытки: {exc}"
+                    ) from exc
             self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
             summary['transcript']=transcript
             summary['thumbnail']=thumb

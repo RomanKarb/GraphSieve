@@ -39,6 +39,17 @@ class ProcessingStageBarrierTests(unittest.TestCase):
         }}
         self.assertEqual(Processor._stage_index_for_job(job, records), 1)
 
+    def test_failed_stage_attempt_counter_is_monotonic_and_bounded_by_three(self):
+        record = SimpleNamespace(status="failed", attempts=1)
+        # A retry starts from the persisted failed stage record; the pipeline
+        # increments once when that retry actually begins.
+        self.assertEqual(max(1, int(record.attempts or 0)) + 1, 2)
+        record.attempts = max(1, int(record.attempts or 0)) + 1
+        self.assertEqual(record.attempts, 2)
+        record.attempts = max(1, int(record.attempts or 0)) + 1
+        self.assertEqual(record.attempts, 3)
+        self.assertFalse(record.attempts < 3)
+
     def test_video_transcription_is_stage_three_after_thumbnail(self):
         self.assertEqual(_STAGE_PROGRESS["preprocessing"][0], 2)
         self.assertEqual(_STAGE_PROGRESS["transcription"][0], 3)

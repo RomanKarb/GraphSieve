@@ -48,6 +48,7 @@ POLICY_KEYS = {
     "auto_create_groups", "auto_fill_groups", "auto_classify_adult", "adult_classification_threshold",
     "adult_shield_enabled", "adult_password_required", "discovery_throttle_ms",
     "monitor_debounce_seconds", "low_resource_mode", "full_scan_include_removable",
+    "block_analysis_on_stage_errors",
 }
 MODEL_KEYS = {
     "vision_model", "vision_image_size", "text_model", "embedding_model", "whisper_model", "video_frame_interval",
