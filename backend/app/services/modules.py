@@ -149,7 +149,7 @@ def _ensure_onnxruntime_cuda(python_executable: str, log=None) -> list[str]:
 
  installed=_run_python_package_manager(
   'install', ['onnxruntime-gpu==1.20.1'], 1800, log,
-  python_executable=python_executable
+  force_reinstall=True, python_executable=python_executable
  )
  if installed.returncode != 0:
   # Restore a usable CPU runtime rather than leaving the backend without OCR.
