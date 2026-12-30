@@ -9,7 +9,8 @@ pillow-heif>=0.20.0
 watchdog==6.0.0
 faster-whisper==1.1.1
 qdrant-client==1.21.0
-kuzu==0.11.3
+# Keep 0.10.1 until the legacy directory-format graph is migrated to 0.11+.
+kuzu==0.10.1
 pytesseract==0.3.13
 opencv-python-headless==4.10.0.84
 psutil>=7.2.2
