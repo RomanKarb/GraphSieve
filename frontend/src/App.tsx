@@ -863,8 +863,8 @@ function Processing({status,notify}:any){
  const restartFromSelectedStage=async()=>{
   if(!stageCatalogId)return;
   const chosen=stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage);
-  const total=Number(stageSummary?.total_files??0);
-  if(!await askConfirm(`Повторно обработать ${total} файлов каталога с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Предыдущие результаты сохранятся, а выбранный этап и следующие будут выполнены заново.`))return;
+  const candidates=Number(chosen?.processed??0)+Number(chosen?.unverified??0)+Number(chosen?.errors??0);
+  if(!await askConfirm(`Повторно обработать ${candidates} уже начатых/завершённых файлов с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Новые файлы, которые ещё стоят в очереди на первом этапе, останутся на этапе 1. Предыдущие результаты сохранятся.`))return;
   setStageRestartBusy(true);
   try{
    const result=await api.restartFromStage(stageCatalogId,selectedStage);
@@ -1027,7 +1027,7 @@ function Processing({status,notify}:any){
      <div>
       <div className="eyebrow">PIPELINE DIAGNOSTICS</div>
       <h2 id="processing-stage-summary-title">Сводка этапов обработки</h2>
-      <p>Реальные статусы задач и результаты, сохранённые worker в базе данных. Whisper применяется к видео, OCR — к изображениям и кадрам видео.</p>
+      <p>Реальные статусы задач и результаты worker. Whisper применяется к видео, OCR — к изображениям и кадрам видео. Новые задачи остаются на этапе 1; перезапускаются только уже начатые файлы.</p>
      </div>
      <button className="subtle-btn processing-error-close" onClick={()=>setStageSummaryOpen(false)} aria-label="Закрыть сводку"><X size={16}/></button>
     </header>

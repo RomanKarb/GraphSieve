@@ -574,6 +574,15 @@ class Processor:
                     if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
                 await self._pause_checkpoint()
                 faces=await asyncio.to_thread(detect_faces,path)
+                with SessionLocal() as evidence_db:
+                    evidence_media=evidence_db.get(MediaFile,file_id)
+                    if evidence_media:
+                        evidence_media.ocr_text=ocr or ""
+                        evidence_media.face_count=len(faces)
+                        evidence_db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
+                        for idx,face in enumerate(faces[:50]):
+                            evidence_db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
+                        evidence_db.commit()
                 await self._pause_checkpoint()
             else:
                 ocr=media.ocr_text or ''
@@ -611,6 +620,11 @@ class Processor:
                     whisper_result_label = "Whisper завершён — речь распознана" if transcript else "Whisper завершён — речь не обнаружена"
                 else:
                     whisper_result_label = "Whisper отключён — пропуск"
+                with SessionLocal() as evidence_db:
+                    evidence_media=evidence_db.get(MediaFile,file_id)
+                    if evidence_media:
+                        evidence_media.transcript=transcript or ""
+                        evidence_db.commit()
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',22,stage_label=whisper_result_label)
@@ -620,7 +634,8 @@ class Processor:
             if start_stage <= 4:
                 result=await self._analyze_video(
                     path,context,file_id,duration=float(meta.get('duration') or 0),
-                    transcript=transcript,job_id=job_id
+                    transcript=transcript,job_id=job_id,
+                    existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
@@ -944,7 +959,7 @@ class Processor:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False):
         """Video pipeline: extract timed speech, then frames/OCR, then Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
@@ -1008,36 +1023,48 @@ class Processor:
                     preview_media.thumbnail=thumb
                     preview_db.commit()
 
-            # OCR comes before Vision. The visual model receives on-screen text
-            # alongside the timestamped Whisper transcript.
+            # OCR comes before Vision. On a stage-4 retry, reuse the durable OCR
+            # evidence instead of paying to recognize every video frame again.
             ocr_parts=[]
-            if job_id is not None:
-                with SessionLocal() as stage_db:
-                    stage_media=stage_db.get(MediaFile,file_id)
-                    if stage_media:
-                        label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
-                        self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
-            ocr_failures=[]
-            if self._ocr_is_enabled():
-                for frame_path,stamp in unique:
-                    await self._pause_checkpoint()
-                    frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
-                    await self._pause_checkpoint()
-                    if ocr_status in {"error","unavailable"}:
-                        ocr_failures.append(ocr_message)
-                    elif frame_text:
-                        ocr_parts.append(f"[{int(stamp)}s] {frame_text}")
-                final_ocr_label = (
-                    f"OCR ошибка — {ocr_failures[0][:300]}" if ocr_failures
-                    else "Кадры извлечены; OCR завершён, текст распознан" if ocr_parts
-                    else "Кадры извлечены; OCR завершён, текст не обнаружен"
-                )
+            if skip_ocr:
+                ocr_context=existing_ocr or ""
+                final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
-                final_ocr_label = "Кадры извлечены; OCR отключён"
-            if job_id is not None:
-                with SessionLocal() as stage_db:
-                    stage_media=stage_db.get(MediaFile,file_id)
-                    if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
+                if job_id is not None:
+                    with SessionLocal() as stage_db:
+                        stage_media=stage_db.get(MediaFile,file_id)
+                        if stage_media:
+                            label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
+                            self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
+                ocr_failures=[]
+                if self._ocr_is_enabled():
+                    for frame_path,stamp in unique:
+                        await self._pause_checkpoint()
+                        frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
+                        await self._pause_checkpoint()
+                        if ocr_status in {"error","unavailable"}:
+                            ocr_failures.append(ocr_message)
+                        elif frame_text:
+                            ocr_parts.append(f"[{int(stamp)}s] {frame_text}")
+                    final_ocr_label = (
+                        f"OCR ошибка — {ocr_failures[0][:300]}" if ocr_failures
+                        else "Кадры извлечены; OCR завершён, текст распознан" if ocr_parts
+                        else "Кадры извлечены; OCR завершён, текст не обнаружен"
+                    )
+                else:
+                    final_ocr_label = "Кадры извлечены; OCR отключён"
+                ocr_context='\n'.join(ocr_parts)
+                with SessionLocal() as evidence_db:
+                    evidence_media=evidence_db.get(MediaFile,file_id)
+                    if evidence_media:
+                        evidence_media.transcript=transcript or ""
+                        evidence_media.ocr_text=ocr_context
+                        evidence_media.thumbnail=thumb
+                        evidence_db.commit()
+                if job_id is not None:
+                    with SessionLocal() as stage_db:
+                        stage_media=stage_db.get(MediaFile,file_id)
+                        if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
 
             # Only now load the Ollama Vision model. Whisper was explicitly
             # released before entering this method.
@@ -1048,7 +1075,6 @@ class Processor:
                         self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
             descriptions=[]
             speech_context=transcript[:10000] if transcript else "Whisper отключён или речь не обнаружена."
-            ocr_context='\\n'.join(ocr_parts)
             for frame_path,stamp in unique:
                 await self._pause_checkpoint()
                 nearby_context=""

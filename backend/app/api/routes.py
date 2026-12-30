@@ -2290,43 +2290,70 @@ def restart_catalog_from_stage(
         scope_filter, MediaFile.is_missing.is_(False)
     ).order_by(MediaFile.id.asc())).all()
     queued = 0
+    left_at_stage_one = 0
+    legacy_restarted_from_one = 0
     progress_by_stage = {1: 0, 2: 12, 3: 28, 4: 48, 5: 62, 6: 70, 7: 86}
     for media in media_rows:
         job = db.scalar(select(Job).where(Job.file_id == media.id).order_by(Job.id.desc()).limit(1))
         if job is not None and job.status == "processing":
             continue
+
+        stage_records = []
+        if job is not None:
+            stage_records = db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == job.id
+            )).all()
+
+        # A fresh queued file has not passed the earlier steps. Keep it at the
+        # beginning; resuming it at stage 4 would silently skip metadata/OCR.
+        if (job is not None and job.status == "queued" and not stage_records
+                and job.stage == "queued" and media.status != "completed"):
+            left_at_stage_one += 1
+            continue
+
         if job is None:
-            job = Job(file_id=media.id, status="queued", stage=f"resume:{stage_index}")
+            start_at = stage_index if media.status == "completed" else 1
+            job = Job(file_id=media.id, status="queued",
+                      stage=f"resume:{start_at}" if start_at > 1 else "queued")
             db.add(job)
             db.flush()
         else:
+            # Older workers overwrote Job.stage with "error"/"retry_wait" and
+            # never persisted per-stage evidence. For those failed legacy jobs,
+            # restart from the beginning instead of skipping unrecorded OCR/metadata.
+            resume_stage = 1 if job.status in {"error", "cancelled"} and not stage_records else stage_index
+            if job.status == "queued" and not stage_records and job.stage != "queued":
+                resume_stage = 1
+            if resume_stage == 1 and stage_index > 1:
+                legacy_restarted_from_one += 1
             job.status = "queued"
-            job.stage = f"resume:{stage_index}"
+            job.stage = f"resume:{resume_stage}" if resume_stage > 1 else "queued"
             job.error = ""
             job.attempts = 0
             job.retry_after = None
             job.lease_until = None
             job.worker_id = ""
             job.heartbeat_at = datetime.utcnow()
+
         media.status = "queued"
-        media.stage = f"resume:{stage_index}"
-        media.progress = progress_by_stage[stage_index]
+        resume_stage = int(job.stage.split(":", 1)[1]) if str(job.stage).startswith("resume:") else 1
+        media.stage = f"resume:{resume_stage}" if resume_stage > 1 else "queued"
+        media.progress = progress_by_stage[resume_stage]
         media.error = ""
-        # Retain earlier outputs and invalidate stage results from the selected point onward.
-        stage_records = db.scalars(select(ProcessingStageRecord).where(
-            ProcessingStageRecord.job_id == job.id
-        )).all()
+
+        # Keep records before the selected stage; delete records from the selected
+        # stage onward so they are freshly written by the resumed worker.
         existing_indexes = set()
         for record in stage_records:
             existing_indexes.add(int(record.stage_index))
-            if record.stage_index < stage_index:
+            if record.stage_index < resume_stage:
                 if record.status in {"pending", "processing"}:
                     record.status = "unverified"
                     record.completed_at = None
                     record.message = "Предыдущий этап не перезапускался; сохранённый результат не проверен."
             else:
                 db.delete(record)
-        for previous_index in range(1, stage_index):
+        for previous_index in range(1, resume_stage):
             if previous_index not in existing_indexes:
                 db.add(ProcessingStageRecord(
                     job_id=job.id, file_id=media.id, stage_index=previous_index,
@@ -2334,6 +2361,7 @@ def restart_catalog_from_stage(
                     message="Этап пропущен при продолжении; результат сохранён, но не проверен."
                 ))
         queued += 1
+
     db.commit()
     processing_scope.set_active_catalog_id(catalog_id)
     hash_worker.resume()
@@ -2343,10 +2371,15 @@ def restart_catalog_from_stage(
         processor.start()
     return {
         "ok": True, "catalog_id": catalog_id, "stage_index": stage_index,
-        "queued": queued,
-        "message": f"В очередь поставлено {queued} файлов. Продолжение начнётся с этапа {stage_index}/7; предыдущие результаты сохранены."
+        "queued": queued, "left_at_stage_one": left_at_stage_one,
+        "legacy_restarted_from_one": legacy_restarted_from_one,
+        "message": (
+            f"Повторно поставлено {queued} файлов. "
+            f"Задачи без достоверной истории этапов ({legacy_restarted_from_one}) запущены с этапа 1; "
+            f"остальные продолжаются с этапа {stage_index}/7. "
+            f"Свежая очередь ({left_at_stage_one}) остаётся на этапе 1."
+        )
     }
-
 
 @router.get('/processing/catalogs')
 def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
