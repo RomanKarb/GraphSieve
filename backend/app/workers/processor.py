@@ -230,9 +230,39 @@ class Processor:
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
+                active_catalog_id = processing_scope.get_active_catalog_id()
+                with SessionLocal() as gate_db:
+                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                if stage_barrier and stage_barrier["blocked_ids"]:
+                    blocked_count = len(stage_barrier["blocked_ids"])
+                    blocked_stage = int(stage_barrier["stage_index"])
+                    self.current = {
+                        "stage": "stage_blocked",
+                        "stage_index": blocked_stage,
+                        "stage_total": 7,
+                        "stage_label": f"Этап {blocked_stage}/7 заблокирован ошибкой",
+                        "warning": (
+                            f"{blocked_count} файл(ов) завершили этап {blocked_stage}/7 с ошибкой. "
+                            f"Этап {blocked_stage + 1}/7 не будет запущен, пока ошибки не исправлены."
+                        ),
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(2.0)
+                    continue
+                if stage_barrier and stage_barrier["processing_ids"] and not stage_barrier["queued_ids"]:
+                    self.current = {
+                        "stage": "stage_barrier_wait",
+                        "stage_index": int(stage_barrier["stage_index"]),
+                        "stage_total": 7,
+                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/7",
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(1.0)
+                    continue
+                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
+
                 loop_now = asyncio.get_running_loop().time()
-                # Validate Ollama before starting any AI task. Otherwise a missing
-                # model can fail hundreds of files one by one with opaque HTTP 404s.
+                # Validate Ollama only after the catalog has completed local stages 1-3.
                 with SessionLocal() as availability_db:
                     pending_query = select(Job.id).where(
                         Job.status == "queued",
@@ -247,21 +277,25 @@ class Processor:
                         ).where(availability_scope)
                     has_pending_ai = availability_db.scalar(pending_query.limit(1)) is not None
 
-                if has_pending_ai and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
+                model_stage_required = stage_target >= 4
+                if has_pending_ai and model_stage_required and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
                     self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
                                     "stage_label": "Ожидание восстановления Ollama",
                                     "warning": self.ollama_blocked_reason}
                     await asyncio.sleep(1.0)
                     continue
 
-                if has_pending_ai and loop_now >= self.ollama_preflight_at:
+                if has_pending_ai and model_stage_required and loop_now >= self.ollama_preflight_at:
                     try:
-                        # Vision and text generation are required to analyse media.
-                        # Embeddings are optional; their failure is recorded at stage 6
-                        # and must not stop the primary OCR/Whisper/Vision pipeline.
-                        for model_name in dict.fromkeys((settings.vision_model, settings.text_model)):
-                            if model_name:
-                                await self.ai.preflight(model_name)
+                        required_models = []
+                        if stage_target >= 4 and settings.vision_model:
+                            required_models.append(settings.vision_model)
+                        if stage_target >= 5 and settings.auto_create_groups and settings.text_model:
+                            required_models.append(settings.text_model)
+                        if stage_target >= 6 and settings.embedding_model:
+                            required_models.append(settings.embedding_model)
+                        for model_name in dict.fromkeys(required_models):
+                            await self.ai.preflight(model_name)
                         self.ollama_blocked_reason = ""
                         self.ollama_retry_at = 0.0
                         self.ollama_preflight_at = asyncio.get_running_loop().time() + 300.0
@@ -274,10 +308,27 @@ class Processor:
                                         "warning": self.ollama_blocked_reason}
                         await asyncio.sleep(2.0)
                         continue
-                allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
-                if not allowed and settings.pause_heavy_on_pressure:
-                    self.current={"stage":"waiting_for_resources","progress":0,"resources":resource_state}
-                    await asyncio.sleep(wait_seconds); continue
+                needs_model_resources = (
+                    stage_target == 4
+                    or (stage_target == 5 and settings.auto_create_groups)
+                    or stage_target == 6
+                )
+                if needs_model_resources:
+                    allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(
+                        low_resource_mode=settings.low_resource_mode
+                    )
+                    if not allowed and settings.pause_heavy_on_pressure:
+                        self.current = {
+                            "stage": "waiting_for_resources",
+                            "stage_index": stage_target,
+                            "stage_total": 7,
+                            "progress": 0,
+                            "resources": resource_state,
+                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/7",
+                            "catalog_id": active_catalog_id,
+                        }
+                        await asyncio.sleep(wait_seconds)
+                        continue
                 with SessionLocal() as db:
                     now=datetime.utcnow()
                     query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
@@ -287,12 +338,33 @@ class Processor:
                     scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
                     if scope_filter is not None:
                         query = query.where(scope_filter)
-                    job = db.scalar(query.order_by(Job.id).limit(1))
+                    queued_jobs = db.scalars(query.order_by(Job.id)).all()
+                    effective_stage_by_job = stage_barrier.get("stage_by_job", {}) if stage_barrier else {}
+                    job = next((
+                        candidate for candidate in queued_jobs
+                        if effective_stage_by_job.get(int(candidate.id), self._stage_index_for_job(candidate)) == stage_target
+                    ), None)
                     if not job:
-                        await asyncio.sleep(1.0); continue
+                        await asyncio.sleep(1.0)
+                        continue
                     requested_stage = str(job.stage or "")
-                    start_stage = int(requested_stage.split(":", 1)[1]) if requested_stage.startswith("resume:") and requested_stage.split(":", 1)[1].isdigit() else 1
+                    start_stage = (
+                        int(requested_stage.split(":", 1)[1])
+                        if requested_stage.startswith("resume:") and requested_stage.split(":", 1)[1].isdigit()
+                        else self._stage_index_for_job(job)
+                    )
                     start_stage = max(1, min(7, start_stage))
+                    if start_stage > 1:
+                        prior_records = db.scalars(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == job.id,
+                            ProcessingStageRecord.stage_index < start_stage
+                        )).all()
+                        prior_by_index = {int(record.stage_index): record for record in prior_records}
+                        if any(
+                            idx not in prior_by_index or prior_by_index[idx].status not in {"completed", "skipped"}
+                            for idx in range(1, start_stage)
+                        ):
+                            start_stage = 1
                     job.status='processing'; job.stage='starting'; job.attempts += 1; job.retry_after=None
                     job.worker_id=f'ai-{os.getpid()}'; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=15)
                     file_id=job.file_id; job_id=job.id; db.commit()
@@ -302,7 +374,7 @@ class Processor:
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
                 try:
-                    await self.process(file_id, job_id, start_stage=start_stage)
+                    await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
                 except asyncio.CancelledError:
                     # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
                     # for the entire media file. Preserve the current stage for resume.
@@ -378,12 +450,14 @@ class Processor:
                             if job:
                                 retryable = int(job.attempts or 0) < 3 and not is_ollama_failure
                                 job.status='queued' if retryable else 'error'
-                                job.error=error_text; job.stage=active_stage
+                                job.error=error_text
+                                job.stage=f"resume:{stage_index}" if retryable else active_stage
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                                 job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
                             if media:
                                 media.status='queued' if job and job.status=='queued' else 'error'
-                                media.error=error_text; media.stage=active_stage
+                                media.error=error_text
+                                media.stage=f"resume:{stage_index}" if job and job.status=='queued' else active_stage
                             stage_index = int((self.current or {}).get("stage_index") or _STAGE_PROGRESS.get(active_stage, (1, ""))[0])
                             stage_record = db.scalar(select(ProcessingStageRecord).where(
                                 ProcessingStageRecord.job_id == job_id,
