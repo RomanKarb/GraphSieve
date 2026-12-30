@@ -58,8 +58,6 @@ def graph_hierarchy(
         children.append({
             **item,
             "type": "group",
-            "child_groups": graph.ai_cluster_child_count(item["id"]),
-            "file_count": graph.ai_cluster_media_count(item["id"]),
         })
 
     raw_files = graph.ai_cluster_media(parent_id, limit=limit, offset=offset) if parent_id else []
