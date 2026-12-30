@@ -216,11 +216,11 @@ class VectorStore:
             return False
         from qdrant_client.models import PointIdsList
         name = self.collection_name
+        # A first point may still be buffered and the collection may not exist yet.
+        self.flush(name)
         with self._lock:
             if not self.client.collection_exists(name):
                 return False
-        self.flush(name)
-        with self._lock:
             self.client.set_payload(
                 collection_name=name,
                 payload=payload,
