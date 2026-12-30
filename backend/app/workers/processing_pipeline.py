@@ -406,6 +406,20 @@ class ProcessingPipelineMixin:
                 media.duration=float(meta.get('duration') or 0)
                 media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
                 media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+                if (
+                    settings.enable_reverse_geocoding and media.gps_lat is not None and
+                    media.gps_lon is not None and not media.location_label
+                ):
+                    try:
+                        from app.services.geocoding import reverse_geocode
+                        geodata=await asyncio.to_thread(reverse_geocode,media.gps_lat,media.gps_lon)
+                        if geodata:
+                            media.location_country=geodata.get("country","")
+                            media.location_region=geodata.get("region","")
+                            media.location_city=geodata.get("city","")
+                            media.location_label=geodata.get("label","")
+                    except Exception as geocode_error:
+                        logger.warning("Reverse geocoding skipped for media %s: %s",file_id,geocode_error)
                 await self._pause_checkpoint()
             else:
                 meta={'taken_at':media.taken_at,'duration':media.duration,'width':media.width,

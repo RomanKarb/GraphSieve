@@ -3,7 +3,7 @@ import json, os, re, asyncio, sys, time, subprocess, shutil, logging
 import httpx
 from datetime import datetime
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
@@ -28,6 +28,54 @@ from app.security.auth import require_user, require_admin, password_hasher, toke
 
 logger=logging.getLogger(__name__)
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+
+
+def _sync_person_index(profile_id:int, name:str, media_ids:list[int]) -> None:
+    """Refresh Kùzu Person links and Qdrant payload after the API response."""
+    try:
+        with _persist_lock:
+            processor.graph.rename_person(str(profile_id),name,media_ids)
+            with SessionLocal() as db:
+                for media_id in media_ids:
+                    current_people=db.scalars(
+                        select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
+                        .where(FaceRegion.file_id==media_id,FaceProfile.name!='').distinct()
+                    ).all()
+                    payload_people=[{"id":str(person.id),"name":person.name} for person in current_people]
+                    try:
+                        processor.vectors.update_payload(media_id,{
+                            "people":payload_people,"people_names":[person["name"] for person in payload_people]
+                        })
+                    except Exception as exc:
+                        logger.warning("Qdrant people payload sync failed for media %s: %s",media_id,exc)
+    except Exception as exc:
+        logger.warning("Person graph/index synchronization failed for profile %s: %s",profile_id,exc)
+
+
+def _sync_group_index(group_id:int, name:str) -> None:
+    """Refresh group graph nodes and Qdrant metadata without re-embedding media."""
+    try:
+        with _persist_lock:
+            processor.graph.rename_group(str(group_id),name)
+            with SessionLocal() as db:
+                linked_ids=db.scalars(select(GroupFile.file_id).where(GroupFile.group_id==group_id)).all()
+                for media_id in linked_ids:
+                    current_groups=db.scalars(
+                        select(Group).join(GroupFile,GroupFile.group_id==Group.id)
+                        .where(GroupFile.file_id==media_id)
+                    ).all()
+                    values=[{"id":str(item.id),"name":item.name,"kind":item.kind} for item in current_groups]
+                    try:
+                        processor.vectors.update_payload(media_id,{
+                            "groups":values,"group_names":[item["name"] for item in values],
+                            "ai_groups":[item["name"] for item in values if item["kind"]=="semantic"]
+                        })
+                        processor.graph.add_multimodal_context(str(media_id),groups=values)
+                    except Exception as exc:
+                        logger.warning("Group index sync failed for media %s: %s",media_id,exc)
+    except Exception as exc:
+        logger.warning("Group graph/index synchronization failed for group %s: %s",group_id,exc)
 
 
 def _face_mutation_guard(endpoint):
@@ -1996,7 +2044,7 @@ def create_group(payload:dict,request:Request,actor:User=Depends(require_admin),
 
 
 @router.patch('/groups/{group_id}')
-def update_group(group_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+def update_group(group_id:int,payload:dict,background_tasks:BackgroundTasks,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     g=db.get(Group,group_id)
     if not g: raise HTTPException(404,'Группа не найдена')
     for key in ('name','description','kind','rules','auto_enabled'):
@@ -2019,20 +2067,9 @@ def update_group(group_id:int,payload:dict,actor:User=Depends(require_admin),db:
             g.password_hash=password_hasher.hash(password) if password else None
             if password: g.adult_access_mode='password'
         db.query(GroupUnlock).filter(GroupUnlock.group_id==g.id).delete(synchronize_session=False)
-    db.commit(); processor.graph.rename_group(str(group_id),g.name)
-    linked_ids=db.scalars(select(GroupFile.file_id).where(GroupFile.group_id==group_id)).all()
-    for media_id in linked_ids:
-        current_groups=db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==media_id)).all()
-        values=[{"id":str(item.id),"name":item.name,"kind":item.kind} for item in current_groups]
-        try:
-            processor.vectors.update_payload(media_id,{
-                "groups":values,"group_names":[item["name"] for item in values],
-                "ai_groups":[item["name"] for item in values if item["kind"]=="semantic"]
-            })
-            processor.graph.add_multimodal_context(str(media_id),groups=values)
-        except Exception as exc:
-            logger.warning("Group index sync failed for media %s: %s",media_id,exc)
-    return {"ok":True,"synced_media":len(linked_ids)}
+    db.commit()
+    background_tasks.add_task(_sync_group_index,group_id,g.name)
+    return {"ok":True,"sync_queued":True}
 
 
 @router.get('/groups/{group_id}/permissions')
@@ -3418,11 +3455,11 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 @router.post('/model-config')
 def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     previous_auto_fill = bool(settings.auto_fill_groups)
-    bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check"}
+    bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding"}
     int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
     string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ollama_keep_alive"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check'}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
     for key,value in payload.items():
         if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
         if key in owner_only and actor.role!='owner':
@@ -4147,7 +4184,7 @@ def face_region_thumbnail(region_id:int,request:Request,actor:User=Depends(requi
 
 @router.patch('/faces/profiles/{profile_id}')
 @_face_mutation_guard
-def rename_face_profile(profile_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+def rename_face_profile(profile_id:int,payload:dict,background_tasks:BackgroundTasks,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     profile=db.get(FaceProfile,profile_id)
     if not profile: raise HTTPException(404,"Профиль человека не найден.")
     name=str(payload.get("name") or "").strip()
@@ -4157,25 +4194,10 @@ def rename_face_profile(profile_id:int,payload:dict,actor:User=Depends(require_a
     profile.updated_at=datetime.utcnow()
     db.commit()
     media_ids=db.scalars(select(FaceRegion.file_id).where(FaceRegion.profile_id==profile_id).distinct()).all()
-    try:
-        processor.graph.rename_person(str(profile_id),name,media_ids)
-    except Exception as exc:
-        logger.warning("Kuzu person rename sync failed for profile %s: %s",profile_id,exc)
-    for media_id in media_ids:
-        current_people=db.scalars(
-            select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
-            .where(FaceRegion.file_id==media_id,FaceProfile.name!='').distinct()
-        ).all()
-        payload_people=[{"id":str(person.id),"name":person.name} for person in current_people]
-        try:
-            processor.vectors.update_payload(media_id,{
-                "people":payload_people,"people_names":[person["name"] for person in payload_people]
-            })
-        except Exception as exc:
-            logger.warning("Qdrant people payload sync failed for media %s: %s",media_id,exc)
+    background_tasks.add_task(_sync_person_index,profile_id,name,media_ids)
     moved=face_worker.recompute_and_reevaluate([profile_id])
     return {"ok":True,"id":profile.id,"name":profile.name,"manual_name":True,
-            "reevaluated":moved,"synced_media":len(media_ids)}
+            "reevaluated":moved,"sync_queued":True,"synced_media":len(media_ids)}
 
 
 @router.post('/faces/profiles/{profile_id}/verify')

@@ -105,6 +105,16 @@ class TranscriptSegment(Base):
     speaker: Mapped[str] = mapped_column(String(80), default="")
 
 
+class GeocodeCache(Base):
+    __tablename__ = "geocode_cache"
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    country: Mapped[str] = mapped_column(String(120), default="")
+    region: Mapped[str] = mapped_column(String(160), default="")
+    city: Mapped[str] = mapped_column(String(160), default="")
+    label: Mapped[str] = mapped_column(String(512), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class Group(Base):
     __tablename__ = "groups"
     id: Mapped[int] = mapped_column(primary_key=True)

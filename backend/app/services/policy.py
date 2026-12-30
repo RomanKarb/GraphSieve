@@ -54,7 +54,8 @@ MODEL_KEYS = {
     "video_max_frames", "enable_ocr", "enable_face_detection", "auto_grouping",
     "enable_scene_detection", "scene_detection_threshold", "scene_min_seconds", "enable_perceptual_hash",
     "enable_nudenet", "nudenet_threshold", "nsfw_score_threshold",
-    "enable_ollama_nsfw_review", "nsfw_ollama_full_check", "enable_siglip", "siglip_model", "siglip_device", "compute_device_mode",
+    "enable_ollama_nsfw_review", "nsfw_ollama_full_check",
+    "enable_reverse_geocoding", "enable_siglip", "siglip_model", "siglip_device", "compute_device_mode",
     "resource_cpu_limit", "resource_memory_limit", "resource_gpu_free_mb", "pause_heavy_on_pressure",
     "ollama_keep_alive",
 }
