@@ -702,8 +702,9 @@ class Processor:
             im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
         return target.name
 
-    async def process(self, file_id, job_id, start_stage=1):
+    async def process(self, file_id, job_id, start_stage=1, end_stage=7):
         start_stage = max(1, min(7, int(start_stage or 1)))
+        end_stage = max(start_stage, min(7, int(end_stage or 7)))
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
@@ -783,10 +784,13 @@ class Processor:
             # Metadata and its derived catalog context must survive a resume from stage 2+.
             db.commit()
         await self._pause_checkpoint()
+        if end_stage == 1:
+            self._finish_stage_slice(file_id, job_id, 1)
+            return
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
-            if start_stage <= 2:
+            if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
@@ -798,7 +802,10 @@ class Processor:
                         preview_db.commit()
             else:
                 thumbnail=media.thumbnail or ''
-            if start_stage <= 3:
+            if end_stage == 2:
+                self._finish_stage_slice(file_id, job_id, 2)
+                return
+            if start_stage <= 3 and end_stage >= 3:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
@@ -808,14 +815,21 @@ class Processor:
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
-                    final_ocr_label = f"OCR ошибка — {ocr_message[:300]}"
+                    final_ocr_label = f"OCR недоступен — {ocr_message[:300]}"
                 else:
                     final_ocr_label = "OCR завершён — текст распознан" if ocr else "OCR завершён — текст не обнаружен"
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
                 await self._pause_checkpoint()
-                faces=await asyncio.to_thread(detect_faces,path)
+                if ocr_status in {"error", "unavailable"}:
+                    raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
+                if settings.enable_face_detection:
+                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path)
+                    if face_status != "completed":
+                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
+                else:
+                    faces = []
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -829,7 +843,10 @@ class Processor:
             else:
                 ocr=media.ocr_text or ''
                 faces=[]
-            if start_stage <= 4:
+            if end_stage == 3:
+                self._finish_stage_slice(file_id, job_id, 3)
+                return
+            if start_stage <= 4 and end_stage >= 4:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
@@ -848,7 +865,7 @@ class Processor:
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
         elif ext in VIDEO:
-            if start_stage <= 2:
+            if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
@@ -873,11 +890,15 @@ class Processor:
                 await self._pause_checkpoint()
             else:
                 transcript=media.transcript or ''
-            if start_stage <= 4:
+            if end_stage == 2:
+                self._finish_stage_slice(file_id, job_id, 2)
+                return
+            if start_stage <= 4 and end_stage >= 3:
                 result=await self._analyze_video(
                     path,context,file_id,duration=float(meta.get('duration') or 0),
                     transcript=transcript,job_id=job_id,
-                    existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3
+                    existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3,
+                    run_vision=end_stage >= 4
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
@@ -898,7 +919,7 @@ class Processor:
         all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
-        if start_stage <= 4:
+        if start_stage <= 4 and end_stage >= 4:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
                 self._stage(db,job_id,media,'summarization',62)
@@ -929,6 +950,9 @@ class Processor:
                     media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
                     media.adult_source = "ai_suspected"
                 db.commit()
+            if end_stage == 4:
+                self._finish_stage_slice(file_id, job_id, 4)
+                return
         else:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
@@ -946,13 +970,13 @@ class Processor:
         await self._pause_checkpoint()
 
         event_id=None; event_name=''; event_date=''
-        if start_stage <= 5:
+        if start_stage <= 5 and end_stage >= 5:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
                 self._stage(db,job_id,media,'grouping',70)
                 media.status='processing'
                 media.error=''
-                if faces:
+                if start_stage <= 3:
                     db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
                     for idx,face in enumerate(faces[:50]):
                         db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
@@ -992,11 +1016,14 @@ class Processor:
         with SessionLocal() as adult_check_db:
             current_media = adult_check_db.get(MediaFile, file_id)
             can_create_ai_groups = bool(current_media and not current_media.is_adult)
-        if start_stage <= 5 and settings.auto_create_groups and can_create_ai_groups:
+        if start_stage <= 5 and end_stage >= 5 and settings.auto_create_groups and can_create_ai_groups:
             await self._create_ai_groups(file_id,context,description,tags)
             await self._pause_checkpoint()
+        if end_stage == 5:
+            self._finish_stage_slice(file_id, job_id, 5)
+            return
 
-        if start_stage <= 6:
+        if start_stage <= 6 and end_stage >= 6:
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
                 if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
@@ -1009,12 +1036,17 @@ class Processor:
             except ProcessingYield:
                 raise
             except Exception as exc:
-                warning=f'Не удалось создать семантический индекс: {exc}'
-                self.current={**(self.current or {}),"warning":warning}
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        self._stage(stage_db,job_id,stage_media,'embedding',78,stage_label=f"Embeddings ошибка — {str(exc)[:300]}")
+                        self._stage(
+                            stage_db, job_id, stage_media, 'embedding', 78,
+                            stage_label=f"Embeddings ошибка — {str(exc)[:300]}"
+                        )
+                raise RuntimeError(f"Этап 6/7 не выполнен: семантический индекс не создан: {exc}") from exc
+        if end_stage == 6:
+            self._finish_stage_slice(file_id, job_id, 6)
+            return
 
     
     
@@ -1026,7 +1058,7 @@ class Processor:
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
         except Exception as exc:
-            logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
+            raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
         await self._pause_checkpoint()
         # Only report "completed" after semantic indexing and graph work have run.
@@ -1117,12 +1149,12 @@ class Processor:
         try:
             raw = await self.ai.generate(prompt)
             start, end = raw.find('{'), raw.rfind('}') + 1
-            data = json.loads(raw[start:end]) if start >= 0 and end > start else {}
-            suggestions = data.get('groups', []) if isinstance(data, dict) else []
-        except Exception:
-            return
-        if not isinstance(suggestions, list):
-            return
+            data = json.loads(raw[start:end]) if start >= 0 and end > start else None
+            if not isinstance(data, dict) or not isinstance(data.get('groups'), list):
+                raise ValueError("Текстовая модель вернула некорректный JSON групп.")
+            suggestions = data["groups"]
+        except Exception as exc:
+            raise RuntimeError(f"Этап 5/7: AI-группировка не завершена: {exc}") from exc
         with SessionLocal() as db:
             auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
             for suggestion in suggestions[:2]:
@@ -1185,8 +1217,7 @@ class Processor:
                 prompt=f"{group.name}. {group.description}. Правила: {group.rules}. Примеры содержания этой группы."
                 key=(settings.embedding_model,group.id,group.name,group.description,group.rules)
                 if key not in self._group_vectors:
-                    try: self._group_vectors[key]=await self.ai.embed(prompt)
-                    except Exception: continue
+                    self._group_vectors[key] = await self.ai.embed(prompt)
                 gv=self._group_vectors[key]
                 if len(gv)!=len(vector): continue
                 dot=sum(a*b for a,b in zip(gv,vector)); na=math.sqrt(sum(a*a for a in gv)); nb=math.sqrt(sum(b*b for b in vector))
