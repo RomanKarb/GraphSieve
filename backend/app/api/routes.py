@@ -470,6 +470,9 @@ def get_database_performance_settings(actor:User=Depends(require_admin)):
 def update_database_performance_settings(payload:dict, actor:User=Depends(require_admin)):
     try:
         updated = save_database_settings(payload)
+        # Apply a changed cache_size to new SQLite connections immediately.
+        from app.db.database import engine
+        engine.dispose()
         warning = ""
         try:
             processor.vectors.apply_collection_settings()
@@ -4015,8 +4018,10 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                     key="catalog",match=MatchAny(any=[catalog.name for catalog in matched_catalogs])
                 ))
         location_conditions=[]
-        if search_mode != "wide" and matched_locations:
-            location_values=matched_locations[:100]
+        if search_mode != "wide" and matched_locations and len(matched_locations) <= 100:
+            # Avoid silently narrowing results if the archive has many distinct
+            # location labels; SQLite retains the authoritative complete filter.
+            location_values=matched_locations
             location_conditions=[
                 FieldCondition(key=field,match=MatchAny(any=location_values))
                 for field in ("country","location_region","city","location_label")
