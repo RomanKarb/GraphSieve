@@ -1384,7 +1384,11 @@ class ProcessingPipelineMixin:
                     ),
                 )
             ).all()
-            if any(group.auto_created_from == generation_marker for group in existing_archive_groups):
+            # This function is called from the per-file stage-5 worker. Generate
+            # one archive-level batch, not one LLM request for every subsequent file.
+            # Existing generated groups auto-fill new files through _apply_rule_groups;
+            # deleting the generated groups explicitly is the signal to build them again.
+            if existing_archive_groups:
                 return
 
             prompt = (
