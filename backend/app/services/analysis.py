@@ -32,13 +32,13 @@ def _ensure_ocr_resolution(image):
     return limit_image(image, "ocr")
 
 
-def _ocr_pixels(path: str):
+def _ocr_pixels(path: str, profile: str = "ocr"):
     """Decode a bounded original/RAW raster without a lossy JPEG round-trip."""
     import numpy as np
     from PIL import ImageEnhance, ImageOps
     from app.services.media_preview import open_media_image
 
-    with open_media_image(path, "ocr") as source:
+    with open_media_image(path, profile) as source:
         rgb = source.convert("RGB")
         gray = rgb.convert("L")
         low, high = gray.getextrema()
@@ -123,14 +123,24 @@ def _ocr_quality(text: str, blocks: list[dict]) -> dict:
 
 
 def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[dict]]:
+    """Convert RapidOCR v3 output (and legacy list output in old test adapters) to normalized blocks."""
     blocks, text_lines = [], []
-    for item in result or []:
-        if not item or len(item) < 3:
-            continue
+    if hasattr(result, "boxes"):
+        boxes = getattr(result, "boxes", None) or []
+        texts = getattr(result, "txts", None) or []
+        scores = getattr(result, "scores", None) or []
+        items = zip(boxes, texts, scores)
+    else:
+        items = (
+            (item[0], item[1], item[2])
+            for item in (result or [])
+            if item and len(item) >= 3
+        )
+
+    for polygon, raw_text, raw_confidence in items:
         try:
-            polygon = item[0]
-            recognized = normalize_ocr_text(item[1]).strip()
-            confidence = float(item[2] or 0)
+            recognized = normalize_ocr_text(raw_text).strip()
+            confidence = float(raw_confidence or 0)
             if not recognized:
                 continue
             points = [(float(point[0]), float(point[1])) for point in polygon]
@@ -156,18 +166,52 @@ def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[
     return normalize_ocr_text("\n".join(text_lines)), blocks
 
 
+def _rapid_detection_stats(result, width: int, height: int) -> tuple[int, float]:
+    """Return detector-box count and bounded union approximation of text coverage."""
+    boxes = getattr(result, "boxes", None)
+    if boxes is None:
+        return 0, 0.0
+    try:
+        import numpy as np
+        boxes = np.asarray(boxes, dtype=np.float32)
+    except Exception:
+        return 0, 0.0
+    if boxes.ndim != 3 or boxes.shape[1] < 4 or boxes.shape[2] < 2:
+        return 0, 0.0
+
+    image_area = max(1.0, float(width) * float(height))
+    areas = []
+    for polygon in boxes:
+        try:
+            xs = polygon[:, 0]
+            ys = polygon[:, 1]
+            box_width = max(0.0, float(xs.max() - xs.min()))
+            box_height = max(0.0, float(ys.max() - ys.min()))
+            area = min(image_area, box_width * box_height)
+            if area > 0:
+                areas.append(area)
+        except (TypeError, ValueError):
+            continue
+    return len(areas), min(0.80, sum(areas) / image_area)
+
+
+def _looks_like_document(box_count: int, text_area_ratio: float) -> bool:
+    """Reject ordinary photographs; require several substantial text regions or a large text block."""
+    return (
+        (box_count >= 4 and text_area_ratio >= 0.002)
+        or (box_count >= 3 and text_area_ratio >= 0.006)
+        or (box_count >= 2 and text_area_ratio >= 0.020)
+        or (box_count == 1 and text_area_ratio >= 0.080)
+    )
+
+
+
 
 def _rapid_recognize_merged_fragments(
-    engine, pixels, blocks: list[dict], width: int, height: int
+    engine, pixels, blocks: list[dict], width: int, height: int,
+    *, max_crops: int = 32,
 ) -> tuple[str, list[dict]]:
-    """Re-read neighboring detector fragments as complete word crops, without redetecting.
-
-    PP-OCR's DB detector can split a low-resolution or dot-matrix word into two
-    adjacent polygons. The recognizer then sees isolated fragments and may choose
-    Latin homoglyphs (for example KOHTP + РОЛЬНЫЙ). Joining only boxes on the same
-    baseline and with a sub-character gap lets the Cyrillic recognizer use the
-    complete word context. This pass is invoked only after a suspicious first pass.
-    """
+    """Re-read neighboring detector fragments as complete word crops, without redetecting."""
     import numpy as np
 
     if not blocks or len(blocks) < 2:
@@ -196,9 +240,7 @@ def _rapid_recognize_merged_fragments(
         center_y = item["y"] + item["height"] / 2.0
         target = None
         for row in rows:
-            row_center = sum(
-                value["y"] + value["height"] / 2.0 for value in row
-            ) / len(row)
+            row_center = sum(value["y"] + value["height"] / 2.0 for value in row) / len(row)
             row_height = sum(value["height"] for value in row) / len(row)
             if abs(center_y - row_center) <= max(item["height"], row_height) * 0.42:
                 target = row
@@ -209,7 +251,6 @@ def _rapid_recognize_merged_fragments(
             target.append(item)
 
     output_blocks = []
-    # Keep work proportional to the document, even on densely printed pages.
     crops_attempted = 0
     for row in rows:
         row.sort(key=lambda item: item["x"])
@@ -233,8 +274,8 @@ def _rapid_recognize_merged_fragments(
         clusters.append(current)
 
         for cluster in clusters:
-            if len(cluster) == 1 or crops_attempted >= 128:
-                output_blocks.append(dict(cluster[0]))
+            if len(cluster) == 1 or crops_attempted >= max_crops:
+                output_blocks.extend(dict(item) for item in cluster)
                 continue
 
             left = min(item["x"] for item in cluster) * width
@@ -254,25 +295,30 @@ def _rapid_recognize_merged_fragments(
 
             crops_attempted += 1
             try:
-                # RapidOCR 1.4.x exposes use_det/use_cls per call. Detection is
-                # deliberately disabled because this crop is already a word.
-                recognized_rows, _elapsed = engine(
-                    crop, use_det=False, use_cls=False, use_rec=True
-                )
+                recognized_output = engine(crop, use_det=False, use_cls=False, use_rec=True)
             except Exception as exc:
                 logger.debug("RapidOCR merged-fragment recognition failed: %s", exc)
                 output_blocks.extend(dict(item) for item in cluster)
                 continue
 
+            if hasattr(recognized_output, "txts"):
+                recognized_items = zip(
+                    getattr(recognized_output, "txts", None) or (),
+                    getattr(recognized_output, "scores", None) or (),
+                )
+            else:
+                recognized_items = (
+                    (item[0], item[1]) for item in (recognized_output or [])
+                    if item and len(item) >= 2
+                )
+
             merged = []
-            for result in recognized_rows or []:
-                if not result or len(result) < 2:
-                    continue
-                recognized = normalize_ocr_text(result[0]).strip()
+            for recognized_value, confidence_value in recognized_items:
+                recognized = normalize_ocr_text(recognized_value).strip()
                 if not recognized:
                     continue
                 try:
-                    confidence = max(0.0, min(1.0, float(result[1] or 0)))
+                    confidence = max(0.0, min(1.0, float(confidence_value or 0)))
                 except (TypeError, ValueError):
                     confidence = 0.0
                 merged.append({
@@ -283,9 +329,6 @@ def _rapid_recognize_merged_fragments(
                     "height": (y2 - y1) / max(1, height),
                     "confidence": confidence,
                 })
-
-            # Replace fragments only when the recognizer produced a candidate.
-            # Otherwise retain the detector's original words, not an empty hole.
             output_blocks.extend(merged or [dict(item) for item in cluster])
 
     output_blocks.sort(key=lambda item: (item["y"], item["x"]))
@@ -293,6 +336,7 @@ def _rapid_recognize_merged_fragments(
         item["text"] for item in output_blocks if item.get("text")
     ))
     return text, output_blocks
+
 
 def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str, list[dict]]:
     """Run one Tesseract layout pass and convert word boxes into line blocks."""
@@ -343,12 +387,92 @@ def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str
     return text, blocks
 
 
-def _rapid_ocr_engine():
-    """Load RapidOCR with the project-managed PP-OCRv5 Cyrillic recognizer; detector stays default."""
-    global _RAPID_OCR
+def _preload_ocr_cuda_libraries() -> None:
+    """Expose CUDA/cuDNN DLLs shipped with the project's CUDA PyTorch wheel to ONNX Runtime."""
+    global _OCR_DLL_HANDLES
+    if _OCR_DLL_HANDLES is None:
+        _OCR_DLL_HANDLES = []
+        if os.name == "nt":
+            try:
+                import torch
+                torch_lib = Path(torch.__file__).resolve().parent / "lib"
+                if torch_lib.is_dir() and hasattr(os, "add_dll_directory"):
+                    _OCR_DLL_HANDLES.append(os.add_dll_directory(str(torch_lib)))
+                os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
+            except Exception as exc:
+                logger.debug("Could not preload PyTorch CUDA DLL directory for OCR: %s", exc)
+    try:
+        import onnxruntime as ort
+        preload = getattr(ort, "preload_dlls", None)
+        if callable(preload):
+            preload()
+    except Exception as exc:
+        logger.debug("ONNX Runtime CUDA DLL preload was not available: %s", exc)
+
+
+def _ocr_cuda_decision() -> tuple[bool, bool]:
+    """Return (use_cuda, strict_gpu). Balanced/auto fall back to CPU; GPU mode never does."""
+    mode = str(getattr(settings, "compute_device_mode", "auto") or "auto").strip().lower()
+    if mode == "cpu":
+        return False, False
+    strict_gpu = mode == "gpu"
+    try:
+        _preload_ocr_cuda_libraries()
+        import onnxruntime as ort
+        providers = list(ort.get_available_providers())
+    except Exception as exc:
+        providers = []
+        provider_error = str(exc)
+    else:
+        provider_error = ""
+
+    if "CUDAExecutionProvider" not in providers:
+        message = (
+            "ONNX Runtime не обнаружил CUDAExecutionProvider. Нужен onnxruntime-gpu "
+            "с совместимыми CUDA 12.x и cuDNN 9; проверь установку CUDA PyTorch и драйвер NVIDIA."
+        )
+        if provider_error:
+            message += f" Причина: {provider_error[:240]}"
+        if strict_gpu:
+            raise RuntimeError(message)
+        logger.info("%s Для текущего запуска OCR используется CPU.", message)
+        return False, False
+
+    try:
+        from app.services.resource_scheduler import scheduler
+        snapshot = scheduler.snapshot()
+        free_mb = (
+            int(snapshot.gpu_total_mb) - int(snapshot.gpu_used_mb)
+            if snapshot.gpu_total_mb is not None and snapshot.gpu_used_mb is not None
+            else None
+        )
+        reserve_mb = max(256, int(getattr(settings, "resource_gpu_free_mb", 700) or 700))
+        if free_mb is not None and free_mb < reserve_mb:
+            message = (
+                f"Свободно VRAM {free_mb} МБ, резерв OCR составляет {reserve_mb} МБ."
+            )
+            if strict_gpu:
+                raise RuntimeError(message + " GPU-режим не переключается на CPU автоматически.")
+            logger.info("%s Для текущего запуска OCR используется CPU.", message)
+            return False, False
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        logger.debug("Could not read NVIDIA VRAM telemetry before OCR: %s", exc)
+
+    return True, strict_gpu
+
+
+def _rapid_ocr_engine(use_cuda: bool | None = None):
+    """Create the unified RapidOCR v3 engine with bounded ORT threads and explicit CUDA EP priority."""
+    global _RAPID_OCR, _RAPID_OCR_DEVICE
+    if use_cuda is None:
+        use_cuda, _strict = _ocr_cuda_decision()
+    device_key = "cuda" if use_cuda else "cpu"
     with _RAPID_OCR_LOCK:
-        if _RAPID_OCR is not None:
+        if _RAPID_OCR is not None and _RAPID_OCR_DEVICE == device_key:
             return _RAPID_OCR
+
         model_path = module_registry.model_path("rapidocr_cyrillic")
         dictionary_path = module_registry.model_dictionary_path("rapidocr_cyrillic")
         if not module_registry.ocr_assets_valid():
@@ -359,78 +483,278 @@ def _rapid_ocr_engine():
             module_registry.install("rapidocr_cyrillic", log=logger.info)
         if not module_registry.ocr_assets_valid():
             raise RuntimeError("Не найдена или повреждена проверенная пара RapidOCR PP-OCRv5: модель cyrillic_PP-OCRv5_rec_mobile.onnx + ppocrv5_cyrillic_dict.txt.")
-        from rapidocr_onnxruntime import RapidOCR
-        # Expand DB text polygons before RapidOCR rectifies/crops them. This protects
-        # leading/trailing glyphs; the detector clips expanded polygons to image edges.
-        _RAPID_OCR = RapidOCR(
-            rec_model_path=str(model_path),
-            rec_keys_path=str(dictionary_path),
-            det_limit_side_len=4096,
-            det_unclip_ratio=OCR_DET_UNCLIP_RATIO,
-        )
+
+        if use_cuda:
+            _preload_ocr_cuda_libraries()
+        from rapidocr import RapidOCR
+
+        # Do not let ONNX Runtime create one worker per logical CPU core for each model.
+        # Detector and recognizer each use 2 intra-op threads and one inter-op thread.
+        try:
+            import cv2
+            cv2.setNumThreads(2)
+        except Exception:
+            pass
+        params = {
+            "Global.max_side_len": 4096,
+            "Global.min_side_len": 30,
+            "Global.use_det": True,
+            "Global.use_cls": False,
+            "Global.use_rec": True,
+            "Global.use_vertical_padding": False,
+            "Det.limit_side_len": 1280,
+            "Det.limit_type": "max",
+            "Det.unclip_ratio": OCR_DET_UNCLIP_RATIO,
+            "Rec.engine_type": "onnxruntime",
+            "Rec.lang_type": "ru",
+            "Rec.ocr_version": "PP-OCRv5",
+            "Rec.model_type": "mobile",
+            "Rec.model_path": str(model_path),
+            "Rec.rec_keys_path": str(dictionary_path),
+            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
+            "EngineConfig.onnxruntime.use_cuda": bool(use_cuda),
+            "EngineConfig.onnxruntime.cuda_ep_cfg.device_id": 0,
+        }
+        _RAPID_OCR = RapidOCR(params=params)
+        _RAPID_OCR_DEVICE = device_key
         return _RAPID_OCR
 
 
-def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[dict]]:
-    """Run Cyrillic PP-OCRv5, retry suspicious text with safe image variants and Tesseract."""
-    if not settings.enable_ocr:
-        return "", "skipped", "OCR отключён в настройках.", []
-    try:
-        pixels, width, height = _ocr_pixels(path)
-    except Exception as exc:
-        return "", "error", f"Не удалось открыть изображение для OCR: {exc}", []
+def _rapid_ocr_session_providers(engine, *, require_rec: bool = False) -> dict[str, list[str]]:
+    """Inspect actual providers selected by ORT sessions after they have been created."""
+    sessions = {}
+    for key, model in (
+        ("det", getattr(engine, "text_det", None)),
+        ("rec", getattr(engine, "text_rec", None) if require_rec else None),
+    ):
+        if model is None:
+            continue
+        wrapper = getattr(model, "session", None)
+        session = getattr(wrapper, "session", wrapper)
+        getter = getattr(session, "get_providers", None)
+        if callable(getter):
+            try:
+                sessions[key] = list(getter())
+            except Exception:
+                sessions[key] = []
+    return sessions
 
-    candidates = []
-    rapid_error = ""
-    engine = None
-    try:
-        engine = _rapid_ocr_engine()
-        result, _elapsed = engine(pixels)
-        text, blocks = _rapid_result_to_blocks(result, width, height)
-        if text:
-            candidates.append(("RapidOCR PP-OCRv5 · original", text, blocks, _ocr_quality(text, blocks)))
-    except Exception as exc:
-        rapid_error = str(exc)
-        logger.warning("RapidOCR PP-OCRv5 failed; trying fallback OCR: %s", exc)
 
-    best = max(candidates, key=lambda item: item[3]["score"], default=None)
-    needs_retry = (
-        best is None
-        or best[3]["confidence"] < 0.90
-        or best[3]["mixed_script_ratio"] >= 0.02
-        or best[3]["latin_only_ratio"] >= 0.08
+def _rapid_ocr_cuda_active(engine, *, require_rec: bool = False) -> bool:
+    sessions = _rapid_ocr_session_providers(engine, require_rec=require_rec)
+    if not sessions:
+        return False
+    return all(
+        providers and providers[0] == "CUDAExecutionProvider"
+        for providers in sessions.values()
     )
 
-    # Do not pay for extra inference on clean output. If the result looks like
-    # Latin/Cyrillic glyph confusion, retry with contrast-adaptive and dot-close
-    # views while keeping the exact same bounded dimensions.
-    if engine is not None and needs_retry:
+
+def _set_rapid_ocr_det_limit(engine, side_len: int) -> None:
+    """Change the detector's long-edge cap without rebuilding ONNX sessions."""
+    try:
+        engine.cfg.Det.limit_side_len = int(side_len)
+        engine.cfg.Det.limit_type = "max"
+    except Exception:
+        pass
+    detector = getattr(engine, "text_det", None)
+    if detector is not None:
+        detector.limit_side_len = int(side_len)
+        detector.limit_type = "max"
+
+
+def _ocr_workload_profile() -> str:
+    """Reuse the workload preset: balanced is moderate, dedicated server is maximum, all others fast."""
+    preset = str(getattr(settings, "workload_preset", "media_server") or "media_server").strip().lower()
+    if preset == "server_full":
+        return "maximum"
+    if preset == "balanced":
+        return "balanced"
+    return "fast"
+
+
+def _ocr_quality_is_low(quality: dict) -> bool:
+    return (
+        quality["confidence"] < 0.58
+        or quality["mixed_script_ratio"] >= 0.05
+        or quality["latin_only_ratio"] >= 0.18
+    )
+
+
+def _ocr_try_tesseract(pixels, width: int, height: int, candidates: list, errors: list[str]) -> None:
+    """Run Tesseract only in Maximum mode after RapidOCR has already returned suspicious output."""
+    try:
+        import pytesseract
+        if not module_registry.is_enabled("tesseract"):
+            errors.append("Модуль Tesseract отключён.")
+            return
+        configured = module_registry.state.get("paths", {}).get("tesseract")
+        if configured and Path(configured).is_file():
+            pytesseract.pytesseract.tesseract_cmd = configured
+        elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
+            pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+        else:
+            binary = module_registry.binary_path("tesseract", "tesseract")
+            if not binary or not Path(binary).is_file():
+                errors.append("Не найден исполняемый файл Tesseract.")
+                return
+            pytesseract.pytesseract.tesseract_cmd = binary
+
+        text, blocks = _tesseract_result(pixels, width, height, "--oem 1 --psm 6")
+        if text:
+            candidates.append((
+                "Tesseract rus+eng · PSM 6",
+                text, blocks, _ocr_quality(text, blocks)
+            ))
+    except Exception as exc:
+        errors.append(str(exc)[:300])
+
+
+def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[dict]]:
+    """Fast document screening first; run bounded high-resolution recognition only for likely documents."""
+    if not settings.enable_ocr:
+        return "", "skipped", "OCR отключён в настройках.", []
+
+    profile = _ocr_workload_profile()
+    fast_pixels = None
+    engine = None
+    rapid_error = ""
+    strict_gpu = False
+    use_cuda = False
+    try:
+        # Stage 1 is always capped at 1280 px / 1.6 MP, including for large camera photos.
+        fast_pixels, fast_width, fast_height = _ocr_pixels(path, "ocr_fast")
+        use_cuda, strict_gpu = _ocr_cuda_decision()
+        engine = _rapid_ocr_engine(use_cuda=use_cuda)
+        _set_rapid_ocr_det_limit(engine, 1280)
+        detection = engine(fast_pixels, use_det=True, use_cls=False, use_rec=False)
+
+        # A provider may be listed by ORT but fail to initialize due to missing
+        # CUDA/cuDNN DLLs. Verify the provider on the live detector session.
+        if use_cuda and not _rapid_ocr_cuda_active(engine):
+            providers = _rapid_ocr_session_providers(engine)
+            message = f"RapidOCR detector фактически использует {providers or 'неизвестный provider'}, а не CUDAExecutionProvider."
+            if strict_gpu:
+                raise RuntimeError(message)
+            logger.warning("%s Перехожу на CPU для Balanced/Auto.", message)
+            with _RAPID_OCR_LOCK:
+                _RAPID_OCR = None
+                _RAPID_OCR_DEVICE = None
+            engine = _rapid_ocr_engine(use_cuda=False)
+            _set_rapid_ocr_det_limit(engine, 1280)
+            detection = engine(fast_pixels, use_det=True, use_cls=False, use_rec=False)
+            use_cuda = False
+    except Exception as exc:
+        rapid_error = str(exc)
+        if use_cuda and not strict_gpu:
+            logger.warning("CUDA OCR initialization/inference failed; retrying the fast screen on CPU: %s", exc)
+            try:
+                with _RAPID_OCR_LOCK:
+                    _RAPID_OCR = None
+                    _RAPID_OCR_DEVICE = None
+                engine = _rapid_ocr_engine(use_cuda=False)
+                _set_rapid_ocr_det_limit(engine, 1280)
+                detection = engine(fast_pixels, use_det=True, use_cls=False, use_rec=False)
+                use_cuda = False
+                rapid_error = ""
+            except Exception as cpu_exc:
+                rapid_error = f"{rapid_error}; CPU fallback: {cpu_exc}"
+                return "", "unavailable", f"RapidOCR недоступен: {rapid_error}"[:1200], []
+        elif strict_gpu:
+            return "", "unavailable", f"GPU-режим OCR остановлен: {rapid_error}"[:1200], []
+        else:
+            return "", "unavailable", f"RapidOCR недоступен: {rapid_error}"[:1200], []
+
+    box_count, text_area_ratio = _rapid_detection_stats(
+        detection, fast_width, fast_height
+    )
+    if not _looks_like_document(box_count, text_area_ratio):
+        return (
+            "", "skipped",
+            f"OCR пропущен быстрым скринингом: текстовых областей мало "
+            f"(боксов: {box_count}, площадь: {text_area_ratio:.2%}).",
+            [],
+        )
+
+    if profile == "maximum":
+        heavy_profile, detector_limit = "ocr_max", 4096
+    elif profile == "balanced":
+        heavy_profile, detector_limit = "ocr_balanced", 3072
+    else:
+        # Fast mode recognizes only the already-downscaled 1280 px raster.
+        heavy_profile, detector_limit = "ocr_fast", 1280
+
+    try:
+        if heavy_profile == "ocr_fast":
+            pixels = fast_pixels
+            width, height = fast_width, fast_height
+        else:
+            pixels, width, height = _ocr_pixels(path, heavy_profile)
+        _set_rapid_ocr_det_limit(engine, detector_limit)
+        result = engine(pixels, use_det=True, use_cls=False, use_rec=True)
+        if use_cuda and not _rapid_ocr_cuda_active(engine, require_rec=True):
+            providers = _rapid_ocr_session_providers(engine, require_rec=True)
+            message = f"RapidOCR recognition sessions are not using CUDAExecutionProvider: {providers}."
+            if strict_gpu:
+                raise RuntimeError(message)
+            logger.warning("%s Перезапускаю OCR на CPU.", message)
+            with _RAPID_OCR_LOCK:
+                _RAPID_OCR = None
+                _RAPID_OCR_DEVICE = None
+            engine = _rapid_ocr_engine(use_cuda=False)
+            _set_rapid_ocr_det_limit(engine, detector_limit)
+            result = engine(pixels, use_det=True, use_cls=False, use_rec=True)
+            use_cuda = False
+        text, blocks = _rapid_result_to_blocks(result, width, height)
+    except Exception as exc:
+        return "", "error", f"Ошибка RapidOCR ({'CUDA' if use_cuda else 'CPU'}): {exc}"[:1200], []
+
+    candidates = []
+    if text:
+        candidates.append((
+            f"RapidOCR PP-OCRv5 · {profile}",
+            text, blocks, _ocr_quality(text, blocks)
+        ))
+
+    best = max(candidates, key=lambda item: item[3]["score"], default=None)
+    low_quality = best is None or _ocr_quality_is_low(best[3])
+
+    # Balanced stays one-pass for normal documents. Only a visibly poor result
+    # on a document/receipt earns one adaptive pass and a bounded merged-word pass.
+    # Maximum is the only profile that runs both variants and Tesseract.
+    if low_quality and profile in {"balanced", "maximum"}:
         try:
-            for variant_name, variant_pixels in _ocr_preprocessing_variants(pixels):
+            variants = _ocr_preprocessing_variants(pixels)
+            selected_variants = variants if profile == "maximum" else variants[:1]
+            for variant_name, variant_pixels in selected_variants:
                 try:
-                    result, _elapsed = engine(variant_pixels)
-                    text, blocks = _rapid_result_to_blocks(result, width, height)
-                    if text:
+                    variant_result = engine(
+                        variant_pixels, use_det=True, use_cls=False, use_rec=True
+                    )
+                    variant_text, variant_blocks = _rapid_result_to_blocks(
+                        variant_result, width, height
+                    )
+                    if variant_text:
                         candidates.append((
                             f"RapidOCR PP-OCRv5 · {variant_name}",
-                            text, blocks, _ocr_quality(text, blocks)
+                            variant_text,
+                            variant_blocks,
+                            _ocr_quality(variant_text, variant_blocks),
                         ))
                 except Exception as exc:
                     logger.debug("OCR preprocessing variant %s failed: %s", variant_name, exc)
         except Exception as exc:
-            logger.debug("Could not build dot-matrix OCR variants: %s", exc)
+            logger.debug("Could not build document-only OCR recovery variants: %s", exc)
 
     best = max(candidates, key=lambda item: item[3]["score"], default=None)
-    needs_retry = (
-        best is None
-        or best[3]["confidence"] < 0.90
-        or best[3]["mixed_script_ratio"] >= 0.02
-        or best[3]["latin_only_ratio"] >= 0.08
-    )
-    if engine is not None and needs_retry:
+    low_quality = best is None or _ocr_quality_is_low(best[3])
+    if low_quality and profile in {"balanced", "maximum"} and engine is not None:
         try:
             merged_text, merged_blocks = _rapid_recognize_merged_fragments(
-                engine, pixels, (best[2] if best else []), width, height
+                engine, pixels, (best[2] if best else []), width, height,
+                max_crops=24 if profile == "balanced" else 96,
             )
             if merged_text and merged_blocks:
                 candidates.append((
@@ -443,69 +767,36 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
             logger.debug("RapidOCR merged-word recovery failed: %s", exc)
 
     best = max(candidates, key=lambda item: item[3]["score"], default=None)
-    needs_tesseract = (
-        best is None
-        or best[3]["confidence"] < 0.90
-        or best[3]["mixed_script_ratio"] >= 0.02
-        or best[3]["latin_only_ratio"] >= 0.08
-    )
-    tesseract_error = ""
-    if needs_tesseract:
-        try:
-            import pytesseract
-            if module_registry.is_enabled("tesseract"):
-                configured = module_registry.state.get("paths", {}).get("tesseract")
-                if configured and Path(configured).is_file():
-                    pytesseract.pytesseract.tesseract_cmd = configured
-                elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
-                    pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
-                else:
-                    binary = module_registry.binary_path("tesseract", "tesseract")
-                    if not binary or not Path(binary).is_file():
-                        raise RuntimeError("Не найден исполняемый файл Tesseract.")
-                    pytesseract.pytesseract.tesseract_cmd = binary
-
-                for psm in (6, 11):
-                    try:
-                        text, blocks = _tesseract_result(
-                            pixels, width, height, f"--oem 1 --psm {psm}"
-                        )
-                        if text:
-                            candidates.append((
-                                f"Tesseract rus+eng · PSM {psm}",
-                                text, blocks, _ocr_quality(text, blocks)
-                            ))
-                    except Exception as exc:
-                        tesseract_error = str(exc)
-            else:
-                tesseract_error = "Модуль Tesseract отключён."
-        except Exception as exc:
-            tesseract_error = str(exc)
+    low_quality = best is None or _ocr_quality_is_low(best[3])
+    tesseract_errors = []
+    if low_quality and profile == "maximum":
+        _ocr_try_tesseract(pixels, width, height, candidates, tesseract_errors)
 
     best = max(candidates, key=lambda item: item[3]["score"], default=None)
     if best is None:
-        details = "; ".join(part for part in (rapid_error, tesseract_error) if part)
-        return "", "unavailable", (
-            "Не удалось получить текст ни одним доступным OCR-движком. " + details
+        details = "; ".join(part for part in (rapid_error, *tesseract_errors) if part)
+        return "", "completed", (
+            "Текстовые области найдены, но распознать текст не удалось. " + details
         )[:1200], []
 
     label, text, blocks, quality = best
     warning = ""
-    if (quality["confidence"] < 0.90 or quality["mixed_script_ratio"] >= 0.02
-            or quality["latin_only_ratio"] >= 0.08):
+    if _ocr_quality_is_low(quality):
         warning = (
             f" Предупреждение: результат сомнительный "
             f"(уверенность {quality['confidence']:.2f}, "
             f"смешанных алфавитов {quality['mixed_script_ratio']:.0%}, "
             f"латиницы внутри кириллического текста {quality['latin_only_ratio']:.0%}); "
-            "проверьте исходник или установите Tesseract."
+            "проверьте исходник."
         )
+    device_label = "CUDAExecutionProvider" if use_cuda else "CPUExecutionProvider"
     return (
         normalize_ocr_text(text),
         "completed",
-        f"{label}; quality={quality['score']:.3f}.{warning}",
+        f"{label}; provider={device_label}; profile={profile}; quality={quality['score']:.3f}.{warning}",
         blocks,
     )
+
 
 def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
     """Run bounded, Cyrillic-aware OCR and release per-image buffers immediately."""
