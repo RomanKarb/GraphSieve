@@ -243,6 +243,38 @@ if ($needPythonPackages) {
     New-Item -ItemType File -Path $requirementsMarker -Force | Out-Null
 }
 
+# OpenCV 5 moved the legacy Haar CascadeClassifier out of the main wheel.
+# PySceneDetect's [opencv] extra can install that newer wheel over our pinned
+# headless OpenCV 4 dependency. Repair the venv before starting the backend.
+$opencvCheckScript = Join-Path $runtimeRoot 'opencv-env-check.py'
+$opencvCheckSource = @'
+import sys
+import cv2
+
+classifier = getattr(cv2, "CascadeClassifier", None)
+data = getattr(cv2, "data", None)
+haar_dir = getattr(data, "haarcascades", None)
+if not callable(classifier) or not haar_dir:
+    print(f"Incompatible OpenCV {getattr(cv2, '__version__', 'unknown')}: Haar CascadeClassifier is unavailable.")
+    sys.exit(3)
+print(f"OpenCV face detection API OK: {cv2.__version__}")
+'@
+Set-Content -LiteralPath $opencvCheckScript -Value $opencvCheckSource -Encoding ASCII
+try { & $venvPython $opencvCheckScript; $opencvCheckCode = $LASTEXITCODE }
+finally { Remove-Item -LiteralPath $opencvCheckScript -Force -ErrorAction SilentlyContinue }
+if ($opencvCheckCode -ne 0) {
+    Write-Host 'Обнаружена несовместимая сборка OpenCV. Восстанавливаю закреплённый OpenCV 4.10…' -ForegroundColor Yellow
+    & $uvExe pip uninstall --python $venvPython -y opencv-python opencv-contrib-python opencv-contrib-python-headless opencv-python-headless
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Не удалось удалить конфликтующие OpenCV-пакеты из backend\.venv.' }
+    & $uvExe pip install --python $venvPython opencv-python-headless==4.10.0.84
+    if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Не удалось восстановить opencv-python-headless 4.10.0.84.' }
+    Set-Content -LiteralPath $opencvCheckScript -Value $opencvCheckSource -Encoding ASCII
+    try { & $venvPython $opencvCheckScript; $opencvCheckCode = $LASTEXITCODE }
+    finally { Remove-Item -LiteralPath $opencvCheckScript -Force -ErrorAction SilentlyContinue }
+    if ($opencvCheckCode -ne 0) { Stop-WithMessage 'OpenCV по-прежнему несовместим после восстановления. Проверь backend\.venv и журнал установки.' }
+    Write-Host 'OpenCV восстановлен; обнаружение лиц доступно.' -ForegroundColor Green
+}
+
 $pythonCheckScript = Join-Path $runtimeRoot 'python-env-check.py'
 $pythonCheckSource = @'
 import sys

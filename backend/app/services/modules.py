@@ -10,7 +10,7 @@ MODULES = {
  'tesseract': {'title':'Tesseract OCR','kind':'binary','binary':'tesseract','imports':[],'install':'winget install --id UB-Mannheim.TesseractOCR -e','external_id':'UB-Mannheim.TesseractOCR'},
  'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
  'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
- 'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect[opencv]','removable':True},
+ 'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect','removable':True},
  'faster_whisper': {'title':'Faster-Whisper','kind':'python','binary':'','imports':['faster_whisper'],'package':'faster-whisper','install_packages':['faster-whisper','av<19'],'install':'faster-whisper + совместимый PyAV (av<19)','removable':True},
  'whisperx': {'title':'WhisperX','kind':'python','binary':'','imports':['whisperx'],'package':'whisperx'},
  'whisper_cpp': {'title':'whisper.cpp','kind':'binary','binary':'whisper-cli','imports':[],'install':'Загрузить официальный Windows x64 CPU архив в .runtime/tools/whisper.cpp; модель GGML скачивается отдельно.' ,'project_managed':True},
