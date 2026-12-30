@@ -246,6 +246,11 @@ class GraphStore:
             f"MERGE (m:Media {{id:'{mid}'}}) "
             f"SET m.path='{p}', m.name='{n}', m.description='{d}'"
         )
+        # A media file has one canonical AI leaf group. This also makes batch
+        # replay safe when Kuzu committed but the progress checkpoint did not.
+        self.conn.execute(
+            f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media {{id:'{mid}'}}) DELETE r"
+        )
         self.conn.execute(
             f"MATCH (g:AICluster {{id:'{cid}'}}), (m:Media {{id:'{mid}'}}) "
             "MERGE (g)-[:CONTAINS_MEDIA]->(m)"
