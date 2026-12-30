@@ -312,7 +312,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const hashQueueTotal=hashQueuePending+hashQueueProcessing+hashQueueDone+hashQueueFailed;
  const hashCurrentProgress=Number(hash.current?.progress??hash.current?.progress_percent??NaN);
  const hashProgress=Number.isFinite(hashCurrentProgress)?Math.max(0,Math.min(100,hashCurrentProgress)):(hashQueueTotal>0?Math.max(0,Math.min(100,((hashQueueDone+hashQueueFailed)/hashQueueTotal)*100)):0);
- const hashCardVisible=!!(hash.running||stageIsHash||hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0);
  const paused=controllerPaused||!!hash.paused;
  const running=!!status.running||!!hash.running||paused||counts.processing>0;
  const stopping=!!status.stop_requested;
@@ -351,6 +350,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
+ const hashCardVisible=!!(hash.running||stageIsHash||hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
