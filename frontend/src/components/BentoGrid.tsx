@@ -140,6 +140,12 @@ function closeBottomEdge<T extends BentoMediaItem>(
       if (expanded.has(placement)) continue;
       if (bottomRow < placement.row || bottomRow >= placement.row + placement.rowSpan) continue;
 
+      const { width: sourceWidth, height: sourceHeight } = getVisualDimensions(placement.item);
+      const sourceRatio = sourceWidth > 0 && sourceHeight > 0 ? sourceWidth / sourceHeight : 1;
+      const expandedRatio = (placement.columnSpan + 1) / placement.rowSpan;
+      // Do not widen portrait, square, or narrow-document cards just to fill an edge.
+      if (sourceRatio < 1.25 && expandedRatio > sourceRatio * 1.35) continue;
+
       let direction: 'left' | 'right' | null = null;
       const rightEdge = placement.column + placement.columnSpan;
       if (rightEdge === column) direction = 'right';
