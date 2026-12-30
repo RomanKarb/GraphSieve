@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 class NudeDetectionWorker:
     def __init__(self):
         self._stop=threading.Event(); self._wake=threading.Event(); self._thread=None; self.current=None
+        self._nudenet_import_error_logged = False
 
     def start(self):
         if self._thread and self._thread.is_alive(): self._wake.set(); return
@@ -55,7 +56,14 @@ class NudeDetectionWorker:
                 self._wake.wait(2.0); self._wake.clear(); continue
             try:
                 from nudenet import NudeDetector  # noqa: F401
+                self._nudenet_import_error_logged = False
             except Exception:
+                if not self._nudenet_import_error_logged:
+                    logger.warning(
+                        "NudeNet worker is enabled but its runtime cannot be imported; retrying every 10 seconds",
+                        exc_info=True,
+                    )
+                    self._nudenet_import_error_logged = True
                 self._wake.wait(10.0); self._wake.clear(); continue
             allowed,delay,_resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
             if not allowed and settings.pause_heavy_on_pressure:
@@ -124,12 +132,16 @@ class NudeDetectionWorker:
                         })
                 finally:
                     if kind=='video':
-                        for frame_path,_stamp in frames:
-                            try: Path(frame_path).unlink(missing_ok=True)
-                            except OSError: pass
+                        for frame_path, _stamp in frames:
+                            try:
+                                Path(frame_path).unlink(missing_ok=True)
+                            except OSError:
+                                logger.debug("Could not remove temporary NudeNet frame %s", frame_path, exc_info=True)
                         try:
-                            if frame_dir: frame_dir.rmdir()
-                        except OSError: pass
+                            if frame_dir:
+                                frame_dir.rmdir()
+                        except OSError:
+                            logger.debug("Could not remove non-empty NudeNet frame directory %s", frame_dir, exc_info=True)
                 best_vote=max(frame_votes,key=lambda item:item['final_score'],default={
                     'nudenet_score':0,'llm_score':None,'llm_confidence':0,'category':'unknown',
                     'reason':'','final_score':0,'detector_confidence':0,'detections':[],
