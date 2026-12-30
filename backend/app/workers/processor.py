@@ -9,7 +9,7 @@ from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, Medi
 from app.services.ai import OllamaService
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
-from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces
+from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
@@ -430,6 +430,17 @@ class Processor:
                     record.completed_at = now
                     record.message = record.message or "Этап завершён"
         else:
+            for required_index in range(1, stage_index):
+                previous_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index == required_index
+                ))
+                if previous_record is None or previous_record.status not in {"completed", "skipped"}:
+                    previous_status = previous_record.status if previous_record is not None else "отсутствует"
+                    raise RuntimeError(
+                        f"Этап {stage_index}/7 заблокирован: этап {required_index}/7 "
+                        f"не подтверждён (статус: {previous_status})."
+                    )
             for record in db.scalars(select(ProcessingStageRecord).where(
                 ProcessingStageRecord.job_id == job_id,
                 ProcessingStageRecord.stage_index < stage_index
@@ -442,8 +453,15 @@ class Processor:
                 ProcessingStageRecord.stage_index == stage_index
             ))
             normalized_label = label.casefold().strip()
-            skipped = normalized_label.startswith(("ocr отключён", "whisper отключён")) or normalized_label.endswith("— пропуск")
-            failed = normalized_label.startswith(("ocr ошибка", "ocr недоступен", "embeddings ошибка", "ошибка embedding"))
+            skipped = (
+                normalized_label.startswith(("ocr отключён", "whisper отключён"))
+                or normalized_label.endswith("— пропуск")
+                or (stage == "ocr" and "ocr отключён" in normalized_label)
+                or (stage == "transcription" and "whisper отключён" in normalized_label)
+            )
+            failed = normalized_label.startswith((
+                "ocr ошибка", "ocr недоступен", "embeddings ошибка", "ошибка embedding"
+            ))
             record_status = "failed" if failed else "skipped" if skipped else "processing"
             if record is None:
                 record = ProcessingStageRecord(job_id=job_id, file_id=media.id,
@@ -480,6 +498,88 @@ class Processor:
             "stage_total": 7,
             "stage_label": label,
         }
+
+    @staticmethod
+    def _stage_index_for_job(job, records_by_job=None):
+        stage = str(getattr(job, "stage", "") or "")
+        if stage.startswith("resume:"):
+            try:
+                return max(1, min(7, int(stage.split(":", 1)[1])))
+            except (TypeError, ValueError):
+                return 1
+        index = _STAGE_PROGRESS.get(stage, (1, ""))[0]
+        if records_by_job is not None and index > 1:
+            records = records_by_job.get(int(job.id), {})
+            for required in range(1, index):
+                record = records.get(required)
+                if record is None or record.status not in {"completed", "skipped"}:
+                    return 1
+        return max(1, min(7, int(index)))
+
+    def _catalog_stage_barrier(self, db, catalog_id):
+        """Return the earliest stage still required by any file in the selected catalog scope."""
+        query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
+            Job.status.in_(("queued", "error", "processing")),
+            MediaFile.is_missing.is_(False),
+        )
+        scope = catalog_path_filter(db, catalog_id)
+        if scope is not None:
+            query = query.where(scope)
+        jobs = db.scalars(query.order_by(Job.id)).all()
+        if not jobs:
+            return None
+        records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_([int(job.id) for job in jobs])
+        )).all()
+        records_by_job = {}
+        for record in records:
+            records_by_job.setdefault(int(record.job_id), {})[int(record.stage_index)] = record
+        stages = {int(job.id): self._stage_index_for_job(job, records_by_job) for job in jobs}
+        target = min(stages.values())
+        return {
+            "stage_index": target,
+            "queued_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "queued"],
+            "processing_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "processing"],
+            "blocked_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "error"],
+            "stage_by_job": stages,
+        }
+
+    def _finish_stage_slice(self, file_id, job_id, stage_index):
+        """Persist a successful stage and return the file to the queue for the next catalog phase."""
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            media = db.get(MediaFile, file_id)
+            if not job or not media:
+                raise RuntimeError("Невозможно сохранить границу этапа: задача или медиафайл отсутствуют.")
+            record = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == job_id,
+                ProcessingStageRecord.stage_index == stage_index
+            ))
+            if record is None:
+                raise RuntimeError(f"Этап {stage_index}/7 не записан в журнал; следующий этап заблокирован.")
+            if record.status == "processing":
+                record.status = "completed"
+                record.completed_at = datetime.utcnow()
+                record.message = record.message or "Этап завершён"
+            elif record.status not in {"completed", "skipped"}:
+                raise RuntimeError(
+                    f"Этап {stage_index}/7 не завершён (статус: {record.status}). "
+                    "Переход к следующему этапу запрещён."
+                )
+            next_stage = min(7, int(stage_index) + 1)
+            job.status = "queued"
+            job.stage = f"resume:{next_stage}"
+            job.error = ""
+            job.attempts = 0
+            job.retry_after = None
+            job.lease_until = None
+            job.worker_id = ""
+            job.heartbeat_at = datetime.utcnow()
+            media.status = "queued"
+            media.stage = f"resume:{next_stage}"
+            media.error = ""
+            media.progress = int(stage_index / 7 * 100)
+            db.commit()
 
     @staticmethod
     def _ocr_is_enabled():
