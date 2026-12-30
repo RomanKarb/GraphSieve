@@ -50,15 +50,19 @@ class VectorStore:
         return (
             ("media_type", PayloadSchemaType.KEYWORD),
             ("people[].name", PayloadSchemaType.KEYWORD),
+            ("people[].id", PayloadSchemaType.KEYWORD),
+            ("groups[].id", PayloadSchemaType.KEYWORD),
             ("people_names", PayloadSchemaType.KEYWORD),
             ("people_ids", PayloadSchemaType.KEYWORD),
             ("group_ids", PayloadSchemaType.KEYWORD),
             ("catalog", PayloadSchemaType.KEYWORD),
             ("country", PayloadSchemaType.KEYWORD),
+            ("region", PayloadSchemaType.KEYWORD),
             ("location_region", PayloadSchemaType.KEYWORD),
             ("city", PayloadSchemaType.KEYWORD),
             ("location_label", PayloadSchemaType.KEYWORD),
             ("folder_name", PayloadSchemaType.KEYWORD),
+            ("folder.name", PayloadSchemaType.KEYWORD),
             ("ai_groups", PayloadSchemaType.KEYWORD),
             ("is_nsfw", PayloadSchemaType.BOOL),
             ("year", PayloadSchemaType.INTEGER),
@@ -236,12 +240,33 @@ class VectorStore:
         with self._lock:
             if not self.client.collection_exists(name):
                 return []
-            return self.client.query_points(
+            filtered = self.client.query_points(
                 collection_name=name,
                 query=vector,
                 limit=limit,
                 query_filter=query_filter,
             ).points
+            if query_filter is None:
+                return filtered
+            # Existing archives can contain points written before the new
+            # payload aliases were introduced. Union the original unfiltered
+            # top-k with the filtered top-k so a missing legacy field cannot
+            # silently hide a matching vector during the migration period.
+            legacy = self.client.query_points(
+                collection_name=name,
+                query=vector,
+                limit=limit,
+            ).points
+            by_id = {}
+            for point in [*filtered, *legacy]:
+                current = by_id.get(str(point.id))
+                if current is None or float(getattr(point, "score", 0) or 0) > float(getattr(current, "score", 0) or 0):
+                    by_id[str(point.id)] = point
+            return sorted(
+                by_id.values(),
+                key=lambda point: float(getattr(point, "score", 0) or 0),
+                reverse=True,
+            )[:limit]
 
     @property
     def visual_collection_name(self):
