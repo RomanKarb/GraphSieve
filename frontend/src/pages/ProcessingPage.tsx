@@ -186,13 +186,13 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||7);
  const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/currentStageTotal*100)):0;
  const stageIsAi=!!(current.job_id&&current.stage&&current.stage!=='hashing');
- const stageIsHash=current.stage==='hashing'||(!stageIsAi&&!!hash.running);
+ const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!stageIsAi&&!!hash.running);
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const stageTitle=stageIsOllama
   ? 'Ollama недоступна — AI-очередь приостановлена'
   : stageIsAi
    ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
-   : stageIsHash?'Этап 1 · Индексация и хеширование':'Индексация и AI-обработка';
+   : stageIsHash?'Подготовка файлов · Хеширование':'Индексация и AI-обработка';
  const stageDescription=stageIsOllama
   ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
   : stageIsAi
