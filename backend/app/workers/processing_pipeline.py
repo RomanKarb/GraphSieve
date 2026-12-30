@@ -1494,7 +1494,7 @@ class ProcessingPipelineMixin:
         semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
         result["objects"] = ensure_list_of_str(result.get("objects"), max_items=12, max_length=120)
         result["tags"] = ensure_list_of_str(result.get("tags"), max_items=24, max_length=100)
-        all_text='\\n'.join(x for x in [description, semantic_note, ensure_str(ocr), ensure_str(transcript), audio_context_text, context, ' '.join(result["tags"])] if x)
+        all_text='\n'.join(x for x in [description, semantic_note, ensure_str(ocr), ensure_str(transcript), audio_context_text, context, ' '.join(result["tags"])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
