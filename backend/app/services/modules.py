@@ -8,7 +8,7 @@ from app.core.config import settings, resolve_data_path
 MODULES = {
  'ollama': {'title':'Ollama','kind':'service','binary':'ollama','imports':[],'url':'http://127.0.0.1:11434','install':'Install Ollama via winget or https://ollama.com/download','external_id':'Ollama.Ollama'},
  'tesseract': {'title':'Tesseract OCR','kind':'binary','binary':'tesseract','imports':[],'install':'winget install --id UB-Mannheim.TesseractOCR -e','external_id':'UB-Mannheim.TesseractOCR'},
- 'rapidocr_cyrillic': {'title':'RapidOCR · Кириллическая модель','kind':'model','binary':'','imports':[],'project_managed':True,'removable':False,'install':'Автозагрузка проверенной пары cyrillic_PP-OCRv3_rec_mobile.onnx + cyrillic_dict.txt (rus + eng) в backend/data/models/ocr/.'},
+ 'rapidocr_cyrillic': {'title':'RapidOCR · PP-OCRv5 Cyrillic','kind':'model','binary':'','imports':[],'project_managed':True,'removable':False,'install':'Автозагрузка официальной пары cyrillic_PP-OCRv5_rec_mobile.onnx + ppocrv5_cyrillic_dict.txt (rus + eng) в backend/data/models/ocr/.'},
  'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
  'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
  'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect','removable':True},
@@ -28,10 +28,10 @@ MODULES = {
  'webrtcvad': {'title':'Voice activity detection','kind':'python','binary':'','imports':['webrtcvad'],'package':'webrtcvad-wheels','install':'Optional fast speech/VAD gate for Whisper.','removable':True},
 }
 
-RAPIDOCR_CYRILLIC_MODEL_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile.onnx'
-RAPIDOCR_CYRILLIC_MODEL_SHA256 = '1efb65bdc460af1c0e8733d005b20952b17ca5aac10ddb56c968333791c5eaa3'
-RAPIDOCR_CYRILLIC_DICT_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile/cyrillic_dict.txt'
-RAPIDOCR_CYRILLIC_DICT_SHA256 = '369a82c6c8c479784a5d726448b83b1eafb5fef0a4129a5eaa3929625ddcd132'
+RAPIDOCR_CYRILLIC_MODEL_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx'
+RAPIDOCR_CYRILLIC_MODEL_SHA256 = '90f761b4bfcce0c8c561c0cb5c887b0971d3ec01c32164bdf7374a35b0982711'
+RAPIDOCR_CYRILLIC_DICT_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile/ppocrv5_cyrillic_dict.txt'
+RAPIDOCR_CYRILLIC_DICT_SHA256 = 'db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba'
 
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 PIP_ALLOWLIST.update({'torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0','faster-whisper>=1.2.0'})
@@ -181,10 +181,10 @@ class ModuleRegistry:
   self.state=self._load()
  def model_path(self,key):
   if key != 'rapidocr_cyrillic':raise ValueError('Unknown local model')
-  return resolve_data_path(settings.data_dir)/'models'/'ocr'/'cyrillic_PP-OCRv3_rec_mobile.onnx'
+  return resolve_data_path(settings.data_dir)/'models'/'ocr'/'cyrillic_PP-OCRv5_rec_mobile.onnx'
  def model_dictionary_path(self,key):
   if key != 'rapidocr_cyrillic':raise ValueError('Unknown local model')
-  return resolve_data_path(settings.data_dir)/'models'/'ocr'/'cyrillic_dict.txt'
+  return resolve_data_path(settings.data_dir)/'models'/'ocr'/'ppocrv5_cyrillic_dict.txt'
  @staticmethod
  def _sha256_file(path):
   digest=hashlib.sha256()
