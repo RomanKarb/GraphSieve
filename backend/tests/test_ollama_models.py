@@ -106,15 +106,30 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service.chat.await_args.kwargs['think'])
         self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 512)
 
+    async def test_empty_chat_response_uses_forced_no_think_generate_fallback(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(side_effect=[
+            "",
+            '{"description":"Обычная городская улица.","scene":"улица","tags":["город"]}',
+        ])
+        service.chat = AsyncMock(return_value="")
+        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
+            result = await service.describe_image("sample.jpg")
+        self.assertEqual(result["description"], "Обычная городская улица.")
+        service.chat.assert_awaited_once()
+        self.assertEqual(service.generate.await_count, 2)
+        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
+
     async def test_two_empty_vision_responses_keep_stage_failed(self):
         service = object.__new__(OllamaService)
-        service.generate = AsyncMock(return_value="   ")
+        service.generate = AsyncMock(side_effect=["   ", "   "])
         service.chat = AsyncMock(return_value="")
         with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
             with self.assertRaisesRegex(RuntimeError, "после 2 попыток"):
                 await service.describe_image("sample.jpg")
-        service.generate.assert_awaited_once()
+        self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_awaited_once()
+        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):
