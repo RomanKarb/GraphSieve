@@ -1409,7 +1409,7 @@ function Graph(){
         ? <button className="primary-btn" onClick={()=>runBuild({})} disabled={busy}><Sparkles size={15}/> Построить AI-граф</button>
         : <button className="primary-btn" onClick={()=>runBuild({incremental:true})} disabled={busy}><Sparkles size={15}/> Добавить новые файлы</button>}
     {built&&!status.active&&<button className="subtle-btn" onClick={()=>runBuild({})} disabled={busy}><RefreshCw size={15}/> Перестроить полностью</button>}
-    <button className="subtle-btn" onClick={cleanup} disabled={busy}><Database size={15}/> Очистить старые узлы</button>
+    <button className="subtle-btn" onClick={cleanup} disabled={busy||status.active}><Database size={15}/> Очистить старые узлы</button>
     <button className="subtle-btn" onClick={()=>load(parentId,0,false)} disabled={busy}><RefreshCw size={15}/> Обновить</button>
    </div>
   </div>
