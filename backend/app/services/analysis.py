@@ -126,10 +126,14 @@ def _rapid_result_to_blocks(result, width: int, height: int) -> tuple[str, list[
     """Convert RapidOCR v3 output (and legacy list output in old test adapters) to normalized blocks."""
     blocks, text_lines = [], []
     if hasattr(result, "boxes"):
-        boxes = getattr(result, "boxes", None) or []
-        texts = getattr(result, "txts", None) or []
-        scores = getattr(result, "scores", None) or []
-        items = zip(boxes, texts, scores)
+        boxes = getattr(result, "boxes", None)
+        texts = getattr(result, "txts", None)
+        scores = getattr(result, "scores", None)
+        items = zip(
+            boxes if boxes is not None else (),
+            texts if texts is not None else (),
+            scores if scores is not None else (),
+        )
     else:
         items = (
             (item[0], item[1], item[2])
