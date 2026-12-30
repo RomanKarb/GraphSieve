@@ -590,10 +590,11 @@ class Processor:
         stage = str(getattr(job, "stage", "") or "")
         if stage.startswith("resume:"):
             try:
-                return max(1, min(7, int(stage.split(":", 1)[1])))
+                index = max(1, min(7, int(stage.split(":", 1)[1])))
             except (TypeError, ValueError):
-                return 1
-        index = _STAGE_PROGRESS.get(stage, (1, ""))[0]
+                index = 1
+        else:
+            index = _STAGE_PROGRESS.get(stage, (1, ""))[0]
         if records_by_job is not None and index > 1:
             records = records_by_job.get(int(job.id), {})
             for required in range(1, index):
