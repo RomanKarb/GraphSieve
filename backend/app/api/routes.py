@@ -3645,121 +3645,55 @@ async def running_models():
 @router.post('/models/pull')
 async def pull_model(payload:dict):
     from app.services.realtime import hub
+
     name=str(payload.get('name','')).strip()
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,120}',name):
         raise HTTPException(400,'Некорректное имя модели')
+
     service=OllamaService()
-    last_publish=0.0
     latest={'status':'starting','completed':0,'total':0,'model':name}
-    pull_succeeded=False
+    last_publish=0.0
+
+    await hub.publish({'type':'model.pull.progress',**latest})
+
+    async def on_progress(event:dict):
+        nonlocal last_publish
+        latest.update({
+            key:event[key] for key in ('status','completed','total','digest')
+            if key in event
+        })
+        now=time.monotonic()
+        terminal=latest.get('status')=='success'
+        if terminal or now-last_publish>=1.5:
+            await hub.publish({'type':'model.pull.progress',**latest})
+            last_publish=now
 
     try:
-        # First and most important: query the local Ollama manifest. Never call
-        # /api/pull (and therefore never contact registry.ollama.ai) for a model
-        # that is already installed. An untagged name and :latest are equivalent.
-        installed_models = None
-        last_tags_error = None
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
-            for attempt in range(3):
-                try:
-                    tags_response = await client.get(f'{service.base}/api/tags')
-                    tags_response.raise_for_status()
-                    tags_payload = tags_response.json()
-                    if not isinstance(tags_payload, dict) or not isinstance(tags_payload.get('models'), list):
-                        raise RuntimeError('Ollama вернула некорректный ответ /api/tags.')
-                    installed_models = tags_payload['models']
-                    break
-                except httpx.HTTPStatusError as exc:
-                    last_tags_error = exc
-                    if exc.response.status_code < 500:
-                        body = ' '.join((exc.response.text or '').split())[:300]
-                        raise RuntimeError(
-                            f'Ollama API /api/tags вернула HTTP {exc.response.status_code}'
-                            + (f': {body}' if body else '')
-                        ) from exc
-                except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError,
-                        httpx.RemoteProtocolError, ValueError, RuntimeError) as exc:
-                    last_tags_error = exc
-                if attempt < 2:
-                    await asyncio.sleep(.6 * (attempt + 1))
-
-        if installed_models is None:
-            raise RuntimeError(ollama_error_message(last_tags_error or RuntimeError('Нет ответа /api/tags.')))
-
-        if _ollama_has_model(installed_models, name):
-            installed_name = _ollama_matching_model(installed_models, name)
-            latest.update({
-                'status':'already_installed',
-                'installed_name':installed_name,
-                'completed':latest.get('total') or latest.get('completed',0),
-            })
-            await hub.publish({'type':'model.pull.completed',**latest})
-            return {
-                'ok':True,'name':name,'installed_name':installed_name,
-                'status':'already_installed','already_installed':True,
-            }
-
-        # Stream byte progress. Retry transient daemon errors, but never hide a
-        # model-not-found/invalid-request response (4xx) behind a generic message.
-        last_error = None
-        for attempt in range(2):
-            try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=15.0)) as client:
-                    async with client.stream('POST',f'{service.base}/api/pull',json={'name':name,'stream':True}) as response:
-                        if response.status_code>=500:
-                            body=(await response.aread()).decode('utf-8','replace')[:1500]
-                            last_error=RuntimeError(f'Ollama HTTP {response.status_code}: {body or response.reason_phrase}')
-                            if attempt==0:
-                                await asyncio.sleep(1.0)
-                                continue
-                            raise last_error
-                        if response.status_code>=400:
-                            body=(await response.aread()).decode('utf-8','replace')[:1500]
-                            raise RuntimeError(f'Ollama HTTP {response.status_code}: {body or response.reason_phrase}')
-                        async for line in response.aiter_lines():
-                            if not line.strip():
-                                continue
-                            try:
-                                payload_line=json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-                            latest.update({k:payload_line[k] for k in ('status','completed','total','digest') if k in payload_line})
-                            if payload_line.get('status') == 'success':
-                                pull_succeeded=True
-                            now=time.monotonic()
-                            if now-last_publish>=2.0:
-                                await hub.publish({'type':'model.pull.progress',**latest})
-                                last_publish=now
-                            if payload_line.get('error'):
-                                raise RuntimeError(str(payload_line['error']))
-                break
-            except (httpx.TimeoutException,httpx.ConnectError,httpx.NetworkError,httpx.RemoteProtocolError) as exc:
-                last_error=exc
-                if attempt==0:
-                    await asyncio.sleep(1.0)
-                    continue
-                raise RuntimeError(ollama_error_message(exc)) from exc
-
-        # A closed HTTP stream is not proof of completion. /api/tags remains
-        # the source of truth even if Ollama reports a terminal success event.
-        installed_models = await service.models()
-        if not _ollama_has_model(installed_models, name):
-            if not pull_succeeded:
-                raise RuntimeError(f'Ollama завершила поток без статуса success, модель {name} не найдена в /api/tags')
-            raise RuntimeError(f'Ollama сообщила success, но модель {name} не появилась в /api/tags')
-        installed_name = _ollama_matching_model(installed_models, name)
+        result=await service.pull(name,on_progress=on_progress)
+        installed_name=result.get('installed_name') or name
+        final_status=result.get('status') or 'success'
         latest.update({
-            'status':'success',
-            'completed':latest.get('total') or latest.get('completed',0),
+            'status':final_status,
             'installed_name':installed_name,
+            'completed':latest.get('total') or latest.get('completed',0),
         })
         await hub.publish({'type':'model.pull.completed',**latest})
-        return {'ok':True,'name':name,'installed_name':installed_name,'status':'success'}
+        return {
+            'ok':True,
+            'name':name,
+            'installed_name':installed_name,
+            'status':final_status,
+            'already_installed':bool(result.get('already_installed')),
+        }
     except Exception as exc:
-        friendly_error = ollama_error_message(exc)
+        friendly_error=ollama_error_message(exc)
+        logger.exception(
+            'Ollama model pull failed: model=%s base_url=%s error=%s',
+            name,service.base,friendly_error,
+        )
         latest.update({'status':'error','error':friendly_error})
         await hub.publish({'type':'model.pull.failed',**latest})
-        raise HTTPException(502,f'Не удалось скачать модель {name}: {friendly_error}')
+        raise HTTPException(502,f'Не удалось скачать модель {name}: {friendly_error}') from exc
 
 
 @router.post('/models/unload')
