@@ -41,3 +41,5 @@
 .audio-metadata-row{display:flex;gap:7px;flex-wrap:wrap}
 .audio-metadata-row span{padding:5px 8px;border:1px solid #ffffff17;border-radius:7px;background:#ffffff08;color:#c5d3e2;font-size:10px}
 @media(max-width:650px){.audio-player-card{width:94%;flex-direction:column;align-items:stretch;gap:16px;padding:16px}.audio-player-cover{width:100%;max-width:210px;align-self:center}.audio-player-content h3{font-size:16px}.audio-player-content audio{margin-top:14px}}
+
+.viewer-ocr-text{white-space:pre-line;overflow-wrap:anywhere;line-height:1.55}
