@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
-from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches
+from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
@@ -3050,30 +3050,6 @@ def _ollama_matching_model(models: list[dict], requested: str) -> str:
     return requested
 
 
-def _friendly_ollama_pull_error(exc: Exception) -> str:
-    """Turn low-level DNS/network failures into actionable Russian UI messages."""
-    raw = str(exc or '').strip()
-    lowered = raw.casefold()
-    if raw.startswith(('Не удалось подключиться к серверу', 'Не удалось подключиться к серверу загрузки', 'Истекло время ожидания')):
-        return raw
-    dns_markers = (
-        'no such host', 'getaddrinfo failed', 'name or service not known',
-        'temporary failure in name resolution', 'nodename nor servname',
-        'lookup registry.', 'dns resolution', 'name resolution',
-    )
-    timeout_markers = ('timed out', 'timeout', 'i/o timeout', 'deadline exceeded')
-    if any(marker in lowered for marker in dns_markers):
-        return 'Не удалось подключиться к серверу загрузки моделей Ollama (проверьте интернет, DNS или VPN).'
-    if isinstance(exc, httpx.TimeoutException) or any(marker in lowered for marker in timeout_markers):
-        return 'Истекло время ожидания ответа Ollama. Проверьте соединение и повторите попытку.'
-    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)):
-        return 'Не удалось подключиться к серверу Ollama. Проверьте, запущена ли Ollama, и адрес сервера.'
-    safe = ' '.join(raw.split())
-    if not safe:
-        safe = 'Неизвестная ошибка.'
-    return f'Ошибка Ollama: {safe[:500]}'
-
-
 @router.get('/models')
 async def models():
     service=OllamaService()
@@ -3082,7 +3058,7 @@ async def models():
         return {"models":installed,"connected":True,"source":getattr(service,'models_source','/api/tags'),
                 "warning":getattr(service,'models_warning',''),"url":service.base}
     except Exception as exc:
-        friendly = _friendly_ollama_pull_error(exc)
+        friendly = ollama_error_message(exc)
         return {"models":[],"connected":False,"error":friendly,"source":"/api/tags","url":service.base}
 
 
