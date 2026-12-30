@@ -140,6 +140,7 @@ export const api = {
   createGroup: (name: string, description: string, kind: string, rules = '', auto_enabled = false, threshold = .65, privacy: any = {}) => request<any>('/groups', { method: 'POST', body: JSON.stringify({ name, description, kind, rules, auto_enabled, threshold, ...privacy }) }),
   updateGroup: (id: number, payload: any) => request<any>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteGroup: (id: number) => request<any>(`/groups/${id}`, { method: 'DELETE' }),
+  deleteAllGroups: () => request<any>('/groups', { method: 'DELETE' }),
   groupFiles: (id: number) => request<any>(`/groups/${id}/files`),
   unlockGroup: (id: number, password: string) => request<any>(`/groups/${id}/unlock`, { method: 'POST', body: JSON.stringify({ password }) }),
   groupPermissions: (id: number) => request<any>(`/groups/${id}/permissions`),
