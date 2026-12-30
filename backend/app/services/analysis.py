@@ -93,6 +93,17 @@ def _ocr_quality(text: str, blocks: list[dict]) -> dict:
         for token in tokens
     )
     mixed_ratio = mixed / max(1, len(tokens))
+    cyrillic_only = sum(
+        bool(re.search(r"[А-Яа-яЁё]", token)) and not bool(re.search(r"[A-Za-z]", token))
+        for token in tokens
+    )
+    latin_only = sum(
+        bool(re.search(r"[A-Za-z]", token)) and not bool(re.search(r"[А-Яа-яЁё]", token))
+        for token in tokens
+    )
+    # In a document that already contains Russian words, all-Latin words are
+    # also suspicious: OTIPABIEHHE is often a whole Russian word misread as Latin.
+    latin_only_ratio = latin_only / max(1, len(tokens)) if cyrillic_only else 0.0
     confidence_values = []
     for block in blocks or []:
         try:
@@ -100,13 +111,14 @@ def _ocr_quality(text: str, blocks: list[dict]) -> dict:
         except (TypeError, ValueError):
             continue
     mean_confidence = sum(confidence_values) / max(1, len(confidence_values))
-    score = mean_confidence - min(0.65, mixed_ratio * 0.70)
+    score = mean_confidence - min(0.75, mixed_ratio * 0.70 + latin_only_ratio * 0.45)
     if len(re.sub(r"\s+", "", str(text or ""))) < 4:
         score -= 0.30
     return {
         "score": score,
         "confidence": mean_confidence,
         "mixed_script_ratio": mixed_ratio,
+        "latin_only_ratio": latin_only_ratio,
     }
 
 
@@ -248,6 +260,7 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
         best is None
         or best[3]["confidence"] < 0.90
         or best[3]["mixed_script_ratio"] >= 0.02
+        or best[3]["latin_only_ratio"] >= 0.08
     )
 
     # Do not pay for extra inference on clean output. If the result looks like
@@ -317,11 +330,13 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
 
     label, text, blocks, quality = best
     warning = ""
-    if quality["confidence"] < 0.90 or quality["mixed_script_ratio"] >= 0.02:
+    if (quality["confidence"] < 0.90 or quality["mixed_script_ratio"] >= 0.02
+            or quality["latin_only_ratio"] >= 0.08):
         warning = (
             f" Предупреждение: результат сомнительный "
             f"(уверенность {quality['confidence']:.2f}, "
-            f"смешанных алфавитов в словах {quality['mixed_script_ratio']:.0%}); "
+            f"смешанных алфавитов {quality['mixed_script_ratio']:.0%}, "
+            f"латиницы внутри кириллического текста {quality['latin_only_ratio']:.0%}); "
             "проверьте исходник или установите Tesseract."
         )
     return (
