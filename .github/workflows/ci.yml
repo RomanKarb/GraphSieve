@@ -67,10 +67,17 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_module_package_manager.py" -v
 
-      - name: Run OCR normalization and image sizing tests (offline)
+      - name: Install RapidOCR CPU runtime for Cyrillic smoke test
+        run: python -m pip install "rapidocr-onnxruntime>=1.4.4,<2"
+      - name: Download and verify official Cyrillic recognizer and dictionary
+        env:
+          PYTHONPATH: backend
+        run: python -c "from app.services.modules import module_registry; module_registry.install('rapidocr_cyrillic')"
+      - name: Run OCR regression and real generated-ticket recognition tests
         env:
           PYTHONPATH: backend
           CI: "true"
+          GRAPHSIEVE_OCR_INTEGRATION: "1"
         run: python -m unittest discover -s backend/tests -p "test_ocr.py" -v
 
       - name: Run image profile, memory and thumbnail tests (offline)

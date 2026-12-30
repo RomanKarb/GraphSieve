@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 _RAPID_OCR = None
 _RAPID_OCR_LOCK = threading.RLock()
 RAPID_CYRILLIC_MODEL = "cyrillic_PP-OCRv3_rec_mobile.onnx"
+OCR_DET_UNCLIP_RATIO = 2.0
 
 
 def normalize_ocr_text(value: Any) -> str:
@@ -35,11 +36,23 @@ def _ocr_pixels(path: str):
     """Encode the original/RAW as bounded JPEG-92 entirely in memory for OCR."""
     import numpy as np
     from io import BytesIO
-    from PIL import Image
+    from PIL import Image, ImageEnhance, ImageOps
     from app.services.media_preview import prepare_media_image_bytes
     encoded = prepare_media_image_bytes(path, "ocr")
     with Image.open(BytesIO(encoded)) as image:
-        pixels = np.array(image.convert("RGB"), copy=True)
+        rgb = image.convert("RGB")
+        gray = rgb.convert("L")
+        low, high = gray.getextrema()
+        gray.close()
+        # Only stretch genuinely low-dynamic-range scans; preserve already crisp originals.
+        if high - low < 200:
+            enhanced = ImageOps.autocontrast(rgb, cutoff=0.5)
+            rgb.close()
+            rgb = enhanced
+        sharpened = ImageEnhance.Sharpness(rgb).enhance(1.12)
+        rgb.close()
+        pixels = np.array(sharpened, copy=True)
+        sharpened.close()
     del encoded
     return pixels, int(pixels.shape[1]), int(pixels.shape[0])
 
@@ -51,17 +64,24 @@ def _rapid_ocr_engine():
         if _RAPID_OCR is not None:
             return _RAPID_OCR
         model_path = module_registry.model_path("rapidocr_cyrillic")
-        if not model_path.is_file():
+        dictionary_path = module_registry.model_dictionary_path("rapidocr_cyrillic")
+        if not module_registry.ocr_assets_valid():
             if "rapidocr_cyrillic" in module_registry.state.get("disabled", []):
-                raise RuntimeError("Кириллическая модель RapidOCR отключена в менеджере модулей.")
+                raise RuntimeError("Кириллическая модель RapidOCR или её словарь отключены в менеджере модулей.")
             if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes", "on"}:
-                raise RuntimeError("CI: автозагрузка OCR-модели пропущена; установи её через менеджер модулей.")
+                raise RuntimeError("CI: автозагрузка OCR-модели/словаря пропущена; установи проверенную пару через менеджер модулей.")
             module_registry.install("rapidocr_cyrillic", log=logger.info)
-        if not model_path.is_file():
-            raise RuntimeError(f"Файл кириллической модели OCR не найден: {model_path}")
+        if not module_registry.ocr_assets_valid():
+            raise RuntimeError("Не найдена или повреждена проверенная пара RapidOCR: модель cyrillic_PP-OCRv3_rec_mobile.onnx + cyrillic_dict.txt.")
         from rapidocr_onnxruntime import RapidOCR
-        # Override recognition only; keep RapidOCR's standard detector and angle classifier.
-        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path), det_limit_side_len=2560)
+        # Expand DB text polygons before RapidOCR rectifies/crops them. This protects
+        # leading/trailing glyphs; the detector clips expanded polygons to image edges.
+        _RAPID_OCR = RapidOCR(
+            rec_model_path=str(model_path),
+            rec_keys_path=str(dictionary_path),
+            det_limit_side_len=2560,
+            det_unclip_ratio=OCR_DET_UNCLIP_RATIO,
+        )
         return _RAPID_OCR
 
 
@@ -88,16 +108,19 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
             points = [(float(point[0]), float(point[1])) for point in polygon]
             left, top = min(p[0] for p in points), min(p[1] for p in points)
             right, bottom = max(p[0] for p in points), max(p[1] for p in points)
+            # Keep expanded/unclipped detector geometry inside the source image.
+            left, top = max(0.0, min(float(width), left)), max(0.0, min(float(height), top))
+            right, bottom = max(left, min(float(width), right)), max(top, min(float(height), bottom))
             blocks.append({
                 "text": recognized,
-                "x": max(0.0, min(1.0, left / max(1, width))),
-                "y": max(0.0, min(1.0, top / max(1, height))),
-                "width": max(0.0, min(1.0, (right - left) / max(1, width))),
-                "height": max(0.0, min(1.0, (bottom - top) / max(1, height))),
+                "x": left / max(1, width),
+                "y": top / max(1, height),
+                "width": (right - left) / max(1, width),
+                "height": (bottom - top) / max(1, height),
                 "confidence": max(0.0, min(1.0, float(confidence))),
             })
             text_lines.append(recognized)
-        return normalize_ocr_text("\n".join(text_lines)), "completed", "RapidOCR ONNX: Cyrillic PP-OCRv3 (rus+eng).", blocks
+        return normalize_ocr_text("\n".join(text_lines)), "completed", "RapidOCR ONNX: Cyrillic PP-OCRv3 + cyrillic_dict.txt (rus+eng).", blocks
     except Exception as exc:
         rapid_error = str(exc)
         logger.warning("RapidOCR Cyrillic recognition unavailable; trying Tesseract fallback: %s", exc)
