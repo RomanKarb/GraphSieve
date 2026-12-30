@@ -462,7 +462,7 @@ class ProcessingPipelineMixin:
         if end_stage == 1:
             self._finish_stage_slice(file_id, job_id, 1)
             return
-        result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
+        result={"description":"","objects":[],"tags":[],"scene":"","semantic_note":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; ocr_blocks=[]; faces=[]
         if ext in IMAGE:
             if start_stage <= 2 and end_stage >= 2:
@@ -546,7 +546,7 @@ class ProcessingPipelineMixin:
                     ocr=str(result.get('visible_text') or '')
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -629,7 +629,7 @@ class ProcessingPipelineMixin:
                 ocr=result.pop('ocr_text','')
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -776,7 +776,7 @@ class ProcessingPipelineMixin:
                 }
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or media.audio_type or "аудио",
                         "visible_text":"", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -808,6 +808,7 @@ class ProcessingPipelineMixin:
                 media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
+                media.semantic_note=str(result.get('semantic_note') or '').strip()[:500]
                 media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('аудио' if ext in AUDIO else 'видеозапись' if ext in VIDEO else 'фото'))[:80]
                 if ext in AUDIO:
                     media.audio_type=str(result.get('media_type') or media.audio_type or '')[:80]
@@ -1160,80 +1161,222 @@ class ProcessingPipelineMixin:
                         media.adult_confidence=1.0; media.adult_reason='Материал входит в защищённую группу 18+.'
 
     async def _create_ai_groups(self, file_id, context, description, tags, file_name=''):
-        """Ask the local text model for at most two reusable topics; avoid one group per file."""
+        """Generate archive-level semantic collections from compact statistics, once per archive revision."""
         if not settings.auto_create_groups:
             return
-        # A fixed, broad taxonomy prevents the model from inventing hundreds of
-        # near-duplicate micro-groups (for example "grass", "trees", "leaves").
-        taxonomy = {
-            'Природа': 'Пейзажи, растения, леса, вода, погода и природные явления.',
-            'Люди и портреты': 'Люди, портреты, семейные и групповые фотографии.',
-            'Животные': 'Домашние и дикие животные, птицы и насекомые.',
-            'Город и архитектура': 'Улицы, здания, интерьеры общественных мест и городские виды.',
-            'Транспорт': 'Автомобили, мотоциклы, поезда, самолёты и другой транспорт.',
-            'Путешествия': 'Поездки, достопримечательности, отдых и туристические места.',
-            'Еда': 'Блюда, продукты, напитки и приготовление пищи.',
-            'Документы': 'Сканы, чеки, удостоверения, записи и рабочие документы.',
-            'Искусство': 'Картины, дизайн, музыка, сцена, творчество и визуальные работы.',
-            'Технологии': 'Компьютеры, гаджеты, техника и цифровые устройства.',
-            'Спорт': 'Спортивные занятия, соревнования, тренировки и инвентарь.',
-            'События': 'Праздники, встречи, концерты и значимые мероприятия.',
-            'Дом и интерьер': 'Домашняя обстановка, мебель, декор и бытовые пространства.',
-            'Работа и учёба': 'Рабочие процессы, занятия, лекции и учебные материалы.',
-        }
-        prompt = (
-            'Ты классификатор личной медиатеки. Выбери не более двух групп ТОЛЬКО из списка ниже. '
-            'Не создавай новые названия, подкатегории, группы по отдельным предметам, датам или именам. '
-            'Не создавай группу 18+: приватность обрабатывается отдельно. '
-            'Если ни одна группа не подходит, верни пустой массив. Верни строго JSON: '
-            '{"groups":[{"name":"точное название из списка","confidence":0.0}]}.\n'
-            + '\n'.join(f'- {name}: {description}' for name, description in taxonomy.items())
-            + f'\nКонтекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
-        )
-        try:
-            raw = await self.ai.generate(
-                prompt,
-                thinking_role="grouping",
-                options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 256},
-                response_format="json",
-                stream_context={"media_id": file_id, "file_name": file_name, "is_final": True},
-            )
-            data = self.ai.parse_json(raw, strict=True)
-            if not isinstance(data.get("groups"), list):
-                raise ValueError("Текстовая модель вернула некорректный JSON групп.")
-            suggestions = data["groups"]
-            self.ai.trace("-> JSON групп распарсен успешно", media_id=file_id, file_name=file_name)
-        except Exception as exc:
-            logger.exception("AI grouping failed for media_id=%s file=%s", file_id, file_name)
-            raise RuntimeError(f"Этап 5/7: AI-группировка не завершена: {exc}") from exc
+
+        import math
+        from collections import Counter
+        from app.db.models import Group, GroupFile
+
+        adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
         with SessionLocal() as db:
-            auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
-            for suggestion in suggestions[:2]:
-                if auto_count >= len(taxonomy) or not isinstance(suggestion, dict):
-                    break
-                name = str(suggestion.get('name') or '').strip()
-                if name not in taxonomy:
+            rows = db.execute(
+                select(
+                    MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.tags,
+                    MediaFile.semantic_note, MediaFile.ai_media_type, MediaFile.is_adult,
+                ).where(MediaFile.is_missing.is_(False)).order_by(MediaFile.id)
+            ).all()
+
+            folder_counts = Counter()
+            tag_counts = Counter()
+            theme_counts = Counter()
+            evidence = []
+            category_counts = Counter()
+            total = 0
+
+            category_patterns = {
+                "Скриншоты": ("скриншот", "screenshot", "screen capture", "игровой экран"),
+                "Портреты и люди": ("портрет", "люди", "человек", "семья", "персона", "portrait", "people"),
+                "Документы и чеки": ("документ", "чек", "квитанц", "паспорт", "договор", "скан", "document", "receipt"),
+                "Природа и пейзажи": ("лес", "пейзаж", "море", "пляж", "река", "горы", "природа", "landscape", "forest"),
+            }
+
+            for row in rows:
+                media_id, path, name, raw_tags, note, media_type, is_adult = row
+                if bool(is_adult):
                     continue
-                desc = taxonomy[name]
-                confidence = max(0.0, min(1.0, float(suggestion.get('confidence') or 0)))
-                if confidence < 0.78:
+                total += 1
+                parent = Path(str(path or '')).parent.name or "Без папки"
+                folder_counts[parent] += 1
+                try:
+                    media_tags = json.loads(raw_tags or "[]")
+                    if not isinstance(media_tags, list):
+                        media_tags = []
+                except (TypeError, ValueError):
+                    media_tags = []
+                clean_tags = [str(value).strip().casefold() for value in media_tags if str(value).strip()]
+                clean_note = str(note or "").strip()
+                for tag in clean_tags:
+                    tag_counts[tag] += 1
+                if clean_note:
+                    theme_counts[clean_note] += 1
+                searchable = " ".join((parent, str(name or ""), clean_note, " ".join(clean_tags))).casefold()
+                for category, markers in category_patterns.items():
+                    if any(marker in searchable for marker in markers):
+                        category_counts[category] += 1
+                evidence.append({
+                    "id": int(media_id),
+                    "path": str(path or ""),
+                    "folder": parent,
+                    "name": str(name or ""),
+                    "note": clean_note,
+                    "tags": clean_tags,
+                    "text": searchable,
+                })
+
+            if total < 8:
+                return
+            min_group_size = 8
+            max_groups = max(1, min(25, total // 10))
+            meaningful_share = max(min_group_size, math.ceil(total * 0.025))
+            statistics = {
+                "total_media": total,
+                "folders": [{"name": name, "files": count} for name, count in folder_counts.most_common(50)],
+                "top_tags": [
+                    {"tag": tag, "count": count}
+                    for tag, count in tag_counts.most_common(50) if count >= 2
+                ][:50],
+                "top_themes": [
+                    {"theme": theme, "count": count}
+                    for theme, count in theme_counts.most_common(50) if count >= 2
+                ][:50],
+                "evidence_based_categories": [
+                    {"name": name, "files": count}
+                    for name, count in category_counts.most_common()
+                    if count >= meaningful_share
+                ],
+                "target_groups": max_groups,
+                "minimum_files_per_group": min_group_size,
+            }
+            signature = hashlib.sha256(
+                json.dumps(statistics, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:24]
+            generation_marker = f"ai-archive:{signature}"
+
+            existing_archive_groups = db.scalars(
+                select(Group).where(
+                    Group.kind == "semantic",
+                    Group.is_auto_generated.is_(True),
+                    Group.auto_created_from.like("ai-archive:%"),
+                )
+            ).all()
+            if any(group.auto_created_from == generation_marker for group in existing_archive_groups):
+                return
+
+            for old_group in existing_archive_groups:
+                db.query(GroupFile).filter(GroupFile.group_id == old_group.id).delete(synchronize_session=False)
+                db.delete(old_group)
+            db.flush()
+
+            prompt = (
+                "Ты архитектор смысловой структуры личного медиаархива. Предложи компактный набор полезных "
+                "тематических групп ТОЛЬКО по статистике реальных файлов ниже. Не используй общие шаблонные "
+                "категории, если они не подтверждены статистикой. Названия должны отражать реальные сюжеты, "
+                "события, места, маршруты, коллекции и повторяющиеся темы из папок, заметок и тегов. "
+                "Можно объединять разные формулировки одной темы, но не смешивай несвязанные сюжеты. "
+                f"Верни до {max_groups} групп; каждая должна покрывать минимум {min_group_size} файлов. "
+                "Ориентируйся примерно на одну группу на 8–15 тематически близких файлов. Не создавай мелкие "
+                "группы по 1–7 объектов, не дублируй пересекающиеся названия и не выдумывай места или события. "
+                "Системные категории из evidence_based_categories добавляй только при наличии указанной доли. "
+                "Для каждой группы верни JSON-поля: name, description (точное семантическое описание), "
+                "keywords (5–12 коротких поисковых выражений из статистики), threshold (0.25–0.75), "
+                "estimated_count (целое >= 8). Ключевые слова должны быть пригодны для поиска и автонаполнения. "
+                "Верни только JSON вида {\"groups\":[...]}.\n"
+                + json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
+            )
+            try:
+                raw = await self.ai.generate(
+                    prompt,
+                    thinking_role="grouping",
+                    options={
+                        "temperature": 0.2,
+                        "num_ctx": 8192,
+                        "num_predict": 2200 if bool(getattr(settings, "grouping_thinking", False)) else 1200,
+                        "repeat_penalty": 1.2,
+                        "repeat_last_n": 128,
+                    },
+                    response_format="json",
+                    stream_context={
+                        "media_id": file_id,
+                        "file_name": file_name or "archive-groups",
+                        "is_final": True,
+                    },
+                )
+                data = self.ai.parse_json(raw, strict=True)
+                suggestions = data.get("groups") if isinstance(data, dict) else None
+                if not isinstance(suggestions, list):
+                    raise ValueError("LLM вернула JSON без массива groups.")
+            except Exception as exc:
+                logger.exception(
+                    "Archive semantic group generation failed: media_id=%s archive_files=%s signature=%s",
+                    file_id, total, signature,
+                )
+                raise RuntimeError(f"Этап 5/7: генерация смысловых групп архива не завершена: {exc}") from exc
+
+            created = []
+            for item in suggestions[:max_groups]:
+                if not isinstance(item, dict):
                     continue
-                adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-                if any(marker in (name + ' ' + desc).casefold() for marker in adult_markers):
+                name = " ".join(str(item.get("name") or "").split())[:120]
+                group_description = " ".join(str(item.get("description") or "").split())[:1200]
+                if not name or not group_description:
                     continue
-                folded = ' '.join(name.casefold().split())
-                groups = db.scalars(select(Group).where(Group.kind == 'semantic')).all()
-                existing = next((g for g in groups if ' '.join(g.name.casefold().split()) == folded), None)
-                if existing:
-                    group = existing
-                else:
-                    group = Group(name=name, description=desc or f'Автоматическая тематическая группа: {name}',
-                                  kind='semantic', rules='', auto_enabled=bool(settings.auto_fill_groups), threshold=0.82,
-                                  is_auto_generated=True, auto_created_from='ai')
-                    db.add(group); db.flush(); auto_count += 1
-                if settings.auto_fill_groups and group.auto_enabled and not db.scalar(select(GroupFile.id).where(GroupFile.group_id == group.id, GroupFile.file_id == file_id)):
-                    db.add(GroupFile(group_id=group.id, file_id=file_id, source='ai-group'))
+                if any(marker in (name + " " + group_description).casefold() for marker in adult_markers):
+                    continue
+                keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
+                normalized_keywords = []
+                seen_keywords = set()
+                for keyword in keywords:
+                    value = " ".join(str(keyword or "").casefold().split())[:80]
+                    if len(value) < 3 or value in seen_keywords:
+                        continue
+                    seen_keywords.add(value)
+                    normalized_keywords.append(value)
+                if len(normalized_keywords) < 2:
+                    continue
+                try:
+                    threshold = max(0.25, min(0.75, float(item.get("threshold", 0.45))))
+                except (TypeError, ValueError):
+                    threshold = 0.45
+
+                group_terms = [name.casefold(), *normalized_keywords]
+                matches = []
+                for media in evidence:
+                    if any(marker in media["text"] for marker in adult_markers):
+                        continue
+                    hits = sum(1 for term in group_terms if term and term in media["text"])
+                    score = hits / max(1, len(group_terms))
+                    if score >= threshold:
+                        matches.append(media["id"])
+                if len(matches) < min_group_size:
+                    continue
+                group = Group(
+                    name=name,
+                    description=group_description,
+                    kind="semantic",
+                    rules=" ".join(normalized_keywords),
+                    auto_enabled=bool(settings.auto_fill_groups),
+                    threshold=threshold,
+                    is_auto_generated=True,
+                    auto_created_from=generation_marker,
+                )
+                db.add(group)
+                db.flush()
+                for matched_id in matches:
+                    db.add(GroupFile(group_id=group.id, file_id=matched_id, source="archive-ai"))
+                created.append({"name": name, "files": len(matches)})
+
             db.commit()
+            self.ai.trace(
+                "-> Архивные смысловые группы созданы",
+                media_id=file_id,
+                file_name=file_name or "archive-groups",
+                archive_files=total,
+                groups=len(created),
+                groups_detail=created,
+                signature=signature,
+            )
 
     def _apply_rule_groups(self,db,media,text,tags):
         from app.db.models import Group, GroupFile
@@ -1491,27 +1634,48 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'summarization',60)
             prompt=(
                 "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
-                "description, tags, objects, scene, adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
+                "description (3–5 предложений), tags (6–12 точных тегов), objects (только названия без координат), "
+                "scene, semantic_note (одна фраза о теме/событии), adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
                 "adult_confidence (0..1), adult_reason. Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
                 +context
                 +"\\nКадры с таймкодами:\\n"+'\\n'.join(descriptions)
-                +"\\nРечь Whisper с таймкодами:\\n"+(transcript[:18000] or "[транскрипция не получена]")
-                +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:12000] or "[текст на кадрах не обнаружен]")
+                +"\\nРечь Whisper с таймкодами:\\n"+(transcript[:6000] or "[транскрипция не получена]")
+                +"\\nТекст OCR с таймкодами:\\n"+(ocr_context[:4000] or "[текст на кадрах не обнаружен]")
             )
             await self._pause_checkpoint()
-            raw = await self.ai.generate(
-                prompt,
-                thinking_role="vision",
-                options={"temperature": 0.1, "num_ctx": 2048, "num_predict": 512},
-                response_format="json",
-                stream_context={
-                    "media_id": file_id, "file_name": Path(path).name,
-                    "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
-                },
-            )
+            try:
+                raw = await self.ai.generate(
+                    prompt,
+                    thinking_role="vision",
+                    options={
+                        "temperature": 0.2,
+                        "num_ctx": 8192,
+                        "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
+                        "repeat_penalty": 1.25,
+                        "repeat_last_n": 128,
+                    },
+                    response_format="json",
+                    stream_context={
+                        "media_id": file_id, "file_name": Path(path).name,
+                        "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "Video summary generation failed: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
+                    file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
+                )
+                raise
             await self._pause_checkpoint()
-            summary = self.ai.parse_json(raw, strict=True)
+            try:
+                summary = self.ai.parse_json(raw, strict=True)
+            except Exception:
+                logger.exception(
+                    "Video summary JSON parsing failed: media_id=%s file=%s frame_count=%s",
+                    file_id, Path(path).name, len(descriptions),
+                )
+                raise
             self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
             summary['transcript']=transcript
             summary['thumbnail']=thumb
