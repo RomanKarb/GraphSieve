@@ -202,28 +202,31 @@ class GraphIntelligence:
                 catalogs = db.scalars(
                     select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id.asc())
                 ).all()
-                linked_ids = graph.ai_linked_media_ids() if (resume or incremental) else set()
+                selected_mode = (state.mode or "full") if resume else ("incremental" if incremental else "full")
+                linked_ids_by_catalog = {}
                 total = 0
                 for catalog in catalogs:
                     root = os.path.normcase(os.path.abspath(catalog.path)).rstrip("\\\\/")
                     prefix = root + os.sep
-                    total += int(db.scalar(select(func.count(MediaFile.id)).where(
+                    catalog_total = int(db.scalar(select(func.count(MediaFile.id)).where(
                         or_(MediaFile.path == catalog.path, MediaFile.path.startswith(prefix)),
                         MediaFile.status == "completed",
                         MediaFile.is_missing.is_(False),
                         MediaFile.is_adult.is_(False),
                         MediaFile.is_hidden.is_(False),
                     )) or 0)
+                    linked = graph.ai_linked_media_ids(catalog.path) if selected_mode == "incremental" else set()
+                    linked_ids_by_catalog[catalog.id] = linked
+                    total += max(0, catalog_total - len(linked)) if selected_mode == "incremental" else catalog_total
                 if not resume:
-                    selected_mode = "incremental" if incremental else "full"
-                    if not incremental:
+                    if selected_mode == "full":
                         graph.clear_ai_clusters()
-                        linked_ids = set()
+                        linked_ids_by_catalog = {catalog.id: set() for catalog in catalogs}
                     state.processed = 0
                     state.cursor_media_id = 0
                     state.current_catalog_id = 0
                     state.catalogs_processed = 0
-                    state.total = max(0, total - len(linked_ids)) if incremental else total
+                    state.total = total
                     state.catalogs_total = len(catalogs)
                     state.mode = selected_mode
                     state.error = ""
@@ -235,13 +238,8 @@ class GraphIntelligence:
                             level=0, parent_id="", catalog_path=catalog.path,
                         )
                 else:
-                    selected_mode = state.mode or "full"
                     if selected_mode == "incremental":
-                        linked_ids = graph.ai_linked_media_ids()
-                    else:
-                        linked_ids = set()
-                    if selected_mode == "incremental":
-                        state.total = int(state.processed or 0) + max(0, total - len(linked_ids))
+                        state.total = int(state.processed or 0) + total
                     else:
                         state.total = max(int(state.total or 0), total)
                     state.catalogs_total = max(int(state.catalogs_total or 0), len(catalogs))
@@ -257,6 +255,7 @@ class GraphIntelligence:
                     continue
                 cursor = resume_cursor if catalog.id == resume_catalog_id else 0
                 root_id = _cluster_id(catalog.id, 0, "catalog")
+                catalog_linked_ids = linked_ids_by_catalog.setdefault(catalog.id, set())
                 # An interrupted build may have been stopped before the root was committed.
                 graph.upsert_ai_cluster(
                     root_id, catalog.name, f"Каталог: {catalog.path}",
@@ -275,7 +274,7 @@ class GraphIntelligence:
                     if not candidate_rows:
                         break
                     next_cursor = int(candidate_rows[-1].id)
-                    rows = [item for item in candidate_rows if item.id not in linked_ids] if selected_mode == "incremental" else candidate_rows
+                    rows = [item for item in candidate_rows if item.id not in catalog_linked_ids] if selected_mode == "incremental" else candidate_rows
                     if not rows:
                         cursor = next_cursor
                         with SessionLocal() as db:
@@ -329,9 +328,10 @@ class GraphIntelligence:
                         graph.link_ai_media(
                             subcategory_id, media.id, media.path, media.name,
                             item["reason"] or media.description or "",
+                            catalog_path=catalog.path,
                         )
                     for media in rows:
-                        linked_ids.add(int(media.id))
+                        catalog_linked_ids.add(int(media.id))
                     cursor = next_cursor
                     with SessionLocal() as db:
                         state = _state_row(db)
