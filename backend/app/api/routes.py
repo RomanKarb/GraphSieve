@@ -1955,6 +1955,23 @@ def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admi
             ]}
 
 
+@router.get('/maintenance/previews-ocr')
+def preview_ocr_rebuild_status(actor:User=Depends(require_admin)):
+    from app.workers.preview_worker import preview_ocr_rebuild_worker
+    return preview_ocr_rebuild_worker.status()
+
+
+@router.post('/maintenance/previews-ocr')
+def preview_ocr_rebuild_start(actor:User=Depends(require_admin)):
+    from app.workers.preview_worker import preview_ocr_rebuild_worker
+    state = preview_ocr_rebuild_worker.start()
+    state["message"] = (
+        "Пересоздание миниатюр и повторное OCR запущено пакетно."
+        if state.get("running") else "Обслуживание изображений уже выполняется."
+    )
+    return state
+
+
 @router.get('/media/{file_id}/preview')
 def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     """Return a compact cached preview without decoding large RAW files in model-sized memory."""
@@ -1977,14 +1994,17 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
     existing=(folder/Path(media.thumbnail).name) if media.thumbnail else None
     if existing and existing.is_file():
         # Lazily migrate old still-image/album-art thumbnails as users browse.
-        if media.media_type in ('image','audio') and existing.suffix.lower() != '.webp':
+        if media.media_type in ('image','video','audio') and existing.suffix.lower() != '.webp':
             try:
                 if media.media_type == 'audio':
                     from app.services.audio_analysis import extract_audio_metadata
                     regenerated=extract_audio_metadata(str(source),media_id=media.id).get('thumbnail') or ''
+                elif media.media_type == 'video':
+                    from app.services.media_preview import create_video_thumbnail
+                    regenerated=create_video_thumbnail(source,media.id,frame_time=0.2)
                 else:
                     from app.services.media_preview import create_media_thumbnail
-                    regenerated=create_media_thumbnail(source,media.id,max_side=360,quality=72)
+                    regenerated=create_media_thumbnail(source,media.id,max_side=512,quality=80)
                 if regenerated:
                     media.thumbnail=Path(regenerated).name
                     db.commit()
@@ -2003,21 +2023,31 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
         return send_thumbnail(existing)
     legacy=folder/f'{media.id}.jpg'
     if legacy.is_file():
+        if media.media_type in {'image','video'}:
+            try:
+                if media.media_type == 'video':
+                    from app.services.media_preview import create_video_thumbnail
+                    regenerated=create_video_thumbnail(source,media.id,frame_time=0.2)
+                else:
+                    from app.services.media_preview import create_media_thumbnail
+                    regenerated=create_media_thumbnail(source,media.id,max_side=512,quality=80)
+                media.thumbnail=Path(regenerated).name
+                db.commit()
+                modern=folder/Path(media.thumbnail).name
+                if modern.is_file():
+                    try: legacy.unlink(missing_ok=True)
+                    except OSError: pass
+                    return send_thumbnail(modern)
+            except Exception:
+                pass
         media.thumbnail=legacy.name
         db.commit()
         return send_thumbnail(legacy)
     try:
         if media.media_type=='video' or source.suffix.lower() in VIDEO:
-            ffmpeg=module_registry.binary_path('ffmpeg','ffmpeg')
-            command=[str(ffmpeg),'-hide_banner','-loglevel','error','-i',str(source),'-ss','0.2',
-                     '-frames:v','1','-an','-vf','scale=360:360:force_original_aspect_ratio=decrease',
-                     '-q:v','6','-y',str(legacy)]
-            result=subprocess.run(command,capture_output=True,text=True,timeout=90,check=False,
-                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            if result.returncode!=0 or not legacy.is_file():
-                detail=(result.stderr or result.stdout or 'FFmpeg не смог извлечь кадр').strip()[-1200:]
-                raise RuntimeError(detail)
-            media.thumbnail=legacy.name
+            from app.services.media_preview import create_video_thumbnail
+            media.thumbnail=create_video_thumbnail(source,media.id,frame_time=0.2)
+            target=folder/Path(media.thumbnail).name
         elif media.media_type=='audio' or source.suffix.lower() in AUDIO:
             from app.services.audio_analysis import extract_audio_metadata
             audio_meta=extract_audio_metadata(str(source),media_id=media.id)
@@ -2027,7 +2057,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
             target=folder/Path(media.thumbnail).name
         else:
             from app.services.media_preview import create_media_thumbnail
-            media.thumbnail=create_media_thumbnail(source,media.id,max_side=360,quality=72)
+            media.thumbnail=create_media_thumbnail(source,media.id,max_side=512,quality=80)
             target=folder/Path(media.thumbnail).name
         db.commit()
     except HTTPException:
@@ -2048,6 +2078,20 @@ def media_content(file_id:int,request:Request,actor:User=Depends(require_user),d
         raise HTTPException(404,'Файл недоступен или заблокирован.')
     path=Path(f.path)
     if not path.is_file(): raise HTTPException(410,'Исходный файл недоступен. Возможно, диск отключён или файл перемещён.')
+    # Browsers cannot display camera RAW containers; render a high-quality, bounded
+    # 2048px JPEG directly from the developed RAW without persisting another copy.
+    from app.services.metadata import RAW_EXT
+    if path.suffix.lower() in RAW_EXT:
+        from fastapi.responses import Response
+        from app.services.media_preview import prepare_media_image_bytes
+        try:
+            rendered = prepare_media_image_bytes(path, "lightbox")
+        except Exception as exc:
+            raise HTTPException(503, f'Не удалось проявить RAW для просмотра: {exc}') from exc
+        return Response(
+            content=rendered, media_type="image/jpeg",
+            headers={"Cache-Control":"private, no-store"},
+        )
     mime=None
     try:
         import mimetypes

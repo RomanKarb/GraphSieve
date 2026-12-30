@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Local OCR and face-analysis adapters. Heavy dependencies are loaded lazily."""
 from __future__ import annotations
+import gc
 import logging
 import os
 import re
@@ -25,25 +26,21 @@ def normalize_ocr_text(value: Any) -> str:
 
 
 def _ensure_ocr_resolution(image):
-    """Upscale small source images for OCR, but never downscale high-resolution originals."""
-    from PIL import Image
-    width, height = image.size
-    longest = max(width, height)
-    if 0 < longest < 1600:
-        target = 1600 if longest >= 1000 else 1280
-        scale = target / max(1, longest)
-        if scale > 1:
-            resampling = getattr(Image, "Resampling", Image).LANCZOS
-            image = image.resize((max(1, round(width * scale)), max(1, round(height * scale))), resampling)
-    return image
+    """Apply the OCR profile's hard bounds without upscaling small source images."""
+    from app.services.media_preview import limit_image
+    return limit_image(image, "ocr")
 
 
 def _ocr_pixels(path: str):
-    """Decode the original image, retaining its full detail for receipts and narrow tickets."""
+    """Encode the original/RAW as bounded JPEG-92 entirely in memory for OCR."""
     import numpy as np
-    from app.services.media_preview import open_media_image
-    image = _ensure_ocr_resolution(open_media_image(path))
-    pixels = np.asarray(image.convert("RGB"))
+    from io import BytesIO
+    from PIL import Image
+    from app.services.media_preview import prepare_media_image_bytes
+    encoded = prepare_media_image_bytes(path, "ocr")
+    with Image.open(BytesIO(encoded)) as image:
+        pixels = np.array(image.convert("RGB"), copy=True)
+    del encoded
     return pixels, int(pixels.shape[1]), int(pixels.shape[0])
 
 
@@ -64,11 +61,11 @@ def _rapid_ocr_engine():
             raise RuntimeError(f"Файл кириллической модели OCR не найден: {model_path}")
         from rapidocr_onnxruntime import RapidOCR
         # Override recognition only; keep RapidOCR's standard detector and angle classifier.
-        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path), det_limit_side_len=1600)
+        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path), det_limit_side_len=2560)
         return _RAPID_OCR
 
 
-def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
+def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[dict]]:
     """Recognize Russian/English text and return normalized selectable rectangles."""
     if not settings.enable_ocr:
         return "", "skipped", "OCR отключён в настройках.", []
@@ -158,6 +155,16 @@ def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
     except Exception as exc:
         detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
         return "", "unavailable", detail + f"Для Tesseract необходимы языковые данные rus+eng: {exc}", []
+
+
+def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
+    """Run bounded, Cyrillic-aware OCR and release per-image buffers immediately."""
+    try:
+        return _extract_ocr_blocks_detailed_impl(path)
+    finally:
+        from app.services.media_preview import should_collect_image_garbage
+        if should_collect_image_garbage(path):
+            gc.collect()
 
 
 def extract_ocr_detailed(path: str) -> tuple[str, str, str]:

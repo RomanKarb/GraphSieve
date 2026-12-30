@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Optional multilingual SigLIP image/text encoder. Loads only when explicitly enabled."""
 from __future__ import annotations
+import gc
 import threading
 from pathlib import Path
 
@@ -60,16 +61,24 @@ class SigLIPEncoder:
         self._device=device; self._loaded_name=settings.siglip_model
 
     def image_vector(self,path:str)->list[float]:
-        from PIL import Image,ImageOps
         import torch
+        from app.services.media_preview import open_media_image, should_collect_image_garbage
+        collect_large_image = should_collect_image_garbage(path)
         with self._lock:
             self._load()
-            with Image.open(path) as im: image=ImageOps.exif_transpose(im).convert('RGB')
-            inputs=self._processor(images=image,return_tensors='pt').to(self._device)
-            with torch.inference_mode():
-                features=self._model.get_image_features(**inputs)
-                features=torch.nn.functional.normalize(features,dim=-1)
-            return features[0].detach().cpu().float().tolist()
+            image = inputs = features = None
+            try:
+                # Decode the original/RAW into a bounded 768/1024/1280px in-memory raster.
+                image = open_media_image(path, "siglip")
+                inputs=self._processor(images=image,return_tensors='pt').to(self._device)
+                with torch.inference_mode():
+                    features=self._model.get_image_features(**inputs)
+                    features=torch.nn.functional.normalize(features,dim=-1)
+                return features[0].detach().cpu().float().tolist()
+            finally:
+                del features, inputs, image
+                if collect_large_image:
+                    gc.collect()
 
     def text_vector(self,text:str)->list[float]:
         import torch

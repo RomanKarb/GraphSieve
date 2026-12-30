@@ -50,7 +50,7 @@ POLICY_KEYS = {
     "monitor_debounce_seconds", "low_resource_mode", "full_scan_include_removable",
 }
 MODEL_KEYS = {
-    "vision_model", "text_model", "embedding_model", "whisper_model", "video_frame_interval",
+    "vision_model", "vision_image_size", "text_model", "embedding_model", "whisper_model", "video_frame_interval",
     "video_max_frames", "enable_ocr", "enable_face_detection", "auto_grouping",
     "enable_scene_detection", "scene_detection_threshold", "scene_min_seconds", "enable_perceptual_hash",
     "enable_nudenet", "nudenet_threshold", "nsfw_score_threshold",

@@ -125,6 +125,8 @@ export const api = {
   mediaDetail: (id:number) => request<any>(`/media/${id}`),
   ocrBlocks: (id:number) => request<any>(`/media/${id}/ocr-blocks`),
   rescanOcr: (id:number) => request<any>(`/media/${id}/ocr/rescan`, { method: 'POST' }),
+  previewOcrRebuildStatus: () => request<any>('/maintenance/previews-ocr'),
+  startPreviewOcrRebuild: () => request<any>('/maintenance/previews-ocr', { method: 'POST' }),
   duplicates: (page = 1) => request<any>(`/duplicates?page=${page}`),
   visualDuplicates: (mediaId: number, threshold = 8) => request<any>(`/duplicates/visual?media_id=${mediaId}&threshold=${threshold}`),
   groups: () => request<any[]>('/groups'),

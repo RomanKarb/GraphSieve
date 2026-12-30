@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
-from unittest.mock import AsyncMock, Mock
+from app.core.config import settings
+from unittest.mock import AsyncMock, Mock, patch
 
 from app.services.ai import (
     OllamaService,
@@ -85,6 +86,35 @@ class OllamaThinkingCapabilityTests(unittest.IsolatedAsyncioTestCase):
         supported = await service._model_supports_thinking(client, "qwen3:8b")
 
         self.assertFalse(supported)
+
+
+
+class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_vision_response_is_retried_once(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(return_value="")
+        service.chat = AsyncMock(return_value='{"description":"Человек стоит у дома.","scene":"улица","tags":["дом"]}')
+        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
+            result = await service.describe_image("sample.jpg")
+        self.assertEqual(result["description"], "Человек стоит у дома.")
+        service.generate.assert_awaited_once()
+        service.chat.assert_awaited_once()
+        chat_messages = service.chat.await_args.args[0]
+        self.assertEqual(chat_messages[0]['role'], 'user')
+        self.assertEqual(chat_messages[0]['images'], ['Ym91bmRlZC1qcGVn'])
+        self.assertEqual(service.chat.await_args.kwargs['model'], settings.vision_model)
+        self.assertFalse(service.chat.await_args.kwargs['think'])
+        self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 512)
+
+    async def test_two_empty_vision_responses_keep_stage_failed(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(return_value="   ")
+        service.chat = AsyncMock(return_value="")
+        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
+            with self.assertRaisesRegex(RuntimeError, "после 2 попыток"):
+                await service.describe_image("sample.jpg")
+        service.generate.assert_awaited_once()
+        service.chat.assert_awaited_once()
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):

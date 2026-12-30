@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, json, re, time
+import asyncio, base64, gc, json, re, time
 from collections import deque
 from io import BytesIO
 from pathlib import Path
@@ -359,7 +359,7 @@ class OllamaService:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=15.0)) as client:
                     thinking_supported = await self._model_supports_thinking(client, selected_model)
                     thinking = requested_thinking and thinking_supported
-                    generation_options["num_predict"] = 1200 if thinking else 250
+                    generation_options["num_predict"] = max(64, min(1200, int(generation_options.get("num_predict") or (1200 if thinking else 400))))
                     system_prompt = "/no_think" if not thinking else ""
                     payload = {
                         "model": selected_model,
@@ -469,63 +469,94 @@ class OllamaService:
                 await publish("completed", elapsed_seconds=elapsed, tail="".join(token_tail))
             token_tail.clear()
     async def describe_image(self,path:str,context:str='',media_id:int|None=None,file_name:str|None=None,is_final:bool=True):
-        # Resize/compress before sending to Ollama: original archives may contain 40-100 MP images.
-        from PIL import Image, ImageOps
-        try:
-            from pillow_heif import register_heif_opener
-            register_heif_opener()
-        except Exception:
-            pass
-        buffer=BytesIO()
-        with Image.open(path) as source:
-            image=ImageOps.exif_transpose(source)
-            max_side = 512 if bool(getattr(settings, 'low_resource_mode', False)) else 768
-            image.thumbnail((max_side,max_side))
-            if image.mode not in ('RGB','L'):
-                image=image.convert('RGB')
-            image.save(buffer,format='JPEG',quality=85,optimize=True)
-        encoded=base64.b64encode(buffer.getvalue()).decode('ascii')
-        prompt=("Проанализируй изображение для личного архива. Отвечай по-русски строго JSON-объектом. "
-                "Поля: description (содержательное описание сцены), objects (массив объектов), "
-                "tags (короткие теги), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, пейзаж, мем, игровой скриншот, фото, видео), "
-                "visible_text (только уверенно читаемый текст), "
-                "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, "
-                "обычная одежда, медицинские/художественные изображения сами по себе не считаются 18+), "
-                "adult_confidence (число 0..1), adult_reason (коротко по-русски). "
-                "Учитывай имя файла и контекст каталога как подсказки для темы, но не считай их доказательством содержимого. "
-                "Не называй людей по имени, не угадывай точное место и дату. Отделяй факт от предположения.\n"
-                f"Контекст из имени и пути файла: {context or Path(path).name}")
-        raw=await self.generate(
-            prompt, settings.vision_model, [encoded],
-            options={'temperature': 0.2, 'num_ctx': 2048},
-            thinking_role='vision',
-            stream_context={'media_id': media_id, 'file_name': file_name or Path(path).name, 'is_final': is_final},
+        """Describe the original or developed RAW using a bounded in-memory JPEG."""
+        from app.services.media_preview import prepare_media_image_bytes
+        from app.services.media_preview import should_collect_image_garbage
+        collect_large_image = should_collect_image_garbage(path)
+        image_bytes = prepare_media_image_bytes(path, "vision")
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        del image_bytes
+        base_prompt=(
+            "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
+            "Поля: description (1–3 содержательных предложения о видимой сцене), objects (массив конкретных объектов), "
+            "tags (3–8 коротких тегов), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, "
+            "пейзаж, мем, игровой скриншот, фото, видео), visible_text (только уверенно читаемый текст), "
+            "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, обычная одежда, "
+            "медицинские/художественные изображения сами по себе не считаются 18+), adult_confidence (число 0..1), "
+            "adult_reason (коротко по-русски). Если сцена простая, всё равно заполни description и scene. "
+            "Не возвращай пустой объект и не используй Markdown. Учитывай имя файла и контекст каталога как подсказки, "
+            "но не считай их доказательством содержимого. Не называй людей по имени, не угадывай точное место и дату. "
+            "Отделяй факт от предположения.\n"
+            f"Контекст из имени и пути файла: {context or Path(path).name}"
         )
-        result = self.parse_json(raw)
-        meaningful = any((
-            str(result.get("description") or "").strip(),
-            str(result.get("scene") or "").strip(),
-            result.get("objects"),
-            result.get("tags"),
-            str(result.get("visible_text") or "").strip(),
-        ))
-        if not meaningful:
+        try:
+            last_raw = ""
+            for attempt in range(2):
+                prompt = base_prompt if attempt == 0 else (
+                    "Предыдущая попытка не вернула содержательный ответ. Повтори анализ изображения. "
+                    "Верни ровно JSON с непустыми полями description и scene, даже если на фото обычный "
+                    "или простой объект. Не объясняй ход рассуждений и не возвращай пустые массивы вместо описания.\n"
+                    + base_prompt
+                )
+                if attempt == 0:
+                    last_raw=await self.generate(
+                        prompt, settings.vision_model, [encoded],
+                        options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
+                        thinking_role='vision',
+                        stream_context={
+                            'media_id': media_id, 'file_name': file_name or Path(path).name,
+                            'is_final': False,
+                        },
+                    )
+                else:
+                    # An HTTP 200 empty stream from /api/generate must not be
+                    # treated as the only possible response. Retry via Ollama's
+                    # image-capable /api/chat route with the same bounded pixels.
+                    try:
+                        last_raw=await self.chat(
+                            [{'role':'user','content':prompt,'images':[encoded]}],
+                            model=settings.vision_model, think=False,
+                            options={'temperature':0.1,'num_ctx':2048,'num_predict':512},
+                        )
+                    except Exception:
+                        # Some older multimodal models expose only /api/generate.
+                        last_raw=await self.generate(
+                            prompt, settings.vision_model, [encoded],
+                            options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
+                            thinking_role='vision',
+                            stream_context={
+                                'media_id': media_id, 'file_name': file_name or Path(path).name,
+                                'is_final': is_final,
+                            },
+                        )
+                result = self.parse_json(last_raw)
+                meaningful = any((
+                    str(result.get("description") or "").strip(),
+                    str(result.get("scene") or "").strip(),
+                    any(str(value).strip() for value in (result.get("objects") or [])),
+                    any(str(value).strip() for value in (result.get("tags") or [])),
+                    str(result.get("visible_text") or "").strip(),
+                ))
+                if meaningful:
+                    return result
             raise RuntimeError(
-                f"Ollama Vision ({settings.vision_model}) вернула пустой результат. "
-                "Этап 4/7 нельзя считать завершённым."
+                f"Ollama Vision ({settings.vision_model}) вернула пустой результат после 2 попыток "
+                f"(ответ последней попытки: {len(str(last_raw or ''))} символов). "
+                "Этап 4/7 оставлен незавершённым; следующий этап не запускается."
             )
-        return result
+        finally:
+            del encoded
+            if collect_large_image:
+                gc.collect()
+
     async def classify_nsfw_image(self, path: str) -> dict:
-        """Return a calibrated 0..100 visual risk score and confidence for one frame."""
-        from PIL import Image, ImageOps
-        buffer = BytesIO()
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source)
-            image.thumbnail((768, 768))
-            if image.mode not in ("RGB", "L"):
-                image = image.convert("RGB")
-            image.save(buffer, format="JPEG", quality=82, optimize=True)
-        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        """Return a calibrated 0..100 visual risk score from a bounded source render."""
+        from app.services.media_preview import prepare_media_image_bytes
+        from app.services.media_preview import should_collect_image_garbage
+        collect_large_image = should_collect_image_garbage(path)
+        image_bytes = prepare_media_image_bytes(path, "nudenet")
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        del image_bytes
         prompt = (
             "Оцени только видимое содержание этого изображения для приватного архива. "
             "Верни строго JSON: nsfw_score (0..100), confidence (0..1), category, reason. "
@@ -537,29 +568,37 @@ class OllamaService:
             "Высокий балл ставь только при однозначно видимом явном контенте. "
             "confidence — уверенность именно в оценке."
         )
-        raw = await self.generate(prompt, settings.vision_model, [encoded], options={'temperature': 0.2, 'num_ctx': 2048}, thinking_role='vision')
-        data = self.parse_json(raw)
-        score = data.get("nsfw_score", data.get("score"))
-        if score is None:
-            # Backward compatibility is allowed only when the legacy key is explicit in the raw JSON.
-            if '"adult_content"' not in raw and "'adult_content'" not in raw:
-                raise RuntimeError("Ollama Vision не вернула nsfw_score.")
-            score = 90 if bool(data.get("adult_content")) else 0
-        confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
         try:
-            confidence = float(confidence or 0)
-            if confidence > 1:
-                confidence /= 100.0
-        except (TypeError, ValueError):
-            confidence = 0.0
-        if not 0.0 < confidence <= 1.0:
-            raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
-        return {
-            "score": max(0.0, min(100.0, float(score))),
-            "confidence": confidence,
-            "category": str(data.get("category") or "unknown").strip().casefold(),
-            "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
-        }
+            raw = await self.generate(
+                prompt, settings.vision_model, [encoded],
+                options={'temperature': 0.2, 'num_ctx': 2048, 'num_predict': 384},
+                thinking_role='vision',
+            )
+            data = self.parse_json(raw)
+            score = data.get("nsfw_score", data.get("score"))
+            if score is None:
+                if '"adult_content"' not in raw and "'adult_content'" not in raw:
+                    raise RuntimeError("Ollama Vision не вернула nsfw_score.")
+                score = 90 if bool(data.get("adult_content")) else 0
+            confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
+            try:
+                confidence = float(confidence or 0)
+                if confidence > 1:
+                    confidence /= 100.0
+            except (TypeError, ValueError):
+                confidence = 0.0
+            if not 0.0 < confidence <= 1.0:
+                raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
+            return {
+                "score": max(0.0, min(100.0, float(score))),
+                "confidence": confidence,
+                "category": str(data.get("category") or "unknown").strip().casefold(),
+                "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
+            }
+        finally:
+            del encoded
+            if collect_large_image:
+                gc.collect()
 
     @staticmethod
     def parse_json(raw:str):
@@ -611,18 +650,29 @@ class OllamaService:
                 })
             response.raise_for_status()
             return response.json()
-    async def chat(self,messages:list[dict],model:str|None=None):
+    async def chat(
+        self, messages:list[dict], model:str|None=None, *,
+        think:bool|None=None, options:dict|None=None,
+    ):
         selected_model=model or settings.text_model
+        chat_options={'temperature':0.2, **dict(options or {})}
+        payload={
+            'model':selected_model,'messages':messages,'stream':False,
+            'keep_alive':self.keep_alive,'options':chat_options,
+        }
+        if think is not None:
+            payload['think']=bool(think)
         async with httpx.AsyncClient(timeout=300) as client:
             try:
-                response=await client.post(f'{self.base}/api/chat',json={'model':selected_model,'messages':messages,'stream':False,'keep_alive':self.keep_alive,'options':{'temperature':0.2}})
+                response=await client.post(f'{self.base}/api/chat',json=payload)
                 response.raise_for_status()
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as native_error:
                 if not self._is_missing_endpoint(native_error):
                     raise
             response=await client.post(f'{self.base}/v1/chat/completions',json={
-                'model':selected_model,'messages':messages,'stream':False,'temperature':0.2
+                'model':selected_model,'messages':messages,'stream':False,
+                'temperature':float(chat_options.get('temperature',0.2)),
             })
             response.raise_for_status()
             return response.json().get('choices',[{}])[0].get('message',{}).get('content','')
