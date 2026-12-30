@@ -2394,9 +2394,37 @@ def processing_stage_summary(
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(processed * 100 / total) if total else 100,
         })
+    # Stage 8: independent YuNet/SFace face worker, scoped to this catalog.
+    face_query = select(FaceScanJob.status, func.count(FaceScanJob.id)).join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+    if scope_filter is not None:
+        face_query = face_query.where(scope_filter)
+    face_counts = {str(state): int(count) for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()}
+    region_query = select(FaceRegion.status, func.count(FaceRegion.id)).join(MediaFile, FaceRegion.file_id == MediaFile.id)
+    if scope_filter is not None:
+        region_query = region_query.where(scope_filter)
+    region_counts = {str(state): int(count) for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()}
+    face_total = sum(face_counts.values())
+    face_done = face_counts.get("completed", 0)
+    face_pending = face_counts.get("pending", 0)
+    face_processing = face_counts.get("processing", 0)
+    face_errors = face_counts.get("error", 0)
+    face_status = face_worker.status()
+    stage_output.append({
+        "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
+        "description": "Обнаружение, выравнивание, построение 128D-векторов и группировка лиц по людям.",
+        "total": face_total, "completed": face_done, "skipped": 0, "processed": face_done,
+        "verified": face_done, "unverified": 0,
+        "remaining": face_pending + face_processing + face_errors,
+        "queued": face_pending, "processing": face_processing, "errors": face_errors,
+        "progress": round(face_done * 100 / face_total) if face_total else 100,
+        "detected_faces": region_counts.get("detected", 0),
+        "clustered_faces": region_counts.get("clustered", 0),
+        "models_ready": bool(face_status.get("models", {}).get("ready")),
+        "worker_running": bool(face_status.get("running")),
+        "current": face_status.get("current"), "error_samples": [],
+    })
     current = processor.current or {}
     return {
-        "catalog_id": catalog_id,
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
         "total_files": total,
         "stages": stage_output,
@@ -2419,8 +2447,30 @@ def restart_catalog_from_stage(
         stage_index = int(payload.get("stage_index", 0))
     except (TypeError, ValueError):
         stage_index = 0
-    if stage_index < 1 or stage_index > 7:
-        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 7.")
+    if stage_index < 1 or stage_index > 8:
+        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 8.")
+
+    if stage_index == 8:
+        scope_filter = catalog_path_filter(db, catalog_id)
+        media_rows = db.scalars(select(MediaFile).where(
+            scope_filter, MediaFile.is_missing.is_(False), MediaFile.is_hidden.is_(False),
+            MediaFile.media_type.in_(("image", "video")),
+        ).order_by(MediaFile.id.asc())).all()
+        queued = 0
+        for media in media_rows:
+            scan = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
+            if scan is None:
+                db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
+            else:
+                scan.status = "pending"
+                scan.attempts = 0
+                scan.error = ""
+                scan.updated_at = datetime.utcnow()
+            queued += 1
+        db.commit()
+        face_worker.wake()
+        return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
+                "message": f"Этап 8 (YuNet + SFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
     active = processor.current or {}
     if active.get("job_id") and int(active.get("catalog_id") or 0) == catalog_id:

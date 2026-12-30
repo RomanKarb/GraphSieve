@@ -232,7 +232,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   try{
    const result=await api.processingStageSummary(catalogId);
    setStageSummary(result);
-   setSelectedStage((current:number)=>Math.min(7,Math.max(1,current)));
+   setSelectedStage((current:number)=>Math.min(8,Math.max(1,current)));
   }catch(e:any){notify(e.message||'Не удалось загрузить сводку этапов')}
   finally{setStageSummaryLoading(false)}
  };
@@ -252,12 +252,15 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   if(!stageCatalogId)return;
   const chosen=stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage);
   const candidates=Number(chosen?.processed??0)+Number(chosen?.unverified??0)+Number(chosen?.errors??0);
-  if(!await askConfirm(`Повторно обработать ${candidates} уже начатых/завершённых файлов с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Новые файлы, которые ещё стоят в очереди на первом этапе, останутся на этапе 1. Предыдущие результаты сохранятся.`))return;
+  const prompt=selectedStage===8
+   ? `Повторно запустить умное распознавание лиц (YuNet + SFace) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; существующие профили и ручные подтверждения сохраняются.`
+   : `Повторно обработать ${candidates} файлов с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1.`;
+  if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
   try{
    const result=await api.restartFromStage(stageCatalogId,selectedStage);
-   notify(result.message||'Каталог поставлен в очередь на повторный анализ');
-   setStageSummaryOpen(false);
+   notify(result.message||'Этап поставлен в очередь на повторный анализ');
+   await refreshStageSummary(stageCatalogId);
    await load();
   }catch(e:any){notify(e.message||'Не удалось перезапустить этап')}
   finally{setStageRestartBusy(false)}
@@ -477,9 +480,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
       ))}
      </div>}
      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
-      <small className="muted">Выбран этап {selectedStage}/7. Предыдущие результаты не удаляются.</small>
+      <small className="muted">Выбран этап {selectedStage}/8. Этап 8 запускает отдельную очередь распознавания лиц.</small>
       <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
-       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Перезапустить с этапа ${selectedStage}`}
+       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Перезапустить этап ${selectedStage}`}
       </button>
      </div>
     </div>
