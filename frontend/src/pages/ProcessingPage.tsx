@@ -511,6 +511,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     </div>
     <div className="ollama-token-tail"><span>OLLAMA</span><code>{ollamaTail||'Ожидаю токены текущего файла…'}</code></div>
     <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=true;setOllamaFullOpen(true)}}><Terminal size={14}/> Полный вывод ИИ</button></div>
+
+   </div>}
     {ollamaFullOpen&&typeof document!=='undefined'&&document.body&&createPortal(
      <div className="ollama-output-backdrop" onMouseDown={e=>{try{if(e.target===e.currentTarget){ollamaFullOpenRef.current=false;setOllamaFullOpen(false)}}catch(error){console.error('GraphSieve: failed to close AI output dialog',error)}}}>
       <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
@@ -518,7 +520,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
        <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
       </section>
      </div>,document.body)}
-   </div>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
     <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
