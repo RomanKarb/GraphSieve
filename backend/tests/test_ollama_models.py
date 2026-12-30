@@ -356,7 +356,7 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chat_messages[0]['images'], ['Ym91bmRlZC1qcGVn'])
         self.assertEqual(service.chat.await_args.kwargs['model'], settings.vision_model)
         self.assertFalse(service.chat.await_args.kwargs['think'])
-        self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 512)
+        self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 400)
 
     async def test_empty_chat_response_uses_forced_no_think_generate_fallback(self):
         service = object.__new__(OllamaService)
@@ -501,7 +501,9 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["keep_alive"], -1)
         self.assertEqual(payload["options"]["num_ctx"], 2048)
-        self.assertEqual(payload["options"]["num_predict"], 512)
+        self.assertEqual(payload["options"]["num_predict"], 400)
+        self.assertFalse(payload["think"])
+        self.assertTrue(payload["prompt"].endswith("/no_think"))
         self.assertIn("\n\n\n", payload["options"]["stop"])
         self.assertIn(chr(96) * 3, payload["options"]["stop"])
         self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 20.0)

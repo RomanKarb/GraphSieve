@@ -6,7 +6,7 @@ from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
-from app.services.ai import OllamaService
+from app.services.ai import OllamaService, VisionAnalysisError
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
 from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
@@ -397,6 +397,7 @@ class Processor(ProcessingPipelineMixin):
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/8"}
+                is_vision_analysis_failure = False
                 try:
                     await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
                     with SessionLocal() as completed_db:
@@ -538,11 +539,23 @@ class Processor(ProcessingPipelineMixin):
                                     }.get(stage_index, "metadata")
                             error_text = str(exc)[:4000]
                             lowered_error = error_text.casefold()
-                            is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
+                            is_vision_analysis_failure = (
+                                stage_index == 4 and isinstance(exc, VisionAnalysisError)
+                            )
+                            is_ollama_failure = (
+                                not is_vision_analysis_failure
+                                and any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings"))
+                                and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
+                            )
                             if is_ollama_failure:
                                 self.ollama_blocked_reason = error_text[:1000]
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
-                            retryable = bool(job and int(job.attempts or 0) < 3 and not is_ollama_failure)
+                            retryable = bool(
+                                job
+                                and int(job.attempts or 0) < 3
+                                and not is_ollama_failure
+                                and not is_vision_analysis_failure
+                            )
                             retry_delay = 0
                             attempt_number = int(job.attempts or 0) if job else 0
                             if job:
@@ -565,12 +578,26 @@ class Processor(ProcessingPipelineMixin):
                                 stage_record.message = error_text
                                 stage_record.completed_at = None if job and job.status == 'queued' else datetime.utcnow()
                             db.commit()
+                        if is_vision_analysis_failure:
+                            self.ai.trace(
+                                "-> Ошибка Vision записана в SQLite; файл пропущен, очередь продолжается",
+                                media_id=file_id,
+                                file_name=Path(queued_path).name,
+                                job_id=job_id,
+                                stage=stage_index,
+                            )
                         self.current = {
-                            "stage": "stage_retry_wait" if retryable else "stage_blocked",
+                            "stage": (
+                                "stage_error_continue" if is_vision_analysis_failure
+                                else "stage_retry_wait" if retryable
+                                else "stage_blocked"
+                            ),
                             "stage_index": stage_index,
                             "stage_total": 8,
                             "progress": 0,
                             "stage_label": (
+                                "Vision: файл отмечен ошибкой · перехожу к следующему"
+                                if is_vision_analysis_failure else
                                 f"Ошибка этапа {stage_index}/8 · повтор через {retry_delay} сек."
                                 if retryable else f"Ошибка: этап {stage_index}/8 остановлен"
                             ),
@@ -601,9 +628,17 @@ class Processor(ProcessingPipelineMixin):
                                 error_text,
                                 exc_info=(type(exc), exc, exc.__traceback__),
                             )
+                finally:
+                    if is_vision_analysis_failure:
+                        self.ai.trace(
+                            "-> finally: ошибка текущего Vision-файла зафиксирована; освобождаю слот и продолжаю очередь",
+                            media_id=file_id,
+                            file_name=Path(queued_path).name,
+                            job_id=job_id,
+                        )
                 if not ((self.current or {}).get("stage") in {
-                    "stage_retry_wait", "stage_blocked", "stage_queue_wait",
-                    "stage_barrier_wait", "catalog_completed",
+                    "stage_retry_wait", "stage_blocked", "stage_error_continue",
+                    "stage_queue_wait", "stage_barrier_wait", "catalog_completed",
                 }):
                     self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
