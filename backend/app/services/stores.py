@@ -505,6 +505,73 @@ class GraphStore:
         result=self.conn.execute(query)
         return int(result.get_next()[0]) if result.has_next() else 0
 
+    def clear_legacy_flat_graph(self, batch_size=400):
+        """Remove the old flat graph projection while preserving AICluster hierarchy."""
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+
+        # Legacy projection relationships; all endpoints are fixed by the graph schema.
+        legacy_relations = (
+            ("ABOUT", "Topic"),
+            ("IN_CATALOG", "CatalogNode"),
+            ("IN_EVENT", "EventNode"),
+            ("IN_GROUP", "GroupNode"),
+            ("TAKEN_ON", "DateNode"),
+            ("AT_PLACE", "PlaceNode"),
+            ("DEPICTS", "ObjectNode"),
+        )
+        for relation, target_label in legacy_relations:
+            self.conn.execute(
+                f"MATCH (m:Media)-[r:{relation}]->(n:{target_label}) DELETE r"
+            )
+
+        # Remove every legacy semantic/catalog/group node. New AICluster nodes
+        # and CONTAINS_CLUSTER edges are a separate graph and remain untouched.
+        legacy_nodes = (
+            "Topic", "CatalogNode", "EventNode", "GroupNode",
+            "DateNode", "PlaceNode", "ObjectNode",
+        )
+        removed_nodes = {}
+        for label in legacy_nodes:
+            before = self.conn.execute(f"MATCH (n:{label}) RETURN count(n)")
+            count = int(before.get_next()[0]) if before.has_next() else 0
+            self.conn.execute(f"MATCH (n:{label}) DELETE n")
+            removed_nodes[label] = count
+
+        # Preserve Media nodes already referenced by the new AI hierarchy.
+        # All other Media nodes belonged only to the old flat graph.
+        protected_result = self.conn.execute(
+            "MATCH (:AICluster)-[:CONTAINS_MEDIA]->(m:Media) RETURN DISTINCT m.id"
+        )
+        protected = set()
+        while protected_result.has_next():
+            row = protected_result.get_next()
+            if row and row[0] is not None:
+                protected.add(str(row[0]))
+
+        media_result = self.conn.execute("MATCH (m:Media) RETURN m.id")
+        old_media = []
+        while media_result.has_next():
+            row = media_result.get_next()
+            if row and row[0] is not None and str(row[0]) not in protected:
+                old_media.append(str(row[0]))
+
+        size = max(1, min(1000, int(batch_size)))
+        for start_index in range(0, len(old_media), size):
+            batch = old_media[start_index:start_index + size]
+            ids = "[" + ",".join("'" + self._esc(value) + "'" for value in batch) + "]"
+            self.conn.execute(
+                f"MATCH (m:Media) WHERE m.id IN {ids} DELETE m"
+            )
+
+        after = self.overview()
+        return {
+            "removed_legacy_nodes": sum(removed_nodes.values()) + len(old_media),
+            "removed_media_nodes": len(old_media),
+            "preserved_ai_media_nodes": len(protected),
+            "removed_by_label": removed_nodes,
+            "remaining_ai_clusters": int(after.get("ai_cluster_nodes", 0)),
+        }
+
     def prune_orphaned(self, valid_media_ids, valid_catalog_paths=()):
         """Remove graph data for deleted media/catalogs using bounded batch queries."""
         if not self.conn: raise RuntimeError("Kuzu is not connected")
