@@ -263,6 +263,53 @@ class GraphStore:
             "MERGE (g)-[:CONTAINS_MEDIA]->(m)"
         )
 
+    def link_ai_media_batch(self, items, catalog_path=""):
+        """Upsert one AI batch using three Cypher queries instead of per-file queries."""
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        clean=[]
+        for item in items or []:
+            media_id=self._esc(item.get("media_id"))
+            cluster_id=self._esc(item.get("cluster_id"))
+            if not media_id or not cluster_id:
+                continue
+            clean.append({
+                "media_id":media_id,
+                "cluster_id":cluster_id,
+                "path":self._esc(item.get("path")),
+                "name":self._esc(item.get("name")),
+                "description":self._esc(str(item.get("description") or "")[:500]),
+            })
+        if not clean:
+            return 0
+        def lit(value):
+            return "'" + str(value) + "'"
+        media_values="["+",".join(
+            "{id:"+lit(x["media_id"])+", path:"+lit(x["path"])+
+            ", name:"+lit(x["name"])+", description:"+lit(x["description"])+"}"
+            for x in clean
+        )+"]"
+        edge_values="["+",".join(
+            "{media_id:"+lit(x["media_id"])+", cluster_id:"+lit(x["cluster_id"])+"}"
+            for x in clean
+        )+"]"
+        ids="["+",".join(lit(x["media_id"]) for x in clean)+"]"
+        catalog=self._esc(catalog_path)
+        self.conn.execute(
+            f"UNWIND {media_values} AS item "
+            "MERGE (m:Media {id:item.id}) "
+            "SET m.path=item.path, m.name=item.name, m.description=item.description"
+        )
+        self.conn.execute(
+            f"MATCH (old:AICluster)-[r:CONTAINS_MEDIA]->(m:Media) "
+            f"WHERE old.catalog_path='{catalog}' AND m.id IN {ids} DELETE r"
+        )
+        self.conn.execute(
+            f"UNWIND {edge_values} AS item "
+            "MATCH (g:AICluster {id:item.cluster_id}), (m:Media {id:item.media_id}) "
+            "MERGE (g)-[:CONTAINS_MEDIA]->(m)"
+        )
+        return len(clean)
+
     def ai_cluster(self, cluster_id):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         cid=self._esc(cluster_id)
