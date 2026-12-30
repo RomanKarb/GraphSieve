@@ -356,6 +356,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
  );
  const stageIsBlocked=current.stage==='stage_blocked';
+ const stageIsFailureContinue=current.stage==='stage_error_continue';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
  const stageIsQueueWait=current.stage==='stage_queue_wait';
  const stageIsBarrierWait=current.stage==='stage_barrier_wait';
@@ -364,7 +365,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/8 остановлен`
-  : stageIsRetryWait
+  : stageIsFailureContinue
+   ? 'Ошибка Vision · перехожу к следующему файлу'
+   : stageIsRetryWait
    ? `Этап ${currentStageIndex||1}/8 · ожидается повтор`
    : stageIsQueueWait
     ? `Этап ${currentStageIndex||1}/8 · очередь следующего файла`
@@ -377,8 +380,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     : stageIsAi
      ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
      : stageIsHash?'Подготовка файлов · Хеширование':'Индексация и AI-обработка';
- const stageDescription=stageIsBlocked||stageIsRetryWait
-  ? (current.warning||current.error||'Этап остановлен из-за ошибки.')
+ const stageDescription=stageIsBlocked||stageIsFailureContinue||stageIsRetryWait
+  ? (current.warning||current.error||current.stage_label||'Файл отмечен ошибкой.')
   : stageIsOllama
    ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
    : stageIsAi
@@ -386,8 +389,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     : stageIsHash
      ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
      : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
- const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsRetryWait?'Ожидание повтора':stageIsQueueWait?'Ожидание следующего файла':stageIsBarrierWait?'Синхронизация этапа':stageIsCatalogCompleted?'Каталог обработан':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
- const stageBadgeClass=stageIsBlocked?'error':paused||stageIsRetryWait||stageIsQueueWait||stageIsBarrierWait?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
+ const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsFailureContinue?'Ошибка файла · очередь продолжается':stageIsRetryWait?'Ожидание повтора':stageIsQueueWait?'Ожидание следующего файла':stageIsBarrierWait?'Синхронизация этапа':stageIsCatalogCompleted?'Каталог обработан':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
+ const stageBadgeClass=stageIsBlocked||stageIsFailureContinue?'error':paused||stageIsRetryWait||stageIsQueueWait||stageIsBarrierWait?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  const refreshStageSummary=async(catalogId:number)=>{
   setStageSummaryLoading(true);
@@ -463,9 +466,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     <span>Текущий этап: <b>{liveStageName}</b> · <b>{currentStageIndex||1}/{currentStageTotal}</b></span>
     <span>Обработано на этапе: <b>{liveStage?.processed??'—'}/{liveStage?.total??activeCatalog?.total??'—'}</b> · осталось: <b>{liveStage?.remaining??'—'}</b></span>
    </div>}
-   {stageIsBlocked&&<div className="hint-box warning" style={{marginTop:10,alignItems:'flex-start'}}>
+   {(stageIsBlocked||stageIsFailureContinue)&&<div className="hint-box warning" style={{marginTop:10,alignItems:'flex-start'}}>
     <AlertCircle size={16}/>
-    <span><b>{current.name||'Ошибка этапа обработки'}</b><br/>{current.error||current.warning||'Текущий этап заблокирован.'}</span>
+    <span><b>{current.name||'Ошибка этапа обработки'}</b><br/>{stageIsFailureContinue?'Этот файл помечен как ошибочный. Остальные файлы каталога продолжают обрабатываться. ':''}{current.error||current.warning||(stageIsBlocked?'Текущий этап заблокирован.':'Текущий файл пропущен.')}</span>
    </div>}
    {hashCardVisible&&<section className="hash-backfill-card">
     <div className="hash-backfill-row">
