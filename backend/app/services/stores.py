@@ -663,16 +663,17 @@ class GraphStore:
         for start_index in range(0,len(ids),max(1,min(1000,int(batch_size)))):
             batch=ids[start_index:start_index+max(1,min(1000,int(batch_size)))]
             id_list="["+",".join("'" + value + "'" for value in batch)+"]"
-            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
-                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
-                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
+            with self.transaction():
+                for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                             'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                             'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
+                    self.conn.execute(
+                        f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {id_list} DELETE r"
+                    )
                 self.conn.execute(
-                    f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {id_list} DELETE r"
+                    f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {id_list} DELETE r"
                 )
-            self.conn.execute(
-                f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {id_list} DELETE r"
-            )
-            self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {id_list} DELETE m")
+                self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {id_list} DELETE m")
             deleted+=len(batch)
         return deleted
 
@@ -1050,16 +1051,17 @@ class GraphStore:
         for start_index in range(0,len(stale),batch_size):
             batch=stale[start_index:start_index+batch_size]
             ids="["+",".join("'"+self._esc(value)+"'" for value in batch)+"]"
-            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
-                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
-                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
+            with self.transaction():
+                for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                             'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                             'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
+                    self.conn.execute(
+                        f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {ids} DELETE r"
+                    )
                 self.conn.execute(
-                    f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {ids} DELETE r"
+                    f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {ids} DELETE r"
                 )
-            self.conn.execute(
-                f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {ids} DELETE r"
-            )
-            self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {ids} DELETE m")
+                self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {ids} DELETE m")
 
         valid_paths={str(value).casefold() for value in valid_catalog_paths}
         result=self.conn.execute("MATCH (c:CatalogNode) RETURN c.path")
