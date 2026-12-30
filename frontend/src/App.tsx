@@ -613,7 +613,7 @@ function DatabasePerformanceSettings({notify}:any){
         <label>Размер пакета записи<select value={settings.batch_size} onChange={e=>setField('batch_size',Number(e.target.value))}><option value={16}>16 файлов</option><option value={32}>32 файла</option><option value={64}>64 файла</option><option value={128}>128 файлов</option></select><small>Порог пакетной записи Qdrant и объём транзакций пересборки Kùzu.</small></label>
         <label>Кэш SQLite в памяти<select value={settings.sqlite_cache_mb} onChange={e=>setField('sqlite_cache_mb',Number(e.target.value))}><option value={32}>32 МБ</option><option value={64}>64 МБ</option><option value={128}>128 МБ</option></select><small>Применяется на каждом новом соединении SQLite.</small></label>
       </div>
-      <label className="policy-toggle" style={{marginTop:14}}><span><b>INT8-квантизация Qdrant</b><small>Снижает память хранения векторов примерно в 4 раза с небольшим компромиссом точности. Применяется средствами Qdrant, включая новые коллекции.</small></span><input type="checkbox" checked={!!settings.qdrant_int8} onChange={e=>setField('qdrant_int8',e.target.checked)}/><i/></label>
+      <label className="policy-toggle" style={{marginTop:14}}><span><b>INT8-квантизация Qdrant</b><small>В Qdrant Server снижает память хранения векторов примерно в 4 раза с небольшим компромиссом точности. В режиме Embedded-local текущий движок не применяет INT8-квантизацию и payload-индексы.</small></span><input type="checkbox" checked={!!settings.qdrant_int8} onChange={e=>setField('qdrant_int8',e.target.checked)}/><i/></label>
     </div>
     <div className="panel" style={{padding:18,marginTop:14}}>
       <b>Точная настройка гибридного поиска</b>
