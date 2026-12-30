@@ -132,6 +132,44 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
 
 
+class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_native_chat_falls_back_with_openai_image_url_parts(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.keep_alive = "5m"
+
+        native_response = Mock()
+        native_response.raise_for_status = Mock()
+        native_response.json = Mock(return_value={"message": {"content": ""}})
+        compatible_response = Mock()
+        compatible_response.raise_for_status = Mock()
+        compatible_response.json = Mock(return_value={
+            "choices": [{"message": {"content": '{"description":"Тестовый снимок"}'}}]
+        })
+
+        client = Mock()
+        client.post = AsyncMock(side_effect=[native_response, compatible_response])
+        client_context = AsyncMock()
+        client_context.__aenter__.return_value = client
+        client_context.__aexit__.return_value = False
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=client_context):
+            result = await service.chat(
+                [{"role": "user", "content": "Опиши изображение", "images": ["Ym91bmRlZC1qcGVn"]}],
+                model="qwen3-vl:2b",
+                think=False,
+            )
+
+        self.assertIn("Тестовый снимок", result)
+        openai_payload = client.post.await_args_list[1].kwargs["json"]
+        image_part = openai_payload["messages"][0]["content"][1]
+        self.assertEqual(image_part["type"], "image_url")
+        self.assertEqual(
+            image_part["image_url"]["url"],
+            "data:image/jpeg;base64,Ym91bmRlZC1qcGVn",
+        )
+
+
 class OllamaNetworkMessageTests(unittest.TestCase):
     def test_dns_errors_are_translated_to_actionable_russian_message(self):
         message = ollama_error_message(
