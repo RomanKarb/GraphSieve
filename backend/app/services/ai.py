@@ -203,7 +203,8 @@ def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text=""
     quality = ensure_str(source.get("_quality", "complete"), "complete", 24)
     if not description:
         description = fallback_media_description(file_name, folder_name, date_text)
-        quality = "partial" if quality == "complete" else quality
+        if quality in {"complete", "repaired", "recovered"}:
+            quality = "partial"
 
     result.update({
         "description": description,
