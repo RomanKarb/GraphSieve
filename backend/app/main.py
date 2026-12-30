@@ -13,6 +13,7 @@ from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession
 from app.api.routes import router
+from app.api.knowledge_graph import router as knowledge_graph_router
 from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
 from app.workers.processor import processor
 from app.core.config import settings, resolve_data_path
@@ -64,6 +65,7 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(router)
+app.include_router(knowledge_graph_router)
 
 
 @app.middleware('http')
