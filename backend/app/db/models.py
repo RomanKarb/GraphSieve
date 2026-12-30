@@ -277,3 +277,20 @@ class UnlockAttempt(Base):
     failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class KnowledgeGraphBuildState(Base):
+    """Durable progress for AI graph construction; one singleton row per library."""
+    __tablename__ = "knowledge_graph_build_state"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    status: Mapped[str] = mapped_column(String(24), default="idle", index=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    processed: Mapped[int] = mapped_column(Integer, default=0)
+    catalogs_total: Mapped[int] = mapped_column(Integer, default=0)
+    catalogs_processed: Mapped[int] = mapped_column(Integer, default=0)
+    current_catalog_id: Mapped[int] = mapped_column(Integer, default=0)
+    cursor_media_id: Mapped[int] = mapped_column(Integer, default=0)
+    model: Mapped[str] = mapped_column(String(255), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
