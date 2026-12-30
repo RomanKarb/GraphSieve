@@ -355,14 +355,22 @@ class OllamaService:
         data = self.parse_json(raw)
         score = data.get("nsfw_score", data.get("score"))
         if score is None:
-            # Backward compatibility with older custom Vision responses.
-            if "adult_content" not in data:
+            # Backward compatibility is allowed only when the legacy key is explicit in the raw JSON.
+            if '"adult_content"' not in raw and "'adult_content'" not in raw:
                 raise RuntimeError("Ollama Vision не вернула nsfw_score.")
             score = 90 if bool(data.get("adult_content")) else 0
         confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
+        try:
+            confidence = float(confidence or 0)
+            if confidence > 1:
+                confidence /= 100.0
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if not 0.0 < confidence <= 1.0:
+            raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
         return {
             "score": max(0.0, min(100.0, float(score))),
-            "confidence": max(0.0, min(1.0, float(confidence or 0))),
+            "confidence": confidence,
             "category": str(data.get("category") or "unknown").strip().casefold(),
             "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
         }

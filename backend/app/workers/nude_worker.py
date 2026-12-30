@@ -103,6 +103,7 @@ class NudeDetectionWorker:
                             llm_vote.get('confidence',0) if llm_vote else 0,
                             llm_vote.get('category','') if llm_vote else '',
                             full_check=bool(settings.nsfw_ollama_full_check),
+                            threshold=float(settings.nsfw_score_threshold),
                         )
                         frame_votes.append({
                             'nudenet_score':nudenet_score,

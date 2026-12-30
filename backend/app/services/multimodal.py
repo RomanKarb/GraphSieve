@@ -48,7 +48,7 @@ def nudenet_risk_score(detections: list[dict] | None) -> float:
 
 def combine_nsfw_scores(nudenet_score: Any, llm_score: Any = None,
                         llm_confidence: Any = 0.0, category: str = "",
-                        *, full_check: bool = False) -> float:
+                        *, full_check: bool = False, threshold: float = 60.0) -> float:
     """Fuse both voters with high-confidence overrides for explicit or safe contexts."""
     nude = clamp_score(nudenet_score)
     if llm_score is None:
@@ -64,7 +64,8 @@ def combine_nsfw_scores(nudenet_score: Any, llm_score: Any = None,
     if confidence >= 0.90 and (category_key in _EXPLICIT_CATEGORIES or vision >= 85.0):
         return clamp_score(max(85.0, vision))
     if confidence >= 0.95 and category_key in _SAFE_CATEGORIES:
-        return clamp_score(min(nude, vision, 59.0))
+        safe_ceiling = max(0.0, min(100.0, float(threshold)) - 1.0)
+        return clamp_score(min(nude, vision, safe_ceiling))
     if full_check or 20.0 <= nude <= 75.0:
         return clamp_score(nude * 0.45 + vision * 0.55)
     return nude

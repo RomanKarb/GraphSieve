@@ -72,8 +72,8 @@ def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
             pytesseract.pytesseract.tesseract_cmd = binary
         try:
             data = pytesseract.image_to_data(pixels, lang='rus+eng', output_type=Output.DICT)
-        except Exception:
-            data = pytesseract.image_to_data(pixels, lang='eng', output_type=Output.DICT)
+        except Exception as exc:
+            return "", "unavailable", f"Для Tesseract обязателен языковой пакет rus+eng: {exc}", []
         lines = {}
         for index, value in enumerate(data.get('text', [])):
             recognized = str(value or '').strip()

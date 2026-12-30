@@ -16,6 +16,12 @@ class MultimodalScoringTests(unittest.TestCase):
     def test_high_confidence_safe_context_suppresses_detector_false_positive(self):
         self.assertEqual(combine_nsfw_scores(92, 12, 0.98, "beach_sport"), 12.0)
 
+    def test_safe_vision_stays_below_the_configured_threshold(self):
+        self.assertEqual(
+            combine_nsfw_scores(92, 80, 0.98, "beach_sport", threshold=40),
+            39.0,
+        )
+
     def test_borderline_scores_are_weighted(self):
         self.assertEqual(combine_nsfw_scores(40, 80, 0.7, "unknown"), 62.0)
 
