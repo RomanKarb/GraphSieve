@@ -568,7 +568,23 @@ class Processor(ProcessingPipelineMixin):
                                 media.status = "error"
                                 media.error = error_text
                                 media.stage = active_stage
-                            if stage_record:
+                            if stage_record is None and job is not None:
+                                # Keep failures retryable even if the stage journal itself
+                                # was missing/corrupt when the worker raised the exception.
+                                stage_record = ProcessingStageRecord(
+                                    job_id=job_id,
+                                    file_id=file_id,
+                                    stage_index=stage_index,
+                                    stage_key=active_stage,
+                                    status="failed",
+                                    message=error_text,
+                                    attempts=1,
+                                    started_at=datetime.utcnow(),
+                                    completed_at=datetime.utcnow(),
+                                )
+                                db.add(stage_record)
+                                stage_attempts = 1
+                            elif stage_record is not None:
                                 stage_record.status = "failed"
                                 stage_record.message = error_text
                                 stage_record.completed_at = datetime.utcnow()
