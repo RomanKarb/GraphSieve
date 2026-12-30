@@ -940,30 +940,163 @@ class OllamaService:
                 "media_type": "", "visible_text": "", "adult_content": False,
                 "adult_confidence": 0.0, "adult_reason": "",
             }
-    async def embed(self,text:str,model:str|None=None):
+    async def embed(self, text: str, model: str | None = None):
         self.base = self.refresh_base()
-        selected_model=model or settings.embedding_model
-        async with self._http_client(httpx.Timeout(180.0, connect=10.0)) as client:
-            try:
-                response=await client.post(f'{self.base}/api/embed',json={'model':selected_model,'input':text,'keep_alive':self.keep_alive})
+        selected_model = model or settings.embedding_model
+        async with _ollama_inference_slot():
+            timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
+            async with self._http_client(timeout) as client:
+                try:
+                    response = await client.post(
+                        f"{self.base}/api/embed",
+                        json={
+                            "model": selected_model,
+                            "input": text,
+                            "keep_alive": -1,
+                            "options": {"num_ctx": 2048},
+                        },
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    embeddings = data.get("embeddings") or []
+                    if not embeddings:
+                        raise RuntimeError("Ollama не вернула embedding. Проверь embedding-модель.")
+                    self.api_compatibility = getattr(self, "api_compatibility", "native-api")
+                    return embeddings[0]
+                except httpx.HTTPStatusError as native_error:
+                    if not self._is_missing_endpoint(native_error):
+                        raise
+
+                response = await client.post(
+                    f"{self.base}/v1/embeddings",
+                    json={"model": selected_model, "input": text},
+                )
                 response.raise_for_status()
-                data=response.json()
-                embeddings=data.get('embeddings') or []
-                if not embeddings: raise RuntimeError('Ollama не вернула embedding. Проверь embedding-модель.')
-                self.api_compatibility=getattr(self,'api_compatibility','native-api')
-                return embeddings[0]
-            except httpx.HTTPStatusError as native_error:
-                if not self._is_missing_endpoint(native_error):
-                    raise
-            response=await client.post(f'{self.base}/v1/embeddings',json={'model':selected_model,'input':text})
-            response.raise_for_status()
-            data=response.json()
-            items=data.get('data') or []
-            vector=items[0].get('embedding') if items and isinstance(items[0],dict) else None
-            if not vector:
-                raise RuntimeError('Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.')
-            self.api_compatibility='openai-embeddings-fallback'
-            return vector
+                data = response.json()
+                items = data.get("data") or []
+                vector = items[0].get("embedding") if items and isinstance(items[0], dict) else None
+                if not vector:
+                    raise RuntimeError("Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.")
+                self.api_compatibility = "openai-embeddings-fallback"
+                return vector
+
+    async def chat(
+        self,
+        messages: list[dict],
+        model: str | None = None,
+        *,
+        think: bool | None = None,
+        options: dict | None = None,
+        response_format: str | dict | None = None,
+    ):
+        self.base = self.refresh_base()
+        selected_model = model or settings.text_model
+        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **dict(options or {})}
+        chat_options["num_ctx"] = 2048
+        chat_options["num_predict"] = max(32, min(512, int(chat_options.get("num_predict") or 512)))
+        stop_sequences = chat_options.get("stop") or []
+        if isinstance(stop_sequences, str):
+            stop_sequences = [stop_sequences]
+        chat_options["stop"] = list(dict.fromkeys([
+            *[str(item) for item in stop_sequences if str(item)],
+            "\n\n\n",
+            chr(96) * 3,
+        ]))
+        payload = {
+            "model": selected_model,
+            "messages": messages,
+            "stream": False,
+            "keep_alive": -1,
+            "options": chat_options,
+        }
+        if think is not None:
+            payload["think"] = bool(think)
+        if response_format is not None:
+            payload["format"] = response_format
+
+        async with _ollama_inference_slot():
+            timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
+            async with self._http_client(timeout) as client:
+                native_empty = ""
+                try:
+                    response = await client.post(f"{self.base}/api/chat", json=payload)
+                    response.raise_for_status()
+                    native_body = response.json()
+                    native_message = native_body.get("message") or {}
+                    native_content = str(native_message.get("content") or "")
+                    if native_content.strip():
+                        return native_content
+                    native_empty = (
+                        "HTTP 200, но поле message.content пустое "
+                        f"(done_reason={native_body.get('done_reason') or 'не указан'}, "
+                        f"eval_count={native_body.get('eval_count') or 0})"
+                    )
+                    logger.warning(
+                        "Ollama /api/chat вернула пустое message.content: model=%s; %s",
+                        selected_model, native_empty,
+                    )
+                except httpx.HTTPStatusError as native_error:
+                    if not self._is_missing_endpoint(native_error):
+                        raise
+                    native_empty = f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
+
+                openai_messages = []
+                for message in messages:
+                    message_content = message.get("content") or ""
+                    message_images = message.get("images") or []
+                    if message_images or isinstance(message_content, list):
+                        content_parts = []
+                        if isinstance(message_content, list):
+                            content_parts.extend(message_content)
+                        elif str(message_content).strip():
+                            content_parts.append({"type": "text", "text": str(message_content)})
+                        for encoded_image in message_images:
+                            image_value = str(encoded_image or "").strip()
+                            if not image_value:
+                                continue
+                            image_url = (
+                                image_value if image_value.startswith(("data:", "http://", "https://"))
+                                else f"data:image/jpeg;base64,{image_value}"
+                            )
+                            content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
+                        message_content = content_parts
+                    openai_messages.append({
+                        "role": message.get("role") or "user",
+                        "content": message_content,
+                    })
+
+                openai_payload = {
+                    "model": selected_model,
+                    "messages": openai_messages,
+                    "stream": False,
+                    "temperature": float(chat_options.get("temperature", 0.2)),
+                    "max_tokens": chat_options["num_predict"],
+                    "stop": chat_options["stop"],
+                }
+                if response_format == "json":
+                    openai_payload["response_format"] = {"type": "json_object"}
+                elif isinstance(response_format, dict):
+                    openai_payload["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": "graphsieve_response", "schema": response_format},
+                    }
+
+                response = await client.post(
+                    f"{self.base}/v1/chat/completions",
+                    json=openai_payload,
+                )
+                response.raise_for_status()
+                openai_body = response.json()
+                openai_message = (openai_body.get("choices") or [{}])[0].get("message") or {}
+                openai_content = str(openai_message.get("content") or "")
+                if openai_content.strip():
+                    return openai_content
+                raise RuntimeError(
+                    f"Ollama chat вернула пустой ответ для модели {selected_model}: "
+                    f"/api/chat — {native_empty or 'пустое message.content'}; "
+                    "/v1/chat/completions — пустое choices[0].message.content."
+                )
+
     async def pull(self, name: str, on_progress=None):
         """Pull a model via Ollama's NDJSON stream and verify it appears in /api/tags."""
         self.base = self.refresh_base()
