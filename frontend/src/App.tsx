@@ -12,6 +12,7 @@ import {MapPage} from './pages/MapPage';
 import {Processing} from './pages/ProcessingPage';
 import {Models} from './pages/ModelsPage';
 import {Graph} from './pages/GraphPage';
+import {FacesPage} from './pages/FacesPage';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
 function askConfirm(message:string):Promise<boolean>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'confirm',message,resolve}})));}
 function askInput(message:string):Promise<string|null>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'input',message,resolve}})));}
@@ -147,7 +148,7 @@ function AppShell(){
               <Route path="/models" element={<Models Empty={Empty} formatBytes={formatBytes}/>}/>
               <Route path="/knowledge-graph" element={<Graph askConfirm={askConfirm}/>}/>
               <Route path="/memory-chat" element={<ChatPage notify={notify}/>}/>
-              <Route path="/faces" element={<FacesPage notify={notify}/>}/>
+              <Route path="/faces" element={<FacesPage notify={notify} askConfirm={askConfirm} askInput={askInput}/>}/>
               <Route path="/duplicates" element={<DuplicatesPage notify={notify} currentUser={user}/>}/>
               <Route path="/settings/*" element={<SettingsPage notify={notify} currentUser={user}/>}/>
               <Route path="/accounts" element={<AccountsPage currentUser={user} notify={notify}/>}/>
@@ -400,7 +401,19 @@ function Gallery({notify,currentUser}:any){
  const load=async(next=1,append=false)=>{const r=await api.media(next,type,q);setItems(v=>append?[...v,...(r.items||[])]:r.items||[]);setPage(r.page||next);setPages(r.pages||1);setTotal(r.total||0)};
  useEffect(()=>{setBusy(true);setItems([]);load(1).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))},[type]);
  useEffect(()=>{const onChange=()=>load(1).catch(()=>{});window.addEventListener('rosh:library-changed',onChange);return()=>window.removeEventListener('rosh:library-changed',onChange)},[type,q]);
- useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then(setSelected).catch(()=>{})},[selected?.id]);
+ useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then((detail:any)=>setSelected((current:any)=>current?.id===detail.id?{...detail,seek_to:current.seek_to}:detail)).catch(()=>{})},[selected?.id]);
+ useEffect(()=>{
+   const params=new URLSearchParams(window.location.search);
+   const mediaId=Number(params.get('faceMediaId'));
+   if(!mediaId)return;
+   let active=true;
+   const seekTo=Math.max(0,Number(params.get('t')||0));
+   api.mediaDetail(mediaId).then((media:any)=>{
+     if(active&&media)setSelected({...media,seek_to:seekTo});
+     if(active)window.history.replaceState({},'',window.location.pathname);
+   }).catch((error:any)=>notify(error.message||'Не удалось открыть выбранное медиа.'));
+   return()=>{active=false};
+ },[]);
  const more=async()=>{if(scrollFast||loadingMore||page>=pages)return;setLoadingMore(true);try{await load(page+1,true)}catch(e:any){notify(e.message)}finally{setLoadingMore(false)}};
  useEffect(()=>{const node=document.getElementById('photo-load-sentinel');if(!node||page>=pages)return;const io=new IntersectionObserver(es=>{if(es.some(x=>x.isIntersecting)&&!scrollFast)more()},{rootMargin:'850px'});io.observe(node);return()=>io.disconnect()},[page,pages,loadingMore,scrollFast]);
  const toggleFavorite=async(f:any)=>{try{const next=!f.is_favorite;await api.setMediaFavorite(f.id,next);const updated={...f,is_favorite:next};setItems(v=>v.map(x=>x.id===f.id?updated:x));setSelected(updated);notify(next?'Добавлено в избранное':'Удалено из избранного')}catch(e:any){notify(e.message)}};
@@ -734,6 +747,5 @@ function DuplicatesPage({notify,currentUser}:any){
  </>;
 }
 
-function FacesPage({notify}:any){const [data,setData]=useState<any>({items:[],enabled:false});const load=()=>api.faces().then(setData).catch((e:any)=>notify(e.message));useEffect(()=>{load()},[]);return <><div className="hint-box"><UserRound size={17}/><span>Функция обнаруживает прямоугольные области лиц локально через OpenCV. Она не устанавливает личности и не объединяет людей между фотографиями в надёжные профили.</span></div>{!data.enabled&&<div className="hint-box warning"><AlertCircle size={17}/><span>Обнаружение лиц выключено. Включи его в настройках, затем повторно обработай фотографии.</span></div>}<div className="section-row"><div><h3>Фотографии с обнаруженными лицами</h3><p>{data.items?.length||0} проиндексированных файлов</p></div><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button></div><div className="media-grid">{(data.items||[]).map((f:any)=><a className="media-card" href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><div className="media-thumb">{f.thumbnail_url?<img src={f.thumbnail_url}/>:<UserRound/>}</div><div className="media-meta"><b>{f.name}</b><small>{f.face_count} областей лица</small></div></a>)}</div></>}
 
 export default function App(){return <I18nProvider><BrowserRouter><AppShell/></BrowserRouter></I18nProvider>}

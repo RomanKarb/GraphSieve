@@ -6,7 +6,7 @@ The AI queue is a catalog-wide staged pipeline. It does not finish all seven sta
 
 1. **Metadata** — media metadata, capture date, dimensions, GPS and catalog context.
 2. **Local preparation** — image and video thumbnails; video speech transcription when the configured Whisper engine is enabled.
-3. **OCR and face regions** — OCR for images or extracted video frames, plus optional anonymous face-region detection.
+3. **OCR and face regions** — OCR for images or extracted video frames, plus optional YuNet face detection, five-landmark alignment and durable face crops.
 4. **Ollama Vision** — visual descriptions and the final media summary.
 5. **Grouping and events** — rule/folder/date relationships and optional Ollama-assisted topic groups.
 6. **Semantic index** — Ollama embeddings and Qdrant upsert.
@@ -23,7 +23,7 @@ A failure is not a successful skip. If an enabled/required module is missing, re
 Examples:
 - OCR disabled explicitly in analysis settings: stage 3 may record OCR as `skipped`.
 - OCR enabled but Tesseract disabled, missing, or failing: stage 3 fails and blocks stage 4.
-- Face detection enabled but OpenCV/model loading or image decoding fails: stage 3 fails.
+- Face detection enabled but YuNet model loading, image decoding or frame detection fails: stage 3 fails. The stage does not silently fall back to Haar cascades.
 - Ollama Vision returns an empty result: stage 4 fails.
 - Embeddings enabled/required but Ollama embedding or Qdrant is unavailable: stage 6 fails.
 - Kuzu is unavailable or rejects a graph write: stage 7 fails.
@@ -37,6 +37,12 @@ Each stage boundary is saved in SQLite. A worker restart resumes from the first 
 A retry resumes the exact failed stage, not stage 1. Successful completion resets the retry counter for the next stage. A failed stage blocks only the selected catalog scope; other independent catalogs can still be processed when selected separately.
 
 The existing stage-summary and restart controls use the durable per-file stage journal. Restarting from a selected stage requeues the necessary files without discarding already verified earlier-stage results.
+
+## Face recognition stage 8
+
+Face detection is recorded during stage 3. SFace embedding extraction and global people grouping run in a separate durable supplemental queue (stage 8), consuming only face rows with status detected. The queue also has a file-level backfill journal for existing media and video key frames. It does not replace or reorder the catalog-wide hard barrier across stages 1–7.
+
+The stage-8 worker writes a 128-dimensional normalized feature, compares it with profile centroids, and commits a clustered status only after a profile assignment. Its errors remain isolated from already completed stage-3 OCR/face evidence. Details, thresholds, feedback semantics and model checksums are documented in FACES.md.
 
 ## Resource policy
 

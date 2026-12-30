@@ -12,6 +12,7 @@ from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
+from app.services.face_engine import persist_face_detections
 from app.services.modules import module_registry
 
 IMAGE = IMAGE_EXT
@@ -488,7 +489,7 @@ class ProcessingPipelineMixin:
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
-                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path)
+                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
                     if face_status != "completed":
                         raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
                 else:
@@ -497,10 +498,8 @@ class ProcessingPipelineMixin:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
                         evidence_media.ocr_text=ocr or ""
-                        evidence_media.face_count=len(faces)
-                        evidence_db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
-                        for idx,face in enumerate(faces[:50]):
-                            evidence_db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
+                        if settings.enable_face_detection:
+                            persist_face_detections(evidence_db, file_id, faces)
                         evidence_db.commit()
                 await self._pause_checkpoint()
             else:
@@ -629,8 +628,6 @@ class ProcessingPipelineMixin:
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
                 media.thumbnail=thumbnail
-                if start_stage <= 3:
-                    media.face_count=len(faces)
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
                 adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
@@ -676,10 +673,6 @@ class ProcessingPipelineMixin:
                 self._stage(db,job_id,media,'grouping',70)
                 media.status='processing'
                 media.error=''
-                if start_stage <= 3:
-                    db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
-                    for idx,face in enumerate(faces[:50]):
-                        db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
                 if media.taken_at:
                     day=media.taken_at.strftime('%Y-%m-%d')
                     event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
@@ -991,6 +984,22 @@ class ProcessingPipelineMixin:
 
             if not unique:
                 raise RuntimeError("После удаления повторяющихся кадров не осталось кадров для анализа.")
+
+            # Face detection belongs to the early local evidence pass (stage 3).
+            # Each selected video frame keeps its timestamp, while aligned crops
+            # are persisted so stage 8 never needs to decode the original video.
+            if settings.enable_face_detection and not skip_ocr:
+                video_faces = []
+                for frame_path, stamp in unique:
+                    detected, face_status, face_message = await asyncio.to_thread(
+                        detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
+                    )
+                    if face_status != "completed":
+                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц в видео не выполнено: {face_message}")
+                    video_faces.extend(detected)
+                with SessionLocal() as face_db:
+                    persist_face_detections(face_db, file_id, video_faces)
+                    face_db.commit()
 
             # Generate the poster immediately; gallery/timeline do not wait for AI.
             thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'

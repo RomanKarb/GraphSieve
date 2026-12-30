@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, text, select
 from app.db.database import Base, engine, SessionLocal
 from app.db import models
-from app.db.models import User, AuthSession
+from app.db.models import User, AuthSession, FaceScanJob
 from app.api.routes import router
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
@@ -24,6 +24,7 @@ from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
 from app.workers.visual_worker import visual_worker
 from app.workers.nude_worker import nude_worker
+from app.workers.face_worker import face_worker
 from app.services.realtime import hub
 from app.services.modules import module_registry
 
@@ -46,6 +47,9 @@ DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 (DATA_DIR / 'thumbnails').mkdir(parents=True, exist_ok=True)
 (DATA_DIR / 'frames').mkdir(parents=True, exist_ok=True)
+(DATA_DIR / 'thumbnails' / 'faces').mkdir(parents=True, exist_ok=True)
+(DATA_DIR / 'faces' / 'aligned').mkdir(parents=True, exist_ok=True)
+(DATA_DIR / 'models' / 'faces').mkdir(parents=True, exist_ok=True)
 Base.metadata.create_all(bind=engine)
 
 
@@ -59,6 +63,7 @@ def migrate_existing_database():
         'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0', 'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
         'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
+        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'hash_jobs': {'queue_ai': 'BOOLEAN DEFAULT 0', 'perceptual_only': 'BOOLEAN DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
     }
@@ -70,6 +75,18 @@ def migrate_existing_database():
             for name, declaration in columns.items():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
+        if 'face_regions' in inspect(conn).get_table_names():
+            # create_all does not add indexes when upgrading an existing table.
+            for index_sql in (
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_profile_id ON face_regions(profile_id)",
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_status ON face_regions(status)",
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_frame_time ON face_regions(frame_time)",
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_is_verified ON face_regions(is_verified)",
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_is_single ON face_regions(is_single)",
+            ):
+                conn.execute(text(index_sql))
+            # Legacy Haar detections are never fed into SFace or shown in the new UI.
+            conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
 
 migrate_existing_database()
 app = FastAPI(title='GraphSieve API', version='0.13.7', docs_url=None, redoc_url=None, openapi_url=None)
@@ -240,6 +257,8 @@ async def startup():
         db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE visual_embedding_jobs SET status='pending' WHERE status='processing'"))
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
+        if 'face_scan_jobs' in inspect(db.connection()).get_table_names():
+            db.execute(text("UPDATE face_scan_jobs SET status='pending', error='' WHERE status='processing'"))
         # Recover every incomplete primary hash, not only a missing SHA-256.
         # This covers older databases where XXH3, the content fingerprint or the
         # hash_status flag was never committed after an interrupted worker run.
@@ -268,6 +287,7 @@ async def startup():
     hash_worker.start(asyncio.get_running_loop())
     visual_worker.start()
     nude_worker.start()
+    face_worker.start(asyncio.get_running_loop())
     if has_jobs:
         processor.start()
     await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
@@ -294,6 +314,7 @@ async def shutdown():
     hash_worker.stop()
     visual_worker.stop()
     nude_worker.stop()
+    face_worker.stop()
     watcher.stop()
     if processor.running:
         processor.stop()
