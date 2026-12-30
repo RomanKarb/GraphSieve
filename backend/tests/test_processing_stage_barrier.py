@@ -1,9 +1,38 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from datetime import datetime
 from types import SimpleNamespace
+import json
 import unittest
 
 from app.workers.processor import Processor
-from app.workers.processing_pipeline import _STAGE_PROGRESS
+from app.workers.processing_pipeline import _STAGE_PROGRESS, _metadata_json
+
+
+class SourceMetadataSerializationTests(unittest.TestCase):
+    def test_exif_metadata_with_bytes_dates_and_nested_values_is_json_safe(self):
+        raw = {
+            "Make": "Camera",
+            "DateTimeOriginal": datetime(2023, 8, 25, 16, 36, 48),
+            "GPSInfo": {"Latitude": [55.7, 37.6], "Longitude": [37.6, 0.0]},
+            "MakerNote": b"binary-camera-data",
+            "Nested": [{"Exposure": 1 / 125}, None, True],
+        }
+        encoded = _metadata_json(raw)
+        self.assertLessEqual(len(encoded), 24000)
+        parsed = json.loads(encoded)
+        self.assertEqual(parsed["Make"], "Camera")
+        self.assertEqual(parsed["DateTimeOriginal"], "2023-08-25T16:36:48")
+        self.assertEqual(parsed["MakerNote"], "binary-camera-data")
+        self.assertEqual(parsed["GPSInfo"]["Latitude"], [55.7, 37.6])
+        self.assertTrue(parsed["Nested"][2])
+
+    def test_oversized_exif_dictionary_is_bounded_and_remains_valid_json(self):
+        raw = {f"Tag{i}": "x" * 1000 for i in range(100)}
+        encoded = _metadata_json(raw)
+        self.assertLessEqual(len(encoded), 24000)
+        parsed = json.loads(encoded)
+        self.assertTrue(parsed.get("_truncated"))
+        self.assertLessEqual(len(parsed), 36)
 
 
 class ProcessingStageBarrierTests(unittest.TestCase):
