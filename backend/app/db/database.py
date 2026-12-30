@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import logging
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+logger = logging.getLogger(__name__)
 from app.core.config import settings, resolve_data_path
 
 # SQLite lives under backend/data by default, independent of the drive used to launch the BAT.
@@ -29,12 +33,19 @@ if url.startswith("sqlite"):
                 cache_mb = cache_mb if cache_mb in (32, 64, 128) else 64
                 cursor.execute(f"PRAGMA cache_size={-cache_mb * 1024}")
             except Exception:
+                logger.warning(
+                    "Could not load SQLite cache settings; using the 64 MiB fallback.",
+                    exc_info=True,
+                )
                 cursor.execute("PRAGMA cache_size=-65536")
             # WAL is persistent for the database; tolerate another process setting it first.
             try:
                 cursor.execute("PRAGMA journal_mode=WAL")
             except Exception:
-                pass
+                logger.warning(
+                    "Could not enable SQLite WAL mode; retaining the current journal mode.",
+                    exc_info=True,
+                )
         finally:
             cursor.close()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
