@@ -577,7 +577,10 @@ def _set_rapid_ocr_det_limit(engine, side_len: int) -> None:
 
 
 def _ocr_workload_profile() -> str:
-    """Reuse the workload preset: balanced is moderate, dedicated server is maximum, all others fast."""
+    """Honor an explicit OCR tier; auto reuses the established workload preset."""
+    selected = str(getattr(settings, "ocr_profile", "auto") or "auto").strip().lower()
+    if selected in {"fast", "balanced", "maximum"}:
+        return selected
     preset = str(getattr(settings, "workload_preset", "media_server") or "media_server").strip().lower()
     if preset == "server_full":
         return "maximum"
