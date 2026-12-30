@@ -2542,7 +2542,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             int(ai_catalog_id or 0)==catalog.id
             and processor.running
             and not processor.paused
-            and ai_stage_name not in {'stage_blocked','stage_retry_wait'}
+            and ai_stage_name not in {'stage_blocked','stage_retry_wait','catalog_completed'}
         )
         hash_is_current=(
             int(hash_catalog_id or 0)==catalog.id
