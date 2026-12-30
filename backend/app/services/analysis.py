@@ -180,10 +180,15 @@ def _rapid_recognize_merged_fragments(
             y = max(0.0, min(1.0, float(block["y"])))
             w = max(0.0, min(1.0 - x, float(block["width"])))
             h = max(0.0, min(1.0 - y, float(block["height"])))
+            text = normalize_ocr_text(block.get("text") or "").strip()
+            confidence = max(0.0, min(1.0, float(block.get("confidence", 0.0))))
         except (KeyError, TypeError, ValueError):
             continue
-        if w > 0 and h > 0:
-            normalized.append({"x": x, "y": y, "width": w, "height": h})
+        if w > 0 and h > 0 and text:
+            normalized.append({
+                "x": x, "y": y, "width": w, "height": h,
+                "text": text, "confidence": confidence,
+            })
 
     normalized.sort(key=lambda item: (item["y"] + item["height"] / 2.0, item["x"]))
     rows: list[list[dict]] = []
@@ -203,71 +208,91 @@ def _rapid_recognize_merged_fragments(
         else:
             target.append(item)
 
-    merged_groups = []
+    output_blocks = []
+    # Keep work proportional to the document, even on densely printed pages.
+    crops_attempted = 0
     for row in rows:
         row.sort(key=lambda item: item["x"])
-        if len(row) < 2:
+        if len(row) == 1:
+            output_blocks.append(dict(row[0]))
             continue
+
         heights = sorted(item["height"] for item in row)
         median_height = heights[len(heights) // 2]
-        max_gap = median_height * 0.72
+        max_gap_px = median_height * height * 0.72
         current = [row[0]]
+        clusters = []
         for item in row[1:]:
             previous = current[-1]
-            gap = (item["x"] - (previous["x"] + previous["width"])) * width
-            if gap <= max_gap * width:
+            gap_px = (item["x"] - (previous["x"] + previous["width"])) * width
+            if gap_px <= max_gap_px:
                 current.append(item)
             else:
-                if len(current) > 1:
-                    merged_groups.append(current)
+                clusters.append(current)
                 current = [item]
-        if len(current) > 1:
-            merged_groups.append(current)
+        clusters.append(current)
 
-    text_lines, merged_blocks = [], []
-    # Keep work proportional to the document, even on densely printed pages.
-    for group in merged_groups[:128]:
-        left = min(item["x"] for item in group) * width
-        top = min(item["y"] for item in group) * height
-        right = max(item["x"] + item["width"] for item in group) * width
-        bottom = max(item["y"] + item["height"] for item in group) * height
-        pad_x = max(3, int((bottom - top) * 0.22))
-        pad_y = max(3, int((bottom - top) * 0.20))
-        x1 = max(0, int(left) - pad_x)
-        y1 = max(0, int(top) - pad_y)
-        x2 = min(width, int(np.ceil(right)) + pad_x)
-        y2 = min(height, int(np.ceil(bottom)) + pad_y)
-        crop = pixels[y1:y2, x1:x2]
-        if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 12:
-            continue
-        try:
-            # RapidOCR 1.4.x exposes use_det/use_cls per call. Detection is
-            # deliberately disabled because this crop is already a single word.
-            recognized_rows, _elapsed = engine(crop, use_det=False, use_cls=False, use_rec=True)
-        except Exception as exc:
-            logger.debug("RapidOCR merged-fragment recognition failed: %s", exc)
-            continue
-        for result in recognized_rows or []:
-            if not result or len(result) < 2:
+        for cluster in clusters:
+            if len(cluster) == 1 or crops_attempted >= 128:
+                output_blocks.append(dict(cluster[0]))
                 continue
-            recognized = normalize_ocr_text(result[0]).strip()
-            if not recognized:
+
+            left = min(item["x"] for item in cluster) * width
+            top = min(item["y"] for item in cluster) * height
+            right = max(item["x"] + item["width"] for item in cluster) * width
+            bottom = max(item["y"] + item["height"] for item in cluster) * height
+            pad_x = max(3, int((bottom - top) * 0.22))
+            pad_y = max(3, int((bottom - top) * 0.20))
+            x1 = max(0, int(left) - pad_x)
+            y1 = max(0, int(top) - pad_y)
+            x2 = min(width, int(np.ceil(right)) + pad_x)
+            y2 = min(height, int(np.ceil(bottom)) + pad_y)
+            crop = pixels[y1:y2, x1:x2]
+            if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 12:
+                output_blocks.extend(dict(item) for item in cluster)
                 continue
+
+            crops_attempted += 1
             try:
-                confidence = max(0.0, min(1.0, float(result[1] or 0)))
-            except (TypeError, ValueError):
-                confidence = 0.0
-            merged_blocks.append({
-                "text": recognized,
-                "x": x1 / max(1, width),
-                "y": y1 / max(1, height),
-                "width": (x2 - x1) / max(1, width),
-                "height": (y2 - y1) / max(1, height),
-                "confidence": confidence,
-            })
-            text_lines.append(recognized)
+                # RapidOCR 1.4.x exposes use_det/use_cls per call. Detection is
+                # deliberately disabled because this crop is already a word.
+                recognized_rows, _elapsed = engine(
+                    crop, use_det=False, use_cls=False, use_rec=True
+                )
+            except Exception as exc:
+                logger.debug("RapidOCR merged-fragment recognition failed: %s", exc)
+                output_blocks.extend(dict(item) for item in cluster)
+                continue
 
-    return normalize_ocr_text("\\n".join(text_lines)), merged_blocks
+            merged = []
+            for result in recognized_rows or []:
+                if not result or len(result) < 2:
+                    continue
+                recognized = normalize_ocr_text(result[0]).strip()
+                if not recognized:
+                    continue
+                try:
+                    confidence = max(0.0, min(1.0, float(result[1] or 0)))
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                merged.append({
+                    "text": recognized,
+                    "x": x1 / max(1, width),
+                    "y": y1 / max(1, height),
+                    "width": (x2 - x1) / max(1, width),
+                    "height": (y2 - y1) / max(1, height),
+                    "confidence": confidence,
+                })
+
+            # Replace fragments only when the recognizer produced a candidate.
+            # Otherwise retain the detector's original words, not an empty hole.
+            output_blocks.extend(merged or [dict(item) for item in cluster])
+
+    output_blocks.sort(key=lambda item: (item["y"], item["x"]))
+    text = normalize_ocr_text("\\n".join(
+        item["text"] for item in output_blocks if item.get("text")
+    ))
+    return text, output_blocks
 
 def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str, list[dict]]:
     """Run one Tesseract layout pass and convert word boxes into line blocks."""
