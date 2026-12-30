@@ -1343,23 +1343,17 @@ function Graph(){
   try{
    const next=await api.graphBuildStatus();
    setStatus((previous:any)=>{
-    if((next.status==='completed'&&previous.status!=='completed')||
-       (next.status==='error'&&previous.status!=='error')) {
-      window.setTimeout(()=>load(parentId,0,false).catch(()=>{}),0);
+    if(next.processed!==previous.processed || next.status!==previous.status) {
+     window.setTimeout(()=>load(parentId,0,false).catch(()=>{}),0);
     }
     return next;
    });
   }catch(e:any){setMessage(e.message||'Не удалось получить состояние построения графа.')}
  };
- useEffect(()=>{load('',0,false).catch((e:any)=>setMessage(e.message));refreshStatus()},[]);
- useEffect(()=>{load(parentId,0,false).catch((e:any)=>setMessage(e.message))},[parentId]);
  useEffect(()=>{
-  const timer=window.setInterval(()=>{
-   refreshStatus();
-   if(status.active)load(parentId,0,false).catch(()=>{});
-  },2500);
+  const timer=window.setInterval(()=>{refreshStatus()},2500);
   return()=>window.clearInterval(timer);
- },[parentId,status.active]);
+ },[parentId]);
  const runBuild=async(payload:{resume?:boolean;incremental?:boolean})=>{
   setBusy(true);setMessage('');
   try{
