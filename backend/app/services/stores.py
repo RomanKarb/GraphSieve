@@ -324,7 +324,7 @@ class GraphStore:
         return int(result.get_next()[0]) if result.has_next() else 0
 
     def prune_orphaned(self, valid_media_ids, valid_catalog_paths=()):
-        """Remove graph records whose source media/catalog no longer exists."""
+        """Remove graph data for deleted media/catalogs using bounded batch queries."""
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         valid={str(value) for value in valid_media_ids}
         result=self.conn.execute("MATCH (m:Media) RETURN m.id")
@@ -332,8 +332,21 @@ class GraphStore:
         while result.has_next():
             row=result.get_next()
             if str(row[0]) not in valid: stale.append(str(row[0]))
-        for media_id in stale:
-            self.delete_media(media_id)
+
+        # Deleting 16k stale media one by one would issue over 100k queries.
+        # Delete each relationship type in bounded ID batches instead.
+        batch_size=400
+        for start_index in range(0,len(stale),batch_size):
+            batch=stale[start_index:start_index+batch_size]
+            ids="["+",".join("'"+self._esc(value)+"'" for value in batch)+"]"
+            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+                self.conn.execute(
+                    f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {ids} DELETE r"
+                )
+            self.conn.execute(
+                f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media) WHERE m.id IN {ids} DELETE r"
+            )
+            self.conn.execute(f"MATCH (m:Media) WHERE m.id IN {ids} DELETE m")
 
         valid_paths={str(value).casefold() for value in valid_catalog_paths}
         result=self.conn.execute("MATCH (c:CatalogNode) RETURN c.path")
@@ -341,64 +354,61 @@ class GraphStore:
         while result.has_next():
             row=result.get_next()
             if row and row[0] is not None: catalogs.append(str(row[0]))
+        stale_catalogs=[path for path in catalogs if path.casefold() not in valid_paths]
         removed_catalogs=0
-        for path in catalogs:
-            if path.casefold() not in valid_paths:
-                escaped=self._esc(path)
-                self.conn.execute(
-                    f"MATCH (m:Media)-[r:IN_CATALOG]->(c:CatalogNode {{path:'{escaped}'}}) DELETE r"
-                )
-                self.conn.execute(f"MATCH (c:CatalogNode {{path:'{escaped}'}}) DELETE c")
-                removed_catalogs+=1
+        for start_index in range(0,len(stale_catalogs),batch_size):
+            batch=stale_catalogs[start_index:start_index+batch_size]
+            paths="["+",".join("'"+self._esc(value)+"'" for value in batch)+"]"
+            self.conn.execute(
+                f"MATCH (m:Media)-[r:IN_CATALOG]->(c:CatalogNode) "
+                f"WHERE c.path IN {paths} DELETE r"
+            )
+            self.conn.execute(
+                f"MATCH (c:CatalogNode) WHERE c.path IN {paths} DELETE c"
+            )
+            removed_catalogs+=len(batch)
 
-        # Remove AI-generated hierarchy belonging to catalogs that no longer exist.
+        # Remove AI hierarchy records whose source catalog was removed.
         result=self.conn.execute("MATCH (g:AICluster) RETURN g.id, g.catalog_path")
         stale_clusters=[]
         while result.has_next():
             row=result.get_next()
             if row and str(row[1] or "").casefold() not in valid_paths:
                 stale_clusters.append(str(row[0]))
-        for cluster_id in stale_clusters:
-            escaped=self._esc(cluster_id)
+        for start_index in range(0,len(stale_clusters),batch_size):
+            batch=stale_clusters[start_index:start_index+batch_size]
+            ids="["+",".join("'"+self._esc(value)+"'" for value in batch)+"]"
             self.conn.execute(
-                f"MATCH (g:AICluster {{id:'{escaped}'}})-[r:CONTAINS_MEDIA]->() DELETE r"
+                f"MATCH (g:AICluster)-[r:CONTAINS_MEDIA]->() WHERE g.id IN {ids} DELETE r"
             )
             self.conn.execute(
-                f"MATCH (g:AICluster {{id:'{escaped}'}})-[r:CONTAINS_CLUSTER]->() DELETE r"
+                f"MATCH (g:AICluster)-[r:CONTAINS_CLUSTER]->() WHERE g.id IN {ids} DELETE r"
             )
             self.conn.execute(
-                f"MATCH ()-[r:CONTAINS_CLUSTER]->(g:AICluster {{id:'{escaped}'}}) DELETE r"
+                f"MATCH ()-[r:CONTAINS_CLUSTER]->(g:AICluster) WHERE g.id IN {ids} DELETE r"
             )
-            self.conn.execute(f"MATCH (g:AICluster {{id:'{escaped}'}}) DELETE g")
+            self.conn.execute(f"MATCH (g:AICluster) WHERE g.id IN {ids} DELETE g")
 
-        # Delete isolated semantic nodes left behind after their last media link.
-        orphan_specs=(("Topic","name","ABOUT"),("EventNode","id","IN_EVENT"),
-                      ("GroupNode","id","IN_GROUP"),("DateNode","day","TAKEN_ON"),
-                      ("PlaceNode","id","AT_PLACE"),("ObjectNode","name","DEPICTS"))
+        # Sweep isolated semantic nodes in one query per node type, not one query per node.
+        orphan_specs=(("Topic","ABOUT"),("EventNode","IN_EVENT"),
+                      ("GroupNode","IN_GROUP"),("DateNode","TAKEN_ON"),
+                      ("PlaceNode","AT_PLACE"),("ObjectNode","DEPICTS"))
         removed_other=0
-        for label,key,relation in orphan_specs:
-            result=self.conn.execute(f"MATCH (n:{label}) RETURN n.{key}")
-            values=[]
-            while result.has_next():
-                row=result.get_next()
-                if row and row[0] is not None: values.append(str(row[0]))
-            for value in values:
-                escaped=self._esc(value)
-                if label in ("Topic","ObjectNode"):
-                    where=f"n.{key}='{escaped}'"
-                elif label=="DateNode":
-                    where=f"n.day='{escaped}'"
-                else:
-                    where=f"n.{key}='{escaped}'"
-                count=self.conn.execute(
-                    f"MATCH (m:Media)-[:{relation}]->(n:{label}) WHERE {where} RETURN count(m)"
-                )
-                linked=int(count.get_next()[0]) if count.has_next() else 0
-                if linked==0:
-                    self.conn.execute(f"MATCH (n:{label}) WHERE {where} DELETE n")
-                    removed_other+=1
+        for label,relation in orphan_specs:
+            before=self.conn.execute(f"MATCH (n:{label}) RETURN count(n)")
+            count_before=int(before.get_next()[0]) if before.has_next() else 0
+            self.conn.execute(
+                f"MATCH (n:{label}) "
+                f"OPTIONAL MATCH (m:Media)-[:{relation}]->(n) "
+                "WITH n, count(m) AS linked WHERE linked=0 DELETE n"
+            )
+            after=self.conn.execute(f"MATCH (n:{label}) RETURN count(n)")
+            count_after=int(after.get_next()[0]) if after.has_next() else 0
+            removed_other+=max(0,count_before-count_after)
+
         return {"removed_media":len(stale),"removed_catalogs":removed_catalogs,
-                "removed_ai_clusters":len(stale_clusters),"removed_orphan_nodes":removed_other}
+                "removed_ai_clusters":len(stale_clusters),
+                "removed_orphan_nodes":removed_other}
 
     def overview(self):
         if not self.conn: return {"available": False, "error": self.error, "nodes": [], "edges": []}
