@@ -63,28 +63,10 @@ export function getPreferredBentoSpan(item: BentoMediaItem, index: number, colum
     return { columnSpan: 1, rowSpan: 1 };
   }
 
-  if (ratio >= 2.4) {
-    return { columnSpan: Math.min(columnCount, ratio >= 3.25 ? 4 : 3), rowSpan: 1 };
-  }
-
-  if (ratio > 1.25) {
-    if (ratio >= 1.48 && ratio <= 1.78 && columnCount >= 3) {
-      return { columnSpan: 3, rowSpan: 2 };
-    }
-    return { columnSpan: 2, rowSpan: 1 };
-  }
-
-  if (ratio >= 0.85) {
-    const accent = Boolean(item.is_favorite) || index % 19 === 8;
-    return accent ? { columnSpan: 2, rowSpan: 2 } : { columnSpan: 1, rowSpan: 1 };
-  }
-
-  if (ratio >= 0.5) {
-    const accent = Boolean(item.is_favorite) || (Number(item.face_count) > 0 && index % 11 === 4);
-    return accent ? { columnSpan: 2, rowSpan: 3 } : { columnSpan: 1, rowSpan: 2 };
-  }
-
-  return { columnSpan: 1, rowSpan: ratio < 0.36 ? 3 : 2 };
+  // Compact tile sizes only: 1x1 square, 2x1 landscape, or 1x2 portrait.
+  if (ratio > 1.2) return { columnSpan: 2, rowSpan: 1 };
+  if (ratio < 0.82) return { columnSpan: 1, rowSpan: 2 };
+  return { columnSpan: 1, rowSpan: 1 };
 }
 
 function isFree(occupied: boolean[][], row: number, column: number): boolean {
@@ -272,7 +254,6 @@ export function packBentoItems<T extends BentoMediaItem>(
     markRect(occupied, placement.row, placement.column, placement, true);
   }
 
-  closeBottomEdge(placements, occupied, columnCount);
   return placements;
 }
 
@@ -329,8 +310,8 @@ export function getBentoObjectPosition(item: BentoMediaItem): string {
 }
 
 function columnsForViewport(width: number): number {
-  if (width <= 650) return 3;
-  if (width <= 1024) return 4;
+  if (width < 640) return 3;
+  if (width < 1024) return 4;
   return 5;
 }
 
@@ -347,7 +328,7 @@ export function BentoGrid<T extends BentoMediaItem>({
   renderItem,
   getKey,
   className = '',
-  gap = 5,
+  gap = 6,
 }: BentoGridProps<T>) {
   const host = useRef<HTMLDivElement | null>(null);
   const [metrics, setMetrics] = useState({ columns: 5, cellSize: 160 });
