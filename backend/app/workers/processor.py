@@ -382,6 +382,37 @@ class Processor(ProcessingPipelineMixin):
                                 job_id,
                                 queued_catalog_id,
                             )
+                    # Preserve one stable catalog stage between files. Otherwise
+                    # the UI sees current=None for a poll and incorrectly falls
+                    # back to the independent hash worker's stage.
+                    with SessionLocal() as next_stage_db:
+                        next_barrier = self._catalog_stage_barrier(next_stage_db, queued_catalog_id)
+                    if next_barrier and not next_barrier["blocked_ids"]:
+                        next_index = int(next_barrier["stage_index"])
+                        waiting_for_active = bool(
+                            next_barrier["processing_ids"] and not next_barrier["queued_ids"]
+                        )
+                        self.current = {
+                            "stage": "stage_barrier_wait" if waiting_for_active else "stage_queue_wait",
+                            "stage_index": next_index,
+                            "stage_total": 7,
+                            "progress": 0,
+                            "stage_label": (
+                                f"Этап {next_index}/7 · ожидание завершения текущих файлов"
+                                if waiting_for_active else
+                                f"Этап {next_index}/7 · ожидание следующего файла"
+                            ),
+                            "catalog_id": queued_catalog_id,
+                        }
+                    elif next_barrier is None:
+                        self.current = {
+                            "stage": "catalog_completed",
+                            "stage_index": 7,
+                            "stage_total": 7,
+                            "progress": 100,
+                            "stage_label": "AI-конвейер каталога завершён",
+                            "catalog_id": queued_catalog_id,
+                        }
                 except asyncio.CancelledError:
                     # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
                     # for the entire media file. Preserve the current stage for resume.
