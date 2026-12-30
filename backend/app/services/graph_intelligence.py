@@ -231,7 +231,9 @@ class GraphIntelligence:
                     total += max(0, catalog_total - len(linked)) if selected_mode == "incremental" else catalog_total
                 if not resume:
                     if selected_mode == "full":
-                        graph.clear_ai_clusters_for_catalogs([catalog.path for catalog in catalogs])
+                        graph.clear_ai_clusters_for_roots([
+                            _cluster_id(catalog.id, 0, "catalog") for catalog in catalogs
+                        ])
                         linked_ids_by_catalog = {catalog.id: set() for catalog in catalogs}
                     state.processed = 0
                     state.cursor_media_id = 0
