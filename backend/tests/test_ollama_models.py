@@ -528,6 +528,97 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(response.consumed), 1)
         self.assertTrue(response.closed)
 
+    async def test_openai_stream_closes_at_complete_json_without_waiting_for_done_chunk(self):
+        import httpx
+
+        first_content = json.dumps({
+            "choices": [{"delta": {"content": '{"description":'}, "finish_reason": None}]
+        })
+        second_content = json.dumps({
+            "choices": [{"delta": {"content": '"fallback"}'}, "finish_reason": None}]
+        })
+        tail = json.dumps({
+            "choices": [{"delta": {"content": " "}, "finish_reason": None}]
+        })
+
+        class ErrorContext:
+            async def __aenter__(self):
+                response = httpx.Response(
+                    404,
+                    text="Not Found",
+                    request=httpx.Request("POST", "http://127.0.0.1:11434/missing"),
+                )
+                response.raise_for_status()
+
+            async def __aexit__(self, *_args):
+                return False
+
+        class FakeResponse:
+            status_code = 200
+
+            def __init__(self):
+                self.consumed = []
+                self.closed = False
+
+            async def aread(self):
+                return b""
+
+            async def aiter_lines(self):
+                for line in [
+                    f"data: {first_content}",
+                    f"data: {second_content}",
+                    f"data: {tail}",
+                    "data: [DONE]",
+                ]:
+                    self.consumed.append(line)
+                    yield line
+
+        response = FakeResponse()
+
+        class StreamContext:
+            async def __aenter__(self):
+                return response
+
+            async def __aexit__(self, *_args):
+                response.closed = True
+                return False
+
+        class FakeClient:
+            def __init__(self):
+                self.requests = []
+
+            def stream(self, method, url, *, json):
+                self.requests.append((method, url, json))
+                if url.endswith("/api/generate") or url.endswith("/api/chat"):
+                    return ErrorContext()
+                return StreamContext()
+
+        fake_client = FakeClient()
+
+        class ClientContext:
+            async def __aenter__(self):
+                return fake_client
+
+            async def __aexit__(self, *_args):
+                return False
+
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service._model_supports_thinking = AsyncMock(return_value=False)
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=ClientContext()):
+            answer = await service.generate(
+                "Return JSON", model="qwen3-vl:8b", response_format="json",
+                thinking_override=False, options={"num_predict": 128},
+            )
+
+        self.assertIn('"description":"fallback"', answer)
+        self.assertTrue(response.closed)
+        self.assertEqual(len(response.consumed), 2)
+        self.assertTrue(fake_client.requests[-1][1].endswith("/v1/chat/completions"))
+        self.assertEqual(fake_client.requests[-1][2]["response_format"], {"type": "json_object"})
+
     async def test_chat_pins_model_and_caps_json_generation(self):
         service = object.__new__(OllamaService)
         service.base = "http://127.0.0.1:11434"
