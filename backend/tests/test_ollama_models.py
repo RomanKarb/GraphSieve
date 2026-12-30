@@ -2,12 +2,18 @@
 import unittest
 from app.core.config import settings
 from unittest.mock import AsyncMock, Mock, patch
+import asyncio
+import json
+import threading
 
 from app.services.ai import (
     OllamaService,
     normalize_ollama_model_name,
     ollama_error_message,
     ollama_model_matches,
+    _complete_json_object,
+    _ollama_inference_slot,
+    _OLLAMA_INFERENCE_LOCK,
 )
 from app.services.modules import normalize_ollama_base_url, check_ollama_connection
 
@@ -413,6 +419,182 @@ class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
             image_part["image_url"]["url"],
             "data:image/jpeg;base64,Ym91bmRlZC1qcGVn",
         )
+
+
+class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _fake_stream_client(lines):
+        class FakeResponse:
+            status_code = 200
+
+            def __init__(self):
+                self.consumed = []
+                self.closed = False
+
+            async def aread(self):
+                return b""
+
+            async def aiter_lines(self):
+                for line in lines:
+                    self.consumed.append(line)
+                    yield line
+
+        response = FakeResponse()
+
+        class StreamContext:
+            async def __aenter__(self):
+                return response
+
+            async def __aexit__(self, *_args):
+                response.closed = True
+                return False
+
+        class FakeClient:
+            def __init__(self):
+                self.request = None
+
+            def stream(self, method, url, *, json):
+                self.request = (method, url, json)
+                return StreamContext()
+
+        fake_client = FakeClient()
+
+        class ClientContext:
+            async def __aenter__(self):
+                return fake_client
+
+            async def __aexit__(self, *_args):
+                return False
+
+        return ClientContext(), fake_client, response
+
+    async def test_json_stream_closes_immediately_after_root_object_before_whitespace_tail(self):
+        lines = [
+            json.dumps({"response": '{"description":'}),
+            json.dumps({"response": '"Test room","scene":"home"}'}),
+            json.dumps({"response": " "}),
+            json.dumps({"response": "\n\n\n"}),
+            json.dumps({"done": True, "eval_count": 90}),
+        ]
+        client_context, fake_client, response = self._fake_stream_client(lines)
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service._model_supports_thinking = AsyncMock(return_value=False)
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=client_context) as client_factory:
+            result = await service.generate(
+                "Return a JSON object",
+                model="qwen3-vl:8b",
+                options={"num_ctx": 9999, "num_predict": 8192},
+                thinking_override=False,
+                response_format="json",
+                stream_context={"media_id": 41, "file_name": "sample.jpg"},
+            )
+
+        self.assertIn('"description":"Test room"', result)
+        self.assertTrue(response.closed)
+        self.assertEqual(len(response.consumed), 2)
+        method, url, payload = fake_client.request
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
+        self.assertEqual(payload["format"], "json")
+        self.assertEqual(payload["keep_alive"], -1)
+        self.assertEqual(payload["options"]["num_ctx"], 2048)
+        self.assertEqual(payload["options"]["num_predict"], 512)
+        self.assertIn("\n\n\n", payload["options"]["stop"])
+        self.assertIn(chr(96) * 3, payload["options"]["stop"])
+        self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 20.0)
+
+    async def test_native_done_true_breaks_without_waiting_for_server_connection_close(self):
+        lines = [
+            json.dumps({"response": '{"description":"done"}', "done": True, "eval_count": 12}),
+            json.dumps({"response": "unreachable tail"}),
+        ]
+        client_context, fake_client, response = self._fake_stream_client(lines)
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service._model_supports_thinking = AsyncMock(return_value=False)
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=client_context):
+            result = await service.generate(
+                "Return JSON", model="qwen3-vl:8b", response_format="json",
+                thinking_override=False,
+                options={"num_predict": 128},
+            )
+
+        self.assertIn('"description":"done"', result)
+        self.assertEqual(len(response.consumed), 1)
+        self.assertTrue(response.closed)
+
+    async def test_chat_pins_model_and_caps_json_generation(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json = Mock(return_value={"message": {"content": '{"ok":true}'}})
+        client = Mock()
+        client.post = AsyncMock(return_value=response)
+
+        class ClientContext:
+            async def __aenter__(self):
+                return client
+
+            async def __aexit__(self, *_args):
+                return False
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=ClientContext()):
+            answer = await service.chat(
+                [{"role": "user", "content": "json please"}],
+                model="qwen3:8b",
+                options={"num_ctx": 8192, "num_predict": 5000},
+                response_format="json",
+            )
+
+        self.assertEqual(answer, '{"ok":true}')
+        payload = client.post.await_args.kwargs["json"]
+        self.assertEqual(payload["keep_alive"], -1)
+        self.assertEqual(payload["format"], "json")
+        self.assertEqual(payload["options"]["num_ctx"], 2048)
+        self.assertEqual(payload["options"]["num_predict"], 512)
+        self.assertIn("\n\n\n", payload["options"]["stop"])
+
+    async def test_async_inference_slot_does_not_block_event_loop_while_waiting(self):
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            _OLLAMA_INFERENCE_LOCK.acquire()
+            locked.set()
+            release.wait(timeout=2.0)
+            _OLLAMA_INFERENCE_LOCK.release()
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(await asyncio.to_thread(locked.wait, 1.0))
+        pulse = asyncio.Event()
+
+        async def waiting_task():
+            async with _ollama_inference_slot():
+                return "acquired"
+
+        task = asyncio.create_task(waiting_task())
+        asyncio.get_running_loop().call_soon(pulse.set)
+        await asyncio.wait_for(pulse.wait(), timeout=0.1)
+        self.assertFalse(task.done(), "inference gate should still be waiting for the holder")
+        release.set()
+        self.assertEqual(await asyncio.wait_for(task, timeout=1.0), "acquired")
+        await asyncio.to_thread(holder.join, 1.0)
+
+    def test_complete_json_detector_accepts_finished_root_and_rejects_partial(self):
+        self.assertTrue(_complete_json_object('{"description":"room"}'))
+        self.assertTrue(_complete_json_object('{"description":"room"}   \n\n'))
+        self.assertFalse(_complete_json_object('{"description":"room"'))
+        self.assertFalse(_complete_json_object('ordinary text'))
+
+
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):
