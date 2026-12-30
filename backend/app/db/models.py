@@ -96,6 +96,7 @@ class MediaFile(Base):
     semantic_note: Mapped[str] = mapped_column(Text, default="")
     analysis_quality: Mapped[str] = mapped_column(String(24), default="complete")
     ai_raw_response: Mapped[str] = mapped_column(Text, default="")
+    source_metadata: Mapped[str] = mapped_column(Text, default="{}")
     face_count: Mapped[int] = mapped_column(Integer, default=0)
     is_adult: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     adult_classification: Mapped[str] = mapped_column(String(30), default="unknown")
