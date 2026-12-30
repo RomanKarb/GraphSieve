@@ -50,7 +50,10 @@ def graph_hierarchy(
         if parent["catalog_path"] not in allowed_paths:
             raise HTTPException(404, "Узел графа не найден.")
 
-    children_all = graph.ai_cluster_children(parent_id, limit=limit, offset=offset)
+    children_all = graph.ai_cluster_children(
+        parent_id, limit=limit, offset=offset,
+        catalog_paths=allowed_paths,
+    )
     children = []
     for item in children_all:
         if item["catalog_path"] not in allowed_paths:
@@ -94,7 +97,7 @@ def graph_hierarchy(
             "thumbnail": media.thumbnail or "",
         })
 
-    child_count = graph.ai_cluster_child_count(parent_id)
+    child_count = graph.ai_cluster_child_count(parent_id, catalog_paths=allowed_paths)
     file_count = graph.ai_cluster_media_count(parent_id) if parent_id else 0
     overview = graph.overview()
     return {
