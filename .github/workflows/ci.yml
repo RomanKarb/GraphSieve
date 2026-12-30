@@ -49,6 +49,12 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_realtime.py" -v
+      - name: Run processing stage barrier and retry tests
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_processing_stage_barrier.py" -v
+
       - name: Run offline Kuzu path migration tests (no Kuzu engine required)
         env:
           PYTHONPATH: backend
