@@ -625,10 +625,10 @@ function DatabasePerformanceSettings({notify}:any){
       </div>
       <div className="section-row" style={{marginTop:16}}><div><b>Приоритеты источников</b><p>Множители влияют на ранжирование результатов. 0 отключает вклад источника.</p></div></div>
       <div className="tuning-grid">
-        <Range label="Речь в видео (Whisper)" value={settings.weights.whisper} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('whisper',v)} description="Текст транскрипции и временные сегменты."/>
-        <Range label="Текст на фото (OCR)" value={settings.weights.ocr} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('ocr',v)} description="Распознанные надписи на изображениях."/>
-        <Range label="Описание сцены (Vision)" value={settings.weights.vision} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('vision',v)} description="Описание, теги и семантическая близость векторов."/>
-        <Range label="Люди и места (Граф)" value={settings.weights.graph} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('graph',v)} description="Связи людей, мест, папок и AI-групп."/>
+        <DatabaseTuningRange label="Речь в видео (Whisper)" value={settings.weights.whisper} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('whisper',v)} description="Текст транскрипции и временные сегменты."/>
+        <DatabaseTuningRange label="Текст на фото (OCR)" value={settings.weights.ocr} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('ocr',v)} description="Распознанные надписи на изображениях."/>
+        <DatabaseTuningRange label="Описание сцены (Vision)" value={settings.weights.vision} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('vision',v)} description="Описание, теги и семантическая близость векторов."/>
+        <DatabaseTuningRange label="Люди и места (Граф)" value={settings.weights.graph} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('graph',v)} description="Связи людей, мест, папок и AI-групп."/>
       </div>
     </div>
     <div className="panel" style={{padding:18,marginTop:14}}>
