@@ -24,9 +24,17 @@ async def _ollama_inference_slot():
         _OLLAMA_INFERENCE_LOCK.release()
 
 
+def _strip_thinking_blocks(raw: str) -> str:
+    """Remove complete and truncated Qwen/Ollama thinking blocks from user-facing text."""
+    value = str(raw or "")
+    value = re.sub(r"(?is)<think>.*?</think>", "", value)
+    value = re.sub(r"(?is)<think>.*$", "", value)
+    return value.strip()
+
+
 def _complete_json_object(raw: str) -> bool:
     """Return true as soon as the first complete top-level JSON object exists."""
-    value = re.sub(r"(?is)<think>.*?</think>", "", str(raw or "")).lstrip()
+    value = _strip_thinking_blocks(raw).lstrip()
     start = value.find("{")
     if start < 0:
         return False
@@ -35,6 +43,13 @@ def _complete_json_object(raw: str) -> bool:
         return isinstance(parsed, dict)
     except json.JSONDecodeError:
         return False
+
+
+class VisionAnalysisError(RuntimeError):
+    """Terminal per-file Vision failure; the queue must continue with the next file."""
+
+
+VISION_FILE_TIMEOUT_SECONDS = 45.0
 _THINKING_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
 _THINKING_CAPABILITY_TTL = 1800.0
 _THINKING_MODEL_PREFIXES = ("qwen3", "qwq", "deepseek-r1", "gpt-oss", "magistral", "command-a")
@@ -375,8 +390,8 @@ class OllamaService:
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
         generation_options["num_ctx"] = 2048
-        requested_tokens = int(generation_options.get("num_predict") or 512)
-        generation_options["num_predict"] = max(32, min(512, requested_tokens))
+        # Apply the Vision budget only after /api/show confirms whether the selected
+        # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
         if isinstance(stop_sequences, str):
             stop_sequences = [stop_sequences]
@@ -402,7 +417,9 @@ class OllamaService:
             "eval_count": 0,
             "output_chunks": 0,
             "json_closed_early": False,
+            "suppressed_thinking_chunks": 0,
         }
+        thinking = False
 
         async def publish(kind: str, **fields):
             if not stream_context:
@@ -444,6 +461,11 @@ class OllamaService:
                     thinking=is_thinking,
                 )
             stream_state["output_chunks"] += 1
+            if is_thinking and not thinking:
+                # A few Ollama/model combinations still emit a separate thinking
+                # channel when think=false. Never expose it as [THINKING] in the UI.
+                stream_state["suppressed_thinking_chunks"] += 1
+                return
             if is_thinking:
                 token_tail.append(fragment)
             else:
@@ -514,7 +536,7 @@ class OllamaService:
                         break
             if not stream_state["done"] and not stream_state["json_closed_early"]:
                 raise RuntimeError(f"Ollama {url} закрыла stream без done=true.")
-            return "".join(response_parts)
+            return _strip_thinking_blocks("".join(response_parts))
 
         async def consume_openai(client, url: str, request_payload: dict, *, stop_on_json: bool = False):
             stream_state["done"] = False
@@ -571,7 +593,7 @@ class OllamaService:
                         break
             if not stream_state["done"] and not stream_state["json_closed_early"]:
                 raise RuntimeError(f"Ollama {url} закрыла OpenAI stream без [DONE], finish_reason или полного JSON.")
-            return "".join(response_parts)
+            return _strip_thinking_blocks("".join(response_parts))
 
         await publish("started", model=selected_model)
         try:
@@ -579,6 +601,14 @@ class OllamaService:
                 async with self._http_client(httpx.Timeout(connect=15.0, read=20.0, write=30.0, pool=15.0)) as client:
                     thinking_supported = await self._model_supports_thinking(client, selected_model)
                     thinking = requested_thinking and thinking_supported
+                    if thinking_role == "vision":
+                        default_tokens = 1200 if thinking else 400
+                        max_tokens = 1500 if thinking else 400
+                    else:
+                        default_tokens = 512
+                        max_tokens = 512
+                    requested_tokens = int(generation_options.get("num_predict") or default_tokens)
+                    generation_options["num_predict"] = max(32, min(max_tokens, requested_tokens))
                     request_started_at = time.monotonic()
                     self.trace(
                         "-> Старт запроса в Ollama для файла",
@@ -588,9 +618,13 @@ class OllamaService:
                         response_format=response_format or "text",
                     )
                     system_prompt = "/no_think" if not thinking else ""
+                    inference_prompt = (
+                        str(prompt).rstrip() + "\n/no_think"
+                        if not thinking else str(prompt)
+                    )
                     payload = {
                         "model": selected_model,
-                        "prompt": prompt,
+                        "prompt": inference_prompt,
                         "think": thinking,
                         "stream": True,
                         "keep_alive": -1,
@@ -637,7 +671,7 @@ class OllamaService:
                         "model": selected_model,
                         "messages": (
                             [{"role": "system", "content": system_prompt}] if system_prompt else []
-                        ) + [{"role": "user", "content": prompt, "images": images or []}],
+                        ) + [{"role": "user", "content": inference_prompt, "images": images or []}],
                         "think": thinking,
                         "stream": True,
                         "keep_alive": -1,
@@ -673,7 +707,7 @@ class OllamaService:
                             ) from exc
                         chat_status = exc.response.status_code
 
-                    image_content = [{"type": "text", "text": prompt}]
+                    image_content = [{"type": "text", "text": inference_prompt}]
                     for encoded in images or []:
                         image_content.append({
                             "type": "image_url",
@@ -745,96 +779,147 @@ class OllamaService:
                     json_closed_early=stream_state["json_closed_early"],
                 )
             token_tail.clear()
-    async def describe_image(self,path:str,context:str='',media_id:int|None=None,file_name:str|None=None,is_final:bool=True):
-        """Describe the original or developed RAW using a bounded in-memory JPEG."""
-        from app.services.media_preview import prepare_media_image_bytes
-        from app.services.media_preview import should_collect_image_garbage
-        collect_large_image = should_collect_image_garbage(path)
-        image_bytes = prepare_media_image_bytes(path, "vision")
-        encoded = base64.b64encode(image_bytes).decode("ascii")
-        del image_bytes
-        base_prompt=(
-            "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
-            "Поля: description (1–3 содержательных предложения о видимой сцене), objects (массив конкретных объектов), "
-            "tags (3–8 коротких тегов), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, "
-            "пейзаж, мем, игровой скриншот, фото, видео), visible_text (только уверенно читаемый текст), "
-            "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, обычная одежда, "
-            "медицинские/художественные изображения сами по себе не считаются 18+), adult_confidence (число 0..1), "
-            "adult_reason (коротко по-русски). Если сцена простая, всё равно заполни description и scene. "
-            "Не возвращай пустой объект и не используй Markdown. Учитывай имя файла и контекст каталога как подсказки, "
-            "но не считай их доказательством содержимого. Не называй людей по имени, не угадывай точное место и дату. "
-            "Отделяй факт от предположения.\n"
-            f"Контекст из имени и пути файла: {context or Path(path).name}"
-        )
+    async def describe_image(
+        self,
+        path: str,
+        context: str = "",
+        media_id: int | None = None,
+        file_name: str | None = None,
+        is_final: bool = True,
+    ):
+        """Describe one image with a hard total deadline and terminal JSON failures."""
+        from app.services.media_preview import prepare_media_image_bytes, should_collect_image_garbage
+
+        file_label = file_name or Path(path).name
+        deadline = time.monotonic() + VISION_FILE_TIMEOUT_SECONDS
+        encoded = None
+        collect_large_image = False
+
+        def remaining_seconds() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(
+                    f"Vision analysis exceeded {VISION_FILE_TIMEOUT_SECONDS:.0f}s for {file_label}"
+                )
+            return remaining
+
+        async def bounded(awaitable):
+            timeout = remaining_seconds()
+            try:
+                return await asyncio.wait_for(awaitable, timeout=timeout)
+            except asyncio.TimeoutError:
+                raise
+
         try:
+            collect_large_image = should_collect_image_garbage(path)
+            image_bytes = await bounded(asyncio.to_thread(prepare_media_image_bytes, path, "vision"))
+            encoded = base64.b64encode(image_bytes).decode("ascii")
+            del image_bytes
+
+            base_prompt = (
+                "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
+                "Поля: description (1–3 содержательных предложения о видимой сцене), objects (массив конкретных объектов), "
+                "tags (3–8 коротких тегов), scene (тип сцены), media_type (один тип: скриншот, документ, портрет, "
+                "пейзаж, мем, игровой скриншот, фото, видео), visible_text (только уверенно читаемый текст), "
+                "adult_content (true только при явной наготе/сексуальном контенте для взрослых; купальники, обычная одежда, "
+                "медицинские/художественные изображения сами по себе не считаются 18+), adult_confidence (число 0..1), "
+                "adult_reason (коротко по-русски). Если сцена простая, всё равно заполни description и scene. "
+                "Не возвращай пустой объект и не используй Markdown. Учитывай имя файла и контекст каталога как подсказки, "
+                "но не считай их доказательством содержимого. Не называй людей по имени, не угадывай точное место и дату. "
+                "Отделяй факт от предположения.\n"
+                f"Контекст из имени и пути файла: {context or Path(path).name}"
+            )
+
             last_raw = ""
             last_error = ""
+            vision_thinking = bool(getattr(settings, "vision_thinking", False))
             for attempt in range(2):
                 prompt = base_prompt if attempt == 0 else (
-                    "Предыдущая попытка не вернула содержательный ответ. Повтори анализ изображения. "
-                    "Верни ровно JSON с непустыми полями description и scene, даже если на фото обычный "
-                    "или простой объект. Не объясняй ход рассуждений и не возвращай пустые массивы вместо описания.\n"
-                    + base_prompt
+                    "Предыдущая попытка не вернула валидный содержательный JSON. Повтори анализ изображения. "
+                    "Верни ровно JSON с непустыми полями description и scene. Не объясняй ход рассуждений, "
+                    "не возвращай Markdown и не возвращай пустой объект.\n" + base_prompt
                 )
                 try:
                     if attempt == 0:
-                        last_raw=await self.generate(
-                            prompt, settings.vision_model, [encoded],
-                            options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
-                            thinking_role='vision',
+                        last_raw = await bounded(self.generate(
+                            prompt,
+                            settings.vision_model,
+                            [encoded],
+                            options={
+                                "temperature": 0.1,
+                                "num_ctx": 2048,
+                                "num_predict": 1200 if vision_thinking else 400,
+                            },
+                            thinking_role="vision",
                             stream_context={
-                                'media_id': media_id, 'file_name': file_name or Path(path).name,
-                                'is_final': False,
+                                "media_id": media_id,
+                                "file_name": file_label,
+                                "is_final": False,
                             },
                             response_format="json",
-                        )
+                        ))
                     else:
-                        # Try the non-streaming chat API first. Some Ollama builds
-                        # return HTTP 200 with an empty message.content for VL models.
+                        # The recovery attempt deliberately disables reasoning even
+                        # when the saved Vision preference is enabled.
                         try:
-                            last_raw=await self.chat(
-                                [{'role':'user','content':prompt,'images':[encoded]}],
-                                model=settings.vision_model, think=False,
-                                options={'temperature':0.1,'num_ctx':2048,'num_predict':512},
+                            last_raw = await bounded(self.chat(
+                                [{"role": "user", "content": prompt, "images": [encoded]}],
+                                model=settings.vision_model,
+                                think=False,
+                                options={
+                                    "temperature": 0.1,
+                                    "num_ctx": 2048,
+                                    "num_predict": 400,
+                                },
                                 response_format="json",
-                            )
+                            ))
                         except Exception as chat_error:
-                            last_error=str(chat_error)[:1000]
+                            last_error = str(chat_error)[:1000]
                             logger.warning(
-                                "Ollama Vision chat fallback failed for media %s; retrying with /api/generate and thinking disabled: %s",
-                                media_id or Path(path).name, chat_error,
+                                "Ollama Vision chat fallback failed for media %s: %s",
+                                media_id or file_label,
+                                chat_error,
                                 exc_info=(type(chat_error), chat_error, chat_error.__traceback__),
                             )
-                            last_raw=""
+                            last_raw = ""
 
                         if not str(last_raw or "").strip():
-                            # Force /no_think on the final fallback. A thinking-only
-                            # response is not a usable visual description or JSON.
-                            last_raw=await self.generate(
-                                prompt, settings.vision_model, [encoded],
-                                options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
-                                thinking_role='vision',
+                            last_raw = await bounded(self.generate(
+                                prompt,
+                                settings.vision_model,
+                                [encoded],
+                                options={
+                                    "temperature": 0.1,
+                                    "num_ctx": 2048,
+                                    "num_predict": 400,
+                                },
+                                thinking_role="vision",
                                 stream_context={
-                                    'media_id': media_id, 'file_name': file_name or Path(path).name,
-                                    'is_final': is_final,
+                                    "media_id": media_id,
+                                    "file_name": file_label,
+                                    "is_final": is_final,
                                 },
                                 thinking_override=False,
                                 response_format="json",
-                            )
+                            ))
+                except asyncio.CancelledError:
+                    raise
                 except Exception as attempt_error:
-                    last_error=str(attempt_error)[:1000]
+                    last_error = str(attempt_error)[:1000]
                     logger.exception(
                         "Ollama Vision attempt %s/2 failed: model=%s media=%s",
-                        attempt + 1, settings.vision_model, media_id or Path(path).name,
+                        attempt + 1,
+                        settings.vision_model,
+                        media_id or file_label,
                     )
-                    last_raw=""
+                    last_raw = ""
 
                 try:
                     result = self.parse_json(last_raw, strict=True)
                     self.trace(
                         "-> JSON распарсен успешно",
                         media_id=media_id,
-                        file_name=file_name or Path(path).name,
+                        file_name=file_label,
                         response_chars=len(str(last_raw or "")),
                         attempt=attempt + 1,
                     )
@@ -842,9 +927,14 @@ class OllamaService:
                     last_error = str(parse_error)[:1000]
                     logger.exception(
                         "Ollama Vision JSON parse failed: media_id=%s file=%s attempt=%s",
-                        media_id, file_name or Path(path).name, attempt + 1,
+                        media_id,
+                        file_label,
+                        attempt + 1,
                     )
+                    if time.monotonic() >= deadline:
+                        break
                     continue
+
                 meaningful = any((
                     str(result.get("description") or "").strip(),
                     str(result.get("scene") or "").strip(),
@@ -854,21 +944,60 @@ class OllamaService:
                 ))
                 if meaningful:
                     return result
-                if not str(last_raw or "").strip():
-                    last_error = last_error or "Все доступные endpoint'ы Ollama вернули пустой текст (HTTP 200 без содержимого)."
+
+                last_error = last_error or "JSON распарсен, но не содержит описания, сцены, объектов или тегов."
                 logger.warning(
                     "Ollama Vision returned no usable JSON: attempt=%s/2 model=%s media=%s response_chars=%s",
-                    attempt + 1, settings.vision_model, media_id or Path(path).name,
+                    attempt + 1,
+                    settings.vision_model,
+                    media_id or file_label,
                     len(str(last_raw or "")),
                 )
-            error_detail = f" Последняя ошибка API: {last_error}." if last_error else ""
-            raise RuntimeError(
-                f"Ollama Vision ({settings.vision_model}) не вернула содержательный JSON после 2 попыток "
-                f"(последний ответ: {len(str(last_raw or ''))} символов).{error_detail} "
-                "Этап 4/7 оставлен незавершённым; следующий этап не запускается."
+                if time.monotonic() >= deadline:
+                    break
+
+            error_detail = f" Последняя ошибка: {last_error}." if last_error else ""
+            message = (
+                f"Ollama Vision ({settings.vision_model}) не вернула содержательный JSON за "
+                f"{VISION_FILE_TIMEOUT_SECONDS:.0f} секунд или после 2 попыток "
+                f"(последний ответ: {len(str(last_raw or ''))} символов).{error_detail}"
             )
+            self.trace(
+                "-> Vision не вернула валидный JSON; фиксирую ошибку файла и освобождаю очередь",
+                media_id=media_id,
+                file_name=file_label,
+                response_chars=len(str(last_raw or "")),
+                error=last_error or "invalid_or_empty_json",
+            )
+            raise VisionAnalysisError(message)
+
+        except asyncio.CancelledError:
+            raise
+        except VisionAnalysisError:
+            raise
+        except asyncio.TimeoutError as timeout_error:
+            message = (
+                f"Ollama Vision превысила общий лимит {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд "
+                f"для файла {file_label}."
+            )
+            self.trace(
+                "-> Истёк общий таймаут Vision; файл будет отмечен ошибкой",
+                media_id=media_id,
+                file_name=file_label,
+                timeout_seconds=VISION_FILE_TIMEOUT_SECONDS,
+            )
+            raise VisionAnalysisError(message) from timeout_error
+        except Exception as exc:
+            self.trace(
+                "-> Ошибка подготовки или анализа изображения; фиксирую ошибку файла",
+                media_id=media_id,
+                file_name=file_label,
+                error=str(exc)[:500],
+            )
+            raise VisionAnalysisError(f"Ollama Vision: {str(exc)[:1000]}") from exc
         finally:
-            del encoded
+            if encoded is not None:
+                del encoded
             if collect_large_image:
                 gc.collect()
 
@@ -926,7 +1055,7 @@ class OllamaService:
 
     @staticmethod
     def parse_json(raw: str, *, strict: bool = False):
-        text = re.sub(r"(?is)<think>.*?</think>", "", str(raw or "")).strip()
+        text = _strip_thinking_blocks(raw)
         if not text:
             error = ValueError("Ollama вернула пустой ответ вместо JSON.")
             if strict:
@@ -1016,7 +1145,24 @@ class OllamaService:
         selected_model = model or settings.text_model
         chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **dict(options or {})}
         chat_options["num_ctx"] = 2048
-        chat_options["num_predict"] = max(32, min(512, int(chat_options.get("num_predict") or 512)))
+        default_tokens = 1200 if think is True else 400 if think is False else 512
+        max_tokens = 1500 if think is True else 400 if think is False else 512
+        chat_options["num_predict"] = max(
+            32,
+            min(max_tokens, int(chat_options.get("num_predict") or default_tokens)),
+        )
+        chat_messages = [dict(message) for message in messages]
+        if think is False:
+            system_message = next(
+                (message for message in chat_messages if message.get("role") == "system"),
+                None,
+            )
+            if system_message is None:
+                chat_messages.insert(0, {"role": "system", "content": "/no_think"})
+            else:
+                system_message["content"] = (
+                    str(system_message.get("content") or "").rstrip() + "\n/no_think"
+                )
         stop_sequences = chat_options.get("stop") or []
         if isinstance(stop_sequences, str):
             stop_sequences = [stop_sequences]
@@ -1027,7 +1173,7 @@ class OllamaService:
         ]))
         payload = {
             "model": selected_model,
-            "messages": messages,
+            "messages": chat_messages,
             "stream": False,
             "keep_alive": -1,
             "options": chat_options,
@@ -1064,7 +1210,7 @@ class OllamaService:
                     native_empty = f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
 
                 openai_messages = []
-                for message in messages:
+                for message in chat_messages:
                     message_content = message.get("content") or ""
                     message_images = message.get("images") or []
                     if message_images or isinstance(message_content, list):
