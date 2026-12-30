@@ -58,3 +58,36 @@ The application never edits or relocates source media. Removing an indexed file 
 - Selecting GPU or Balanced in Settings asks for confirmation, then installs the official CUDA-enabled PyTorch wheel into the project virtual environment using the PyTorch `cu126` index. Restart the application after installation.
 - Ollama manages its own GPU offload and must be checked independently. SigLIP must also be enabled to produce visual vectors. whisper.cpp is currently a CPU build. CUDA Whisper requires a CUDA-enabled CTranslate2 build plus compatible CUDA/cuDNN runtime libraries; this is reported separately.
 - SHA-256/XXH3 and perceptual hashing remain CPU work. File hashing is streaming I/O + cryptographic hashing; pHash includes image decoding and is not accelerated by this PyTorch setup. GPU transfer overhead would not reliably improve these stages.
+
+
+## OCR performance tiers
+
+OCR is not a full-resolution operation on every image. Every image first uses a
+1280 px / 1.6 MP screening raster and a detector-only pass. Files without a
+substantial text footprint are marked as OCR-skipped; the high-resolution
+source is not opened and the recognizer is not initialized for those files.
+
+The setting `ocr_profile` supports `auto`, `fast`, `balanced`, and `maximum`.
+`auto` derives its value from the established workload preset:
+- `balanced` workload -> Balanced OCR.
+- `server_full` workload -> Maximum OCR.
+- `quiet`, `media_server`, and `manual` -> Fast OCR.
+
+Fast recognizes only the screening raster and does not run recovery passes.
+Balanced opens likely documents at up to 3072 px (up to 4096 px for narrow
+tickets) and 6 MP, with one normal pass. CLAHE/adaptive thresholding and
+merged-fragment recovery are enabled only when the document result is low
+confidence; Balanced does not run morphology or Tesseract. Maximum uses up to
+4096 px / 8 MP, both targeted preprocessing variants, merged recognition
+recovery, and Tesseract only after a poor RapidOCR result.
+
+RapidOCR v3 uses `onnxruntime-gpu==1.20.1` with
+`CUDAExecutionProvider(device_id=0)` when `compute_device_mode` is `gpu`,
+`balanced`, or `auto`, and when enough VRAM is available. `gpu` is strict:
+the OCR stage reports an error if CUDA is unavailable or the active detector/
+recognizer session does not prioritize `CUDAExecutionProvider`. `balanced`
+and `auto` use CPU when the provider is unavailable, the configured VRAM
+reserve is not met, or CUDA session activation fails. CPU inference is bounded
+to 2 intra-op and 1 inter-op ONNX Runtime threads; OpenCV is limited to 2
+threads. Image decode, resize, box postprocessing, and other non-ONNX stages
+remain CPU operations.
