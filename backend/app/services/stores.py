@@ -305,7 +305,7 @@ class GraphStore:
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         clean=[]
         def safe_text(value, limit):
-            return str(value or "").replace("\\r"," ").replace("\\n"," ").replace("\\t"," ")[:limit]
+            return str(value or "").replace("\r"," ").replace("\n"," ").replace("\t"," ")[:limit]
         for item in items or []:
             media_id=self._esc(item.get("media_id"))
             cluster_id=self._esc(item.get("cluster_id"))
@@ -358,11 +358,18 @@ class GraphStore:
         )
         return result.get_next() if result.has_next() else None
 
-    def ai_cluster_children(self, parent_id="", limit=100, offset=0):
+    def ai_cluster_children(self, parent_id="", limit=100, offset=0, catalog_paths=None):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         parent=self._esc(parent_id)
+        where=f"g.parent_id='{parent}'"
+        if catalog_paths is not None:
+            paths=sorted({self._esc(path) for path in catalog_paths if str(path or "").strip()})
+            if not paths:
+                return []
+            path_list="["+",".join("'" + path + "'" for path in paths)+"]"
+            where += f" AND g.catalog_path IN {path_list}"
         result=self.conn.execute(
-            f"MATCH (g:AICluster) WHERE g.parent_id='{parent}' "
+            f"MATCH (g:AICluster) WHERE {where} "
             "OPTIONAL MATCH (g)-[:CONTAINS_CLUSTER]->(child:AICluster) "
             "WITH g, count(DISTINCT child) AS child_groups "
             "OPTIONAL MATCH (g)-[:CONTAINS_MEDIA]->(m:Media) "
@@ -378,11 +385,18 @@ class GraphStore:
                          "child_groups":int(row[6] or 0),"file_count":int(row[7] or 0)})
         return rows
 
-    def ai_cluster_child_count(self, parent_id=""):
+    def ai_cluster_child_count(self, parent_id="", catalog_paths=None):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         parent=self._esc(parent_id)
+        where=f"g.parent_id='{parent}'"
+        if catalog_paths is not None:
+            paths=sorted({self._esc(path) for path in catalog_paths if str(path or "").strip()})
+            if not paths:
+                return 0
+            path_list="["+",".join("'" + path + "'" for path in paths)+"]"
+            where += f" AND g.catalog_path IN {path_list}"
         result=self.conn.execute(
-            f"MATCH (g:AICluster) WHERE g.parent_id='{parent}' RETURN count(g)"
+            f"MATCH (g:AICluster) WHERE {where} RETURN count(g)"
         )
         return int(result.get_next()[0]) if result.has_next() else 0
 
