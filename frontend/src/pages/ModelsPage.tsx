@@ -155,7 +155,7 @@ export function Models({Empty,formatBytes}:any){
    return <div className="model-config" key={key}>
     <span>{label}</span><small>{desc}</small>
     <select value={selectedName||''} onChange={e=>updateConfig(key,e.target.value)}>
-     <option value={selectedName||''}>{cfg[key]||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
+     <option value={selectedName||''}>{configuredName||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
      {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(cfg[key])).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
     </select>
     {selectedModel?<span className="badge completed">✓ Модель установлена</span>:!data.connected?<span className="badge">Статус недоступен · нет соединения</span>:<button className="subtle-btn" disabled={pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
