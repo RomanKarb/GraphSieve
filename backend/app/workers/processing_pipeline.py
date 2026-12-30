@@ -1870,7 +1870,7 @@ class ProcessingPipelineMixin:
                         media_tags = []
                 except (TypeError, ValueError):
                     media_tags = []
-                clean_tags = [str(value).strip().casefold() for value in media_tags if str(value).strip()]
+                clean_tags = [value.casefold() for value in ensure_list_of_str(media_tags, max_items=24, max_length=100)]
                 clean_note = " ".join(str(note or old_description or "").split())[:500]
                 for tag in clean_tags:
                     tag_counts[tag] += 1
@@ -1985,27 +1985,24 @@ class ProcessingPipelineMixin:
             for item in suggestions[:max_groups]:
                 if not isinstance(item, dict):
                     continue
-                name = " ".join(str(item.get("name") or "").split())[:120]
-                group_description = " ".join(str(item.get("description") or "").split())[:1200]
+                name = ensure_str(item.get("name"), max_length=120)
+                group_description = ensure_str(item.get("description"), max_length=1200)
                 if not name or not group_description:
                     continue
                 if any(marker in (name + " " + group_description).casefold() for marker in adult_markers):
                     continue
-                keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
+                keywords = ensure_list_of_str(item.get("keywords"), max_items=12, max_length=80)
                 normalized_keywords = []
                 seen_keywords = set()
                 for keyword in keywords:
-                    value = " ".join(str(keyword or "").casefold().split())[:80]
+                    value = ensure_str(keyword, max_length=80).casefold()
                     if len(value) < 3 or value in seen_keywords:
                         continue
                     seen_keywords.add(value)
                     normalized_keywords.append(value)
                 if len(normalized_keywords) < 2:
                     continue
-                try:
-                    threshold = max(0.25, min(0.75, float(item.get("threshold", 0.45))))
-                except (TypeError, ValueError):
-                    threshold = 0.45
+                threshold = ensure_float(item.get("threshold"), 0.45, minimum=0.25, maximum=0.75)
 
                 group_terms = [name.casefold(), *normalized_keywords]
                 matches = []
