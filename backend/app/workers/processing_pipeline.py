@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, hashlib, json, os, shutil, subprocess, logging
+import asyncio, hashlib, json, os, shutil, subprocess, logging, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -793,6 +793,8 @@ class ProcessingPipelineMixin:
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
+            self.ai.trace("-> Начинаю запись результата Vision в SQLite", media_id=file_id, file_name=name)
+            db_write_started = time.monotonic()
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
                 self._stage(db,job_id,media,'summarization',62)
@@ -827,6 +829,12 @@ class ProcessingPipelineMixin:
                     media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
                     media.adult_source = "ai_suspected"
                 db.commit()
+            self.ai.trace(
+                "-> Записано в БД",
+                media_id=file_id,
+                file_name=name,
+                db_commit_seconds=round(time.monotonic() - db_write_started, 3),
+            )
             if end_stage == 4:
                 self._finish_stage_slice(file_id, job_id, 4)
                 return
