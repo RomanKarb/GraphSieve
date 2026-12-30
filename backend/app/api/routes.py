@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
+from app.services.metadata import AUDIO_EXT, RAW_EXT, media_type_for_extension
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -341,6 +342,10 @@ def media_dict(f, adult_state: str = "safe"):
     if timeline_date is None:
         timeline_date=f.created_at
         if timeline_date is not None: timeline_source='imported_at'
+    try:
+        audio_meta=json.loads(getattr(f,"audio_metadata","{}") or "{}")
+    except Exception:
+        audio_meta={}
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
         "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
         "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
@@ -356,8 +361,18 @@ def media_dict(f, adult_state: str = "safe"):
         "location_label":getattr(f,"location_label",""),
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
+        "is_raw":bool(getattr(f,"is_raw",False)),
+        "audio_title":getattr(f,"audio_title",""),"audio_artist":getattr(f,"audio_artist",""),
+        "audio_album":getattr(f,"audio_album",""),"audio_genre":getattr(f,"audio_genre",""),
+        "audio_year":getattr(f,"audio_year",None),"audio_bitrate":getattr(f,"audio_bitrate",0),
+        "audio_sample_rate":getattr(f,"audio_sample_rate",0),"audio_channels":getattr(f,"audio_channels",0),
+        "audio_bpm":getattr(f,"audio_bpm",None),"audio_key":getattr(f,"audio_key",""),
+        "audio_scale":getattr(f,"audio_scale",""),"audio_rms":getattr(f,"audio_rms",0.0),
+        "audio_spectral_centroid":getattr(f,"audio_spectral_centroid",0.0),
+        "audio_kind":getattr(f,"audio_kind",""),"audio_mood":getattr(f,"audio_mood",""),
+        "audio_metadata":audio_meta,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
+        "thumbnail_url":(f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail and (f.media_type=='video' or Path(f.thumbnail).suffix.lower()=='.webp') else f'/api/media/{f.id}/preview'),"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -407,6 +422,7 @@ def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depend
     errors=media_count(MediaFile.status=='error')
     photos=media_count(MediaFile.media_type=='image')
     videos=media_count(MediaFile.media_type=='video')
+    audios=media_count(MediaFile.media_type=='audio')
     size=count(select(func.sum(MediaFile.size)).where(*media_filters))
     catalogs=count(select(func.count(Catalog.id)).where(*catalog_filters))
     if actor.role=='owner':
@@ -419,7 +435,7 @@ def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depend
     faces=count(select(func.sum(MediaFile.face_count)).where(*media_filters))
     duplicates=media_count(MediaFile.duplicate_of.is_not(None))
     return {"total":total,"completed":completed,"pending":pending,"processing":processing,"errors":errors,"photos":photos,"videos":videos,
-        "size":size,"catalogs":catalogs,"groups":groups,"events":events,"faces":faces,"duplicates":duplicates,
+        "size":size,"catalogs":catalogs,"groups":groups,"events":events,"faces":faces,"duplicates":duplicates,"audios":audios,
         "processor":{"running":processor.running,"paused":processor.paused,"stop_requested":processor.stop_requested,"current":processor.current}}
 
 @router.get('/system')
@@ -1811,7 +1827,7 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
     if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
-    if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
+    if type in ('image','video','audio'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
     if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
     if date:
@@ -1827,7 +1843,10 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
         if date_from: stmt=stmt.where(effective>=date_from)
         if date_to: stmt=stmt.where(effective<=date_to)
     if q:
-        term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
+        term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),
+            MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),
+            MediaFile.path.ilike(term),MediaFile.audio_title.ilike(term),MediaFile.audio_artist.ilike(term),
+            MediaFile.audio_album.ilike(term),MediaFile.audio_genre.ilike(term),MediaFile.audio_mood.ilike(term)))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
     stmt=stmt.order_by(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at).desc(),MediaFile.id.desc())
     # Iterate in bounded batches so hidden collections are filtered server-side without loading an entire archive.

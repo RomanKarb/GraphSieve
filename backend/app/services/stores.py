@@ -165,6 +165,12 @@ class GraphStore:
                 "CREATE NODE TABLE IF NOT EXISTS AIGroupNode(id STRING, name STRING, PRIMARY KEY(id))",
                 "CREATE NODE TABLE IF NOT EXISTS MediaTypeNode(name STRING, PRIMARY KEY(name))",
                 "CREATE NODE TABLE IF NOT EXISTS TranscriptSegmentNode(id STRING, start_seconds DOUBLE, end_seconds DOUBLE, text STRING, speaker STRING, PRIMARY KEY(id))",
+                "CREATE NODE TABLE IF NOT EXISTS ArtistNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS GenreNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS MoodNode(name STRING, PRIMARY KEY(name))",
+                "CREATE REL TABLE IF NOT EXISTS FEATURED_ARTIST(FROM Media TO ArtistNode)",
+                "CREATE REL TABLE IF NOT EXISTS IN_GENRE(FROM Media TO GenreNode)",
+                "CREATE REL TABLE IF NOT EXISTS HAS_MOOD(FROM Media TO MoodNode)",
                 "CREATE REL TABLE IF NOT EXISTS ABOUT(FROM Media TO Topic)",
                 "CREATE REL TABLE IF NOT EXISTS IN_CATALOG(FROM Media TO CatalogNode)",
                 "CREATE REL TABLE IF NOT EXISTS IN_EVENT(FROM Media TO EventNode)",
@@ -234,7 +240,7 @@ class GraphStore:
         self.conn.execute(f"MERGE (g:GroupNode {{id:'{gid}'}}) SET g.name='{name}'")
         self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (g:GroupNode {{id:'{gid}'}}) MERGE (m)-[:IN_GROUP]->(g)")
     def add_multimodal_context(self, media_id, *, people=None, location=None, folder=None,
-                               groups=None, media_type="", transcript_segments=None):
+                               groups=None, media_type="", transcript_segments=None, audio_context=None):
         """Upsert entities and only refresh the relationship families supplied by the caller."""
         if not self.conn:
             raise RuntimeError("Kuzu is not connected")
@@ -251,6 +257,9 @@ class GraphStore:
             self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:OF_TYPE]->() DELETE r")
         if transcript_segments is not None:
             self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:HAS_TRANSCRIPT]->() DELETE r")
+        if audio_context is not None:
+            for relation in ('FEATURED_ARTIST','IN_GENRE','HAS_MOOD'):
+                self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
 
         for person in people or []:
             pid, name = self._esc(person.get("id")), self._esc(person.get("name"))
@@ -302,6 +311,20 @@ class GraphStore:
             kind = self._esc(media_type)
             self.conn.execute(f"MERGE (t:MediaTypeNode {{name:'{kind}'}})")
             self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (t:MediaTypeNode {{name:'{kind}'}}) MERGE (m)-[:OF_TYPE]->(t)")
+
+        if audio_context is not None:
+            artist = self._esc(audio_context.get("artist"))
+            genre = self._esc(audio_context.get("genre"))
+            mood = self._esc(audio_context.get("mood"))
+            if artist:
+                self.conn.execute(f"MERGE (a:ArtistNode {{name:'{artist}'}})")
+                self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (a:ArtistNode {{name:'{artist}'}}) MERGE (m)-[:FEATURED_ARTIST]->(a)")
+            if genre:
+                self.conn.execute(f"MERGE (g:GenreNode {{name:'{genre}'}})")
+                self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (g:GenreNode {{name:'{genre}'}}) MERGE (m)-[:IN_GENRE]->(g)")
+            if mood:
+                self.conn.execute(f"MERGE (v:MoodNode {{name:'{mood}'}})")
+                self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (v:MoodNode {{name:'{mood}'}}) MERGE (m)-[:HAS_MOOD]->(v)")
 
         for segment in transcript_segments or []:
             sid = self._esc(segment.get("id"))

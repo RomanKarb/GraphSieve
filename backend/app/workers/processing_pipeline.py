@@ -6,18 +6,20 @@ from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord
-from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
+from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
 from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
 from app.services.multimodal import parse_transcript_segments
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
-from app.services.advanced_media import scene_frames
+from app.services.advanced_media import scene_frames, save_compact_preview, open_media_image
 from app.services.face_engine import persist_face_detections
 from app.services.modules import module_registry
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
+AUDIO = AUDIO_EXT
+RAW = RAW_EXT
 logger = logging.getLogger(__name__)
 
 class ProcessingYield(Exception):
@@ -336,13 +338,44 @@ class ProcessingPipelineMixin:
             pass
 
     def _thumbnail_image(self, path, file_id):
-        thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'; thumb_dir.mkdir(parents=True,exist_ok=True)
-        target=thumb_dir/f'{file_id}.jpg'
-        with Image.open(path) as im:
-            im=ImageOps.exif_transpose(im); im.thumbnail((720,720))
-            if im.mode not in ('RGB','L'): im=im.convert('RGB')
-            im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+        """Generate the 360px gallery thumbnail; RAW uses the embedded JPEG whenever available."""
+        thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'
+        thumb_dir.mkdir(parents=True,exist_ok=True)
+        target=thumb_dir/f'{file_id}.webp'
+        with open_media_image(path) as source:
+            image=ImageOps.exif_transpose(source)
+            image.thumbnail((360,360),Image.Resampling.LANCZOS)
+            if image.mode not in ('RGB','L'):
+                image=image.convert('RGB')
+            image.save(target,'WEBP',quality=72,method=4)
         return target.name
+
+    def _analysis_preview(self, path, file_id):
+        """Persist a bounded <=768px WebP for Vision, OCR, faces and SigLIP."""
+        target=resolve_data_path(settings.data_dir)/'thumbnails'/f'{file_id}.analysis.webp'
+        if not target.is_file():
+            save_compact_preview(path,target,max_side=768,quality=76)
+        return str(target)
+
+    def _thumbnail_audio(self, path, file_id, cover_art=None):
+        """Store embedded album art as a compact WebP."""
+        if not cover_art:
+            return ''
+        from io import BytesIO
+        thumb_dir=resolve_data_path(settings.data_dir)/'thumbnails'
+        thumb_dir.mkdir(parents=True,exist_ok=True)
+        target=thumb_dir/f'{file_id}.webp'
+        try:
+            with Image.open(BytesIO(cover_art)) as source:
+                image=ImageOps.exif_transpose(source)
+                image.thumbnail((360,360),Image.Resampling.LANCZOS)
+                if image.mode not in ('RGB','L'):
+                    image=image.convert('RGB')
+                image.save(target,'WEBP',quality=72,method=4)
+            return target.name
+        except Exception as exc:
+            logger.info("Embedded album artwork unavailable for %s: %s",path,exc)
+            return ''
 
     def _thumbnail_video(self, path, file_id):
         """Create a lightweight poster frame before video scene/OCR analysis."""
@@ -378,7 +411,7 @@ class ProcessingPipelineMixin:
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
             # Bump this whenever the order or semantics of the analysis pipeline changes.
             # Older "completed" records must not be skipped under the new evidence-first flow.
-            pipeline_version = "whisper-ocr-before-ollama-v4-streaming-vision"
+            pipeline_version = "raw-webp360-audio-passport-v1"
             model_fingerprint=hashlib.sha256((
                 f"{pipeline_version}|{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
                 f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
@@ -405,6 +438,19 @@ class ProcessingPipelineMixin:
                 media.date_source=meta.get('date_source','unknown')
                 media.duration=float(meta.get('duration') or 0)
                 media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
+                media.is_raw=bool(meta.get('is_raw') or ext in RAW)
+                audio_meta = meta.get('audio') or {}
+                if ext in AUDIO:
+                    media.audio_title=str(audio_meta.get('title') or name)[:512]
+                    media.audio_artist=str(audio_meta.get('artist') or '')[:512]
+                    media.audio_album=str(audio_meta.get('album') or '')[:512]
+                    media.audio_genre=str(audio_meta.get('genre') or '')[:255]
+                    try: media.audio_year=int(str(audio_meta.get('year') or '')[:4]) or None
+                    except (TypeError, ValueError): media.audio_year=None
+                    media.audio_bitrate=int(audio_meta.get('bitrate') or 0)
+                    media.audio_sample_rate=int(audio_meta.get('sample_rate') or 0)
+                    media.audio_channels=int(audio_meta.get('channels') or 0)
+                    media.audio_metadata=json.dumps({k:v for k,v in audio_meta.items() if k != 'cover_art'},ensure_ascii=False)
                 media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
                 if (
                     settings.enable_reverse_geocoding and media.gps_lat is not None and
@@ -423,7 +469,11 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
             else:
                 meta={'taken_at':media.taken_at,'duration':media.duration,'width':media.width,
-                      'height':media.height,'gps_lat':media.gps_lat,'gps_lon':media.gps_lon}
+                      'height':media.height,'gps_lat':media.gps_lat,'gps_lon':media.gps_lon,
+                      'is_raw':bool(getattr(media,'is_raw',False))}
+                if media.media_type == 'audio':
+                    try: meta['audio']=json.loads(media.audio_metadata or '{}')
+                    except Exception: meta['audio']={}
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
@@ -482,6 +532,7 @@ class ProcessingPipelineMixin:
                         preview_db.commit()
             else:
                 thumbnail=media.thumbnail or ''
+            analysis_preview = self._analysis_preview(path,file_id)
             if end_stage == 2:
                 self._finish_stage_slice(file_id, job_id, 2)
                 return
@@ -491,7 +542,7 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         ocr_label="OCR — выполнение" if self._ocr_is_enabled() else "OCR отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,path)
+                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,analysis_preview)
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
@@ -505,7 +556,7 @@ class ProcessingPipelineMixin:
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
-                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
+                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, analysis_preview, media_id=file_id, frame_time=None)
                     if face_status != "completed":
                         raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
                 else:
@@ -541,7 +592,7 @@ class ProcessingPipelineMixin:
                     image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
                 with scheduler.inference_lock():
                     result=await self.ai.describe_image(
-                        path, context=image_context, media_id=file_id, file_name=name,
+                        analysis_preview, context=image_context, media_id=file_id, file_name=name,
                         is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
                     )
                 await self._pause_checkpoint()
@@ -642,11 +693,137 @@ class ProcessingPipelineMixin:
             if end_stage == 3:
                 self._finish_stage_slice(file_id, job_id, 3)
                 return
-        else:
-            raise ValueError(f'Неподдерживаемый тип файла: {ext}')
+        elif ext in AUDIO:
+            from app.services.audio_analysis import analyze_audio, extract_audio_metadata
+            audio_info = dict(meta.get('audio') or {})
+            if start_stage > 1 or not audio_info.get('cover_art'):
+                try:
+                    audio_fresh = await asyncio.to_thread(extract_audio_metadata,path)
+                    audio_info = {**audio_fresh, **audio_info}
+                except Exception:
+                    pass
+            if start_stage <= 2 and end_stage >= 2:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'preprocessing',12,
+                                    stage_label="Обложка и подготовка аудиофайла")
+                thumbnail = await asyncio.to_thread(self._thumbnail_audio,path,file_id,audio_info.get('cover_art'))
+                with SessionLocal() as preview_db:
+                    preview_media=preview_db.get(MediaFile,file_id)
+                    if preview_media:
+                        preview_media.thumbnail=thumbnail
+                        preview_db.commit()
+            else:
+                thumbnail=media.thumbnail or ''
+            if end_stage == 2:
+                self._finish_stage_slice(file_id,job_id,2)
+                return
+
+            if start_stage <= 3 and end_stage >= 3:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'transcription',24,
+                                    stage_label="VAD и акустический анализ · фрагмент до 30 секунд")
+                audio_analysis = await asyncio.to_thread(analyze_audio,path,30)
+                audio_info.update({k:v for k,v in audio_analysis.items() if k != 'cover_art'})
+                has_voice = bool(audio_analysis.get('has_voice'))
+                if has_voice and self._whisper_is_enabled():
+                    try:
+                        transcript = await self._transcribe(path)
+                    finally:
+                        await asyncio.to_thread(self._release_whisper_model)
+                else:
+                    transcript = ''
+                with SessionLocal() as evidence_db:
+                    evidence_media=evidence_db.get(MediaFile,file_id)
+                    if evidence_media:
+                        evidence_media.transcript=transcript or ''
+                        evidence_db.query(TranscriptSegment).filter(TranscriptSegment.media_id==file_id).delete(synchronize_session=False)
+                        for segment in parse_transcript_segments(file_id,transcript):
+                            evidence_db.add(TranscriptSegment(**segment))
+                        evidence_media.audio_bpm=audio_analysis.get('bpm')
+                        evidence_media.audio_key=str(audio_analysis.get('key') or '')
+                        evidence_media.audio_scale=str(audio_analysis.get('scale') or '')
+                        evidence_media.audio_rms=float(audio_analysis.get('rms') or 0)
+                        evidence_media.audio_spectral_centroid=float(audio_analysis.get('spectral_centroid') or 0)
+                        evidence_media.audio_kind=str(audio_analysis.get('audio_kind') or '')
+                        evidence_media.audio_metadata=json.dumps({k:v for k,v in audio_info.items() if k != 'cover_art'},ensure_ascii=False)
+                        evidence_media.audio_title=str(audio_info.get('title') or name)[:512]
+                        evidence_media.audio_artist=str(audio_info.get('artist') or '')[:512]
+                        evidence_media.audio_album=str(audio_info.get('album') or '')[:512]
+                        evidence_media.audio_genre=str(audio_info.get('genre') or '')[:255]
+                        try: evidence_media.audio_year=int(str(audio_info.get('year') or '')[:4]) or None
+                        except (TypeError,ValueError): evidence_media.audio_year=None
+                        evidence_media.audio_bitrate=int(audio_info.get('bitrate') or 0)
+                        evidence_media.audio_sample_rate=int(audio_info.get('sample_rate') or 0)
+                        evidence_media.audio_channels=int(audio_info.get('channels') or 0)
+                        evidence_db.commit()
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        if has_voice and self._whisper_is_enabled():
+                            label="VAD: голос обнаружен · Whisper завершён" if transcript else "VAD: голос обнаружен · речь не распознана"
+                        elif has_voice:
+                            label="VAD: голос обнаружен · Whisper отключён — пропуск"
+                        else:
+                            label="VAD: речь не обнаружена · Whisper пропущен"
+                        self._stage(stage_db,job_id,stage_media,'transcription',30,stage_label=label)
+                await self._pause_checkpoint()
+            else:
+                try:
+                    audio_info = {**json.loads(media.audio_metadata or '{}'), **audio_info}
+                except Exception:
+                    pass
+                transcript=media.transcript or ''
+
+            if start_stage <= 4 and end_stage >= 4:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'visual_analysis',48,
+                                    stage_label="AI-паспорт аудио · жанр, настроение и теги")
+                with SessionLocal() as audio_db:
+                    audio_media=audio_db.get(MediaFile,file_id)
+                    if audio_media:
+                        audio_info = {**audio_info, 'bpm':audio_media.audio_bpm,
+                            'key':audio_media.audio_key,'scale':audio_media.audio_scale,
+                            'rms':audio_media.audio_rms,
+                            'spectral_centroid':audio_media.audio_spectral_centroid,
+                            'audio_kind':audio_media.audio_kind}
+                try:
+                    result = await self.ai.describe_audio(audio_info,transcript,context)
+                except Exception as audio_ai_error:
+                    logger.warning("Audio LLM passport unavailable for %s: %s",name,audio_ai_error)
+                    genre=str(audio_info.get('genre') or '')
+                    mood="речь" if audio_info.get('audio_kind')=="speech" else "не определено"
+                    result={'description':" · ".join(filter(None,[
+                        str(audio_info.get('title') or name),str(audio_info.get('artist') or ''),
+                        genre,f"{audio_info.get('bpm')} BPM" if audio_info.get('bpm') else '',
+                        transcript[:500]])),
+                        'objects':[],'tags':[x for x in [genre,mood,str(audio_info.get('audio_kind') or '')] if x],
+                        'scene':'аудио','media_type':str(audio_info.get('audio_kind') or 'audio'),
+                        'mood':mood,'genre':genre,'visible_text':'',
+                        'adult_content':False,'adult_confidence':0.0,'adult_reason':''}
+                result['media_type'] = str(result.get('media_type') or audio_info.get('audio_kind') or 'audio')
+                if audio_info.get('genre'):
+                    result['tags'] = list(dict.fromkeys((result.get('tags') or []) + [str(audio_info['genre'])]))
+            else:
+                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "media_type":media.ai_media_type or str(audio_info.get('audio_kind') or 'audio'),
+                        "visible_text":"", "adult_content":bool(media.is_adult),
+                        "adult_confidence":float(media.adult_confidence or 0),
+                        "adult_reason":media.adult_reason or ""}
 
         description=(result.get('description') or '').strip()
-        all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
+        audio_text = ""
+        if ext in AUDIO:
+            audio_text = " ".join(str(audio_info.get(key) or "") for key in
+                ("title","artist","album","genre","year","audio_kind","bpm","key","scale"))
+            audio_text += " " + str(result.get('mood') or "")
+        all_text='\n'.join(x for x in [description, ocr, transcript, audio_text, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
@@ -659,7 +836,11 @@ class ProcessingPipelineMixin:
                 media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
-                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('видеозапись' if ext in VIDEO else 'фото'))[:80]
+                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('видеозапись' if ext in VIDEO else 'аудио' if ext in AUDIO else 'фото'))[:80]
+                if ext in AUDIO:
+                    media.audio_mood=str(result.get('mood') or media.audio_mood or '')[:255]
+                    if result.get('genre'):
+                        media.audio_genre=str(result.get('genre'))[:255]
                 media.thumbnail=thumbnail
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
@@ -791,8 +972,19 @@ class ProcessingPipelineMixin:
                         "Тип: "+ai_media_type,
                     ]))
                     payload={
-                        "path":path,"name":name,"type":'video' if ext in VIDEO else 'image',
-                        "media_type":ai_media_type,"tags":result.get('tags') or [],
+                        "path":path,"name":name,"type":'audio' if ext in AUDIO else 'video' if ext in VIDEO else 'image',
+                        "media_type":'audio' if ext in AUDIO else ai_media_type,"ai_media_type":ai_media_type,
+                        "tags":result.get('tags') or [],
+                        "audio":({
+                            "title":context_media.audio_title,"artist":context_media.audio_artist,
+                            "album":context_media.audio_album,"genre":context_media.audio_genre,
+                            "year":context_media.audio_year,"bitrate":context_media.audio_bitrate,
+                            "sample_rate":context_media.audio_sample_rate,"channels":context_media.audio_channels,
+                            "bpm":context_media.audio_bpm,"key":context_media.audio_key,
+                            "scale":context_media.audio_scale,"rms":context_media.audio_rms,
+                            "spectral_centroid":context_media.audio_spectral_centroid,
+                            "kind":context_media.audio_kind,"mood":context_media.audio_mood,
+                        } if context_media and ext in AUDIO else {}),
                         "catalog":catalog_name,"folder":folder,"folder_path":folder["path"],
                         "description":description[:4000],"ocr_text":ocr[:8000],
                         "transcript":transcript[:8000],"transcript_segments":transcript_segments[:200],
@@ -873,8 +1065,12 @@ class ProcessingPipelineMixin:
                 location=location,
                 folder=folder,
                 groups=rich_groups,
-                media_type=ai_media_type,
+                media_type=('audio' if ext in AUDIO else ai_media_type),
                 transcript_segments=transcript_segments,
+                audio_context=({
+                    "artist":context_media.audio_artist,"genre":context_media.audio_genre,
+                    "mood":context_media.audio_mood,
+                } if context_media and ext in AUDIO else None),
             )
         except Exception as exc:
             raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
@@ -900,7 +1096,7 @@ class ProcessingPipelineMixin:
                 complete_db.commit()
         try:
             from app.services.realtime import hub
-            hub.publish_threadsafe({'type':'library.changed','reason':'media-analysis-complete','catalogs':[],'files':[{'id':file_id,'path':path,'name':name,'media_type':'video' if ext in VIDEO else 'image'}]})
+            hub.publish_threadsafe({'type':'library.changed','reason':'media-analysis-complete','catalogs':[],'files':[{'id':file_id,'path':path,'name':name,'media_type':'audio' if ext in AUDIO else 'video' if ext in VIDEO else 'image'}]})
         except Exception:
             pass
 

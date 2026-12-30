@@ -15,10 +15,10 @@ from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Catalog, MediaFile, Job, HashJob, Group, GroupFile
 from app.workers.hash_worker import hash_worker
-from app.services.metadata import IMAGE_EXT, VIDEO_EXT
+from app.services.metadata import IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, media_type_for_extension
 from app.workers.processor import processor
 
-MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
+MEDIA_EXT = IMAGE_EXT | VIDEO_EXT | AUDIO_EXT
 SKIP_DIRS = {
     "$recycle.bin", "system volume information", "windows", "program files", "program files (x86)",
     "programdata", "recovery", "perflogs", "appdata", "node_modules", ".git", ".venv",
@@ -184,7 +184,7 @@ class DiscoveryManager:
                         media.status = 'pending'; media.progress = 0; media.error = ''; media.stage = 'hashing'; media.sha256 = None; media.fast_hash = None; media.content_fingerprint = ''; media.hash_status = 'pending'; media.analysis_fingerprint = ''; media.analyzed_at = None
                         db.query(Job).filter(Job.file_id == media.id, Job.status.in_(['queued', 'error'])).delete(synchronize_session=False)
                 else:
-                    kind = 'video' if path.suffix.lower() in VIDEO_EXT else 'image'
+                    kind = media_type_for_extension(path.suffix.lower())
                     media = MediaFile(path=resolved, name=path.name, extension=path.suffix.lower(), media_type=kind,
                                       size=stat.st_size, mtime=stat.st_mtime, status='pending', is_missing=False)
                     db.add(media); db.flush()

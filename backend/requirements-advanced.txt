@@ -5,3 +5,8 @@ transformers>=4.45,<5
 # Install a compatible torch build from https://pytorch.org/get-started/locally/
 # NudeNet has additional runtime/model requirements and downloads its detector weights on first use.
 nudenet>=3.4,<4
+
+# Optional camera RAW decoder; kept out of the default install to avoid native-wheel issues in CI.
+rawpy>=0.21,<0.26
+# Optional VAD gate for skipping Whisper on instrumental audio.
+webrtcvad-wheels>=2.0.14,<3

@@ -9,6 +9,47 @@ from app.services.modules import module_registry
 _NUDE_LOCK=threading.RLock()
 _NUDE_DETECTOR=None
 
+def open_media_image(path: str):
+    """Open a normal or RAW photo without forcing a full-resolution RAW decode when a JPEG preview exists."""
+    from io import BytesIO
+    from PIL import Image
+    from app.services.metadata import RAW_EXT
+    source = Path(path)
+    if source.suffix.lower() not in RAW_EXT:
+        return Image.open(source)
+    try:
+        import rawpy
+    except Exception as exc:
+        raise RuntimeError("Для RAW-файла нужен необязательный модуль rawpy (LibRaw). Установи его в Настройки → Модули.") from exc
+    with rawpy.imread(str(source)) as raw:
+        try:
+            thumb = raw.extract_thumb()
+            if thumb.format == rawpy.ThumbFormat.JPEG:
+                with Image.open(BytesIO(thumb.data)) as image:
+                    return image.copy()
+            if thumb.format == rawpy.ThumbFormat.BITMAP:
+                return Image.fromarray(thumb.data)
+        except (rawpy.LibRawNoThumbnailError, AttributeError, ValueError):
+            pass
+        # Half-size demosaic is only used when the camera did not embed a JPEG preview.
+        import numpy as np
+        return Image.fromarray(raw.postprocess(half_size=True, use_camera_wb=True, output_bps=8).astype(np.uint8))
+
+
+def save_compact_preview(path: str, output_path: str | Path, *, max_side: int = 768, quality: int = 76) -> str:
+    """Create a bounded WebP preview for all downstream image models and OCR."""
+    from PIL import ImageOps
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open_media_image(path) as source:
+        image = ImageOps.exif_transpose(source)
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        image.save(target, "WEBP", quality=quality, method=4)
+    return str(target)
+
+
 
 def perceptual_hash(path: str) -> str | None:
     try:

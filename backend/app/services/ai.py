@@ -574,6 +574,54 @@ class OllamaService:
                 return data
         except Exception: pass
         return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','media_type':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
+    async def describe_audio(self, metadata: dict, transcript: str = "", context: str = "") -> dict:
+        """Create a concise semantic passport from audio facts and optional ASR text."""
+        facts = {
+            "title": metadata.get("title"), "artist": metadata.get("artist"),
+            "album": metadata.get("album"), "genre_tag": metadata.get("genre"),
+            "year": metadata.get("year"), "duration_seconds": metadata.get("duration"),
+            "bpm": metadata.get("bpm"), "key": metadata.get("key"),
+            "scale": metadata.get("scale"), "rms_energy": metadata.get("rms"),
+            "spectral_centroid_hz": metadata.get("spectral_centroid"),
+            "voice_detected": metadata.get("has_voice"),
+            "voice_activity_ratio": metadata.get("voice_activity_ratio"),
+            "technical_audio_kind": metadata.get("audio_kind"),
+        }
+        prompt = (
+            "Составь короткий семантический паспорт аудиофайла для поиска в личной медиатеке. "
+            "Опирайся только на переданные факты и текст транскрипции. Не выдумывай исполнителя, "
+            "жанр, события или смысл, которых нет в данных. Различай музыку, инструментал, речь, "
+            "подкаст/разговор и звуковой эффект. Верни строго JSON с полями: description "
+            "(1-3 предложения по-русски), mood (короткое настроение/вайб), genre (вероятный жанр "
+            "только при наличии оснований), tags (массив до 12 коротких поисковых тегов), "
+            "media_type (music, instrumental, speech, podcast, sound_effect или audio). "
+            "Для речи кратко опиши тему только по транскрипции. Для музыки используй BPM, "
+            "тональность, энергию и спектральную яркость как подсказки, а не как доказательство жанра.\n"
+            f"Факты: {json.dumps(facts, ensure_ascii=False)}\n"
+            f"Контекст файла: {str(context or '')[:1200]}\n"
+            f"Транскрипция (может быть пустой): {str(transcript or '')[:10000]}"
+        )
+        raw = await self.chat([{"role": "user", "content": prompt}], model=settings.text_model)
+        result = self.parse_json(raw)
+        result.setdefault("description", "")
+        result.setdefault("objects", [])
+        result.setdefault("scene", "аудио")
+        result.setdefault("visible_text", "")
+        result.setdefault("adult_content", False)
+        result.setdefault("adult_confidence", 0.0)
+        result.setdefault("adult_reason", "")
+        if not isinstance(result.get("tags"), list):
+            result["tags"] = []
+        if not result.get("description"):
+            result["description"] = " ".join(
+                str(value) for value in (metadata.get("title"), metadata.get("artist"),
+                                         metadata.get("genre"), transcript[:300]) if value
+            ) or "Аудиофайл без описания."
+        result["tags"] = [str(tag)[:80] for tag in result["tags"][:12] if str(tag).strip()]
+        result["mood"] = str(result.get("mood") or "")[:255]
+        result["genre"] = str(result.get("genre") or metadata.get("genre") or "")[:255]
+        return result
+
     async def embed(self,text:str,model:str|None=None):
         selected_model=model or settings.embedding_model
         async with httpx.AsyncClient(timeout=180) as client:
