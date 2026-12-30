@@ -50,6 +50,12 @@ class OCRTests(unittest.TestCase):
         self.assertGreater(mixed["mixed_script_ratio"], 0.0)
         self.assertGreater(clean["score"], mixed["score"])
 
+        latin_substitution = _ocr_quality(
+            "ОТПРАВЛЕНИЕ OTIPABIEHHE ПАСПОРТ",
+            [{"text": "ОТПРАВЛЕНИЕ OTIPABIEHHE ПАСПОРТ", "confidence": 0.99}],
+        )
+        self.assertGreater(latin_substitution["latin_only_ratio"], 0.0)
+
     def test_dot_matrix_preprocessing_variants_keep_bounded_source_dimensions(self):
         import numpy as np
         from app.services.analysis import _ocr_preprocessing_variants
