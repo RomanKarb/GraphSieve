@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 
-from app.db.database import SessionLocal, get_db
+from app.db.database import get_db
 from app.db.models import Catalog, MediaFile
 from app.security.auth import require_user, require_admin
 from app.services.content_access import _has_adult_marker
@@ -130,7 +130,7 @@ async def start_graph_build(payload: dict | None = None):
 
 
 @router.post("/graph/build/stop", dependencies=[Depends(require_admin)])
-def stop_graph_build():
+async def stop_graph_build():
     return graph_intelligence.stop()
 
 
