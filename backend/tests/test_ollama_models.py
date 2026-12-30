@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock
 
-from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches
-from app.api import routes
+from app.services.ai import (
+    OllamaService,
+    normalize_ollama_model_name,
+    ollama_error_message,
+    ollama_model_matches,
+)
 
 
 class OllamaModelNameTests(unittest.TestCase):
@@ -21,60 +24,41 @@ class OllamaModelNameTests(unittest.TestCase):
         self.assertTrue(ollama_model_matches("  Nomic-Embed-Text:latest ", "nomic-embed-text"))
 
 
-class _TagsResponse:
-    status_code = 200
+class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preflight_accepts_installed_latest_alias(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text:latest"}])
 
-    def raise_for_status(self):
-        return None
+        result = await service.preflight("nomic-embed-text")
 
-    def json(self):
-        return {"models": [{"name": "nomic-embed-text:latest", "size": 1}]}
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["models"], ["nomic-embed-text:latest"])
+        service.refresh_base.assert_called_once()
 
+    async def test_preflight_accepts_bare_installed_name_for_latest_config(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text"}])
 
-class _AlreadyInstalledClient:
-    def __init__(self, *args, **kwargs):
-        self.get_calls = []
-        self.pull_called = False
+        result = await service.preflight("nomic-embed-text:latest")
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def get(self, url):
-        self.get_calls.append(url)
-        return _TagsResponse()
-
-    def stream(self, *args, **kwargs):
-        self.pull_called = True
-        raise AssertionError("Ollama /api/pull must not run for an installed model")
+        self.assertTrue(result["ok"])
 
 
-class OllamaPullPreflightTests(unittest.IsolatedAsyncioTestCase):
-    async def test_installed_latest_alias_skips_pull_and_returns_already_installed(self):
-        client = _AlreadyInstalledClient()
-        service = SimpleNamespace(base="http://127.0.0.1:11434")
-        with (
-            patch.object(routes, "OllamaService", return_value=service),
-            patch.object(routes.httpx, "AsyncClient", return_value=client),
-            patch("app.services.realtime.hub.publish", new_callable=AsyncMock) as publish,
-        ):
-            result = await routes.pull_model({"name": "nomic-embed-text"})
-
-        self.assertEqual(client.get_calls, ["http://127.0.0.1:11434/api/tags"])
-        self.assertFalse(client.pull_called)
-        self.assertEqual(result["status"], "already_installed")
-        self.assertEqual(result["installed_name"], "nomic-embed-text:latest")
-        publish.assert_awaited_once()
-        self.assertEqual(publish.await_args.args[0]["status"], "already_installed")
-
+class OllamaNetworkMessageTests(unittest.TestCase):
     def test_dns_errors_are_translated_to_actionable_russian_message(self):
-        message = routes._friendly_ollama_pull_error(
+        message = ollama_error_message(
             RuntimeError("lookup registry.ollama.ai: no such host")
         )
         self.assertIn("DNS", message)
         self.assertIn("VPN", message)
+
+    def test_connection_errors_do_not_expose_transport_traceback(self):
+        message = ollama_error_message(RuntimeError("Не удалось подключиться к серверу Ollama."))
+        self.assertEqual(message, "Не удалось подключиться к серверу Ollama.")
 
 
 if __name__ == "__main__":
