@@ -29,7 +29,7 @@ def _ensure_ocr_resolution(image):
     from PIL import Image
     width, height = image.size
     longest = max(width, height)
-    if 640 <= longest < 1600:
+    if 0 < longest < 1600:
         target = 1600 if longest >= 1000 else 1280
         scale = min(2.0, target / max(1, longest))
         if scale > 1:
@@ -64,7 +64,7 @@ def _rapid_ocr_engine():
             raise RuntimeError(f"Файл кириллической модели OCR не найден: {model_path}")
         from rapidocr_onnxruntime import RapidOCR
         # Override recognition only; keep RapidOCR's standard detector and angle classifier.
-        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path))
+        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path), det_limit_side_len=1600)
         return _RAPID_OCR
 
 
