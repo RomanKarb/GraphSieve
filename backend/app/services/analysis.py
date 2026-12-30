@@ -517,7 +517,7 @@ def _rapid_ocr_engine(use_cuda: bool | None = None):
             "Det.limit_type": "max",
             "Det.unclip_ratio": OCR_DET_UNCLIP_RATIO,
             "Rec.engine_type": "onnxruntime",
-            "Rec.lang_type": "ru",
+            "Rec.lang_type": "cyrillic",
             "Rec.ocr_version": "PP-OCRv5",
             "Rec.model_type": "mobile",
             "Rec.model_path": str(model_path),
