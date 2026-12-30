@@ -22,6 +22,12 @@ Browser (desktop / phone on trusted LAN)
 
 The Windows launcher supervises the backend and frontend preview processes. The browser talks to the client port. In the LAN mode, the client preview server is the LAN entry point; the backend API is intended to remain bound to loopback.
 
+## Code modules
+
+The frontend keeps the application shell and shared page routing in `frontend/src/App.tsx`. Shared page identifiers, navigation labels and page subtitles live in `frontend/src/navigation.ts`. Large interactive screens are separated into `frontend/src/pages/` (processing, model management, knowledge graph and map), while gallery image caching, lazy loading and the media viewer live in `frontend/src/components/PhotoArchive.tsx`. The stylesheet entry point imports ordered files from `frontend/src/styles/` so feature styles can evolve independently without changing cascade order.
+
+The backend worker is split by responsibility: `backend/app/workers/processor.py` owns queue lifecycle, pause/resume and job orchestration; `backend/app/workers/processing_pipeline.py` contains per-file stage execution, durable stage checkpoints, video analysis, grouping and indexing. The cached OpenStreetMap tile endpoint is isolated in `backend/app/api/map_routes.py`; the main API router includes it alongside the remaining API route groups.
+
 ## Data responsibilities
 
 - **SQLite / SQLAlchemy:** users, sessions, catalogs, media records, groups, jobs, and application metadata.
