@@ -70,7 +70,11 @@ def reverse_geocode(latitude: float, longitude: float) -> dict[str, str] | None:
             _LAST_REQUEST = time.monotonic()
             return None
 
+    if not isinstance(payload, dict):
+        return None
     address = payload.get("address") or {}
+    if not isinstance(address, dict):
+        address = {}
     result = {
         "country": str(address.get("country") or "")[:120],
         "region": str(

@@ -3694,9 +3694,18 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     ]
 
     entity_terms=[p.name for p in matched_people]+[g.name for g in matched_groups]+[c.name for c in matched_catalogs]+matched_locations
-    for entity in sorted(set(entity_terms),key=len,reverse=True):
-        term_without= re.sub(re.escape(entity),' ',term,flags=re.IGNORECASE)
-        term=term_without
+    entity_stems=set()
+    for entity in entity_terms:
+        entity_stems.update(
+            _russian_stem(token)
+            for token in re.findall(r'[^\\W_]+',str(entity).casefold(),flags=re.UNICODE)
+        )
+        term=re.sub(re.escape(entity),' ',term,flags=re.IGNORECASE)
+    # Remove inflected variants of recognized entity words as well as exact spellings.
+    term=' '.join(
+        word for word in term.split()
+        if _russian_stem(re.sub(r'[^\\w-]','',word)) not in entity_stems
+    )
     core=term
     if inferred_video:
         core=re.sub(r'\b(видео|видеозапись|ролик)\b',' ',core,flags=re.IGNORECASE)
