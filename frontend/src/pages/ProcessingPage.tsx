@@ -191,13 +191,22 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  );
  const stageIsBlocked=current.stage==='stage_blocked';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
+ const stageIsQueueWait=current.stage==='stage_queue_wait';
+ const stageIsBarrierWait=current.stage==='stage_barrier_wait';
+ const stageIsCatalogCompleted=current.stage==='catalog_completed';
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/7 остановлен`
   : stageIsRetryWait
    ? `Этап ${currentStageIndex||1}/7 · ожидается повтор`
-   : stageIsOllama
+   : stageIsQueueWait
+    ? `Этап ${currentStageIndex||1}/7 · очередь следующего файла`
+    : stageIsBarrierWait
+     ? `Этап ${currentStageIndex||1}/7 · ожидание остальных файлов`
+     : stageIsCatalogCompleted
+      ? 'AI-конвейер каталога завершён'
+      : stageIsOllama
     ? 'Ollama недоступна — AI-очередь приостановлена'
     : stageIsAi
      ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
@@ -211,8 +220,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     : stageIsHash
      ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
      : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
- const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsRetryWait?'Ожидание повтора':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
- const stageBadgeClass=stageIsBlocked?'error':paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
+ const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsRetryWait?'Ожидание повтора':stageIsQueueWait?'Ожидание следующего файла':stageIsBarrierWait?'Синхронизация этапа':stageIsCatalogCompleted?'Каталог обработан':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
+ const stageBadgeClass=stageIsBlocked?'error':paused||stageIsRetryWait||stageIsQueueWait||stageIsBarrierWait?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  const refreshStageSummary=async(catalogId:number)=>{
   setStageSummaryLoading(true);
