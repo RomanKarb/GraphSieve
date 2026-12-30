@@ -175,6 +175,8 @@ class Processor(ProcessingPipelineMixin):
                 media.description = ""
                 media.transcript = ""
                 media.ocr_text = ""
+                media.analysis_quality = "complete"
+                media.ai_raw_response = ""
                 media.tags = "[]"
                 media.objects = "[]"
                 media.scene = ""
