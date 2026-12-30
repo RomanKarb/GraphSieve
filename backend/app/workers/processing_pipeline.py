@@ -1416,11 +1416,18 @@ class ProcessingPipelineMixin:
                     + speech_context
                     + nearby_context
                 )
-                with scheduler.inference_lock():
-                    description=await self.ai.describe_image(
-                        frame_path, context=frame_context, media_id=file_id,
-                        file_name=Path(path).name, is_final=False,
-                    )
+                self.ai.trace(
+                    "-> Передаю кадр видео в Vision",
+                    media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
+                )
+                description = await self.ai.describe_image(
+                    frame_path, context=frame_context, media_id=file_id,
+                    file_name=Path(path).name, is_final=False,
+                )
+                self.ai.trace(
+                    "-> Vision вернула результат кадра",
+                    media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
+                )
                 visual_text=(description.get('description') or '').strip()
                 if visual_text:
                     descriptions.append(f"[{int(stamp)}s] {visual_text}")
