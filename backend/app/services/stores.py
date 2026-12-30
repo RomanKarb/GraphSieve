@@ -72,14 +72,56 @@ class VectorStore:
                     with self._lock: self.client.delete(collection, points_selector=PointIdsList(points=[file_id]))
 
 class GraphStore:
-    def __init__(self): self.db = None; self.conn = None; self.error = ''
+    def __init__(self):
+        self.db = None
+        self.conn = None
+        self.error = ''
+        self.warning = ''
+        self.database_path = ''
+
+    @staticmethod
+    def _prepare_database_path(graph_path: Path) -> tuple[Path, str]:
+        """
+        Kuzu <=0.10 used a directory database; Kuzu >=0.11 uses one file.
+        Safely remove only an empty stale directory. Preserve any non-empty
+        legacy directory and open a sibling .kuzu file instead.
+        """
+        graph_path = Path(graph_path)
+        if not graph_path.exists() or not graph_path.is_dir():
+            return graph_path, ''
+
+        try:
+            # Path.rmdir() succeeds only if the directory is empty. Never
+            # recursively delete it: it may contain a real pre-0.11 database.
+            graph_path.rmdir()
+            return graph_path, ''
+        except OSError:
+            candidate = graph_path.with_name(graph_path.name + '.kuzu')
+            version = 1
+            while candidate.exists() and candidate.is_dir():
+                candidate = graph_path.with_name(f'{graph_path.name}.v{version}.kuzu')
+                version += 1
+
+            warning = (
+                f'Найдена непустая папка старой базы Kuzu: {graph_path}. '
+                f'Она сохранена без изменений. Для текущей версии используется файл {candidate}. '
+                'Старые данные не удалены, но не импортированы автоматически. '
+                'При необходимости перестройте граф знаний из каталога SQLite.'
+            )
+            return candidate, warning
+
     def connect(self):
         try:
+            if self.conn is not None:
+                return True
             import kuzu
-            graph_path = resolve_data_path(settings.kuzu_path)
-            graph_path.parent.mkdir(parents=True, exist_ok=True)
+            configured_path = resolve_data_path(settings.kuzu_path)
+            configured_path.parent.mkdir(parents=True, exist_ok=True)
+            graph_path, migration_warning = self._prepare_database_path(configured_path)
             self.db = kuzu.Database(str(graph_path))
             self.conn = kuzu.Connection(self.db)
+            self.database_path = str(graph_path)
+            self.warning = migration_warning
             statements = [
                 "CREATE NODE TABLE IF NOT EXISTS Media(id STRING, path STRING, name STRING, description STRING, PRIMARY KEY(id))",
                 "CREATE NODE TABLE IF NOT EXISTS Topic(name STRING, PRIMARY KEY(name))",
@@ -103,7 +145,10 @@ class GraphStore:
             for statement in statements: self.conn.execute(statement)
             self.error = ''; return True
         except Exception as exc:
-            self.db = None; self.conn = None; self.error = str(exc); return False
+            self.db = None
+            self.conn = None
+            self.error = str(exc)
+            return False
     @staticmethod
     def _esc(value):
         text = str(value or '').replace("\r", " ").replace("\n", " ").replace("\t", " ")
@@ -660,7 +705,14 @@ class GraphStore:
                 "removed_orphan_nodes":removed_other}
 
     def overview(self):
-        if not self.conn: return {"available": False, "error": self.error, "nodes": [], "edges": []}
+        base = {
+            "database_path": self.database_path,
+            "warning": self.warning,
+            "nodes": [],
+            "edges": [],
+        }
+        if not self.conn:
+            return {"available": False, "error": self.error, **base}
         try:
             def scalar(query):
                 result = self.conn.execute(query)
@@ -673,5 +725,17 @@ class GraphStore:
             places = scalar("MATCH (p:PlaceNode) RETURN count(p)")
             objects = scalar("MATCH (o:ObjectNode) RETURN count(o)")
             ai_clusters = scalar("MATCH (g:AICluster) RETURN count(g)")
-            return {"available": True, "media_nodes": media, "topic_nodes": topics, "catalog_nodes": catalogs, "group_nodes": groups, "date_nodes": dates, "place_nodes": places, "object_nodes": objects, "ai_cluster_nodes": ai_clusters, "nodes": [], "edges": []}
-        except Exception as exc: return {"available": True, "error": str(exc), "nodes": [], "edges": []}
+            return {
+                "available": True,
+                "media_nodes": media,
+                "topic_nodes": topics,
+                "catalog_nodes": catalogs,
+                "group_nodes": groups,
+                "date_nodes": dates,
+                "place_nodes": places,
+                "object_nodes": objects,
+                "ai_cluster_nodes": ai_clusters,
+                **base,
+            }
+        except Exception as exc:
+            return {"available": False, "error": str(exc), **base}
