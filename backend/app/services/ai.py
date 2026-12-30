@@ -457,6 +457,12 @@ class OllamaService:
             )
 
         async def consume_native(client, url: str, request_payload: dict, mode: str, *, stop_on_json: bool = False):
+            # Each endpoint attempt owns its own terminal state. A done frame from
+            # an empty generate response must not make a later chat stream look complete.
+            stream_state["done"] = False
+            stream_state["json_closed_early"] = False
+            stream_state["eval_count"] = 0
+            stream_state["output_chunks"] = 0
             async with client.stream("POST", url, json=request_payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -510,7 +516,11 @@ class OllamaService:
                 raise RuntimeError(f"Ollama {url} закрыла stream без done=true.")
             return "".join(response_parts)
 
-        async def consume_openai(client, url: str, request_payload: dict):
+        async def consume_openai(client, url: str, request_payload: dict, *, stop_on_json: bool = False):
+            stream_state["done"] = False
+            stream_state["json_closed_early"] = False
+            stream_state["eval_count"] = 0
+            stream_state["output_chunks"] = 0
             async with client.stream("POST", url, json=request_payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -550,8 +560,17 @@ class OllamaService:
                             elapsed_seconds=round(time.monotonic() - request_started_at, 3),
                         )
                         break
-            if not stream_state["done"]:
-                raise RuntimeError(f"Ollama {url} закрыла OpenAI stream без [DONE] или finish_reason.")
+                    if stop_on_json and _complete_json_object("".join(response_parts)):
+                        stream_state["json_closed_early"] = True
+                        self.trace(
+                            "-> Получен полный JSON-объект в OpenAI stream; закрываю соединение",
+                            media_id=media_id,
+                            file_name=file_name,
+                            output_chunks=stream_state["output_chunks"],
+                        )
+                        break
+            if not stream_state["done"] and not stream_state["json_closed_early"]:
+                raise RuntimeError(f"Ollama {url} закрыла OpenAI stream без [DONE], finish_reason или полного JSON.")
             return "".join(response_parts)
 
         await publish("started", model=selected_model)
@@ -589,7 +608,7 @@ class OllamaService:
                     try:
                         result = await consume_native(
                             client, f"{self.base}/api/generate", payload, "generate",
-                            stop_on_json=response_format == "json",
+                            stop_on_json=response_format is not None,
                         )
                         if result.strip():
                             self.api_compatibility = "native-generate-stream"
@@ -629,7 +648,7 @@ class OllamaService:
                     try:
                         result = await consume_native(
                             client, f"{self.base}/api/chat", chat_payload, "chat",
-                            stop_on_json=response_format == "json",
+                            stop_on_json=response_format is not None,
                         )
                         if result.strip():
                             self.api_compatibility = "native-chat-stream-fallback"
@@ -682,7 +701,10 @@ class OllamaService:
                         }
                     try:
                         result = await consume_openai(
-                            client, f"{self.base}/v1/chat/completions", openai_payload
+                            client,
+                            f"{self.base}/v1/chat/completions",
+                            openai_payload,
+                            stop_on_json=response_format is not None,
                         )
                     except httpx.HTTPStatusError as exc:
                         body = (exc.response.text or "").strip()[:1200]
