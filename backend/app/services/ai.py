@@ -76,9 +76,19 @@ def ensure_list_of_str(value, *, max_items=24, max_length=160) -> list[str]:
         elif isinstance(value, (list, tuple, set)):
             values = list(value)
         elif isinstance(value, str):
-            raw = value.strip().strip("[](){}")
-            raw = re.sub(r"^\s*['\"]|['\"]\s*$", "", raw)
-            values = re.split(r"[,;\n\r|]+", raw) if raw else []
+            raw = value.strip()
+            if raw.startswith(("[", "{")):
+                try:
+                    decoded = json.loads(raw)
+                    values = decoded if isinstance(decoded, list) else (
+                        list(decoded.values()) if isinstance(decoded, dict) else [decoded]
+                    )
+                except Exception:
+                    stripped = raw.strip("[](){}")
+                    stripped = re.sub(r"^\s*['\"]|['\"]\s*$", "", stripped)
+                    values = re.split(r"[,;\n\r|]+", stripped) if stripped else []
+            else:
+                values = re.split(r"[,;\n\r|]+", raw) if raw else []
         else:
             values = [value]
         output, seen = [], set()
