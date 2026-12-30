@@ -106,8 +106,8 @@ class GraphStore:
             self.db = None; self.conn = None; self.error = str(exc); return False
     @staticmethod
     def _esc(value):
-        text = str(value or '').replace("\\r", " ").replace("\\n", " ").replace("\\t", " ")
-        return text.replace("'", "''").replace('\\\\', '\\\\\\\\')
+        text = str(value or '').replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        return text.replace("'", "''").replace('\\', '\\\\')
     def add_media(self, media_id, path, name, description, catalog_name, catalog_path, tags, event_id=None, event_name='', event_date='', objects=None, taken_at='', gps_lat=None, gps_lon=None):
         if not self.conn: return
         mid, p, n, d = map(self._esc, (media_id, path, name, description))
