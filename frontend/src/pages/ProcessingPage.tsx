@@ -71,7 +71,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
       ollamaStartedRef.current=null;
       setOllamaTail('');
       const label=String(data?.file_name||'Текущий файл');
-      setOllamaFullOutput(`--- ${label} ---\\n`);
+      setOllamaFullOutput(`--- ${label} ---\n`);
      }
      const started=Number(data?.started_at||data?.generation_started_at||0)*1000||Date.now();
      if(ollamaStartedRef.current===null){
@@ -93,19 +93,19 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      setOllamaDurations(previous=>[...previous,duration].filter(value=>Number.isFinite(value)&&value>0).slice(-30));
      ollamaStartedRef.current=null;
      setOllamaStartedAt(null);
-     setOllamaFullOutput(previous=>(String(previous||'')+'\\n\\n[Генерация завершена]').slice(-400000));
+     setOllamaFullOutput(previous=>(String(previous||'')+'\n\n[Генерация завершена]').slice(-400000));
      // Keep the dialog and buffer open: the final answer is often the most useful part.
     }else if(data?.type==='ollama.generation.failed'){
      ollamaStartedRef.current=null;
      setOllamaStartedAt(null);
      const error=String(data?.error||'Ollama завершила запрос ошибкой или HTTP 400 без подробного сообщения.');
-     setOllamaFullOutput(previous=>(String(previous||'')+`\\n\\n[Ошибка генерации: ${error}]`).slice(-400000));
+     setOllamaFullOutput(previous=>(String(previous||'')+`\n\n[Ошибка генерации: ${error}]`).slice(-400000));
      setOllamaTail(previous=>(String(previous||'')||error).slice(-1200));
     }
    }catch(error){
     console.error('GraphSieve: Ollama live output handler failed',error);
     const message=error instanceof Error?error.message:String(error||'unknown error');
-    setOllamaFullOutput(previous=>(String(previous||'')+`\\n[Ошибка отображения потока: ${message}]`).slice(-400000));
+    setOllamaFullOutput(previous=>(String(previous||'')+`\n[Ошибка отображения потока: ${message}]`).slice(-400000));
    }
   };
   window.addEventListener('rosh:ollama-generation',onOllamaEvent);
