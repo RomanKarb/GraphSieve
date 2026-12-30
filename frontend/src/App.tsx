@@ -634,6 +634,7 @@ function DatabasePerformanceSettings({notify}:any){
       <div className="settings-list">
         {storageRows.map(([name,bytes,desc]:any)=><div className="settings-card" key={name}><div><b>{name}</b><p>{desc}</p></div><code>{bytes==null?(name==='Qdrant'&&storage.qdrant?.remote?'Внешняя БД':'—'):formatBytes(bytes)}</code></div>)}
       </div>
+      {storage.qdrant?.mode==='embedded-local'&&<small className="module-hint" style={{display:'block',marginTop:8}}>Qdrant Embedded-local поддерживает фильтры, но payload-индексы в локальном режиме не ускоряют их выполнение. Для максимально быстрых фильтрованных ANN-запросов используйте Qdrant Server; при удалённом сервере индексы применяются полноценно.</small>}
       <div className="inline-actions" style={{marginTop:14}}>
         <button className="primary-btn" onClick={optimize} disabled={!!busy}>{busy==='optimize'?'Обслуживаю…':'Оптимизировать и сжать БД (VACUUM / Optimize)'}</button>
         <button className="subtle-btn" onClick={()=>load().catch((e:any)=>setMessage(e.message))} disabled={!!busy}>Обновить размеры</button>
