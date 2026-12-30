@@ -425,7 +425,8 @@ def _ocr_cuda_decision() -> tuple[bool, bool]:
     mode = str(getattr(settings, "compute_device_mode", "auto") or "auto").strip().lower()
     if mode == "cpu":
         return False, False
-    strict_gpu = mode == "gpu"
+    # GPU and Balanced modes must not silently run the OCR network on CPU.
+    # Auto may fall back; CPU is an explicit user choice.
     try:
         _preload_ocr_cuda_libraries()
         import onnxruntime as ort
@@ -443,7 +444,7 @@ def _ocr_cuda_decision() -> tuple[bool, bool]:
         )
         if provider_error:
             message += f" Причина: {provider_error[:240]}"
-        if strict_gpu:
+        if mode in {"gpu", "balanced"}:
             raise RuntimeError(message)
         logger.info("%s Для текущего запуска OCR используется CPU.", message)
         return False, False
@@ -461,8 +462,8 @@ def _ocr_cuda_decision() -> tuple[bool, bool]:
             message = (
                 f"Свободно VRAM {free_mb} МБ, резерв OCR составляет {reserve_mb} МБ."
             )
-            if strict_gpu:
-                raise RuntimeError(message + " GPU-режим не переключается на CPU автоматически.")
+            if mode in {"gpu", "balanced"}:
+                raise RuntimeError(message + " GPU/Balanced OCR не переключается на CPU автоматически.")
             logger.info("%s Для текущего запуска OCR используется CPU.", message)
             return False, False
     except RuntimeError:
@@ -470,7 +471,7 @@ def _ocr_cuda_decision() -> tuple[bool, bool]:
     except Exception as exc:
         logger.debug("Could not read NVIDIA VRAM telemetry before OCR: %s", exc)
 
-    return True, strict_gpu
+    return True, mode in {"gpu", "balanced"}
 
 
 def _rapid_ocr_engine(use_cuda: bool | None = None):
@@ -497,8 +498,10 @@ def _rapid_ocr_engine(use_cuda: bool | None = None):
         if use_cuda:
             _preload_ocr_cuda_libraries()
         from rapidocr import RapidOCR
+        from rapidocr.utils.typings import ModelType, OCRVersion
 
-        # Do not let ONNX Runtime create one worker per logical CPU core for each model.
+        # Pin the lightweight PP-OCRv5 mobile detector to the same model family
+        # as the managed Cyrillic recognizer instead of RapidOCR's newer default.
         # Detector and recognizer each use 2 intra-op threads and one inter-op thread.
         try:
             import cv2
@@ -512,6 +515,9 @@ def _rapid_ocr_engine(use_cuda: bool | None = None):
             "Global.use_cls": False,
             "Global.use_rec": True,
             "Global.use_vertical_padding": False,
+            "Det.ocr_version": OCRVersion.PPOCRV5,
+            "Det.model_type": ModelType.MOBILE,
+            "Det.lang_type": "ch",
             "Det.limit_side_len": 1280,
             "Det.limit_type": "max",
             "Det.unclip_ratio": OCR_DET_UNCLIP_RATIO,
