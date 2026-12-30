@@ -618,7 +618,7 @@ class OllamaService:
         await publish("started", model=selected_model)
         try:
             async with _ollama_inference_slot():
-                async with self._http_client(httpx.Timeout(connect=15.0, read=20.0, write=30.0, pool=15.0)) as client:
+                async with self._http_client(httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)) as client:
                     if thinking_role == "vision":
                         # Vision must follow the live /model-config value exactly.
                         # Do not let a cached /api/show capability guess silently
@@ -1114,7 +1114,7 @@ class OllamaService:
         try:
             raw = await self.generate(
                 prompt, settings.vision_model, [encoded],
-                options={'temperature': 0.2, 'num_ctx': 2048, 'num_predict': 384},
+                options={'temperature': 0.2, 'num_ctx': 8192, 'num_predict': 1200, 'repeat_penalty': 1.25, 'repeat_last_n': 128},
                 thinking_role='vision',
                 response_format="json",
             )
