@@ -3915,7 +3915,11 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         set(_russian_stem(token) for token in re.findall(r'[^\W_]+',value.casefold(),flags=re.UNICODE)).issubset(query_stems)
     ]
 
-    entity_terms=[p.name for p in matched_people]+[g.name for g in matched_groups]+[c.name for c in matched_catalogs]+matched_locations
+    entity_terms=(
+        [p.name for p in matched_people]+[g.name for g in matched_groups]+
+        [c.name for c in matched_catalogs]+matched_locations
+        if search_mode != "wide" else []
+    )
     entity_stems=set()
     for entity in entity_terms:
         entity_stems.update(
