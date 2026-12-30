@@ -60,7 +60,12 @@ def migrate_existing_database():
     inspector = inspect(engine)
     additions = {
         'catalogs': {'watch': "BOOLEAN DEFAULT 0", 'scan_status': "VARCHAR(30) DEFAULT 'idle'", 'scan_seen': 'INTEGER DEFAULT 0', 'scan_added': 'INTEGER DEFAULT 0', 'scan_errors': 'INTEGER DEFAULT 0', 'scan_error': "TEXT DEFAULT ''", 'auto_discovered': 'BOOLEAN DEFAULT 0', 'parent_catalog_id': 'INTEGER', 'last_scanned_at': 'DATETIME'},
-        'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0', 'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
+        'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0', 'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0',
+            'nsfw_nudenet_score': 'FLOAT DEFAULT 0', 'nsfw_llm_score': 'FLOAT DEFAULT 0',
+            'nsfw_final_score': 'FLOAT DEFAULT 0', 'is_nsfw': 'BOOLEAN DEFAULT 0',
+            'nsfw_category': "VARCHAR(40) DEFAULT 'unknown'", 'ai_media_type': "VARCHAR(80) DEFAULT ''",
+            'location_country': "VARCHAR(120) DEFAULT ''", 'location_region': "VARCHAR(160) DEFAULT ''",
+            'location_city': "VARCHAR(160) DEFAULT ''", 'location_label': "VARCHAR(255) DEFAULT ''", 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
         'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
         'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
@@ -75,6 +80,46 @@ def migrate_existing_database():
             for name, declaration in columns.items():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
+        # FTS5 is optional at the SQLite build level. When available, keep it in sync
+        # through triggers; a new index is populated once from the existing archive.
+        try:
+            existing_fts = conn.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_search_fts'"
+            )).first()
+            if not existing_fts:
+                conn.execute(text(
+                    "CREATE VIRTUAL TABLE media_search_fts USING fts5("
+                    "name, path, description, ocr_text, transcript, tokenize='unicode61')"
+                ))
+                conn.execute(text(
+                    "INSERT INTO media_search_fts(rowid,name,path,description,ocr_text,transcript) "
+                    "SELECT id,name,path,description,ocr_text,transcript FROM media_files"
+                ))
+            for trigger_sql in (
+                "CREATE TRIGGER IF NOT EXISTS media_search_fts_ai AFTER INSERT ON media_files BEGIN "
+                "INSERT INTO media_search_fts(rowid,name,path,description,ocr_text,transcript) "
+                "VALUES(new.id,new.name,new.path,new.description,new.ocr_text,new.transcript); END",
+                "CREATE TRIGGER IF NOT EXISTS media_search_fts_ad AFTER DELETE ON media_files BEGIN "
+                "DELETE FROM media_search_fts WHERE rowid=old.id; END",
+                "CREATE TRIGGER IF NOT EXISTS media_search_fts_au AFTER UPDATE OF name,path,description,ocr_text,transcript "
+                "ON media_files BEGIN DELETE FROM media_search_fts WHERE rowid=old.id; "
+                "INSERT INTO media_search_fts(rowid,name,path,description,ocr_text,transcript) "
+                "VALUES(new.id,new.name,new.path,new.description,new.ocr_text,new.transcript); END",
+            ):
+                conn.execute(text(trigger_sql))
+        except Exception as exc:
+            logging.getLogger("app.db").warning("SQLite FTS5 unavailable; LIKE search remains active: %s", exc)
+
+        for index_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_media_ocr_blocks_media_id ON media_ocr_blocks(media_id)",
+            "CREATE INDEX IF NOT EXISTS ix_transcript_segments_media_id ON transcript_segments(media_id)",
+            "CREATE INDEX IF NOT EXISTS ix_media_files_nsfw_final_score ON media_files(nsfw_final_score)",
+        ):
+            try:
+                conn.execute(text(index_sql))
+            except Exception:
+                pass
+
         if 'face_regions' in inspect(conn).get_table_names():
             # create_all does not add indexes when upgrading an existing table.
             for index_sql in (

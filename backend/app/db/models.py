@@ -37,6 +37,16 @@ class MediaFile(Base):
     perceptual_hash: Mapped[str | None] = mapped_column(String(32), index=True, nullable=True)
     visual_embedding_status: Mapped[str] = mapped_column(String(20), default="disabled")
     adult_detector_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    nsfw_nudenet_score: Mapped[float] = mapped_column(Float, default=0.0)
+    nsfw_llm_score: Mapped[float] = mapped_column(Float, default=0.0)
+    nsfw_final_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    is_nsfw: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    nsfw_category: Mapped[str] = mapped_column(String(40), default="unknown")
+    ai_media_type: Mapped[str] = mapped_column(String(80), default="")
+    location_country: Mapped[str] = mapped_column(String(120), default="")
+    location_region: Mapped[str] = mapped_column(String(160), default="")
+    location_city: Mapped[str] = mapped_column(String(160), default="")
+    location_label: Mapped[str] = mapped_column(String(255), default="")
     hash_status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     content_fingerprint: Mapped[str] = mapped_column(String(160), default="", index=True)
     analysis_fingerprint: Mapped[str] = mapped_column(String(160), default="")
@@ -70,6 +80,30 @@ class MediaFile(Base):
     thumbnail: Mapped[str] = mapped_column(String(4096), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     analyzed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+class MediaOCRBlock(Base):
+    """Normalized OCR text rectangles. Coordinates are fractions of the original image size."""
+    __tablename__ = "media_ocr_blocks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    x: Mapped[float] = mapped_column(Float, default=0.0)
+    y: Mapped[float] = mapped_column(Float, default=0.0)
+    width: Mapped[float] = mapped_column(Float, default=0.0)
+    height: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class TranscriptSegment(Base):
+    """Timestamped Whisper segment for accurate phrase search and video seeking."""
+    __tablename__ = "transcript_segments"
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    start_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    end_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    text: Mapped[str] = mapped_column(Text, default="")
+    speaker: Mapped[str] = mapped_column(String(80), default="")
+
 
 class Group(Base):
     __tablename__ = "groups"
