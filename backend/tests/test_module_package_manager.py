@@ -55,10 +55,12 @@ class PytorchCudaStackTests(unittest.TestCase):
             backend = root / 'backend'
             backend.mkdir()
             (backend / 'requirements.txt').write_text('whisperx==3.8.6\\n', encoding='utf-8')
-            with patch.object(modules, '_project_root', return_value=root), \\
-                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            with (
+                patch.object(modules, '_project_root', return_value=root),
+                patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
                      args=['python'], returncode=0, stdout='1\\n', stderr=''
-                 )):
+                 )),
+            ):
                 packages = modules._pytorch_install_packages('python')
         self.assertEqual(packages, [
             'torch==2.8.0',
@@ -71,10 +73,12 @@ class PytorchCudaStackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'backend').mkdir()
-            with patch.object(modules, '_project_root', return_value=root), \\
-                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            with (
+                patch.object(modules, '_project_root', return_value=root),
+                patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
                      args=['python'], returncode=0, stdout='0\\n', stderr=''
-                 )):
+                 )),
+            ):
                 packages = modules._pytorch_install_packages('python')
         self.assertEqual(packages, [
             'torch==2.8.0', 'torchvision==0.23.0', 'torchaudio==2.8.0'
