@@ -150,13 +150,13 @@ class GraphIntelligence:
         return graph
 
     @classmethod
-    async def start(cls, resume: bool = False):
+    async def start(cls, resume: bool = False, incremental: bool = False):
         global _TASK, _STOP_EVENT
         if _TASK is not None and not _TASK.done():
             return {"started": False, "message": "Построение графа уже выполняется."}
         _STOP_EVENT = asyncio.Event()
-        _TASK = asyncio.create_task(cls._run(resume=resume), name="knowledge-graph-builder")
-        return {"started": True, "resume": bool(resume), "message": "AI-построение графа запущено."}
+        _TASK = asyncio.create_task(cls._run(resume=resume, incremental=incremental), name="knowledge-graph-builder")
+        return {"started": True, "resume": bool(resume), "incremental": bool(incremental), "message": "AI-построение графа запущено."}
 
     @classmethod
     def stop(cls):
@@ -183,12 +183,13 @@ class GraphIntelligence:
                 "catalogs_processed": int(state.catalogs_processed or 0),
                 "current_catalog_id": int(state.current_catalog_id or 0),
                 "model": state.model,
+                "mode": state.mode,
                 "error": state.error,
                 "updated_at": state.updated_at.isoformat() if state.updated_at else None,
             }
 
     @classmethod
-    async def _run(cls, resume: bool):
+    async def _run(cls, resume: bool, incremental: bool = False):
         graph = None
         try:
             ai = OllamaService()
@@ -201,23 +202,32 @@ class GraphIntelligence:
                 catalogs = db.scalars(
                     select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id.asc())
                 ).all()
-                total = int(db.scalar(
-                    select(func.count(MediaFile.id)).where(
+                linked_ids = graph.ai_linked_media_ids() if (resume or incremental) else set()
+                total = 0
+                for catalog in catalogs:
+                    root = os.path.normcase(os.path.abspath(catalog.path)).rstrip("\\\\/")
+                    prefix = root + os.sep
+                    total += int(db.scalar(select(func.count(MediaFile.id)).where(
+                        or_(MediaFile.path == catalog.path, MediaFile.path.startswith(prefix)),
                         MediaFile.status == "completed",
                         MediaFile.is_missing.is_(False),
                         MediaFile.is_adult.is_(False),
                         MediaFile.is_hidden.is_(False),
-                    )
-                ) or 0)
+                    )) or 0)
                 if not resume:
-                    graph.clear_ai_clusters()
+                    selected_mode = "incremental" if incremental else "full"
+                    if not incremental:
+                        graph.clear_ai_clusters()
+                        linked_ids = set()
                     state.processed = 0
                     state.cursor_media_id = 0
                     state.current_catalog_id = 0
                     state.catalogs_processed = 0
-                    state.total = total
+                    state.total = max(0, total - len(linked_ids)) if incremental else total
                     state.catalogs_total = len(catalogs)
+                    state.mode = selected_mode
                     state.error = ""
+                    state.started_at = datetime.utcnow()
                     for catalog in catalogs:
                         root_id = _cluster_id(catalog.id, 0, "catalog")
                         graph.upsert_ai_cluster(
@@ -225,11 +235,15 @@ class GraphIntelligence:
                             level=0, parent_id="", catalog_path=catalog.path,
                         )
                 else:
-                    state.total = max(int(state.total or 0), total)
+                    selected_mode = state.mode or "full"
+                    if selected_mode == "incremental":
+                        linked_ids = graph.ai_linked_media_ids()
+                    else:
+                        linked_ids = set()
+                    state.total = max(int(state.total or 0), max(0, total - len(linked_ids)) if selected_mode == "incremental" else total)
                     state.catalogs_total = max(int(state.catalogs_total or 0), len(catalogs))
                 state.status = "running"
                 state.model = settings.text_model
-                state.started_at = state.started_at or datetime.utcnow()
                 state.error = ""
                 db.commit()
                 resume_catalog_id = int(state.current_catalog_id or 0)
@@ -254,9 +268,20 @@ class GraphIntelligence:
                             db.commit()
                         return
                     with SessionLocal() as db:
-                        rows = db.scalars(_catalog_media_query(catalog, cursor)).all()
-                    if not rows:
+                        candidate_rows = db.scalars(_catalog_media_query(catalog, cursor)).all()
+                    if not candidate_rows:
                         break
+                    next_cursor = int(candidate_rows[-1].id)
+                    rows = [item for item in candidate_rows if item.id not in linked_ids] if selected_mode == "incremental" else candidate_rows
+                    if not rows:
+                        cursor = next_cursor
+                        with SessionLocal() as db:
+                            state = _state_row(db)
+                            state.cursor_media_id = cursor
+                            state.current_catalog_id = int(catalog.id)
+                            state.updated_at = datetime.utcnow()
+                            db.commit()
+                        continue
                     raw = await ai.generate(
                         _prompt(catalog, rows),
                         model=settings.text_model,
@@ -302,7 +327,9 @@ class GraphIntelligence:
                             subcategory_id, media.id, media.path, media.name,
                             item["reason"] or media.description or "",
                         )
-                    cursor = int(rows[-1].id)
+                    for media in rows:
+                        linked_ids.add(int(media.id))
+                    cursor = next_cursor
                     with SessionLocal() as db:
                         state = _state_row(db)
                         state.processed = int(state.processed or 0) + len(rows)
