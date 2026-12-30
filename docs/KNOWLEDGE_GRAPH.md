@@ -15,13 +15,13 @@ Kuzu stores the group nodes and their relationships. Media records remain author
 
 ## AI construction
 
-The builder uses the configured Ollama text model. It classifies completed, present, non-hidden, non-adult media in batches of 48 using filename, parent folder, description, tags, detected objects, EXIF date, transcript, and OCR text. Model output is validated against the batch IDs. Missing or malformed assignments fall back to tags, scene, or folder metadata so a failed JSON response cannot silently drop a file from the graph.
+The builder uses the configured Ollama text model. It classifies completed, present, non-hidden, non-adult media in batches of 32 using filename, parent folder, description, tags, detected objects, EXIF date, transcript, and OCR text. Model output is validated against the batch IDs. Missing or malformed assignments fall back to tags, scene, or folder metadata so a failed JSON response cannot silently drop a file from the graph.
 
-The durable `knowledge_graph_build_state` row records totals, processed items, the current catalog, the last processed media ID, the selected model, and the build mode. The worker checks for a stop request between AI batches. A stopped or interrupted run can resume from its last committed batch.
+Within each batch, Kuzu media nodes and group edges are written with bulk `UNWIND` queries rather than per-file requests. Existing category names are supplied to later batches to reduce duplicate groups.\n\nThe durable `knowledge_graph_build_state` row records totals, processed items, the current catalog, the last processed media ID, the selected model, and the build mode. The worker checks for a stop request between AI batches. A stopped or interrupted run can resume from its last committed batch.
 
 ## Operations
 
-- **Build AI graph**: rebuild the hierarchy from scratch.
+- **Build AI graph**: rebuild the hierarchy for active catalogs. Disabled/hidden catalog branches are preserved.
 - **Add new files**: incremental mode. Existing file links are skipped; new completed media are classified and added to matching groups.
 - **Continue**: resume a stopped or interrupted build.
 - **Stop**: stop at the next batch boundary; the current AI request is allowed to finish.
