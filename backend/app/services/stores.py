@@ -266,7 +266,7 @@ class VectorStore:
                 by_id.values(),
                 key=lambda point: float(getattr(point, "score", 0) or 0),
                 reverse=True,
-            )[:limit]
+            )
 
     @property
     def visual_collection_name(self):
