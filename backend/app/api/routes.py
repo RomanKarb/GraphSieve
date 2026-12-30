@@ -1433,6 +1433,13 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
         processor.graph.clear_ai_clusters_for_catalog_paths([root])
+        # Reconcile the remaining graph against authoritative SQLite state.
+        # This also removes orphaned multimodal nodes after the last file link
+        # disappears (people, places, folders, groups, audio and transcript nodes).
+        valid_media_ids=db.scalars(select(MediaFile.id)).all()
+        valid_catalog_paths=db.scalars(select(Catalog.path)).all()
+        cleanup=processor.graph.prune_orphaned(valid_media_ids,valid_catalog_paths)
+        logger.info("Catalog %s graph cleanup completed: %s",catalog_id,cleanup)
     except Exception as exc:
         logger.warning("AI graph cleanup for catalog %s failed: %s", catalog_id, exc)
     watcher.refresh()
