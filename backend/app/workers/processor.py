@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, hashlib, json, os, shutil, subprocess, logging
+import asyncio, hashlib, json, os, shutil, subprocess, logging, time
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -242,30 +242,7 @@ class Processor(ProcessingPipelineMixin):
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
-                if stage_barrier and stage_barrier["blocked_ids"]:
-                    blocked_count = len(stage_barrier["blocked_ids"])
-                    blocked_stage = int(stage_barrier["stage_index"])
-                    self.current = {
-                        "stage": "stage_blocked",
-                        "stage_index": blocked_stage,
-                        "stage_total": 8,
-                        "progress": 0,
-                        "stage_label": f"Ошибка: этап {blocked_stage}/8 заблокирован",
-                        "job_id": stage_barrier.get("blocked_job_id"),
-                        "file_id": stage_barrier.get("blocked_file_id"),
-                        "name": stage_barrier.get("blocked_name", ""),
-                        "path": stage_barrier.get("blocked_path", ""),
-                        "catalog_id": active_catalog_id,
-                        "error": stage_barrier.get("blocked_error", ""),
-                        "warning": (
-                            f"{stage_barrier.get('blocked_name', 'Файл')}: "
-                            f"{stage_barrier.get('blocked_error', 'Ошибка этапа')}. "
-                            f"Этап {blocked_stage + 1}/8 заблокирован до исправления ошибки."
-                        ),
-                        "blocked_count": blocked_count,
-                    }
-                    await asyncio.sleep(2.0)
-                    continue
+                # Terminal errors belong to individual files, not the catalog gate.
                 if stage_barrier and stage_barrier["processing_ids"] and not stage_barrier["queued_ids"]:
                     self.current = {
                         "stage": "stage_barrier_wait",
@@ -397,6 +374,13 @@ class Processor(ProcessingPipelineMixin):
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/8"}
+                self.ai.trace(
+                    "-> Следующий файл выбран из очереди",
+                    media_id=file_id,
+                    file_name=Path(queued_path).name if queued_path else "",
+                    job_id=job_id,
+                    stage=start_stage,
+                )
                 is_vision_analysis_failure = False
                 try:
                     await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
@@ -432,7 +416,7 @@ class Processor(ProcessingPipelineMixin):
                     # back to the independent hash worker's stage.
                     with SessionLocal() as next_stage_db:
                         next_barrier = self._catalog_stage_barrier(next_stage_db, queued_catalog_id)
-                    if next_barrier and not next_barrier["blocked_ids"]:
+                    if next_barrier:
                         next_index = int(next_barrier["stage_index"])
                         waiting_for_active = bool(
                             next_barrier["processing_ids"] and not next_barrier["queued_ids"]
@@ -521,6 +505,7 @@ class Processor(ProcessingPipelineMixin):
                         self.reset_current_file(job_id, file_id)
                         logger.info("AI-анализ файла %s сброшен после безопасного выхода из неудачного этапа: %s", file_id, exc)
                     else:
+                        db_write_started = time.monotonic()
                         with SessionLocal() as db:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
                             active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
@@ -585,6 +570,8 @@ class Processor(ProcessingPipelineMixin):
                                 file_name=Path(queued_path).name,
                                 job_id=job_id,
                                 stage=stage_index,
+                                db_commit_seconds=round(time.monotonic() - db_write_started, 4),
+                                exact_error=error_text,
                             )
                         self.current = {
                             "stage": (
@@ -631,7 +618,7 @@ class Processor(ProcessingPipelineMixin):
                 finally:
                     if is_vision_analysis_failure:
                         self.ai.trace(
-                            "-> finally: ошибка текущего Vision-файла зафиксирована; освобождаю слот и продолжаю очередь",
+                            "-> finally: ошибка текущего Vision-файла зафиксирована; передаю управление следующему файлу",
                             media_id=file_id,
                             file_name=Path(queued_path).name,
                             job_id=job_id,
