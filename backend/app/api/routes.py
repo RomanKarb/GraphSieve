@@ -3122,66 +3122,26 @@ def queue_pending_analysis(db:Session=Depends(get_db)):
     return {"queued":queued,"hashing":hashing,"message":f"AI: {queued}; сначала хеширование: {hashing}"}
 
 @router.get('/graph')
-def graph(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    catalogs=db.scalars(select(Catalog).limit(100)).all()
-    if actor.role != 'owner':
-        catalogs=[c for c in catalogs if not _has_adult_marker(c.path, c.name)]
-    all_media=db.scalars(select(MediaFile).where(MediaFile.status=='completed',MediaFile.is_missing.is_(False)).order_by(MediaFile.id.desc()).limit(800)).all()
-    media=[f for f in all_media if media_adult_state(db,f,actor,_current_session(request))=='safe']
-    visible_ids={f.id for f in media}
-    events=db.scalars(select(Event).order_by(Event.date_start.desc()).limit(100)).all()
-    nodes=[]; edges=[]
-    for c in catalogs: nodes.append({"id":f'catalog-{c.id}',"label":c.name,"type":"catalog","path":c.path})
-    topic_seen=set(); object_seen=set(); date_seen=set(); place_seen=set()
-    for f in media:
-        media_node=f'media-{f.id}'
-        nodes.append({"id":media_node,"label":f.name[:42],"type":f.media_type,"file_id":f.id})
-        c=next((x for x in catalogs if f.path.startswith(x.path.rstrip('/\\')+os.sep)),None)
-        if c: edges.append({"source":media_node,"target":f'catalog-{c.id}',"label":"IN_CATALOG"})
-        try: tags=json.loads(f.tags or '[]')
-        except Exception: tags=[]
-        try: objects=json.loads(f.objects or '[]')
-        except Exception: objects=[]
-        for tag in tags[:8]:
-            tag=str(tag).strip()
-            if not tag: continue
-            tid='topic-'+tag.casefold()
-            if tid not in topic_seen:
-                topic_seen.add(tid); nodes.append({"id":tid,"label":tag[:42],"type":"topic"})
-            edges.append({"source":media_node,"target":tid,"label":"ABOUT"})
-        for item in objects[:8]:
-            label=str(item).strip()
-            if not label: continue
-            oid='object-'+label.casefold()
-            if oid not in object_seen:
-                object_seen.add(oid); nodes.append({"id":oid,"label":label[:42],"type":"object"})
-            edges.append({"source":media_node,"target":oid,"label":"DEPICTS"})
-        if f.taken_at:
-            day=f.taken_at.strftime('%Y-%m-%d'); did='date-'+day
-            if did not in date_seen:
-                date_seen.add(did); nodes.append({"id":did,"label":day,"type":"date"})
-            edges.append({"source":media_node,"target":did,"label":"TAKEN_ON"})
-        if f.gps_lat is not None and f.gps_lon is not None:
-            pid=f'place-{round(f.gps_lat,3)},{round(f.gps_lon,3)}'
-            if pid not in place_seen:
-                place_seen.add(pid); nodes.append({"id":pid,"label":f'{f.gps_lat:.3f}, {f.gps_lon:.3f}',"type":"place"})
-            edges.append({"source":media_node,"target":pid,"label":"AT_PLACE"})
-    visible_event_ids=set()
-    for row in db.scalars(select(MediaEvent).limit(1000)).all():
-        if row.file_id not in visible_ids: continue
-        visible_event_ids.add(row.event_id)
-        edges.append({"source":f'media-{row.file_id}',"target":f'event-{row.event_id}',"label":"IN_EVENT"})
-    for e in events:
-        if e.id in visible_event_ids: nodes.append({"id":f'event-{e.id}',"label":e.name[:50],"type":"event"})
-    visible_groups=set()
-    for group in db.scalars(select(Group).limit(200)).all():
-        if group_adult_state(db,group,actor,_current_session(request))=='safe':
-            visible_groups.add(group.id); nodes.append({"id":f'group-{group.id}',"label":group.name[:42],"type":"group"})
-    for membership in db.scalars(select(GroupFile).limit(1000)).all():
-        if membership.file_id in visible_ids and membership.group_id in visible_groups:
-            edges.append({"source":f'media-{membership.file_id}',"target":f'group-{membership.group_id}',"label":"BELONGS_TO"})
+def graph(actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    # Keep the compatibility endpoint lightweight. The interactive page uses
+    # /graph/hierarchy and fetches only the branch the user expands.
     store=processor.graph.overview()
-    return {"available":store.get('available',False),"nodes":nodes,"edges":edges,"media_nodes":len(visible_ids),"truncated":len(all_media)>=800}
+    media_count=int(db.scalar(select(func.count(MediaFile.id)).where(
+        MediaFile.status=='completed',
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_adult.is_(False),
+        MediaFile.is_hidden.is_(False),
+    )) or 0)
+    return {
+        "available":store.get("available",False),
+        "hierarchical":True,
+        "endpoint":"/api/graph/hierarchy",
+        "nodes":[],
+        "edges":[],
+        "media_nodes":media_count,
+        "ai_groups":store.get("ai_cluster_nodes",0),
+        "truncated":False,
+    }
 
 
 @router.get('/search/visual')
