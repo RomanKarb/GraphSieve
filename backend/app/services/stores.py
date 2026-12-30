@@ -409,7 +409,9 @@ class GraphStore:
         cn, cp = map(self._esc, (catalog_name, catalog_path))
         self.conn.execute(f"MERGE (m:Media {{id:'{mid}'}}) SET m.path='{p}', m.name='{n}', m.description='{d}'")
         # Re-analysis replaces stale derived links while preserving the node itself.
-        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
             try: self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
             except Exception: pass
         self.conn.execute(f"MERGE (c:CatalogNode {{path:'{cp}'}}) SET c.name='{cn}'")
@@ -635,7 +637,9 @@ class GraphStore:
         if not self.conn:
             return
         mid=self._esc(media_id)
-        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
             try:
                 self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
             except Exception:
@@ -659,7 +663,9 @@ class GraphStore:
         for start_index in range(0,len(ids),max(1,min(1000,int(batch_size)))):
             batch=ids[start_index:start_index+max(1,min(1000,int(batch_size)))]
             id_list="["+",".join("'" + value + "'" for value in batch)+"]"
-            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
                 self.conn.execute(
                     f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {id_list} DELETE r"
                 )
@@ -1044,7 +1050,9 @@ class GraphStore:
         for start_index in range(0,len(stale),batch_size):
             batch=stale[start_index:start_index+batch_size]
             ids="["+",".join("'"+self._esc(value)+"'" for value in batch)+"]"
-            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+            for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS',
+                         'APPEARS_IN','AT_LOCATION','IN_FOLDER','IN_AI_GROUP','OF_TYPE',
+                         'BY_ARTIST','HAS_GENRE','HAS_MOOD','HAS_TRANSCRIPT'):
                 self.conn.execute(
                     f"MATCH (m:Media)-[r:{relation}]->() WHERE m.id IN {ids} DELETE r"
                 )
@@ -1095,9 +1103,16 @@ class GraphStore:
             self.conn.execute(f"MATCH (g:AICluster) WHERE g.id IN {ids} DELETE g")
 
         # Sweep isolated semantic nodes in one query per node type, not one query per node.
-        orphan_specs=(("Topic","ABOUT"),("EventNode","IN_EVENT"),
-                      ("GroupNode","IN_GROUP"),("DateNode","TAKEN_ON"),
-                      ("PlaceNode","AT_PLACE"),("ObjectNode","DEPICTS"))
+        orphan_specs=(
+            ("Topic","ABOUT"),("EventNode","IN_EVENT"),
+            ("GroupNode","IN_GROUP"),("DateNode","TAKEN_ON"),
+            ("PlaceNode","AT_PLACE"),("ObjectNode","DEPICTS"),
+            ("PersonNode","APPEARS_IN"),("LocationNode","AT_LOCATION"),
+            ("FolderNode","IN_FOLDER"),("AIGroupNode","IN_AI_GROUP"),
+            ("MediaTypeNode","OF_TYPE"),("ArtistNode","BY_ARTIST"),
+            ("GenreNode","HAS_GENRE"),("MoodNode","HAS_MOOD"),
+            ("TranscriptSegmentNode","HAS_TRANSCRIPT"),
+        )
         removed_other=0
         for label,relation in orphan_specs:
             before=self.conn.execute(f"MATCH (n:{label}) RETURN count(n)")
