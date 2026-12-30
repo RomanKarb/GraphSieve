@@ -111,10 +111,13 @@ class ProcessingPipelineMixin:
                 db.add(record)
             else:
                 record.stage_key = stage
+                if record.status == "failed":
+                    record.attempts = max(1, int(record.attempts or 0)) + 1
+                else:
+                    record.attempts = max(1, int(record.attempts or 0))
                 record.status = record_status
                 record.message = label
-                record.attempts = max(1, int(record.attempts or 0))
-                record.started_at = record.started_at or now
+                record.started_at = now
                 record.completed_at = now if record_status in {"skipped", "failed"} else None
         media.stage = stage
         media.progress = progress
@@ -212,21 +215,22 @@ class ProcessingPipelineMixin:
         return True
 
     def _catalog_stage_barrier(self, db, catalog_id):
-        """Return the earliest runnable stage; terminally failed files never block their peers.
-
-        A file in error remains visible in the library and stage summary, but it
-        is no longer runnable. It must not hold the catalog-wide phase barrier.
-        """
-        query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
+        """Keep all files phase-aligned; retry failed files only after their stage's main pass ends."""
+        active_query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
             Job.status.in_(("queued", "processing")),
+            MediaFile.is_missing.is_(False),
+        )
+        failed_query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
+            Job.status == "error",
             MediaFile.is_missing.is_(False),
         )
         scope = catalog_path_filter(db, catalog_id)
         if scope is not None:
-            query = query.where(scope)
-        jobs = db.scalars(query.order_by(Job.id)).all()
-        if not jobs:
-            return None
+            active_query = active_query.where(scope)
+            failed_query = failed_query.where(scope)
+        jobs = db.scalars(active_query.order_by(Job.id)).all()
+        failed_jobs = db.scalars(failed_query.order_by(Job.id)).all()
+
         migrated_legacy_records = False
         for job in jobs:
             media = db.get(MediaFile, job.file_id)
@@ -234,23 +238,104 @@ class ProcessingPipelineMixin:
                 migrated_legacy_records = True
         if migrated_legacy_records:
             db.commit()
-        records = db.scalars(select(ProcessingStageRecord).where(
-            ProcessingStageRecord.job_id.in_([int(job.id) for job in jobs])
-        )).all()
+
+        active_ids = [int(job.id) for job in jobs]
+        active_records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_(active_ids)
+        )).all() if active_ids else []
         records_by_job = {}
-        for record in records:
+        for record in active_records:
             records_by_job.setdefault(int(record.job_id), {})[int(record.stage_index)] = record
-        stages = {int(job.id): self._stage_index_for_job(job, records_by_job) for job in jobs}
-        target = min(stages.values())
+        stages = {
+            int(job.id): self._stage_index_for_job(job, records_by_job)
+            for job in jobs
+        }
+        target = min(stages.values()) if stages else None
+
+        # A failed record is retried only when no queued/processing file remains in
+        # that stage. This is the end-of-stage retry queue, not an inline file retry.
+        failed_ids = [int(job.id) for job in failed_jobs]
+        failed_records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_(failed_ids),
+            ProcessingStageRecord.status == "failed",
+        )).all() if failed_ids else []
+        failed_by_job = {}
+        for record in failed_records:
+            current = failed_by_job.get(int(record.job_id))
+            if current is None or int(record.stage_index) > int(current.stage_index):
+                failed_by_job[int(record.job_id)] = record
+
+        failures_by_stage = {}
+        job_by_id = {int(job.id): job for job in failed_jobs}
+        for job in failed_jobs:
+            record = failed_by_job.get(int(job.id))
+            if record is not None:
+                index = max(1, min(7, int(record.stage_index)))
+            else:
+                index = self._stage_index_for_job(job)
+            failures_by_stage.setdefault(index, []).append((job, record))
+
+        for failed_stage in sorted(failures_by_stage):
+            # A stage is still in its main pass while any active file is on it.
+            if target is not None and failed_stage >= target:
+                continue
+            candidates = failures_by_stage[failed_stage]
+            retry_candidates = [
+                (job, record) for job, record in candidates
+                if record is not None and int(record.attempts or 0) < 3
+            ]
+            if retry_candidates:
+                now = datetime.utcnow()
+                for job, record in retry_candidates:
+                    media = db.get(MediaFile, job.file_id)
+                    job.status = "queued"
+                    job.stage = f"resume:{failed_stage}"
+                    job.error = ""
+                    job.retry_after = None
+                    job.lease_until = None
+                    job.worker_id = ""
+                    job.heartbeat_at = now
+                    if media:
+                        media.status = "queued"
+                        media.stage = f"resume:{failed_stage}"
+                        media.progress = max(0, (failed_stage - 1) * 12)
+                        media.error = ""
+                db.commit()
+                logger.warning(
+                    "Stage %s end-of-pass retry: requeued %s failed file(s), max 3 attempts per file",
+                    failed_stage, len(retry_candidates),
+                )
+                return self._catalog_stage_barrier(db, catalog_id)
+
+            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
+                exhausted = [
+                    {"job_id": int(job.id), "file_id": int(job.file_id),
+                     "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                     "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                     "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
+                    for job, record in candidates
+                ]
+                return {
+                    "blocked": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": exhausted,
+                    "stage_label": f"Этап {failed_stage}/7 заблокирован: {len(exhausted)} файл(ов) не прошли 3 попытки",
+                }
+
+        if not jobs:
+            return None
+
         queued = [job for job in jobs if stages[int(job.id)] == target and job.status == "queued"]
         processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
-        # Terminal errors are deliberately absent from the query above.
-        # They remain visible on their file record but can never block peers.
         return {
             "stage_index": target,
             "queued_ids": [int(job.id) for job in queued],
             "processing_ids": [int(job.id) for job in processing],
             "stage_by_job": stages,
+            "blocked": False,
         }
 
     def _finish_stage_slice(self, file_id, job_id, stage_index):
