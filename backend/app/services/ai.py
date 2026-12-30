@@ -226,8 +226,7 @@ class OllamaService:
         generation_options["num_predict"] = 1200 if thinking else 250
         if thinking_role == "vision":
             generation_options["num_ctx"] = 2048
-        if not thinking and not prompt.lstrip().startswith("/no_think"):
-            prompt = "/no_think\n" + prompt
+        system_prompt = "/no_think" if not thinking else ""
 
         payload = {
             "model": selected_model,
@@ -237,6 +236,8 @@ class OllamaService:
             "keep_alive": self.keep_alive,
             "options": generation_options,
         }
+        if system_prompt:
+            payload["system"] = system_prompt
         if images:
             payload["images"] = images
 
@@ -356,7 +357,9 @@ class OllamaService:
 
                     chat_payload = {
                         "model": selected_model,
-                        "messages": [{"role": "user", "content": prompt, "images": images or []}],
+                        "messages": (
+                            [{"role": "system", "content": system_prompt}] if system_prompt else []
+                        ) + [{"role": "user", "content": prompt, "images": images or []}],
                         "think": thinking,
                         "stream": True,
                         "keep_alive": self.keep_alive,
@@ -391,7 +394,9 @@ class OllamaService:
                         })
                     openai_payload = {
                         "model": selected_model,
-                        "messages": [{
+                        "messages": (
+                            [{"role": "system", "content": system_prompt}] if system_prompt else []
+                        ) + [{
                             "role": "user",
                             "content": image_content if images else prompt,
                         }],
