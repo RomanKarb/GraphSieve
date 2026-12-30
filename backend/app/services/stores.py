@@ -323,16 +323,6 @@ class VectorStore:
 
 
 _GRAPH_WRITE_LOCK = threading.RLock()
-_GRAPH_WRITE_METHODS = {
-    "add_media", "add_group_link", "add_audio_context", "add_multimodal_context",
-    "rename_person", "delete_media", "delete_media_batch", "remove_group_link",
-    "rename_group", "delete_group_links", "clear_ai_clusters",
-    "clear_ai_clusters_for_roots", "clear_ai_clusters_for_catalog_paths",
-    "upsert_ai_cluster", "link_ai_media", "link_ai_media_batch",
-    "clear_legacy_flat_graph", "prune_orphaned",
-}
-
-
 def _serialized_graph_write(method):
     """Serialize a complete logical write; retry only transient transaction conflicts."""
     @wraps(method)
@@ -1345,6 +1335,3 @@ class GraphStore:
             logger.exception("Kùzu overview failed")
             return {"available": False, "error": str(exc), **base}
 
-
-for _graph_method_name in _GRAPH_WRITE_METHODS:
-    setattr(GraphStore, _graph_method_name, _serialized_graph_write(getattr(GraphStore, _graph_method_name)))
