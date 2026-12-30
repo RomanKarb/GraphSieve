@@ -31,7 +31,7 @@ def _ensure_ocr_resolution(image):
     longest = max(width, height)
     if 0 < longest < 1600:
         target = 1600 if longest >= 1000 else 1280
-        scale = min(2.0, target / max(1, longest))
+        scale = target / max(1, longest)
         if scale > 1:
             resampling = getattr(Image, "Resampling", Image).LANCZOS
             image = image.resize((max(1, round(width * scale)), max(1, round(height * scale))), resampling)
