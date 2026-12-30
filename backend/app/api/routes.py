@@ -3068,7 +3068,7 @@ async def running_models():
         models=await OllamaService().running_models()
         return {"models":models,"connected":True}
     except Exception as exc:
-        return {"models":[],"connected":False,"error":_friendly_ollama_pull_error(exc)}
+        return {"models":[],"connected":False,"error":ollama_error_message(exc)}
 
 
 @router.post('/models/pull')
@@ -3113,7 +3113,7 @@ async def pull_model(payload:dict):
                     await asyncio.sleep(.6 * (attempt + 1))
 
         if installed_models is None:
-            raise RuntimeError(_friendly_ollama_pull_error(last_tags_error or RuntimeError('Нет ответа /api/tags.')))
+            raise RuntimeError(ollama_error_message(last_tags_error or RuntimeError('Нет ответа /api/tags.')))
 
         if _ollama_has_model(installed_models, name):
             installed_name = _ollama_matching_model(installed_models, name)
@@ -3167,7 +3167,7 @@ async def pull_model(payload:dict):
                 if attempt==0:
                     await asyncio.sleep(1.0)
                     continue
-                raise RuntimeError(_friendly_ollama_pull_error(exc)) from exc
+                raise RuntimeError(ollama_error_message(exc)) from exc
 
         # A closed HTTP stream is not proof of completion. /api/tags remains
         # the source of truth even if Ollama reports a terminal success event.
@@ -3185,7 +3185,7 @@ async def pull_model(payload:dict):
         await hub.publish({'type':'model.pull.completed',**latest})
         return {'ok':True,'name':name,'installed_name':installed_name,'status':'success'}
     except Exception as exc:
-        friendly_error = _friendly_ollama_pull_error(exc)
+        friendly_error = ollama_error_message(exc)
         latest.update({'status':'error','error':friendly_error})
         await hub.publish({'type':'model.pull.failed',**latest})
         raise HTTPException(502,f'Не удалось скачать модель {name}: {friendly_error}')
