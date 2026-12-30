@@ -220,7 +220,7 @@ class GraphStore:
     def clear_ai_clusters(self):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         for relation in ("CONTAINS_CLUSTER", "CONTAINS_MEDIA"):
-            self.conn.execute(f"MATCH ()-[r:{relation}]->() DELETE r")
+            self.conn.execute(f"MATCH (a:AICluster)-[r:{relation}]->(b) DELETE r")
         self.conn.execute("MATCH (n:AICluster) DELETE n")
 
     def upsert_ai_cluster(self, cluster_id, name, summary="", level=1, parent_id="", catalog_path=""):
@@ -265,14 +265,19 @@ class GraphStore:
         parent=self._esc(parent_id)
         result=self.conn.execute(
             f"MATCH (g:AICluster) WHERE g.parent_id='{parent}' "
-            "RETURN g.id, g.name, g.summary, g.level, g.parent_id, g.catalog_path "
-            f"ORDER BY g.name LIMIT {max(1,min(200,int(limit)))} OFFSET {max(0,int(offset))}"
+            "OPTIONAL MATCH (g)-[:CONTAINS_CLUSTER]->(child:AICluster) "
+            "WITH g, count(DISTINCT child) AS child_groups "
+            "OPTIONAL MATCH (g)-[:CONTAINS_MEDIA]->(m:Media) "
+            "RETURN g.id, g.name, g.summary, g.level, g.parent_id, g.catalog_path, "
+            "child_groups, count(DISTINCT m) "
+            f"ORDER BY g.name SKIP {max(0,int(offset))} LIMIT {max(1,min(200,int(limit)))}"
         )
         rows=[]
         while result.has_next():
             row=result.get_next()
             rows.append({"id":row[0],"name":row[1],"summary":row[2],"level":int(row[3] or 0),
-                         "parent_id":row[4],"catalog_path":row[5]})
+                         "parent_id":row[4],"catalog_path":row[5],
+                         "child_groups":int(row[6] or 0),"file_count":int(row[7] or 0)})
         return rows
 
     def ai_cluster_child_count(self, parent_id=""):
@@ -289,7 +294,7 @@ class GraphStore:
         result=self.conn.execute(
             f"MATCH (g:AICluster {{id:'{cid}'}})-[:CONTAINS_MEDIA]->(m:Media) "
             "RETURN m.id, m.name, m.path, m.description "
-            f"ORDER BY m.name LIMIT {max(1,min(200,int(limit)))} OFFSET {max(0,int(offset))}"
+            f"ORDER BY m.name SKIP {max(0,int(offset))} LIMIT {max(1,min(200,int(limit)))}"
         )
         rows=[]
         while result.has_next():
