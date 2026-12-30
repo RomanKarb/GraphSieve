@@ -3,6 +3,7 @@
 from __future__ import annotations
 import importlib.util, json, os, shutil, subprocess, sys, urllib.request, urllib.error, zipfile, tempfile, hashlib, threading, logging
 from urllib.parse import urlsplit, urlunsplit
+import ipaddress
 from pathlib import Path
 from app.core.config import settings, resolve_data_path
 
@@ -28,6 +29,17 @@ def normalize_ollama_base_url(value: str | None) -> str:
  return urlunsplit((parsed.scheme.casefold(), parsed.netloc, path, '', '')).rstrip('/')
 
 
+def ollama_uses_environment_proxy(base_url: str) -> bool:
+ """Use environment proxies for remote Ollama hosts, never for loopback."""
+ host = (urlsplit(str(base_url or '')).hostname or '').strip().casefold()
+ if host == 'localhost':
+  return False
+ try:
+  return not ipaddress.ip_address(host).is_loopback
+ except ValueError:
+  return True
+
+
 def check_ollama_connection(base_url: str, timeout: float = 6.0) -> tuple[bool, str]:
  """Check the daemon API without a fragile one-second timeout or a doubled /api path."""
  try:
@@ -41,7 +53,12 @@ def check_ollama_connection(base_url: str, timeout: float = 6.0) -> tuple[bool, 
    headers={'Accept': 'application/json', 'User-Agent': 'GraphSieve'},
   )
   try:
-   with urllib.request.urlopen(request, timeout=timeout) as response:
+   opener = (
+    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if not ollama_uses_environment_proxy(base)
+    else urllib.request.build_opener()
+   )
+   with opener.open(request, timeout=timeout) as response:
     if int(getattr(response, 'status', 200) or 200) == 200:
      return True, ''
     errors.append(f'{endpoint}: HTTP {response.status}')
