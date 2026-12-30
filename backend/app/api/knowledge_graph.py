@@ -125,8 +125,10 @@ def graph_build_status():
 
 @router.post("/graph/build", dependencies=[Depends(require_admin)])
 async def start_graph_build(payload: dict | None = None):
-    resume = bool((payload or {}).get("resume", False))
-    return await graph_intelligence.start(resume=resume)
+    data = payload or {}
+    resume = bool(data.get("resume", False))
+    incremental = bool(data.get("incremental", False))
+    return await graph_intelligence.start(resume=resume, incremental=incremental)
 
 
 @router.post("/graph/build/stop", dependencies=[Depends(require_admin)])
