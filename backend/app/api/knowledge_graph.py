@@ -99,7 +99,10 @@ def graph_hierarchy(
 
     child_count = graph.ai_cluster_child_count(parent_id, catalog_paths=allowed_paths)
     file_count = graph.ai_cluster_media_count(parent_id) if parent_id else 0
-    overview = graph.overview()
+    overview = {
+        "media_nodes": graph.ai_media_count(allowed_paths),
+        "ai_cluster_nodes": graph.ai_cluster_count(allowed_paths),
+    }
     return {
         "available": True,
         "parent": parent,
