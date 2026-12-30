@@ -227,21 +227,27 @@ class GraphStore:
         )
         self.conn.execute("MATCH (n:AICluster) DELETE n")
 
-    def clear_ai_clusters_for_catalogs(self, catalog_paths):
-        """Rebuild only selected catalogs; preserve graph branches of disabled catalogs."""
+    def clear_ai_clusters_for_roots(self, root_ids):
+        """Remove selected catalog trees while preserving all other catalog branches."""
         if not self.conn: raise RuntimeError("Kuzu is not connected")
-        paths=[self._esc(value) for value in (catalog_paths or []) if str(value or "").strip()]
-        if not paths:
+        roots={self._esc(value) for value in (root_ids or []) if str(value or "").strip()}
+        if not roots:
             return 0
-        path_list="["+",".join("'" + value + "'" for value in paths)+"]"
-        result=self.conn.execute(
-            f"MATCH (g:AICluster) WHERE g.catalog_path IN {path_list} RETURN g.id"
-        )
-        ids=[]
+        result=self.conn.execute("MATCH (g:AICluster) RETURN g.id, g.parent_id")
+        parent_by_id={}
         while result.has_next():
             row=result.get_next()
             if row and row[0] is not None:
-                ids.append(str(row[0]))
+                parent_by_id[str(row[0])]=str(row[1] or "")
+        selected=set(roots)
+        changed=True
+        while changed:
+            changed=False
+            for cluster_id,parent_id in parent_by_id.items():
+                if cluster_id not in selected and parent_id in selected:
+                    selected.add(cluster_id)
+                    changed=True
+        ids=sorted(selected)
         for start_index in range(0,len(ids),400):
             batch=ids[start_index:start_index+400]
             id_list="["+",".join("'" + self._esc(value) + "'" for value in batch)+"]"
