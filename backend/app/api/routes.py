@@ -3725,7 +3725,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking"}
     int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ollama_keep_alive"}
+    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive"}
     owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
     for key,value in payload.items():
         if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
@@ -3743,6 +3743,8 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
             clean=value.strip()[:160]
             if key=='compute_device_mode' and clean not in {'auto','cpu','gpu','balanced'}:
                 raise HTTPException(400,'Неизвестный режим вычислений.')
+            if key=='ocr_profile' and clean not in {'auto','fast','balanced','maximum'}:
+                raise HTTPException(400,'Неизвестный профиль OCR.')
             if key=='ollama_keep_alive' and clean not in {'0','10s','15s','30s','1m','2m','5m','15m'}:
                 raise HTTPException(400,'Неизвестный интервал удержания модели Ollama.')
             setattr(settings,key,clean)
