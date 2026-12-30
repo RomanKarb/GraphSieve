@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, gc, json, re, time
+import asyncio, base64, gc, json, logging, re, time
 from collections import deque
 from io import BytesIO
 from pathlib import Path
 import httpx
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 _OLLAMA_INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
 _THINKING_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
@@ -248,6 +250,7 @@ class OllamaService:
         options: dict | None = None,
         thinking_role: str = "assistant",
         stream_context: dict | None = None,
+        thinking_override: bool | None = None,
     ):
         """Stream Ollama output while serializing all inference requests.
 
@@ -260,7 +263,10 @@ class OllamaService:
             "assistant": "assistant_thinking",
             "grouping": "grouping_thinking",
         }
-        requested_thinking = bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+        requested_thinking = (
+            bool(thinking_override) if thinking_override is not None
+            else bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+        )
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
         if thinking_role == "vision":
@@ -503,6 +509,7 @@ class OllamaService:
                         prompt, settings.vision_model, [encoded],
                         options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
                         thinking_role='vision',
+                        thinking_override=False,
                         stream_context={
                             'media_id': media_id, 'file_name': file_name or Path(path).name,
                             'is_final': False,
@@ -524,6 +531,7 @@ class OllamaService:
                             prompt, settings.vision_model, [encoded],
                             options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
                             thinking_role='vision',
+                            thinking_override=False,
                             stream_context={
                                 'media_id': media_id, 'file_name': file_name or Path(path).name,
                                 'is_final': is_final,
@@ -539,6 +547,11 @@ class OllamaService:
                 ))
                 if meaningful:
                     return result
+                logger.warning(
+                    "Ollama Vision вернула пустой/неполный ответ: model=%s attempt=%s/2 chars=%s api=%s file=%s",
+                    settings.vision_model, attempt + 1, len(str(last_raw or "")),
+                    getattr(self, "api_compatibility", "unknown"), file_name or Path(path).name,
+                )
             raise RuntimeError(
                 f"Ollama Vision ({settings.vision_model}) вернула пустой результат после 2 попыток "
                 f"(ответ последней попытки: {len(str(last_raw or ''))} символов). "
