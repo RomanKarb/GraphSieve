@@ -75,7 +75,7 @@ def migrate_existing_database():
             'audio_energy': 'FLOAT DEFAULT 0', 'audio_rms': 'FLOAT DEFAULT 0',
             'audio_spectral_centroid': 'FLOAT DEFAULT 0', 'audio_sample_rate': 'INTEGER DEFAULT 0',
             'audio_bitrate': 'INTEGER DEFAULT 0', 'audio_has_vocals': 'BOOLEAN DEFAULT 0',
-            'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'semantic_note': "TEXT DEFAULT ''", 'analysis_quality': "VARCHAR(24) DEFAULT 'complete'", 'ai_raw_response': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0',
+            'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'semantic_note': "TEXT DEFAULT ''", 'analysis_quality': "VARCHAR(24) DEFAULT 'complete'", 'ai_raw_response': "TEXT DEFAULT ''", 'source_metadata': "TEXT DEFAULT '{}'", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0',
             'nsfw_nudenet_score': 'FLOAT DEFAULT 0', 'nsfw_llm_score': 'FLOAT DEFAULT 0',
             'nsfw_final_score': 'FLOAT DEFAULT 0', 'is_nsfw': 'BOOLEAN DEFAULT 0',
             'nsfw_category': "VARCHAR(40) DEFAULT 'unknown'", 'ai_media_type': "VARCHAR(80) DEFAULT ''",
