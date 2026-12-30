@@ -4014,11 +4014,11 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         if search_mode != "wide":
             if matched_people:
                 must_conditions.append(FieldCondition(
-                    key="people_ids",match=MatchAny(any=[str(person.id) for person in matched_people])
+                    key="people[].id",match=MatchAny(any=[str(person.id) for person in matched_people])
                 ))
             if matched_groups:
                 must_conditions.append(FieldCondition(
-                    key="group_ids",match=MatchAny(any=[str(group.id) for group in matched_groups])
+                    key="groups[].id",match=MatchAny(any=[str(group.id) for group in matched_groups])
                 ))
             # Catalog matching is path-prefix based in SQLite and can include
             # nested roots; do not narrow ANN candidates by an exact catalog label.
@@ -4029,7 +4029,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             location_values=matched_locations
             location_conditions=[
                 FieldCondition(key=field,match=MatchAny(any=location_values))
-                for field in ("country","location_region","city","location_label")
+                for field in ("country","region","city","location_label")
             ]
         if location_conditions:
             # Nested should filter makes one location match mandatory while
