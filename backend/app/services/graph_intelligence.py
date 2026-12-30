@@ -335,16 +335,22 @@ class GraphIntelligence:
                             parent_id=item["parent"], catalog_path=catalog.path,
                         )
                     # Create the hierarchy before linking leaf files to their subgroups.
-                    for media in rows:
-                        item = assignments[media.id]
-                        subcategory_id = _cluster_id(
-                            catalog.id, 2, item["category"], item["subcategory"]
-                        )
-                        graph.link_ai_media(
-                            subcategory_id, media.id, media.path, media.name,
-                            item["reason"] or media.description or "",
-                            catalog_path=catalog.path,
-                        )
+                    graph.link_ai_media_batch(
+                        [
+                            {
+                                "cluster_id": _cluster_id(
+                                    catalog.id, 2, assignments[media.id]["category"],
+                                    assignments[media.id]["subcategory"],
+                                ),
+                                "media_id": media.id,
+                                "path": media.path,
+                                "name": media.name,
+                                "description": assignments[media.id]["reason"] or media.description or "",
+                            }
+                            for media in rows
+                        ],
+                        catalog_path=catalog.path,
+                    )
                     for media in rows:
                         catalog_linked_ids.add(int(media.id))
                     cursor = next_cursor
