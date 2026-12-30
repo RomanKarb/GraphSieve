@@ -874,6 +874,7 @@ class OllamaService:
                 prompt, settings.vision_model, [encoded],
                 options={'temperature': 0.2, 'num_ctx': 2048, 'num_predict': 384},
                 thinking_role='vision',
+                response_format="json",
             )
             data = self.parse_json(raw, strict=True)
             score = data.get("nsfw_score", data.get("score"))
