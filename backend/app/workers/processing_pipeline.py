@@ -963,7 +963,11 @@ class ProcessingPipelineMixin:
                         "folder_name":folder.get("name") or Path(folder["path"]).name,
                         "media_type":context_media.media_type if context_media else ("audio" if ext in AUDIO else "video" if ext in VIDEO else "image"),
                         "is_nsfw":bool(context_media.is_nsfw) if context_media else False,
-                        "year":context_media.taken_at.year if context_media and context_media.taken_at else None,
+                        "year":(
+                            context_media.taken_at.year if context_media and context_media.taken_at else
+                            datetime.fromtimestamp(float(context_media.mtime or 0)).year if context_media and context_media.mtime is not None else
+                            context_media.created_at.year if context_media and context_media.created_at else None
+                        ),
                         "description":description[:4000],"ocr_text":ocr[:8000],
                         "transcript":transcript[:8000],"transcript_segments":transcript_segments[:200],
                         "people":rich_people,"people_names":people_names,
