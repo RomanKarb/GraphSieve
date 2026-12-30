@@ -827,13 +827,17 @@ class OllamaService:
         file_name: str | None = None,
         is_final: bool = True,
     ):
-        """Describe one image with a hard total deadline and terminal JSON failures."""
+        """Run Vision once, then at most one compact no-thinking retry per file."""
         from app.services.media_preview import prepare_media_image_bytes, should_collect_image_garbage
 
         file_label = file_name or Path(path).name
-        deadline = time.monotonic() + VISION_FILE_TIMEOUT_SECONDS
+        started_at = time.monotonic()
+        deadline = started_at + VISION_FILE_TIMEOUT_SECONDS
         encoded = None
         collect_large_image = False
+        last_raw = ""
+        last_error = ""
+        last_done_reason = None
 
         def remaining_seconds() -> float:
             remaining = deadline - time.monotonic()
@@ -844,17 +848,30 @@ class OllamaService:
             return remaining
 
         async def bounded(awaitable):
-            timeout = remaining_seconds()
-            try:
-                return await asyncio.wait_for(awaitable, timeout=timeout)
-            except asyncio.TimeoutError:
-                raise
+            return await asyncio.wait_for(awaitable, timeout=remaining_seconds())
 
         try:
+            self.trace(
+                "-> Подготовка изображения для Vision",
+                media_id=media_id,
+                file_name=file_label,
+                timeout_seconds=VISION_FILE_TIMEOUT_SECONDS,
+            )
             collect_large_image = should_collect_image_garbage(path)
             image_bytes = await bounded(asyncio.to_thread(prepare_media_image_bytes, path, "vision"))
             encoded = base64.b64encode(image_bytes).decode("ascii")
             del image_bytes
+
+            vision_thinking = bool(getattr(settings, "vision_thinking", False))
+            first_attempt_tokens = 1500 if vision_thinking else 768
+            self.trace(
+                "-> Прочитан Think Mode из актуальных runtime settings",
+                media_id=media_id,
+                file_name=file_label,
+                vision_thinking=vision_thinking,
+                source="model_config.json -> settings.vision_thinking",
+                num_predict=first_attempt_tokens,
+            )
 
             base_prompt = (
                 "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
@@ -866,147 +883,176 @@ class OllamaService:
                 "adult_reason (коротко по-русски). Если сцена простая, всё равно заполни description и scene. "
                 "Не возвращай пустой объект и не используй Markdown. Учитывай имя файла и контекст каталога как подсказки, "
                 "но не считай их доказательством содержимого. Не называй людей по имени, не угадывай точное место и дату. "
-                "Отделяй факт от предположения.\n"
+                "Отделяй факт от предположения. Не выдумывай детали, которых нельзя уверенно увидеть. "
+                "Возвращай компактные значения без длинных списков.\n"
                 f"Контекст из имени и пути файла: {context or Path(path).name}"
             )
+            compact_retry_instruction = (
+                "Предыдущий ответ не поместился в лимит или не образовал валидный JSON. "
+                "Ответь максимально кратко и ёмко, сократи description до 1–2 коротких предложений, "
+                "оставь только самые важные объекты и 3–5 тегов, не повторяй инструкции. "
+                "Верни только компактный валидный JSON-объект с закрывающей фигурной скобкой.\n\n"
+            )
 
-            last_raw = ""
-            last_error = ""
-            vision_thinking = bool(getattr(settings, "vision_thinking", False))
             for attempt in range(2):
-                prompt = base_prompt if attempt == 0 else (
-                    "Предыдущая попытка не вернула валидный содержательный JSON. Повтори анализ изображения. "
-                    "Верни ровно JSON с непустыми полями description и scene. Не объясняй ход рассуждений, "
-                    "не возвращай Markdown и не возвращай пустой объект.\n" + base_prompt
+                is_retry = attempt == 1
+                prompt = (compact_retry_instruction + base_prompt) if is_retry else base_prompt
+                num_predict = 1024 if is_retry else first_attempt_tokens
+                attempt_context = {
+                    "media_id": media_id,
+                    "file_name": file_label,
+                    "is_final": is_final,
+                    "vision_attempt": attempt + 1,
+                    "done_reason": None,
+                }
+                generation_started = time.monotonic()
+                self.trace(
+                    "-> Отправка запроса Vision в Ollama",
+                    media_id=media_id,
+                    file_name=file_label,
+                    attempt=f"{attempt + 1}/2",
+                    think_mode=False if is_retry else vision_thinking,
+                    num_predict=num_predict,
+                    remaining_seconds=round(remaining_seconds(), 2),
                 )
                 try:
-                    if attempt == 0:
-                        last_raw = await bounded(self.generate(
-                            prompt,
-                            settings.vision_model,
-                            [encoded],
-                            options={
-                                "temperature": 0.1,
-                                "num_ctx": 2048,
-                                "num_predict": 1200 if vision_thinking else 400,
-                            },
-                            thinking_role="vision",
-                            stream_context={
-                                "media_id": media_id,
-                                "file_name": file_label,
-                                "is_final": False,
-                            },
-                            response_format="json",
-                        ))
-                    else:
-                        # The recovery attempt deliberately disables reasoning even
-                        # when the saved Vision preference is enabled.
-                        try:
-                            last_raw = await bounded(self.chat(
-                                [{"role": "user", "content": prompt, "images": [encoded]}],
-                                model=settings.vision_model,
-                                think=False,
-                                options={
-                                    "temperature": 0.1,
-                                    "num_ctx": 2048,
-                                    "num_predict": 400,
-                                },
-                                response_format="json",
-                            ))
-                        except Exception as chat_error:
-                            last_error = str(chat_error)[:1000]
-                            logger.warning(
-                                "Ollama Vision chat fallback failed for media %s: %s",
-                                media_id or file_label,
-                                chat_error,
-                                exc_info=(type(chat_error), chat_error, chat_error.__traceback__),
-                            )
-                            last_raw = ""
-
-                        if not str(last_raw or "").strip():
-                            last_raw = await bounded(self.generate(
-                                prompt,
-                                settings.vision_model,
-                                [encoded],
-                                options={
-                                    "temperature": 0.1,
-                                    "num_ctx": 2048,
-                                    "num_predict": 400,
-                                },
-                                thinking_role="vision",
-                                stream_context={
-                                    "media_id": media_id,
-                                    "file_name": file_label,
-                                    "is_final": is_final,
-                                },
-                                thinking_override=False,
-                                response_format="json",
-                            ))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as attempt_error:
-                    last_error = str(attempt_error)[:1000]
-                    logger.exception(
-                        "Ollama Vision attempt %s/2 failed: model=%s media=%s",
-                        attempt + 1,
+                    last_raw = await bounded(self.generate(
+                        prompt,
                         settings.vision_model,
-                        media_id or file_label,
-                    )
-                    last_raw = ""
-
-                try:
-                    result = self.parse_json(last_raw, strict=True)
+                        [encoded],
+                        options={
+                            "temperature": 0.1,
+                            "num_ctx": 2048,
+                            "num_predict": num_predict,
+                        },
+                        thinking_role="vision",
+                        stream_context=attempt_context,
+                        thinking_override=False if is_retry else None,
+                        response_format="json",
+                    ))
+                    last_done_reason = attempt_context.get("done_reason")
                     self.trace(
-                        "-> JSON распарсен успешно",
+                        "-> Конец генерации Vision",
                         media_id=media_id,
                         file_name=file_label,
+                        attempt=f"{attempt + 1}/2",
+                        elapsed_seconds=round(time.monotonic() - generation_started, 3),
                         response_chars=len(str(last_raw or "")),
-                        attempt=attempt + 1,
+                        done_reason=last_done_reason,
                     )
-                except Exception as parse_error:
-                    last_error = str(parse_error)[:1000]
-                    logger.exception(
-                        "Ollama Vision JSON parse failed: media_id=%s file=%s attempt=%s",
-                        media_id,
-                        file_label,
+                except asyncio.CancelledError:
+                    raise
+                except Exception as generation_error:
+                    last_error = str(generation_error)[:1200]
+                    last_raw = ""
+                    self.trace(
+                        "-> Ошибка генерации Vision",
+                        media_id=media_id,
+                        file_name=file_label,
+                        attempt=f"{attempt + 1}/2",
+                        elapsed_seconds=round(time.monotonic() - generation_started, 3),
+                        error=last_error,
+                    )
+                    logger.warning(
+                        "Ollama Vision generation failed: model=%s media=%s attempt=%s/2: %s",
+                        settings.vision_model,
+                        media_id or file_label,
                         attempt + 1,
+                        generation_error,
+                        exc_info=(type(generation_error), generation_error, generation_error.__traceback__),
                     )
-                    if time.monotonic() >= deadline:
+                    if is_retry or time.monotonic() >= deadline:
                         break
                     continue
 
+                parse_started = time.monotonic()
+                self.trace(
+                    "-> Начинаю парсинг JSON Vision",
+                    media_id=media_id,
+                    file_name=file_label,
+                    attempt=f"{attempt + 1}/2",
+                    response_chars=len(str(last_raw or "")),
+                    done_reason=last_done_reason,
+                )
+                try:
+                    # parse_json removes complete or truncated <think> blocks
+                    # with _strip_thinking_blocks before decoding the object.
+                    result = self.parse_json(last_raw, strict=True)
+                except Exception as parse_error:
+                    last_error = str(parse_error)[:1200]
+                    self.trace(
+                        "-> Ошибка парсинга JSON Vision",
+                        media_id=media_id,
+                        file_name=file_label,
+                        attempt=f"{attempt + 1}/2",
+                        parse_seconds=round(time.monotonic() - parse_started, 4),
+                        error=last_error,
+                    )
+                    logger.warning(
+                        "Ollama Vision JSON parse failed: media_id=%s file=%s attempt=%s/2",
+                        media_id,
+                        file_label,
+                        attempt + 1,
+                        exc_info=(type(parse_error), parse_error, parse_error.__traceback__),
+                    )
+                    if is_retry or time.monotonic() >= deadline:
+                        break
+                    continue
+
+                objects = result.get("objects") if isinstance(result.get("objects"), list) else []
+                tags = result.get("tags") if isinstance(result.get("tags"), list) else []
                 meaningful = any((
                     str(result.get("description") or "").strip(),
                     str(result.get("scene") or "").strip(),
-                    any(str(value).strip() for value in (result.get("objects") or [])),
-                    any(str(value).strip() for value in (result.get("tags") or [])),
+                    any(str(value).strip() for value in objects),
+                    any(str(value).strip() for value in tags),
                     str(result.get("visible_text") or "").strip(),
                 ))
-                if meaningful:
+                parse_seconds = round(time.monotonic() - parse_started, 4)
+                self.trace(
+                    "-> Парсинг JSON Vision завершён",
+                    media_id=media_id,
+                    file_name=file_label,
+                    attempt=f"{attempt + 1}/2",
+                    parse_seconds=parse_seconds,
+                    meaningful=meaningful,
+                    done_reason=last_done_reason,
+                )
+
+                # Ollama may return a parseable prefix while still reporting that
+                # generation hit its token limit. Retry once to avoid accepting
+                # a response that was truncated after a misleading valid prefix.
+                if meaningful and (last_done_reason != "length" or is_retry):
                     return result
 
-                last_error = last_error or "JSON распарсен, но не содержит описания, сцены, объектов или тегов."
-                logger.warning(
-                    "Ollama Vision returned no usable JSON: attempt=%s/2 model=%s media=%s response_chars=%s",
-                    attempt + 1,
-                    settings.vision_model,
-                    media_id or file_label,
-                    len(str(last_raw or "")),
+                if not meaningful:
+                    last_error = "JSON валиден, но не содержит описания, сцены, объектов, тегов или видимого текста."
+                elif last_done_reason == "length":
+                    last_error = "Ollama завершила генерацию по лимиту токенов (done_reason=length)."
+
+                self.trace(
+                    "-> Требуется компактный повтор Vision" if not is_retry else "-> Компактный повтор Vision не помог",
+                    media_id=media_id,
+                    file_name=file_label,
+                    attempt=f"{attempt + 1}/2",
+                    done_reason=last_done_reason,
+                    error=last_error,
                 )
-                if time.monotonic() >= deadline:
+                if is_retry or time.monotonic() >= deadline:
                     break
 
-            error_detail = f" Последняя ошибка: {last_error}." if last_error else ""
             message = (
-                f"Ollama Vision ({settings.vision_model}) не вернула содержательный JSON за "
-                f"{VISION_FILE_TIMEOUT_SECONDS:.0f} секунд или после 2 попыток "
-                f"(последний ответ: {len(str(last_raw or ''))} символов).{error_detail}"
+                f"Ollama Vision ({settings.vision_model}) не вернула содержательный валидный JSON "
+                f"за {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд или после одной повторной попытки "
+                f"(последний ответ: {len(str(last_raw or ''))} символов, "
+                f"done_reason={last_done_reason or 'не указан'}). "
+                f"Причина: {last_error or 'пустой или неполный JSON'}"
             )
             self.trace(
-                "-> Vision не вернула валидный JSON; фиксирую ошибку файла и освобождаю очередь",
+                "-> Vision исчерпала одну повторную попытку; фиксирую ошибку только текущего файла",
                 media_id=media_id,
                 file_name=file_label,
-                response_chars=len(str(last_raw or "")),
+                elapsed_seconds=round(time.monotonic() - started_at, 3),
                 error=last_error or "invalid_or_empty_json",
             )
             raise VisionAnalysisError(message)
@@ -1018,13 +1064,15 @@ class OllamaService:
         except asyncio.TimeoutError as timeout_error:
             message = (
                 f"Ollama Vision превысила общий лимит {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд "
-                f"для файла {file_label}."
+                f"для файла {file_label}. Последняя причина: {last_error or str(timeout_error)}"
             )
             self.trace(
                 "-> Истёк общий таймаут Vision; файл будет отмечен ошибкой",
                 media_id=media_id,
                 file_name=file_label,
+                elapsed_seconds=round(time.monotonic() - started_at, 3),
                 timeout_seconds=VISION_FILE_TIMEOUT_SECONDS,
+                error=last_error or str(timeout_error),
             )
             raise VisionAnalysisError(message) from timeout_error
         except Exception as exc:
@@ -1032,7 +1080,8 @@ class OllamaService:
                 "-> Ошибка подготовки или анализа изображения; фиксирую ошибку файла",
                 media_id=media_id,
                 file_name=file_label,
-                error=str(exc)[:500],
+                elapsed_seconds=round(time.monotonic() - started_at, 3),
+                error=str(exc)[:1000],
             )
             raise VisionAnalysisError(f"Ollama Vision: {str(exc)[:1000]}") from exc
         finally:
