@@ -12,6 +12,7 @@ from app.services.ai import (
     ollama_error_message,
     ollama_model_matches,
     _complete_json_object,
+    VisionAnalysisError,
     _ollama_inference_slot,
     _OLLAMA_INFERENCE_LOCK,
 )
@@ -342,46 +343,70 @@ class OllamaThinkingCapabilityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_empty_vision_response_is_retried_once(self):
+    async def test_done_reason_length_triggers_one_compact_no_think_retry(self):
         service = object.__new__(OllamaService)
-        service.generate = AsyncMock(return_value="")
-        service.chat = AsyncMock(return_value='{"description":"Человек стоит у дома.","scene":"улица","tags":["дом"]}')
-        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
-            result = await service.describe_image("sample.jpg")
-        self.assertEqual(result["description"], "Человек стоит у дома.")
-        service.generate.assert_awaited_once()
-        service.chat.assert_awaited_once()
-        chat_messages = service.chat.await_args.args[0]
-        self.assertEqual(chat_messages[0]['role'], 'user')
-        self.assertEqual(chat_messages[0]['images'], ['Ym91bmRlZC1qcGVn'])
-        self.assertEqual(service.chat.await_args.kwargs['model'], settings.vision_model)
-        self.assertFalse(service.chat.await_args.kwargs['think'])
-        self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 400)
+        calls = []
 
-    async def test_empty_chat_response_uses_forced_no_think_generate_fallback(self):
+        async def fake_generate(prompt, *args, stream_context=None, **kwargs):
+            calls.append((prompt, stream_context, kwargs))
+            if len(calls) == 1:
+                stream_context["done_reason"] = "length"
+                return '{"description":"Текст оборвался'
+            stream_context["done_reason"] = "stop"
+            return (
+                '<think>короткие скрытые рассуждения</think>'
+                '{"description":"Человек стоит на городской улице.","scene":"улица",'
+                '"objects":["человек","дома"],"tags":["город","улица"]}'
+            )
+
+        service.generate = AsyncMock(side_effect=fake_generate)
+        service.chat = AsyncMock()
+        with patch.object(settings, "vision_thinking", False), patch(
+            "app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"
+        ):
+            result = await service.describe_image("sample.jpg")
+
+        self.assertEqual(result["description"], "Человек стоит на городской улице.")
+        self.assertEqual(service.generate.await_count, 2)
+        service.chat.assert_not_awaited()
+        self.assertEqual(calls[0][2]["options"]["num_predict"], 768)
+        self.assertIn("Предыдущий ответ не поместился", calls[1][0])
+        self.assertEqual(calls[1][2]["thinking_override"], False)
+        self.assertEqual(calls[1][2]["options"]["num_predict"], 1024)
+
+    async def test_invalid_json_triggers_exactly_one_compact_retry(self):
         service = object.__new__(OllamaService)
         service.generate = AsyncMock(side_effect=[
-            "",
+            "not a JSON response",
             '{"description":"Обычная городская улица.","scene":"улица","tags":["город"]}',
         ])
-        service.chat = AsyncMock(return_value="")
-        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
+        service.chat = AsyncMock()
+        with patch.object(settings, "vision_thinking", False), patch(
+            "app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"
+        ):
             result = await service.describe_image("sample.jpg")
-        self.assertEqual(result["description"], "Обычная городская улица.")
-        service.chat.assert_awaited_once()
-        self.assertEqual(service.generate.await_count, 2)
-        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
 
-    async def test_two_empty_vision_responses_keep_stage_failed(self):
+        self.assertEqual(result["description"], "Обычная городская улица.")
+        self.assertEqual(service.generate.await_count, 2)
+        service.chat.assert_not_awaited()
+        self.assertIn("Предыдущий ответ не поместился", service.generate.await_args_list[1].args[0])
+        self.assertFalse(service.generate.await_args_list[1].kwargs["thinking_override"])
+
+    async def test_two_invalid_vision_responses_mark_only_this_file_failed(self):
         service = object.__new__(OllamaService)
         service.generate = AsyncMock(side_effect=["   ", "   "])
-        service.chat = AsyncMock(return_value="")
-        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
-            with self.assertRaisesRegex(RuntimeError, "после 2 попыток"):
+        service.chat = AsyncMock()
+        with patch.object(settings, "vision_thinking", False), patch(
+            "app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"
+        ):
+            with self.assertRaisesRegex(VisionAnalysisError, "после одной повторной попытки"):
                 await service.describe_image("sample.jpg")
+
         self.assertEqual(service.generate.await_count, 2)
-        service.chat.assert_awaited_once()
+        service.chat.assert_not_awaited()
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
+        self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1024)
+
 
 
 class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
@@ -413,7 +438,8 @@ class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Тестовый снимок", result)
         openai_payload = client.post.await_args_list[1].kwargs["json"]
-        image_part = openai_payload["messages"][0]["content"][1]
+        user_message = next(message for message in openai_payload["messages"] if message["role"] == "user")
+        image_part = user_message["content"][1]
         self.assertEqual(image_part["type"], "image_url")
         self.assertEqual(
             image_part["image_url"]["url"],
@@ -501,12 +527,44 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["keep_alive"], -1)
         self.assertEqual(payload["options"]["num_ctx"], 2048)
-        self.assertEqual(payload["options"]["num_predict"], 400)
+        self.assertEqual(payload["options"]["num_predict"], 512)
         self.assertFalse(payload["think"])
-        self.assertTrue(payload["prompt"].endswith("/no_think"))
+        self.assertEqual(payload["system"], "/no_think")
+        self.assertFalse(payload["prompt"].endswith("/no_think"))
         self.assertIn("\n\n\n", payload["options"]["stop"])
         self.assertIn(chr(96) * 3, payload["options"]["stop"])
         self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 20.0)
+
+    async def test_vision_think_mode_true_is_sent_to_ollama_and_system_prompt(self):
+        lines = [
+            json.dumps({"response": '{"description":"room","scene":"home"}'}),
+        ]
+        client_context, fake_client, response = self._fake_stream_client(lines)
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        service._model_supports_thinking = AsyncMock(return_value=False)
+        request_context = {"media_id": 42, "file_name": "thinking.jpg"}
+
+        with patch.object(settings, "vision_thinking", True), patch(
+            "app.services.ai.httpx.AsyncClient", return_value=client_context
+        ):
+            result = await service.generate(
+                "Return a JSON object",
+                model="qwen3-vl:8b",
+                options={"num_predict": 1500},
+                thinking_role="vision",
+                response_format="json",
+                stream_context=request_context,
+            )
+
+        self.assertIn('"description":"room"', result)
+        payload = fake_client.request[2]
+        self.assertIs(payload["think"], True)
+        self.assertEqual(payload["options"]["num_predict"], 1500)
+        self.assertIn("не более 2–3 коротких предложений", payload["system"])
+        self.assertNotIn("/no_think", payload["system"])
+        service._model_supports_thinking.assert_not_awaited()
 
     async def test_native_done_true_breaks_without_waiting_for_server_connection_close(self):
         lines = [
@@ -684,6 +742,8 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_complete_json_detector_accepts_finished_root_and_rejects_partial(self):
         self.assertTrue(_complete_json_object('{"description":"room"}'))
         self.assertTrue(_complete_json_object('{"description":"room"}   \n\n'))
+        self.assertTrue(_complete_json_object('<think>analysis</think>{"description":"room"}'))
+        self.assertFalse(_complete_json_object('<think>unfinished analysis'))
         self.assertFalse(_complete_json_object('{"description":"room"'))
         self.assertFalse(_complete_json_object('ordinary text'))
 
