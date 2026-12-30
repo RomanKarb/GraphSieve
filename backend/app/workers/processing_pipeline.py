@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, hashlib, json, os, shutil, subprocess, logging, time
+import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
@@ -283,6 +283,30 @@ class ProcessingPipelineMixin:
             if current is None or int(record.stage_index) > int(current.stage_index):
                 failed_by_job[int(record.job_id)] = record
 
+        # Older/corrupt queue rows may have no journal row at all. Create one
+        # deterministically so recovery can be attempted and never loops forever.
+        for job in failed_jobs:
+            job_key = int(job.id)
+            if job_key in failed_by_job:
+                continue
+            stage_index = max(1, min(7, int(self._stage_index_for_job(job) or 1)))
+            record = ProcessingStageRecord(
+                job_id=job.id,
+                file_id=job.file_id,
+                stage_index=stage_index,
+                stage_key=ensure_str(job.stage, "unknown", 50),
+                status="failed",
+                message=ensure_str(job.error, "Ошибка этапа без записи журнала", 16000),
+                attempts=max(1, int(job.attempts or 1)),
+                recovery_status="pending",
+                recovery_message="Журнал этапа восстановлен автоматически для self-healing.",
+                started_at=job.updated_at or datetime.utcnow(),
+                completed_at=datetime.utcnow(),
+            )
+            db.add(record)
+            failed_by_job[job_key] = record
+        db.flush()
+
         failures_by_stage = {}
         job_by_id = {int(job.id): job for job in failed_jobs}
         for job in failed_jobs:
@@ -340,7 +364,7 @@ class ProcessingPipelineMixin:
 
             # A large failure ratio is a service/storage outage, not bad media.
             # Do not amplify it by sending hundreds of redundant Chat requests.
-            failure_ratio = len(exhausted) / float(total_files)
+            failure_ratio = len(failed_jobs) / float(total_files)
             if failure_ratio > 0.5:
                 return {
                     "blocked": True,
@@ -352,7 +376,7 @@ class ProcessingPipelineMixin:
                     "failed_files": exhausted,
                     "failure_ratio": failure_ratio,
                     "stage_label": (
-                        f"Массовый сбой этапа {failed_stage}/7: {len(exhausted)} из {total_files} файлов "
+                        f"Массовый сбой этапа {failed_stage}/7: {len(failed_jobs)} из {total_files} файлов "
                         f"({failure_ratio:.0%}). ИИ-восстановление отключено, чтобы не перегружать неработающий сервис."
                     ),
                 }
@@ -2561,8 +2585,8 @@ class ProcessingPipelineMixin:
                     for segment in result.get('segments',[]):
                         start=float(segment.get('start') or 0)
                         end=float(segment.get('end') or start)
-                        spoken=str(segment.get('text') or '').strip()
-                        speaker=str(segment.get('speaker') or '').strip()
+                        spoken=ensure_str(segment.get("text"), max_length=8000)
+                        speaker=ensure_str(segment.get("speaker"), max_length=80)
                         if spoken:
                             label=f"[{speaker}] " if speaker else ""
                             lines.append(f"{start:.2f}-{end:.2f}: {label}{spoken}")
