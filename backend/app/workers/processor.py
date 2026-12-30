@@ -912,6 +912,9 @@ class Processor:
                         "adult_reason":media.adult_reason or ""}
                 thumbnail=media.thumbnail or ''
                 ocr=media.ocr_text or ''
+            if end_stage == 3:
+                self._finish_stage_slice(file_id, job_id, 3)
+                return
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
@@ -1255,7 +1258,7 @@ class Processor:
             if not frames:
                 raise RuntimeError("FFmpeg не смог извлечь кадры. Проверь модуль FFmpeg и доступность исходного видео.")
 
-            if job_id is not None:
+            if job_id is not None and not skip_ocr:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
@@ -1303,6 +1306,10 @@ class Processor:
                 ocr_context=existing_ocr or ""
                 final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
+                if settings.enable_ocr and not self._ocr_is_enabled():
+                    raise RuntimeError(
+                        "Этап 3/7 остановлен: OCR включён в настройках, но модуль Tesseract отключён или недоступен."
+                    )
                 if job_id is not None:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
@@ -1338,6 +1345,11 @@ class Processor:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
+                if ocr_failures:
+                    raise RuntimeError(
+                        "Этап 3/7 остановлен: OCR завершился с ошибкой хотя бы на одном кадре: "
+                        + "; ".join(ocr_failures[:3])
+                    )
 
             # Only now load the Ollama Vision model. Whisper was explicitly
             # released before entering this method.
