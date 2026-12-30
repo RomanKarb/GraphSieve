@@ -28,7 +28,7 @@ class ProcessingReset(Exception):
 _STAGE_PROGRESS = {
     "metadata": (1, "Метаданные и дата съёмки"),
     "preprocessing": (2, "Создание миниатюры"),
-    "transcription": (2, "Whisper — субтитры с таймкодами"),
+    "transcription": (3, "Whisper — субтитры с таймкодами"),
     "video_frames": (3, "Извлечение кадров видео"),
     "ocr": (3, "OCR — распознавание текста"),
     "visual_analysis": (4, "Ollama Vision — визуальный анализ"),
@@ -150,6 +150,61 @@ class ProcessingPipelineMixin:
                     return 1
         return max(1, min(7, int(index)))
 
+    def _migrate_legacy_video_transcription_stage(self, db, job, media):
+        """Move old combined thumbnail+Whisper journal entries to the new stage layout."""
+        if not media or media.extension not in VIDEO:
+            return False
+        legacy = db.scalar(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id == job.id,
+            ProcessingStageRecord.stage_index == 2,
+        ))
+        if not legacy or legacy.stage_key != "transcription":
+            return False
+        thumbnail_name = str(media.thumbnail or "").strip()
+        if not thumbnail_name:
+            return False
+        thumbnail_path = Path(thumbnail_name)
+        if not thumbnail_path.is_file():
+            thumbnail_path = resolve_data_path(settings.data_dir) / "thumbnails" / Path(thumbnail_name).name
+        if not thumbnail_path.is_file():
+            return False
+        stage_three = db.scalar(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id == job.id,
+            ProcessingStageRecord.stage_index == 3,
+        ))
+        if stage_three is not None:
+            return False
+
+        old_status = str(legacy.status or "pending")
+        old_message = str(legacy.message or "")
+        now = datetime.utcnow()
+        # The old stage was marked before thumbnail generation, but Whisper ran
+        # only after the thumbnail had been persisted. A real thumbnail file is
+        # therefore proof that stage 2 succeeded; carry any Whisper failure to 3.
+        legacy.stage_key = "preprocessing"
+        legacy.status = "completed"
+        legacy.message = "Миниатюра видео создана; запись перенесена из старого журнала."
+        legacy.completed_at = legacy.completed_at or now
+        if old_status not in {"completed", "skipped"}:
+            migrated_status = "pending" if old_status == "processing" else old_status
+            db.add(ProcessingStageRecord(
+                job_id=job.id,
+                file_id=media.id,
+                stage_index=3,
+                stage_key="transcription",
+                status=migrated_status,
+                message=old_message or "Whisper перенесён из старого этапа 2.",
+                attempts=max(0, int(legacy.attempts or 0)),
+                started_at=legacy.started_at,
+                completed_at=legacy.completed_at if migrated_status == "failed" else None,
+            ))
+        if str(job.stage or "") in {"transcription", "resume:2"}:
+            job.stage = "resume:3"
+            media.stage = "resume:3"
+        db.flush()
+        logger.info("Migrated legacy video stage journal for job %s: thumbnail -> stage 2, Whisper -> stage 3", job.id)
+        return True
+
     def _catalog_stage_barrier(self, db, catalog_id):
         """Return the earliest stage still required by any file in the selected catalog scope."""
         query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
@@ -162,6 +217,13 @@ class ProcessingPipelineMixin:
         jobs = db.scalars(query.order_by(Job.id)).all()
         if not jobs:
             return None
+        migrated_legacy_records = False
+        for job in jobs:
+            media = db.get(MediaFile, job.file_id)
+            if self._migrate_legacy_video_transcription_stage(db, job, media):
+                migrated_legacy_records = True
+        if migrated_legacy_records:
+            db.commit()
         records = db.scalars(select(ProcessingStageRecord).where(
             ProcessingStageRecord.job_id.in_([int(job.id) for job in jobs])
         )).all()
@@ -449,29 +511,53 @@ class ProcessingPipelineMixin:
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
         elif ext in VIDEO:
+            # Stage 2 is deliberately limited to thumbnail generation. Whisper is
+            # part of stage 3 (evidence extraction) and must not invalidate a
+            # successfully generated thumbnail when audio decoding fails.
             if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        whisper_label="Создание миниатюры видео и Whisper" if self._whisper_is_enabled() else "Создание миниатюры видео; Whisper отключён — пропуск"
-                        self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+                        self._stage(stage_db,job_id,stage_media,'preprocessing',12,
+                                    stage_label="Создание миниатюры видео")
                 thumbnail = await asyncio.to_thread(self._thumbnail_video, path, file_id)
                 with SessionLocal() as preview_db:
                     preview_media = preview_db.get(MediaFile, file_id)
                     if preview_media:
                         preview_media.thumbnail = thumbnail
                         preview_db.commit()
+            else:
+                thumbnail = media.thumbnail or ''
+
+            if end_stage == 2:
+                self._finish_stage_slice(file_id, job_id, 2)
+                return
+
+            # Whisper is an optional module, but when enabled its failure is a
+            # real stage-3 error. Keep its output durable so a later stage-4
+            # retry does not decode the same audio again.
+            if start_stage <= 3 and end_stage >= 3:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        whisper_label = (
+                            "Whisper — распознавание речи"
+                            if self._whisper_is_enabled()
+                            else "Whisper отключён — пропуск"
+                        )
+                        self._stage(stage_db,job_id,stage_media,'transcription',24,
+                                    stage_label=whisper_label)
                 try:
-                    transcript=await self._transcribe(path)
+                    transcript = await self._transcribe(path)
                 finally:
                     await asyncio.to_thread(self._release_whisper_model)
-                if self._whisper_is_enabled():
-                    whisper_result_label = (
-                        "Миниатюра видео готова; Whisper завершён — речь распознана"
-                        if transcript else "Миниатюра видео готова; Whisper завершён — речь не обнаружена"
-                    )
-                else:
-                    whisper_result_label = "Миниатюра видео готова; Whisper отключён — пропуск"
+                whisper_result_label = (
+                    "Whisper завершён — речь распознана"
+                    if transcript else
+                    "Whisper завершён — речь не обнаружена"
+                    if self._whisper_is_enabled() else
+                    "Whisper отключён — пропуск"
+                )
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -479,13 +565,13 @@ class ProcessingPipelineMixin:
                         evidence_db.commit()
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
-                    if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',22,stage_label=whisper_result_label)
+                    if stage_media:
+                        self._stage(stage_db,job_id,stage_media,'transcription',26,
+                                    stage_label=whisper_result_label)
                 await self._pause_checkpoint()
             else:
-                transcript=media.transcript or ''
-            if end_stage == 2:
-                self._finish_stage_slice(file_id, job_id, 2)
-                return
+                transcript = media.transcript or ''
+
             if start_stage <= 4 and end_stage >= 3:
                 result=await self._analyze_video(
                     path,context,file_id,duration=float(meta.get('duration') or 0),
@@ -495,7 +581,7 @@ class ProcessingPipelineMixin:
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
-                thumbnail=result.pop('thumbnail','')
+                thumbnail=result.pop('thumbnail','') or thumbnail
                 ocr=result.pop('ocr_text','')
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
@@ -503,8 +589,8 @@ class ProcessingPipelineMixin:
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
-                thumbnail=media.thumbnail or ''
                 ocr=media.ocr_text or ''
+
             if end_stage == 3:
                 self._finish_stage_slice(file_id, job_id, 3)
                 return
@@ -839,8 +925,8 @@ class ProcessingPipelineMixin:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False):
-        """Video pipeline: extract timed speech, then frames/OCR, then Ollama Vision."""
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True):
+        """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
         for old in frame_dir.glob('*.jpg'):
@@ -954,6 +1040,24 @@ class ProcessingPipelineMixin:
                         "Этап 3/7 остановлен: OCR завершился с ошибкой хотя бы на одном кадре: "
                         + "; ".join(ocr_failures[:3])
                     )
+
+            if not run_vision:
+                # Stage 3 persists speech, extracted-frame OCR and the poster.
+                # Vision must remain a separate stage 4 operation.
+                return {
+                    "description": "",
+                    "objects": [],
+                    "tags": [],
+                    "scene": "",
+                    "visible_text": ocr_context,
+                    "adult_content": False,
+                    "adult_confidence": 0.0,
+                    "adult_reason": "",
+                    "transcript": transcript,
+                    "thumbnail": thumb,
+                    "ocr_text": ocr_context,
+                    "scene_frames": [int(stamp) for _, stamp in unique],
+                }
 
             # Only now load the Ollama Vision model. Whisper was explicitly
             # released before entering this method.

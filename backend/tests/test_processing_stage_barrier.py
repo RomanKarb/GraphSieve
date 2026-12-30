@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 
 from app.workers.processor import Processor
+from app.workers.processing_pipeline import _STAGE_PROGRESS
 
 
 class ProcessingStageBarrierTests(unittest.TestCase):
@@ -37,6 +38,16 @@ class ProcessingStageBarrierTests(unittest.TestCase):
             5: self._record("completed"),
         }}
         self.assertEqual(Processor._stage_index_for_job(job, records), 1)
+
+    def test_video_transcription_is_stage_three_after_thumbnail(self):
+        self.assertEqual(_STAGE_PROGRESS["preprocessing"][0], 2)
+        self.assertEqual(_STAGE_PROGRESS["transcription"][0], 3)
+        job = SimpleNamespace(id=16, stage="transcription")
+        records = {16: {
+            1: self._record("completed"),
+            2: self._record("completed"),
+        }}
+        self.assertEqual(Processor._stage_index_for_job(job, records), 3)
 
     def test_optional_skip_counts_as_a_verified_stage(self):
         job = SimpleNamespace(id=15, stage="resume:4")

@@ -2126,15 +2126,15 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
 
 _PROCESSING_STAGES = [
     (1, "Метаданные и дата съёмки"),
-    (2, "Создание миниатюр / Whisper для видео"),
-    (3, "Кадры видео, OCR и обнаружение лиц"),
+    (2, "Создание миниатюр"),
+    (3, "Whisper, кадры, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
     (5, "Группировка и события"),
     (6, "Семантический индекс"),
     (7, "Граф связей"),
 ]
 _STAGE_INDEX_BY_KEY = {
-    "metadata": 1, "preprocessing": 2, "transcription": 2,
+    "metadata": 1, "preprocessing": 2, "transcription": 3,
     "video_frames": 3, "ocr": 3, "visual_analysis": 4,
     "summarization": 4, "grouping": 5, "embedding": 6,
     "graph": 7, "completed": 7,

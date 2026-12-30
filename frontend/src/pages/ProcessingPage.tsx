@@ -5,7 +5,7 @@ import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2
 import {api} from '../lib/api';
 
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',error:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',error:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty,Stat}:any){
@@ -186,13 +186,13 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||7);
  const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/currentStageTotal*100)):0;
  const stageIsAi=!!(current.job_id&&current.stage&&current.stage!=='hashing');
- const stageIsHash=current.stage==='hashing'||(!stageIsAi&&!!hash.running);
+ const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!stageIsAi&&!!hash.running);
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const stageTitle=stageIsOllama
   ? 'Ollama недоступна — AI-очередь приостановлена'
   : stageIsAi
    ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
-   : stageIsHash?'Этап 1 · Индексация и хеширование':'Индексация и AI-обработка';
+   : stageIsHash?'Подготовка файлов · Хеширование':'Индексация и AI-обработка';
  const stageDescription=stageIsOllama
   ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
   : stageIsAi

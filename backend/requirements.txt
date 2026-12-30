@@ -8,6 +8,8 @@ Pillow==11.1.0
 pillow-heif>=0.20.0
 watchdog==6.0.0
 faster-whisper==1.1.1
+# faster-whisper 1.1.1 passes metadata_errors to av.open(); PyAV 19 removed that argument.
+av>=11,<19
 qdrant-client==1.21.0
 kuzu==0.11.3
 pytesseract==0.3.13

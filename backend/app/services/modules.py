@@ -11,7 +11,7 @@ MODULES = {
  'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
  'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
  'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect[opencv]','removable':True},
- 'faster_whisper': {'title':'Faster-Whisper','kind':'python','binary':'','imports':['faster_whisper'],'package':'faster-whisper','removable':True},
+ 'faster_whisper': {'title':'Faster-Whisper','kind':'python','binary':'','imports':['faster_whisper'],'package':'faster-whisper','install_packages':['faster-whisper','av<19'],'install':'faster-whisper + совместимый PyAV (av<19)','removable':True},
  'whisperx': {'title':'WhisperX','kind':'python','binary':'','imports':['whisperx'],'package':'whisperx'},
  'whisper_cpp': {'title':'whisper.cpp','kind':'binary','binary':'whisper-cli','imports':[],'install':'Загрузить официальный Windows x64 CPU архив в .runtime/tools/whisper.cpp; модель GGML скачивается отдельно.' ,'project_managed':True},
  'vosk': {'title':'Vosk','kind':'python','binary':'','imports':['vosk'],'package':'vosk'},
@@ -22,7 +22,7 @@ MODULES = {
  'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
 }
-PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[])}
+PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 
 def _project_root() -> Path:
  # modules.py -> services -> app -> backend -> project root
@@ -512,7 +512,7 @@ class ModuleRegistry:
    self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
    self._save();return self.scan()
   if meta['kind']!='python' or meta.get('package') not in PIP_ALLOWLIST:raise ValueError('Этот модуль нельзя устанавливать через менеджер Python-пакетов')
-  packages=meta.get('packages') or [meta['package']]
+  packages=meta.get('install_packages') or meta.get('packages') or [meta['package']]
   say(f"Устанавливаю {', '.join(packages)} в виртуальное окружение проекта: {sys.executable}")
   p=_run_python_package_manager('install',packages,3600,log,python_executable=self._module_python(key))
   if p.returncode:raise RuntimeError((p.stdout or 'Менеджер пакетов завершился с ошибкой')[-3000:])
