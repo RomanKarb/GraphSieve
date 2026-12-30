@@ -22,6 +22,7 @@ class OllamaSupervisorTests(unittest.TestCase):
     def test_loopback_health_check_bypasses_system_proxies(self):
         response = mock.MagicMock()
         response.status = 200
+        response.__enter__.return_value = response
         opener = mock.Mock()
         opener.open.return_value = response
 
