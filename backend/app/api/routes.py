@@ -6,10 +6,10 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, or_, and_, case, cast, Integer
+from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
@@ -296,6 +296,16 @@ def media_dict(f, adult_state: str = "safe"):
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
         "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
         "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
+        "nsfw_nudenet_score":float(getattr(f,"nsfw_nudenet_score",0) or 0),
+        "nsfw_llm_score":float(getattr(f,"nsfw_llm_score",0) or 0),
+        "nsfw_final_score":float(getattr(f,"nsfw_final_score",0) or 0),
+        "is_nsfw":bool(getattr(f,"is_nsfw",False)),
+        "nsfw_category":getattr(f,"nsfw_category","unknown"),
+        "ai_media_type":getattr(f,"ai_media_type",""),
+        "location_country":getattr(f,"location_country",""),
+        "location_region":getattr(f,"location_region",""),
+        "location_city":getattr(f,"location_city",""),
+        "location_label":getattr(f,"location_label",""),
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
@@ -1827,6 +1837,23 @@ def get_media(file_id:int,request:Request,actor:User=Depends(require_user),db:Se
     return payload
 
 
+@router.get('/media/{file_id}/ocr-blocks')
+def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Файл не найден')
+    state=media_adult_state(db,media,actor,_current_session(request))
+    if state!='safe':
+        raise HTTPException(404,'OCR недоступен или заблокирован.')
+    blocks=db.scalars(
+        select(MediaOCRBlock).where(MediaOCRBlock.media_id==file_id).order_by(MediaOCRBlock.id).limit(5000)
+    ).all()
+    return {'media_id':file_id,'width':media.width,'height':media.height,'blocks':[
+        {'id':b.id,'text':b.text,'x':b.x,'y':b.y,'width':b.width,'height':b.height,'confidence':b.confidence}
+        for b in blocks
+    ]}
+
+
 @router.get('/media/{file_id}/preview')
 def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     """Return a cached thumbnail or generate one without waiting for AI analysis."""
@@ -1993,7 +2020,19 @@ def update_group(group_id:int,payload:dict,actor:User=Depends(require_admin),db:
             if password: g.adult_access_mode='password'
         db.query(GroupUnlock).filter(GroupUnlock.group_id==g.id).delete(synchronize_session=False)
     db.commit(); processor.graph.rename_group(str(group_id),g.name)
-    return {"ok":True}
+    linked_ids=db.scalars(select(GroupFile.file_id).where(GroupFile.group_id==group_id)).all()
+    for media_id in linked_ids:
+        current_groups=db.scalars(select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==media_id)).all()
+        values=[{"id":str(item.id),"name":item.name,"kind":item.kind} for item in current_groups]
+        try:
+            processor.vectors.update_payload(media_id,{
+                "groups":values,"group_names":[item["name"] for item in values],
+                "ai_groups":[item["name"] for item in values if item["kind"]=="semantic"]
+            })
+            processor.graph.add_multimodal_context(str(media_id),groups=values)
+        except Exception as exc:
+            logger.warning("Group index sync failed for media %s: %s",media_id,exc)
+    return {"ok":True,"synced_media":len(linked_ids)}
 
 
 @router.get('/groups/{group_id}/permissions')
@@ -3379,11 +3418,11 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 @router.post('/model-config')
 def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     previous_auto_fill = bool(settings.auto_fill_groups)
-    bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure"}
-    int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000)}
+    bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check"}
+    int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
     string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ollama_keep_alive"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet'}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check'}
     for key,value in payload.items():
         if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
         if key in owner_only and actor.role!='owner':
@@ -3575,44 +3614,191 @@ async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:Use
 async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,group_id:int|None=None,
                  request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     term=q.strip()
-    if len(term)<2: raise HTTPException(400,'Запрос должен содержать минимум два символа')
+    if len(term)<2:
+        raise HTTPException(400,'Запрос должен содержать минимум два символа')
+    folded=term.casefold()
     stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False))
-    if kind in ('image','video'): stmt=stmt.where(MediaFile.media_type==kind)
-    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(MediaFile.mtime,'unixepoch'),MediaFile.created_at))==str(year))
-    if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
-    pattern=f'%{term}%'
-    lexical=db.scalars(stmt.where(or_(MediaFile.name.ilike(pattern),MediaFile.path.ilike(pattern),MediaFile.description.ilike(pattern),MediaFile.transcript.ilike(pattern),MediaFile.ocr_text.ilike(pattern),MediaFile.tags.ilike(pattern))).limit(150)).unique().all()
+    inferred_video=any(token in folded for token in ('видео','видеозапись','ролик'))
+    if kind in ('image','video'):
+        stmt=stmt.where(MediaFile.media_type==kind)
+    elif inferred_video:
+        stmt=stmt.where(MediaFile.media_type=='video')
+    if year:
+        stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(MediaFile.mtime,'unixepoch'),MediaFile.created_at))==str(year))
+    if group_id:
+        stmt=stmt.where(MediaFile.id.in_(select(GroupFile.file_id).where(GroupFile.group_id==group_id)))
+
+    # Resolve entities against the user's own library, not a hard-coded dictionary.
+    people=db.scalars(select(FaceProfile).where(FaceProfile.name!='')).all()
+    matched_people=[p for p in people if re.search(r'(?<![\\w])'+re.escape(p.name.casefold())+r'(?![\\w])',folded)]
+    group_rows=db.scalars(select(Group)).all()
+    matched_groups=[g for g in group_rows if g.name and g.name.casefold() in folded]
+    catalogs=db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+    matched_catalogs=[c for c in catalogs if c.name and c.name.casefold() in folded]
+    known_locations=set()
+    for column in (MediaFile.location_country,MediaFile.location_region,MediaFile.location_city,MediaFile.location_label):
+        try:
+            known_locations.update(str(value[0]).strip() for value in db.query(column).filter(column!='').distinct().all() if value[0])
+        except Exception:
+            pass
+    matched_locations=[value for value in known_locations if value.casefold() in folded]
+
+    entity_terms=[p.name for p in matched_people]+[g.name for g in matched_groups]+[c.name for c in matched_catalogs]+matched_locations
+    for entity in sorted(set(entity_terms),key=len,reverse=True):
+        term_without= re.sub(re.escape(entity),' ',term,flags=re.IGNORECASE)
+        term=term_without
+    core=term
+    if inferred_video:
+        core=re.sub(r'\\b(видео|видеозапись|ролик)\\b',' ',core,flags=re.IGNORECASE)
+    core=re.sub(r'\\b(где|который|которая|которые|был|была|были|есть|находился|находилась|на|в|во|из|про|о|об|что|то|и|а|где|говорилось|сказали|говорил|говорила|видно|покажи|найди|мне)\\b',' ',core,flags=re.IGNORECASE)
+    core=' '.join(re.sub(r'[^\\w\\s-]',' ',core,flags=re.UNICODE).split())
+    if len(core)<2:
+        core=q.strip()
+    core_pattern=f'%{core}%'
+    if matched_people:
+        profile_ids=[p.id for p in matched_people]
+        person_media=select(FaceRegion.file_id).where(FaceRegion.profile_id.in_(profile_ids))
+        stmt=stmt.where(MediaFile.id.in_(person_media))
+    if matched_groups:
+        ids=[g.id for g in matched_groups]
+        stmt=stmt.where(MediaFile.id.in_(select(GroupFile.file_id).where(GroupFile.group_id.in_(ids))))
+    if matched_catalogs:
+        folder_filters=[]
+        for catalog in matched_catalogs:
+            root=str(catalog.path or '').rstrip('/\\\\')
+            if root:
+                folder_filters.extend([MediaFile.path==root,MediaFile.path.like(root+'/%'),MediaFile.path.like(root+'\\\\%')])
+        if folder_filters:
+            stmt=stmt.where(or_(*folder_filters))
+    if matched_locations:
+        location_filters=[]
+        for value in matched_locations:
+            pattern=f'%{value}%'
+            location_filters.extend([
+                MediaFile.location_country.ilike(pattern),MediaFile.location_region.ilike(pattern),
+                MediaFile.location_city.ilike(pattern),MediaFile.location_label.ilike(pattern),
+            ])
+        stmt=stmt.where(or_(*location_filters))
+
+    direct_filter=or_(
+        MediaFile.name.ilike(core_pattern),MediaFile.path.ilike(core_pattern),
+        MediaFile.description.ilike(core_pattern),MediaFile.transcript.ilike(core_pattern),
+        MediaFile.ocr_text.ilike(core_pattern),MediaFile.tags.ilike(core_pattern),
+    )
+    lexical=db.scalars(stmt.where(direct_filter).limit(250)).unique().all()
+
+    # Timestamped transcript matching yields a precise seek target for the player.
+    tokens=re.findall(r'[^\\W_]+',core.casefold(),flags=re.UNICODE)[:10]
+    segment_rows=[]
+    if tokens:
+        segment_predicates=[TranscriptSegment.text.ilike(f'%{token}%') for token in tokens if len(token)>1]
+        if segment_predicates:
+            try:
+                segment_rows=db.scalars(
+                    select(TranscriptSegment).where(
+                        TranscriptSegment.media_id.in_(select(MediaFile.id).where(stmt.whereclause)),
+                        or_(*segment_predicates)
+                    ).order_by(TranscriptSegment.start_seconds).limit(600)
+                ).all()
+            except Exception:
+                segment_rows=[]
+
+    fts_rows=[]
+    if tokens:
+        try:
+            fts_query=' OR '.join('"'+token.replace('"','""')+'"' for token in tokens)
+            fts_rows=db.execute(
+                sql_text("SELECT rowid, bm25(media_search_fts) FROM media_search_fts "
+                         "WHERE media_search_fts MATCH :query ORDER BY bm25(media_search_fts) LIMIT 250"),
+                {"query":fts_query}
+            ).all()
+        except Exception:
+            fts_rows=[]
+
     vector_scores={}
     try:
-        vector=await OllamaService().embed(term)
-        points=processor.vectors.search(vector,80)
-        vector_scores={int(point.id):float(getattr(point,'score',0) or 0) for point in points}
-    except Exception: pass
+        vector=await OllamaService().embed(core[:4000])
+        points=processor.vectors.search(vector,100)
+        vector_scores={int(point.id):float(getattr(point,'score',0) or 0) for point in points if str(point.id).isdigit()}
+    except Exception:
+        pass
+
+    # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and Qdrant all vote.
+    score_map={}
+    def add_ranked(rows,weight=1.0):
+        for index,item in enumerate(rows):
+            item_id=int(item if isinstance(item,(int,str)) else item.id)
+            score_map[item_id]=score_map.get(item_id,0.0)+weight/(60.0+index+1)
+    lexical_ranked=sorted(lexical,key=lambda f:(
+        0 if core.casefold() in (f.name or '').casefold() else
+        1 if core.casefold() in (f.path or '').casefold() else
+        2 if core.casefold() in (f.transcript or '').casefold() else 3
+    ))
+    add_ranked(lexical_ranked,1.3)
+    add_ranked([int(row[0]) for row in fts_rows],1.0)
+    best_segments={}
+    for segment in segment_rows:
+        current=best_segments.get(segment.media_id)
+        if current is None or segment.start_seconds<current.start_seconds:
+            best_segments[segment.media_id]=segment
+    add_ranked(list(best_segments.keys()),1.5)
+    add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),1.0)
+
     found={f.id:f for f in lexical}
+    candidate_ids=set(score_map)
     if vector_scores:
-        for f in db.scalars(stmt.where(MediaFile.id.in_(list(vector_scores)))).unique().all(): found[f.id]=f
-    seed_ids=list(found.keys())[:30]
+        candidate_ids.update(vector_scores)
+    if candidate_ids:
+        rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
+        found.update({f.id:f for f in rows})
+    seed_ids=list(found.keys())[:40]
     graph_ids=processor.graph.related_media(seed_ids,limit=120) if seed_ids else []
     graph_ids=[item_id for item_id in graph_ids if item_id not in found]
     if graph_ids:
-        for f in db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all(): found[f.id]=f
-    graph_set=set(graph_ids); needle=term.casefold(); session_id=_current_session(request)
-    def rank(f):
-        name=f.name.casefold(); path=f.path.casefold(); description=(f.description or '').casefold()
-        transcript=(f.transcript or '').casefold(); ocr=(f.ocr_text or '').casefold(); tags=(f.tags or '').casefold()
-        direct_name=needle in name; direct_path=needle in path
-        direct_description=needle in description; direct_transcript=needle in transcript; direct_ocr=needle in ocr; direct_tags=needle in tags
-        lexical_score=(12 if direct_name else 0)+(9 if direct_path else 0)+(5 if direct_description else 0)+(4 if direct_transcript else 0)+(4 if direct_ocr else 0)+(3 if direct_tags else 0)
-        return (-lexical_score,-vector_scores.get(f.id,0.0),-(0.08 if f.id in graph_set else 0),-(f.taken_at.timestamp()/1e12 if f.taken_at else 0))
+        graph_rows=db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all()
+        found.update({f.id:f for f in graph_rows})
+        add_ranked(graph_ids,0.45)
+
+    session_id=_current_session(request)
     states={f.id:media_adult_state(db,f,actor,session_id) for f in found.values()}
     visible=[f for f in found.values() if states[f.id]!='forbidden']
-    items=sorted(visible,key=rank); payload=[]
-    for f in items[:100]:
-        state=states[f.id]; row=media_dict(f,state)
+    graph_set=set(graph_ids)
+    visible.sort(key=lambda f:(
+        -score_map.get(f.id,0.0),
+        -vector_scores.get(f.id,0.0),
+        -(f.taken_at.timestamp()/1e12 if f.taken_at else 0)
+    ))
+    payload=[]
+    for media_item in visible[:100]:
+        state=states[media_item.id]
+        row=media_dict(media_item,state)
         if state=='safe':
-            row['graph_related']=f.id in graph_set; row['semantic_score']=round(vector_scores.get(f.id,0.0),4)
+            row['graph_related']=media_item.id in graph_set
+            row['semantic_score']=round(vector_scores.get(media_item.id,0.0),4)
+            segment=best_segments.get(media_item.id)
+            if segment:
+                row['seek_to']=float(segment.start_seconds)
+                row['matched_transcript']={
+                    'start_seconds':float(segment.start_seconds),
+                    'end_seconds':float(segment.end_seconds),
+                    'speaker':segment.speaker,
+                    'text':segment.text,
+                }
+            row['hybrid_score']=round(score_map.get(media_item.id,0.0),6)
         payload.append(row)
-    return {"items":payload,"query":term,"semantic_enabled":bool(vector_scores),"lexical_count":len(lexical),"vector_count":len(vector_scores),"graph_count":len(graph_ids)}
+    return {
+        "items":payload,"query":q,"query_core":core,
+        "semantic_enabled":bool(vector_scores),"fts_enabled":bool(fts_rows),
+        "lexical_count":len(lexical),"vector_count":len(vector_scores),
+        "graph_count":len(graph_ids),"transcript_count":len(best_segments),
+        "detected_filters":{
+            "media_type":"video" if inferred_video else kind,
+            "people":[p.name for p in matched_people],
+            "groups":[g.name for g in matched_groups],
+            "folders":[c.name for c in matched_catalogs],
+            "locations":matched_locations,
+        }
+    }
 
 @router.get('/calendar')
 def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -3931,8 +4117,26 @@ def rename_face_profile(profile_id:int,payload:dict,actor:User=Depends(require_a
     profile.manual_name=True
     profile.updated_at=datetime.utcnow()
     db.commit()
+    media_ids=db.scalars(select(FaceRegion.file_id).where(FaceRegion.profile_id==profile_id).distinct()).all()
+    try:
+        processor.graph.rename_person(str(profile_id),name,media_ids)
+    except Exception as exc:
+        logger.warning("Kuzu person rename sync failed for profile %s: %s",profile_id,exc)
+    for media_id in media_ids:
+        current_people=db.scalars(
+            select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
+            .where(FaceRegion.file_id==media_id,FaceProfile.name!='').distinct()
+        ).all()
+        payload_people=[{"id":str(person.id),"name":person.name} for person in current_people]
+        try:
+            processor.vectors.update_payload(media_id,{
+                "people":payload_people,"people_names":[person["name"] for person in payload_people]
+            })
+        except Exception as exc:
+            logger.warning("Qdrant people payload sync failed for media %s: %s",media_id,exc)
     moved=face_worker.recompute_and_reevaluate([profile_id])
-    return {"ok":True,"id":profile.id,"name":profile.name,"manual_name":True,"reevaluated":moved}
+    return {"ok":True,"id":profile.id,"name":profile.name,"manual_name":True,
+            "reevaluated":moved,"synced_media":len(media_ids)}
 
 
 @router.post('/faces/profiles/{profile_id}/verify')
