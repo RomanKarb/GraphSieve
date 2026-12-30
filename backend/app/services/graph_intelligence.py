@@ -240,7 +240,10 @@ class GraphIntelligence:
                         linked_ids = graph.ai_linked_media_ids()
                     else:
                         linked_ids = set()
-                    state.total = max(int(state.total or 0), max(0, total - len(linked_ids)) if selected_mode == "incremental" else total)
+                    if selected_mode == "incremental":
+                        state.total = int(state.processed or 0) + max(0, total - len(linked_ids))
+                    else:
+                        state.total = max(int(state.total or 0), total)
                     state.catalogs_total = max(int(state.catalogs_total or 0), len(catalogs))
                 state.status = "running"
                 state.model = settings.text_model
