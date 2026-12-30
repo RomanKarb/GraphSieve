@@ -30,7 +30,7 @@ MODULES = {
 
 RAPIDOCR_CYRILLIC_MODEL_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx'
 RAPIDOCR_CYRILLIC_MODEL_SHA256 = '90f761b4bfcce0c8c561c0cb5c887b0971d3ec01c32164bdf7374a35b0982711'
-RAPIDOCR_CYRILLIC_DICT_URL = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile/ppocrv5_cyrillic_dict.txt'
+RAPIDOCR_CYRILLIC_DICT_URL = 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/dict/ppocrv5_cyrillic_dict.txt'
 RAPIDOCR_CYRILLIC_DICT_SHA256 = 'db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba'
 
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
@@ -458,7 +458,10 @@ class ModuleRegistry:
     except Exception:
      partial.unlink(missing_ok=True)
      raise
-   say('Кириллическая модель RapidOCR и соответствующий ей словарь символов готовы.')
+   for legacy_name in ('cyrillic_PP-OCRv3_rec_mobile.onnx', 'cyrillic_dict.txt'):
+    try: (model_path.parent / legacy_name).unlink(missing_ok=True)
+    except OSError as exc: say(f'Не удалось удалить устаревший OCR-файл {legacy_name}: {exc}')
+   say('Кириллическая модель RapidOCR PP-OCRv5 и соответствующий словарь готовы.')
    return self.scan()
   if key == 'whisper_cpp':
    if os.name != 'nt': raise ValueError('Автоматическая установка whisper.cpp сейчас поддерживается только в Windows x64.')
