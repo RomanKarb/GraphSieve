@@ -438,7 +438,8 @@ class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Тестовый снимок", result)
         openai_payload = client.post.await_args_list[1].kwargs["json"]
-        image_part = openai_payload["messages"][0]["content"][1]
+        user_message = next(message for message in openai_payload["messages"] if message["role"] == "user")
+        image_part = user_message["content"][1]
         self.assertEqual(image_part["type"], "image_url")
         self.assertEqual(
             image_part["image_url"]["url"],
@@ -526,7 +527,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["keep_alive"], -1)
         self.assertEqual(payload["options"]["num_ctx"], 2048)
-        self.assertEqual(payload["options"]["num_predict"], 1024)
+        self.assertEqual(payload["options"]["num_predict"], 512)
         self.assertFalse(payload["think"])
         self.assertEqual(payload["system"], "/no_think")
         self.assertFalse(payload["prompt"].endswith("/no_think"))
