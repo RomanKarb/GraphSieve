@@ -1856,6 +1856,28 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
                 visible.append(media_dict(item,state))
         offset+=len(batch)
         if len(batch)<batch_size: break
+    image_ids=[item["id"] for item in visible if item.get("media_type")=="image" and not item.get("adult_locked")]
+    if image_ids:
+        face_rows=db.execute(
+            select(FaceRegion.file_id,FaceRegion.x,FaceRegion.y,FaceRegion.width,FaceRegion.height,FaceRegion.score)
+            .where(
+                FaceRegion.file_id.in_(image_ids),
+                FaceRegion.width>0,
+                FaceRegion.height>0,
+                FaceRegion.status!="ignored",
+            )
+            .order_by(FaceRegion.file_id,FaceRegion.score.desc())
+        ).all()
+        regions_by_file={}
+        for row in face_rows:
+            regions_by_file.setdefault(int(row.file_id),[]).append({
+                "x":int(row.x),"y":int(row.y),"width":int(row.width),"height":int(row.height),
+                "score":float(row.score or 0),
+            })
+        for item in visible:
+            regions=regions_by_file.get(int(item["id"]))
+            if regions:
+                item["face_regions"]=regions
     return {"items":visible,"total":total_visible,"page":page,"pages":(total_visible+limit-1)//limit}
 
 
