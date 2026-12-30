@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 import httpx
 from app.core.config import settings
+from app.services.modules import module_registry, normalize_ollama_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,33 +55,22 @@ def ollama_error_message(exc: Exception) -> str:
 
 class OllamaService:
     def __init__(self):
-        self.base=settings.ollama_url.rstrip('/')
-        if self.base.casefold().endswith('/api'):
-            self.base=self.base[:-4]
-        self.models_source = '/api/tags'
-        self.models_warning = ''
-        try:
-            from app.services.modules import module_registry
-            self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
-            if self.base.casefold().endswith('/api'):
-                self.base=self.base[:-4]
-        except Exception: pass
+        self.models_source = "/api/tags"
+        self.models_warning = ""
+        self.base = self.refresh_base()
+
     def refresh_base(self) -> str:
-        """Pick up URL changes made in settings/modules after service initialization."""
+        """Pick up and normalize the current URL from system/module settings."""
         value = settings.ollama_url
         try:
-            from app.services.modules import module_registry
             registry_path = getattr(module_registry, "path", None)
-            # If no persisted module settings exist, use settings loaded from model_config.json.
-            # Otherwise the module settings file is the user's explicit override.
+            # The module registry is the explicit URL override when persisted;
+            # otherwise model_config.json/settings remain authoritative.
             if registry_path and Path(registry_path).is_file():
                 value = module_registry.state.get("ollama_url") or value
         except Exception:
-            pass
-        normalized = str(value or "http://127.0.0.1:11434").strip().rstrip("/")
-        if normalized.casefold().endswith("/api"):
-            normalized = normalized[:-4]
-        self.base = normalized
+            logger.debug("Could not read Ollama module URL override", exc_info=True)
+        self.base = normalize_ollama_base_url(value)
         return self.base
 
     @staticmethod
@@ -110,28 +100,40 @@ class OllamaService:
         return 0 if value == "0" else value
 
     async def models(self):
-        """List installed models, independent of whether they are loaded in VRAM."""
-        import asyncio
+        """List all models known to the Ollama daemon, including unloaded models."""
+        self.refresh_base()
         last_error = None
         empty_tags_seen = False
+        timeout = httpx.Timeout(30.0, connect=8.0)
         for attempt in range(3):
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
-                    response = await client.get(f'{self.base}/api/tags')
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.get(f"{self.base}/api/tags")
                     response.raise_for_status()
                     payload = response.json()
-                    if not isinstance(payload, dict) or not isinstance(payload.get('models'), list):
-                        raise RuntimeError(f'Некорректный ответ Ollama /api/tags: {str(payload)[:800]}')
-                    models = payload['models']
+                    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+                        raise RuntimeError(
+                            f"Некорректный ответ Ollama /api/tags: {str(payload)[:800]}"
+                        )
+                    models = [
+                        item for item in payload["models"]
+                        if isinstance(item, dict)
+                        and str(item.get("name") or item.get("model") or "").strip()
+                    ]
                     if models:
-                        self.models_source = '/api/tags'
-                        self.models_warning = ''
+                        self.models_source = "/api/tags"
+                        self.models_warning = ""
+                        logger.debug("Ollama returned %d installed models from /api/tags", len(models))
                         return models
                     empty_tags_seen = True
                     if attempt < 2:
                         await asyncio.sleep(0.8 * (attempt + 1))
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.HTTPStatusError, ValueError, RuntimeError) as exc:
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, ValueError, RuntimeError) as exc:
                 last_error = exc
+                logger.warning(
+                    "Ollama model-list request failed: endpoint=%s/api/tags attempt=%s/3 error=%s",
+                    self.base, attempt + 1, exc,
+                )
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
                     break
                 if attempt < 2:
@@ -141,7 +143,8 @@ class OllamaService:
         # the OpenAI-compatible endpoint only. Use it as a fallback, not as the
         # primary endpoint, and preserve the names/details the UI needs.
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
+            self.refresh_base()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
                 response = await client.get(f'{self.base}/v1/models')
                 response.raise_for_status()
                 payload = response.json()
@@ -163,10 +166,18 @@ class OllamaService:
             last_error = last_error or exc
 
         if empty_tags_seen:
-            self.models_source = '/api/tags'
-            self.models_warning = 'Ollama доступна, но оба списка моделей пусты. Выгрузка из VRAM не удаляет установленные модели с диска.'
+            self.models_source = "/api/tags"
+            self.models_warning = (
+                "Ollama доступна, но /api/tags и совместимый /v1/models не вернули моделей. "
+                "Это список файлов, известных именно запущенному daemon; файлы в другом "
+                "OLLAMA_MODELS-каталоге или под другим пользователем сервер не увидит."
+            )
             return []
-        raise RuntimeError(f'Ollama не вернула список установленных моделей ({self.base}): {last_error}')
+        error = RuntimeError(
+            f"Ollama не вернула список установленных моделей ({self.base}): {last_error}"
+        )
+        logger.error("Ollama model discovery failed at %s: %s", self.base, last_error, exc_info=last_error)
+        raise error
 
     async def preflight(self, model: str | None = None):
         """Verify the configured Ollama API and selected model before resuming AI work."""
@@ -184,7 +195,12 @@ class OllamaService:
         ]
         names = [name for name in names if name]
         if not names:
-            raise RuntimeError(f"Ollama доступна по адресу {self.base}, но не установлено ни одной модели. Установи Vision-модель в разделе «AI-модели».")
+            raise RuntimeError(
+                f"Ollama отвечает по адресу {self.base}, но daemon вернул пустой список "
+                "из /api/tags и /v1/models. Проверь OLLAMA_MODELS у процесса Ollama: "
+                "наличие файлов моделей в другом каталоге или под другим Windows-пользователем "
+                "не означает, что текущий daemon их видит."
+            )
         selected = str(model or settings.vision_model or "").strip()
         if selected and not any(ollama_model_matches(name, selected) for name in names):
             raise RuntimeError(
@@ -196,7 +212,8 @@ class OllamaService:
 
     async def running_models(self):
         """Return models currently resident in RAM/VRAM (Ollama /api/ps)."""
-        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
+        self.refresh_base()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
             response = await client.get(f'{self.base}/api/ps')
             response.raise_for_status()
             payload = response.json()
