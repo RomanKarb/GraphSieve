@@ -274,6 +274,7 @@ class OllamaService:
         Only the current request's rolling token tail is retained for live UI;
         complete output is assembled transiently because callers need to parse it.
         """
+        self.refresh_base()
         selected_model = model or settings.text_model
         role_fields = {
             "vision": "vision_thinking",
@@ -685,8 +686,9 @@ class OllamaService:
         except Exception: pass
         return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','media_type':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
     async def embed(self,text:str,model:str|None=None):
+        self.refresh_base()
         selected_model=model or settings.embedding_model
-        async with httpx.AsyncClient(timeout=180) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
             try:
                 response=await client.post(f'{self.base}/api/embed',json={'model':selected_model,'input':text,'keep_alive':self.keep_alive})
                 response.raise_for_status()
@@ -707,12 +709,136 @@ class OllamaService:
                 raise RuntimeError('Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.')
             self.api_compatibility='openai-embeddings-fallback'
             return vector
-    async def pull(self,name:str):
-        async with httpx.AsyncClient(timeout=None) as client:
-            response=await client.post(f'{self.base}/api/pull',json={'name':name,'stream':False},timeout=None)
-            response.raise_for_status(); return response.json()
+    async def pull(self, name: str, on_progress=None):
+        """Pull a model via Ollama's NDJSON stream and verify it appears in /api/tags."""
+        self.refresh_base()
+        selected = str(name or "").strip()
+        if not selected or len(selected) > 120 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", selected):
+            raise ValueError("Некорректное имя модели Ollama.")
+
+        installed = await self.models()
+        existing = next((
+            item for item in installed
+            if ollama_model_matches(item.get("name") or item.get("model"), selected)
+        ), None)
+        if existing:
+            installed_name = str(existing.get("name") or existing.get("model") or selected)
+            return {
+                "ok": True, "name": selected, "installed_name": installed_name,
+                "status": "already_installed", "already_installed": True,
+            }
+
+        timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+        pull_succeeded = False
+        last_error = None
+
+        async def publish_progress(event: dict):
+            if on_progress is None:
+                return
+            try:
+                result = on_progress(event)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                logger.warning("Ollama pull progress callback failed for %s", selected, exc_info=True)
+
+        for attempt in range(2):
+            try:
+                logger.info(
+                    "Starting Ollama model pull: model=%s base_url=%s attempt=%s/2",
+                    selected, self.base, attempt + 1,
+                )
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base}/api/pull",
+                        json={"name": selected, "stream": True},
+                    ) as response:
+                        if response.status_code >= 400:
+                            body = (await response.aread()).decode("utf-8", "replace")
+                            detail = " ".join(body.split())[:1500] or response.reason_phrase
+                            error = RuntimeError(
+                                f"Ollama /api/pull вернула HTTP {response.status_code}: {detail}"
+                            )
+                            if response.status_code >= 500 and attempt == 0:
+                                last_error = error
+                                logger.warning("%s; повторяю загрузку один раз", error)
+                                continue
+                            raise error
+
+                        async for line in response.aiter_lines():
+                            if not line.strip():
+                                continue
+                            try:
+                                event = json.loads(line)
+                            except json.JSONDecodeError:
+                                logger.warning(
+                                    "Ollama /api/pull returned malformed NDJSON: model=%s line=%r",
+                                    selected, line[:300],
+                                )
+                                continue
+                            if not isinstance(event, dict):
+                                continue
+                            if event.get("error"):
+                                raise RuntimeError(str(event["error"]))
+                            if event.get("status") == "success":
+                                pull_succeeded = True
+                            await publish_progress({
+                                key: event[key]
+                                for key in ("status", "completed", "total", "digest")
+                                if key in event
+                            })
+                break
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                last_error = exc
+                logger.warning(
+                    "Ollama /api/pull transport failure: model=%s attempt=%s/2 error=%s",
+                    selected, attempt + 1, exc, exc_info=True,
+                )
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                raise RuntimeError(ollama_error_message(exc)) from exc
+
+        # A dropped final event does not necessarily mean the blob write failed.
+        # The daemon's installed-model manifest is authoritative.
+        verified_models = []
+        for verify_attempt in range(3):
+            verified_models = await self.models()
+            existing = next((
+                item for item in verified_models
+                if ollama_model_matches(item.get("name") or item.get("model"), selected)
+            ), None)
+            if existing:
+                installed_name = str(existing.get("name") or existing.get("model") or selected)
+                logger.info(
+                    "Ollama model pull verified: model=%s installed_name=%s terminal_success=%s",
+                    selected, installed_name, pull_succeeded,
+                )
+                return {
+                    "ok": True, "name": selected, "installed_name": installed_name,
+                    "status": "success", "already_installed": False,
+                }
+            if verify_attempt < 2:
+                await asyncio.sleep(0.7 * (verify_attempt + 1))
+
+        if last_error:
+            raise RuntimeError(
+                f"Не удалось скачать модель {selected}: {ollama_error_message(last_error)}"
+            ) from last_error
+        if not pull_succeeded:
+            raise RuntimeError(
+                f"Ollama закрыла поток /api/pull без статуса success, "
+                f"а модель {selected} не появилась в /api/tags."
+            )
+        raise RuntimeError(
+            f"Ollama сообщила success, но модель {selected} не появилась в /api/tags. "
+            "Проверь каталог OLLAMA_MODELS и журнал Ollama."
+        )
+
     async def unload(self,name:str):
-        async with httpx.AsyncClient(timeout=30) as client:
+        self.refresh_base()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(40.0, connect=10.0)) as client:
             response=await client.post(f'{self.base}/api/generate',json={'model':name,'keep_alive':0,'prompt':'','stream':False})
             if response.status_code == 404:
                 response=await client.post(f'{self.base}/api/chat',json={
@@ -725,6 +851,7 @@ class OllamaService:
         self, messages:list[dict], model:str|None=None, *,
         think:bool|None=None, options:dict|None=None,
     ):
+        self.refresh_base()
         selected_model=model or settings.text_model
         chat_options={'temperature':0.2, **dict(options or {})}
         payload={
