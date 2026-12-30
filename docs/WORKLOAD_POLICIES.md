@@ -89,5 +89,7 @@ recognizer session does not prioritize `CUDAExecutionProvider`. `balanced`
 and `auto` use CPU when the provider is unavailable, the configured VRAM
 reserve is not met, or CUDA session activation fails. CPU inference is bounded
 to 2 intra-op and 1 inter-op ONNX Runtime threads; OpenCV is limited to 2
-threads. Image decode, resize, box postprocessing, and other non-ONNX stages
-remain CPU operations.
+threads. In `gpu` and `balanced` compute modes, missing CUDA or insufficient
+free VRAM is an explicit OCR error rather than a silent CPU inference fallback.
+Only `auto` may fall back to CPU. Image decode, resize, box postprocessing,
+and other non-ONNX stages remain CPU operations.
