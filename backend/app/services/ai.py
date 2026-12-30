@@ -19,6 +19,27 @@ def ollama_model_matches(installed_name: str | None, requested_name: str | None)
     expected = normalize_ollama_model_name(requested_name)
     return bool(expected) and normalize_ollama_model_name(installed_name) == expected
 
+def ollama_error_message(exc: Exception) -> str:
+    """Convert low-level Ollama connection and registry failures into useful Russian messages."""
+    raw = str(exc or "").strip()
+    lowered = raw.casefold()
+    if raw.startswith(("Не удалось подключиться к серверу", "Истекло время ожидания")):
+        return raw
+    dns_markers = (
+        "no such host", "getaddrinfo failed", "name or service not known",
+        "temporary failure in name resolution", "nodename nor servname",
+        "lookup registry.", "dns resolution", "name resolution",
+    )
+    timeout_markers = ("timed out", "timeout", "i/o timeout", "deadline exceeded")
+    if any(marker in lowered for marker in dns_markers):
+        return "Не удалось подключиться к серверу загрузки моделей Ollama (проверьте интернет, DNS или VPN)."
+    if isinstance(exc, httpx.TimeoutException) or any(marker in lowered for marker in timeout_markers):
+        return "Истекло время ожидания ответа Ollama. Проверьте соединение и повторите попытку."
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return "Не удалось подключиться к серверу Ollama. Проверьте, запущена ли Ollama, и адрес сервера."
+    safe = " ".join(raw.split()) or "Неизвестная ошибка."
+    return f"Ошибка Ollama: {safe[:500]}"
+
 class OllamaService:
     def __init__(self):
         self.base=settings.ollama_url.rstrip('/')
