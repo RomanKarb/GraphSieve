@@ -1378,7 +1378,10 @@ class ProcessingPipelineMixin:
                 select(Group).where(
                     Group.kind == "semantic",
                     Group.is_auto_generated.is_(True),
-                    Group.auto_created_from.like("ai-archive:%"),
+                    or_(
+                        Group.auto_created_from.like("ai-archive:%"),
+                        Group.auto_created_from == "ai",
+                    ),
                 )
             ).all()
             if any(group.auto_created_from == generation_marker for group in existing_archive_groups):
