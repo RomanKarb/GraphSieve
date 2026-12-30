@@ -78,7 +78,7 @@ class OCRTests(unittest.TestCase):
             FakeEngine(), pixels, blocks, width=400, height=120
         )
 
-        self.assertEqual(text, "КОНТРОЛЬНЫЙ\\nКУПОН")
+        self.assertEqual(text, "КОНТРОЛЬНЫЙ\nКУПОН")
         self.assertEqual([item["text"] for item in merged], ["КОНТРОЛЬНЫЙ", "КУПОН"])
         self.assertEqual(len(calls), 1)
         self.assertFalse(calls[0][1])
