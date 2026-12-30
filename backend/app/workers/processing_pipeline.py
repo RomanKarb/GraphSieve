@@ -237,6 +237,15 @@ class ProcessingPipelineMixin:
         if scope is not None:
             active_query = active_query.where(scope)
             failed_query = failed_query.where(scope)
+        total_query = (
+            select(func.count(Job.id))
+            .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+            .join(MediaFile, Job.file_id == MediaFile.id)
+            .where(MediaFile.is_missing.is_(False))
+        )
+        if scope is not None:
+            total_query = total_query.where(scope)
+        total_files = max(1, int(db.scalar(total_query) or 0))
         jobs = db.scalars(active_query.order_by(Job.id)).all()
         failed_jobs = db.scalars(failed_query.order_by(Job.id)).all()
 
@@ -316,23 +325,144 @@ class ProcessingPipelineMixin:
                 )
                 return self._catalog_stage_barrier(db, catalog_id)
 
-            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
-                exhausted = [
-                    {"job_id": int(job.id), "file_id": int(job.file_id),
-                     "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
-                     "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
-                     "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
-                    for job, record in candidates
-                ]
+            exhausted = [
+                {
+                    "job_id": int(job.id),
+                    "file_id": int(job.file_id),
+                    "stage_index": failed_stage,
+                    "name": ensure_str(db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                    "path": ensure_str(db.get(MediaFile, job.file_id).path if db.get(MediaFile, job.file_id) else ""),
+                    "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                    "error": ensure_str(record.message if record is not None else job.error or "Ошибка этапа", max_length=4000),
+                }
+                for job, record in candidates
+            ]
+
+            # A large failure ratio is a service/storage outage, not bad media.
+            # Do not amplify it by sending hundreds of redundant Chat requests.
+            failure_ratio = len(exhausted) / float(total_files)
+            if failure_ratio > 0.5:
                 return {
                     "blocked": True,
+                    "mass_failure": True,
                     "stage_index": failed_stage,
                     "queued_ids": [],
                     "processing_ids": [],
                     "stage_by_job": stages,
                     "failed_files": exhausted,
-                    "stage_label": f"Этап {failed_stage}/7 заблокирован: {len(exhausted)} файл(ов) не прошли 3 попытки",
+                    "failure_ratio": failure_ratio,
+                    "stage_label": (
+                        f"Массовый сбой этапа {failed_stage}/7: {len(exhausted)} из {total_files} файлов "
+                        f"({failure_ratio:.0%}). ИИ-восстановление отключено, чтобы не перегружать неработающий сервис."
+                    ),
                 }
+
+            pending_recovery = []
+            recovery_running = []
+            for (job, record), item in zip(candidates, exhausted):
+                if record is None:
+                    pending_recovery.append(item)
+                    continue
+                recovery_state = ensure_str(getattr(record, "recovery_status", "pending") or "pending")
+                if recovery_state == "processing":
+                    updated = record.updated_at or record.started_at or datetime.min
+                    if updated < datetime.utcnow() - timedelta(minutes=10):
+                        record.recovery_status = "pending"
+                        record.recovery_message = "Повтор восстановления после аварийного завершения воркера."
+                        recovery_state = "pending"
+                    else:
+                        recovery_running.append(item)
+                if recovery_state in {"", "pending"}:
+                    pending_recovery.append(item)
+
+            if pending_recovery:
+                db.commit()
+                return {
+                    "blocked": False,
+                    "recovery_required": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": pending_recovery,
+                    "total_files": total_files,
+                    "failure_ratio": failure_ratio,
+                    "stage_label": f"ИИ-восстановление ошибок · этап {failed_stage}/7 · {len(pending_recovery)} файл(ов)",
+                }
+            if recovery_running:
+                return {
+                    "blocked": False,
+                    "recovery_running": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": recovery_running,
+                    "total_files": total_files,
+                    "stage_label": f"Ожидание восстановления файлов на этапе {failed_stage}/7",
+                }
+
+            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
+                return {
+                    "blocked": True,
+                    "mass_failure": False,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": exhausted,
+                    "failure_ratio": failure_ratio,
+                    "stage_label": (
+                        f"Этап {failed_stage}/7 заблокирован: Chat-модель не смогла восстановить "
+                        f"{len(exhausted)} файл(ов) после трёх попыток."
+                    ),
+                }
+
+            # Non-strict mode: retain the error in the durable stage journal, but
+            # skip this failed stage as partial so the rest of the catalog proceeds.
+            now = datetime.utcnow()
+            for (job, record), item in zip(candidates, exhausted):
+                media = db.get(MediaFile, job.file_id)
+                if record is None:
+                    record = ProcessingStageRecord(
+                        job_id=job.id, file_id=job.file_id,
+                        stage_index=failed_stage, stage_key="self_heal_fallback",
+                        status="skipped", message=item["error"],
+                        attempts=int(item["attempts"] or 0),
+                        recovery_status="failed",
+                        recovery_message="Не удалось восстановить после Chat; этап пропущен в partial-режиме.",
+                        started_at=now, completed_at=now,
+                    )
+                    db.add(record)
+                else:
+                    record.status = "skipped"
+                    record.completed_at = now
+                    record.recovery_status = "failed"
+                    record.recovery_message = (
+                        ensure_str(record.recovery_message)
+                        or "Не удалось восстановить после Chat; этап пропущен в partial-режиме."
+                    )
+                    record.message = ensure_str(record.message or item["error"], max_length=16000)
+                if media:
+                    media.analysis_quality = "partial"
+                    media.status = "completed" if failed_stage >= 7 else "queued"
+                    media.stage = "completed" if failed_stage >= 7 else f"resume:{failed_stage + 1}"
+                    media.progress = 100 if failed_stage >= 7 else max(0, failed_stage * 12)
+                    media.error = ensure_str(item["error"], max_length=4000)
+                job.status = "completed" if failed_stage >= 7 else "queued"
+                job.stage = "completed" if failed_stage >= 7 else f"resume:{failed_stage + 1}"
+                job.error = ensure_str(item["error"], max_length=4000)
+                job.attempts = 0
+                job.retry_after = None
+                job.lease_until = None
+                job.worker_id = ""
+                job.heartbeat_at = now
+            db.commit()
+            logger.warning(
+                "Stage %s: skipped %s unrecoverable files as partial because strict blocking is disabled",
+                failed_stage, len(candidates),
+            )
+            return self._catalog_stage_barrier(db, catalog_id)
 
         if not jobs:
             return None
