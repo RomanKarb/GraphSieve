@@ -96,6 +96,9 @@ class GraphStore:
                 "CREATE REL TABLE IF NOT EXISTS TAKEN_ON(FROM Media TO DateNode)",
                 "CREATE REL TABLE IF NOT EXISTS AT_PLACE(FROM Media TO PlaceNode)",
                 "CREATE REL TABLE IF NOT EXISTS DEPICTS(FROM Media TO ObjectNode)",
+                "CREATE NODE TABLE IF NOT EXISTS AICluster(id STRING, name STRING, summary STRING, level INT64, parent_id STRING, catalog_path STRING, PRIMARY KEY(id))",
+                "CREATE REL TABLE IF NOT EXISTS CONTAINS_CLUSTER(FROM AICluster TO AICluster)",
+                "CREATE REL TABLE IF NOT EXISTS CONTAINS_MEDIA(FROM AICluster TO Media)",
             ]
             for statement in statements: self.conn.execute(statement)
             self.error = ''; return True
@@ -207,6 +210,152 @@ class GraphStore:
             self.conn.execute(f"MATCH (g:GroupNode {{id:'{gid}'}}) DELETE g")
         except Exception as exc:
             self.error=str(exc)
+
+    def clear_ai_clusters(self):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        for relation in ("CONTAINS_CLUSTER", "CONTAINS_MEDIA"):
+            self.conn.execute(f"MATCH ()-[r:{relation}]->() DELETE r")
+        self.conn.execute("MATCH (n:AICluster) DELETE n")
+
+    def upsert_ai_cluster(self, cluster_id, name, summary="", level=1, parent_id="", catalog_path=""):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        cid=self._esc(cluster_id); title=self._esc(name); about=self._esc(summary)
+        parent=self._esc(parent_id); path=self._esc(catalog_path)
+        self.conn.execute(
+            f"MERGE (g:AICluster {{id:'{cid}'}}) "
+            f"SET g.name='{title}', g.summary='{about}', g.level={int(level)}, "
+            f"g.parent_id='{parent}', g.catalog_path='{path}'"
+        )
+        if parent:
+            self.conn.execute(
+                f"MATCH (p:AICluster {{id:'{parent}'}}), (g:AICluster {{id:'{cid}'}}) "
+                "MERGE (p)-[:CONTAINS_CLUSTER]->(g)"
+            )
+
+    def link_ai_media(self, cluster_id, media_id, path="", name="", description=""):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        cid=self._esc(cluster_id); mid=self._esc(media_id)
+        p=self._esc(path); n=self._esc(name); d=self._esc(description)
+        self.conn.execute(
+            f"MERGE (m:Media {{id:'{mid}'}}) "
+            f"SET m.path='{p}', m.name='{n}', m.description='{d}'"
+        )
+        self.conn.execute(
+            f"MATCH (g:AICluster {{id:'{cid}'}}), (m:Media {{id:'{mid}'}}) "
+            "MERGE (g)-[:CONTAINS_MEDIA]->(m)"
+        )
+
+    def ai_cluster(self, cluster_id):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        cid=self._esc(cluster_id)
+        result=self.conn.execute(
+            f"MATCH (g:AICluster {{id:'{cid}'}}) "
+            "RETURN g.id, g.name, g.summary, g.level, g.parent_id, g.catalog_path"
+        )
+        return result.get_next() if result.has_next() else None
+
+    def ai_cluster_children(self, parent_id="", limit=100, offset=0):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        parent=self._esc(parent_id)
+        result=self.conn.execute(
+            f"MATCH (g:AICluster) WHERE g.parent_id='{parent}' "
+            "RETURN g.id, g.name, g.summary, g.level, g.parent_id, g.catalog_path "
+            f"ORDER BY g.name LIMIT {max(1,min(200,int(limit)))} OFFSET {max(0,int(offset))}"
+        )
+        rows=[]
+        while result.has_next():
+            row=result.get_next()
+            rows.append({"id":row[0],"name":row[1],"summary":row[2],"level":int(row[3] or 0),
+                         "parent_id":row[4],"catalog_path":row[5]})
+        return rows
+
+    def ai_cluster_child_count(self, parent_id=""):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        parent=self._esc(parent_id)
+        result=self.conn.execute(
+            f"MATCH (g:AICluster) WHERE g.parent_id='{parent}' RETURN count(g)"
+        )
+        return int(result.get_next()[0]) if result.has_next() else 0
+
+    def ai_cluster_media(self, cluster_id, limit=48, offset=0):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        cid=self._esc(cluster_id)
+        result=self.conn.execute(
+            f"MATCH (g:AICluster {{id:'{cid}'}})-[:CONTAINS_MEDIA]->(m:Media) "
+            "RETURN m.id, m.name, m.path, m.description "
+            f"ORDER BY m.name LIMIT {max(1,min(200,int(limit)))} OFFSET {max(0,int(offset))}"
+        )
+        rows=[]
+        while result.has_next():
+            row=result.get_next()
+            rows.append({"id":row[0],"name":row[1],"path":row[2],"description":row[3]})
+        return rows
+
+    def ai_cluster_media_count(self, cluster_id):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        cid=self._esc(cluster_id)
+        result=self.conn.execute(
+            f"MATCH (g:AICluster {{id:'{cid}'}})-[:CONTAINS_MEDIA]->(m:Media) RETURN count(m)"
+        )
+        return int(result.get_next()[0]) if result.has_next() else 0
+
+    def prune_orphaned(self, valid_media_ids, valid_catalog_paths=()):
+        """Remove graph records whose source media/catalog no longer exists."""
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        valid={str(value) for value in valid_media_ids}
+        result=self.conn.execute("MATCH (m:Media) RETURN m.id")
+        stale=[]
+        while result.has_next():
+            row=result.get_next()
+            if str(row[0]) not in valid: stale.append(str(row[0]))
+        for media_id in stale:
+            self.delete_media(media_id)
+
+        valid_paths={str(value).casefold() for value in valid_catalog_paths}
+        result=self.conn.execute("MATCH (c:CatalogNode) RETURN c.path")
+        catalogs=[]
+        while result.has_next():
+            row=result.get_next()
+            if row and row[0] is not None: catalogs.append(str(row[0]))
+        removed_catalogs=0
+        for path in catalogs:
+            if path.casefold() not in valid_paths:
+                escaped=self._esc(path)
+                self.conn.execute(
+                    f"MATCH (c:CatalogNode {{path:'{escaped}'}}) "
+                    "OPTIONAL MATCH (m:Media)-[r:IN_CATALOG]->(c) DELETE r"
+                )
+                self.conn.execute(f"MATCH (c:CatalogNode {{path:'{escaped}'}}) DELETE c")
+                removed_catalogs+=1
+
+        # Delete isolated semantic nodes left behind after their last media link.
+        orphan_specs=(("Topic","name","ABOUT"),("EventNode","id","IN_EVENT"),
+                      ("GroupNode","id","IN_GROUP"),("DateNode","day","TAKEN_ON"),
+                      ("PlaceNode","id","AT_PLACE"),("ObjectNode","name","DEPICTS"))
+        removed_other=0
+        for label,key,relation in orphan_specs:
+            result=self.conn.execute(f"MATCH (n:{label}) RETURN n.{key}")
+            values=[]
+            while result.has_next():
+                row=result.get_next()
+                if row and row[0] is not None: values.append(str(row[0]))
+            for value in values:
+                escaped=self._esc(value)
+                if label in ("Topic","ObjectNode"):
+                    where=f"n.{key}='{escaped}'"
+                elif label=="DateNode":
+                    where=f"n.day='{escaped}'"
+                else:
+                    where=f"n.{key}='{escaped}'"
+                count=self.conn.execute(
+                    f"MATCH (m:Media)-[:{relation}]->(n:{label}) WHERE {where} RETURN count(m)"
+                )
+                linked=int(count.get_next()[0]) if count.has_next() else 0
+                if linked==0:
+                    self.conn.execute(f"MATCH (n:{label}) WHERE {where} DELETE n")
+                    removed_other+=1
+        return {"removed_media":len(stale),"removed_catalogs":removed_catalogs,
+                "removed_orphan_nodes":removed_other}
 
     def overview(self):
         if not self.conn: return {"available": False, "error": self.error, "nodes": [], "edges": []}
