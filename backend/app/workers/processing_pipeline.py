@@ -738,9 +738,6 @@ class ProcessingPipelineMixin:
                     raise RuntimeError(
                         f"Qdrant недоступен: {getattr(self.vectors, 'mode', 'клиент не инициализирован')}"
                     )
-                vector=await self.ai.embed(all_text[:16000])
-                if not vector:
-                    raise RuntimeError("Embedding-модель вернула пустой вектор.")
                 await self._pause_checkpoint()
                 with SessionLocal() as context_db:
                     context_media=context_db.get(MediaFile,file_id)
@@ -809,6 +806,30 @@ class ProcessingPipelineMixin:
 
     
     
+
+        if 'rich_people' not in locals():
+            with SessionLocal() as context_db:
+                context_media=context_db.get(MediaFile,file_id)
+                people_rows=context_db.scalars(
+                    select(FaceProfile).join(FaceRegion,FaceRegion.profile_id==FaceProfile.id)
+                    .where(FaceRegion.file_id==file_id,FaceProfile.name!='').distinct()
+                ).all()
+                linked_rows=context_db.scalars(
+                    select(Group).join(GroupFile,GroupFile.group_id==Group.id).where(GroupFile.file_id==file_id)
+                ).all()
+                rich_people=[{"id":str(person.id),"name":person.name} for person in people_rows]
+                rich_groups=[{"id":str(group.id),"name":group.name,"kind":group.kind} for group in linked_rows]
+                location={
+                    "country":context_media.location_country if context_media else "",
+                    "region":context_media.location_region if context_media else "",
+                    "city":context_media.location_city if context_media else "",
+                    "label":context_media.location_label if context_media else "",
+                    "lat":context_media.gps_lat if context_media else None,
+                    "lon":context_media.gps_lon if context_media else None,
+                }
+                transcript_segments=parse_transcript_segments(file_id,transcript)
+                ai_media_type=str(result.get("media_type") or ("видеозапись" if ext in VIDEO else "фото"))
+                folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
 
         with SessionLocal() as stage_db:
             stage_media=stage_db.get(MediaFile,file_id)

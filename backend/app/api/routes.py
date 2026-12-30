@@ -3630,7 +3630,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
 
     # Resolve entities against the user's own library, not a hard-coded dictionary.
     people=db.scalars(select(FaceProfile).where(FaceProfile.name!='')).all()
-    matched_people=[p for p in people if re.search(r'(?<![\\w])'+re.escape(p.name.casefold())+r'(?![\\w])',folded)]
+    matched_people=[p for p in people if re.search(r'(?<![\w])'+re.escape(p.name.casefold())+r'(?![\w])',folded)]
     group_rows=db.scalars(select(Group)).all()
     matched_groups=[g for g in group_rows if g.name and g.name.casefold() in folded]
     catalogs=db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
@@ -3649,9 +3649,9 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         term=term_without
     core=term
     if inferred_video:
-        core=re.sub(r'\\b(видео|видеозапись|ролик)\\b',' ',core,flags=re.IGNORECASE)
-    core=re.sub(r'\\b(где|который|которая|которые|был|была|были|есть|находился|находилась|на|в|во|из|про|о|об|что|то|и|а|где|говорилось|сказали|говорил|говорила|видно|покажи|найди|мне)\\b',' ',core,flags=re.IGNORECASE)
-    core=' '.join(re.sub(r'[^\\w\\s-]',' ',core,flags=re.UNICODE).split())
+        core=re.sub(r'\b(видео|видеозапись|ролик)\b',' ',core,flags=re.IGNORECASE)
+    core=re.sub(r'\b(где|который|которая|которые|был|была|были|есть|находился|находилась|на|в|во|из|про|о|об|что|то|и|а|где|говорилось|сказали|говорил|говорила|видно|покажи|найди|мне)\b',' ',core,flags=re.IGNORECASE)
+    core=' '.join(re.sub(r'[^\w\s-]',' ',core,flags=re.UNICODE).split())
     if len(core)<2:
         core=q.strip()
     core_pattern=f'%{core}%'
