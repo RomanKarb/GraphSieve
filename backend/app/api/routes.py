@@ -2550,29 +2550,33 @@ def processing_stage_summary(
         for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
     }
 
-    scan_file_states = db.execute(
+    scan_file_query = (
         select(FaceScanJob.file_id, FaceScanJob.status)
         .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
-        .where(*face_media_filters, *( [scope_filter] if scope_filter is not None else [] ))
-    ).all()
-    detected_file_ids = set(db.scalars(
+        .where(*face_media_filters)
+    )
+    if scope_filter is not None:
+        scan_file_query = scan_file_query.where(scope_filter)
+    scan_file_states = db.execute(scan_file_query).all()
+
+    detected_region_query = (
         select(FaceRegion.file_id)
         .join(MediaFile, FaceRegion.file_id == MediaFile.id)
         .where(*face_media_filters, FaceRegion.status == "detected")
-        .where(scope_filter) if scope_filter is not None else
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "detected")
-    ).all())
-    region_error_file_ids = set(db.scalars(
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "error")
-        .where(scope_filter) if scope_filter is not None else
+    )
+    if scope_filter is not None:
+        detected_region_query = detected_region_query.where(scope_filter)
+    detected_file_ids = set(db.scalars(detected_region_query).all())
+
+    error_region_query = (
         select(FaceRegion.file_id)
         .join(MediaFile, FaceRegion.file_id == MediaFile.id)
         .where(*face_media_filters, FaceRegion.status == "error")
-    ).all())
+    )
+    if scope_filter is not None:
+        error_region_query = error_region_query.where(scope_filter)
+    region_error_file_ids = set(db.scalars(error_region_query).all())
+
     scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
     scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
     face_processing_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "processing"}
