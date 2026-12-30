@@ -309,6 +309,16 @@ class OllamaThinkingOutputTests(unittest.TestCase):
         self.assertEqual(parsed["description"], "Семейный снимок")
         self.assertEqual(parsed["tags"], ["семья"])
 
+    def test_parse_json_removes_detector_coordinates_and_deduplicates_names(self):
+        parsed = OllamaService.parse_json(
+            '{"objects":["поезд",{"name":"вокзал","bbox_2d":[1,2,3,4]},'
+            '{"position":[5,6]},"поезд"],"tags":["РЖД","РЖД","станция"],'
+            '"semantic_note":" Поездка   МЖД 2023 "}'
+        )
+        self.assertEqual(parsed["objects"], ["поезд", "вокзал"])
+        self.assertEqual(parsed["tags"], ["РЖД", "станция"])
+        self.assertEqual(parsed["semantic_note"], "Поездка МЖД 2023")
+
 
 class OllamaThinkingCapabilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_thinking_capability_is_read_from_show_metadata(self):
@@ -369,10 +379,11 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["description"], "Человек стоит на городской улице.")
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
-        self.assertEqual(calls[0][2]["options"]["num_predict"], 768)
-        self.assertIn("Предыдущий ответ не поместился", calls[1][0])
+        self.assertEqual(calls[0][2]["options"]["num_ctx"], 8192)
+        self.assertEqual(calls[0][2]["options"]["num_predict"], 1200)
+        self.assertIn("Предыдущая генерация оборвалась", calls[1][0])
         self.assertEqual(calls[1][2]["thinking_override"], False)
-        self.assertEqual(calls[1][2]["options"]["num_predict"], 1024)
+        self.assertEqual(calls[1][2]["options"]["num_predict"], 1200)
 
     async def test_invalid_json_triggers_exactly_one_compact_retry(self):
         service = object.__new__(OllamaService)
@@ -389,7 +400,7 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["description"], "Обычная городская улица.")
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
-        self.assertIn("Предыдущий ответ не поместился", service.generate.await_args_list[1].args[0])
+        self.assertIn("Предыдущая генерация оборвалась", service.generate.await_args_list[1].args[0])
         self.assertFalse(service.generate.await_args_list[1].kwargs["thinking_override"])
 
     async def test_two_invalid_vision_responses_mark_only_this_file_failed(self):
@@ -405,7 +416,7 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
-        self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1024)
+        self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1200)
 
 
 
@@ -526,14 +537,16 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["keep_alive"], -1)
-        self.assertEqual(payload["options"]["num_ctx"], 2048)
-        self.assertEqual(payload["options"]["num_predict"], 512)
+        self.assertEqual(payload["options"]["num_ctx"], 8192)
+        self.assertEqual(payload["options"]["num_predict"], 1200)
+        self.assertEqual(payload["options"]["repeat_penalty"], 1.25)
+        self.assertEqual(payload["options"]["repeat_last_n"], 128)
         self.assertFalse(payload["think"])
         self.assertEqual(payload["system"], "/no_think")
         self.assertFalse(payload["prompt"].endswith("/no_think"))
         self.assertIn("\n\n\n", payload["options"]["stop"])
         self.assertIn(chr(96) * 3, payload["options"]["stop"])
-        self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 20.0)
+        self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 120.0)
 
     async def test_vision_think_mode_true_is_sent_to_ollama_and_system_prompt(self):
         lines = [
