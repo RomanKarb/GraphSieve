@@ -297,7 +297,9 @@ def rebuild_graph_from_sqlite() -> dict[str, Any]:
     config = load_database_settings()
     batch_size = int(config["batch_size"])
     with SessionLocal() as db:
-        catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.path)).all()
+        # Disabled catalogs still own indexed media and graph edges; include all
+        # configured roots so a rebuild never drops their catalog relationships.
+        catalogs = db.scalars(select(Catalog).order_by(Catalog.path)).all()
         total = int(db.scalar(select(func.count(MediaFile.id)).where(MediaFile.is_missing.is_(False))) or 0)
         valid_ids = db.scalars(select(MediaFile.id).where(MediaFile.is_missing.is_(False))).all()
         valid_catalog_paths = [item.path for item in catalogs]
