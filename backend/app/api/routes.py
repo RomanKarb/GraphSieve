@@ -2783,7 +2783,13 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             continue
         scope_filter=catalog_path_filter(db,catalog.id)
         media_total=int(db.scalar(select(func.count(MediaFile.id)).where(scope_filter,MediaFile.is_missing.is_(False))) or 0)
-        hash_rows=db.query(HashJob.status,func.count(HashJob.id)).join(MediaFile,HashJob.file_id==MediaFile.id).filter(scope_filter).group_by(HashJob.status).all()
+        hash_rows=(
+            db.query(HashJob.status,func.count(HashJob.id))
+            .join(MediaFile,HashJob.file_id==MediaFile.id)
+            .filter(scope_filter,MediaFile.is_missing.is_(False))
+            .group_by(HashJob.status)
+            .all()
+        )
         ai_rows=(
             db.query(Job.status,func.count(Job.id))
             .join(latest_jobs,Job.id==latest_jobs.c.job_id)
