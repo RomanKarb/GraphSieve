@@ -1464,7 +1464,9 @@ class ProcessingPipelineMixin:
                     if any(marker in media["text"] for marker in adult_markers):
                         continue
                     hits = sum(1 for term in group_terms if term and term in media["text"])
-                    score = hits / max(1, len(group_terms))
+                    # Score against a bounded evidence quorum so 5–12 keywords
+                    # do not make real archive matches impossible.
+                    score = hits / max(1, min(4, len(group_terms)))
                     if score >= threshold:
                         matches.append(media["id"])
                 if len(matches) >= min_group_size:
