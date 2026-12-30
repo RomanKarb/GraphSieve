@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, gc, json, logging, re, time, threading
+import asyncio, base64, gc, json, logging, math, re, time, threading
 from contextlib import asynccontextmanager
 from collections import deque
 from io import BytesIO
@@ -24,12 +24,279 @@ async def _ollama_inference_slot():
         _OLLAMA_INFERENCE_LOCK.release()
 
 
+def ensure_str(value, default: str = "", max_length: int | None = None) -> str:
+    """Convert arbitrary model output into a useful bounded string without repr(dict)."""
+    if value is None:
+        text = default
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        text = str(value)
+    elif isinstance(value, dict):
+        preferred = ("text", "content", "value", "description", "name", "label", "title", "reason", "transcript")
+        selected = next((value.get(key) for key in preferred if value.get(key) is not None), None)
+        if selected is not None:
+            text = ensure_str(selected, default=default)
+        else:
+            ignored = {"bbox", "bbox_2d", "position", "coordinates", "x", "y", "width", "height"}
+            parts = [ensure_str(item) for key, item in value.items() if str(key).casefold() not in ignored and item is not None]
+            text = " ".join(part for part in parts if part)
+    elif isinstance(value, (list, tuple, set)):
+        text = " ".join(part for part in (ensure_str(item) for item in value) if part)
+    else:
+        try:
+            text = str(value)
+        except Exception:
+            text = default
+    text = " ".join(str(text or "").replace("\x00", " ").split())
+    if max_length is not None:
+        text = text[:max(0, int(max_length))]
+    return text
+
+
+def ensure_list_of_str(value, *, max_items: int = 24, item_limit: int = 120) -> list[str]:
+    """Normalize scalar, CSV, nested list and object-shaped tag/object values."""
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        for key in ("items", "values", "tags", "objects", "keywords", "names"):
+            if isinstance(value.get(key), (list, tuple, set, str)):
+                return ensure_list_of_str(value[key], max_items=max_items, item_limit=item_limit)
+        preferred = ("name", "label", "text", "content", "value", "object", "tag", "title")
+        selected = next((value.get(key) for key in preferred if value.get(key) is not None), None)
+        raw_items = [selected] if selected is not None else [
+            item for key, item in value.items()
+            if str(key).casefold() not in {"bbox", "bbox_2d", "position", "coordinates", "x", "y", "width", "height"}
+        ]
+    elif isinstance(value, str):
+        raw_items = re.split(r"[,;|\n\r]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raw_items = [value]
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, (list, tuple, set)):
+            candidates = ensure_list_of_str(item, max_items=max_items, item_limit=item_limit)
+        elif isinstance(item, dict):
+            label = ensure_str(item, max_length=item_limit)
+            candidates = [label] if label else []
+        else:
+            label = ensure_str(item, max_length=item_limit)
+            candidates = [ensure_str(part, max_length=item_limit) for part in re.split(r"[,;|\n\r]+", label)] if label else []
+        for candidate in candidates:
+            candidate = ensure_str(candidate, max_length=item_limit)
+            key = candidate.casefold()
+            if candidate and key not in seen:
+                seen.add(key)
+                result.append(candidate)
+            if len(result) >= max(1, int(max_items)):
+                return result
+    return result
+
+
+def ensure_bool(value, default: bool = False) -> bool:
+    """Parse booleans from JSON scalars, numeric values and common natural-language forms."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return bool(value)
+    if isinstance(value, dict):
+        for key in ("value", "enabled", "adult_content", "is_adult", "text"):
+            if key in value:
+                return ensure_bool(value[key], default)
+        return default
+    text = ensure_str(value).casefold()
+    if text in {"1", "true", "yes", "y", "да", "истина", "enabled", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "нет", "ложь", "disabled", "off", ""}:
+        return False if text else default
+    return default
+
+
+def ensure_float(value, default: float = 0.0, minimum: float | None = None, maximum: float | None = None) -> float:
+    """Convert model numbers defensively; reject NaN/Inf and clamp known score ranges."""
+    if isinstance(value, dict):
+        for key in ("value", "score", "confidence", "number", "text"):
+            if key in value:
+                return ensure_float(value[key], default, minimum, maximum)
+        return default
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else default
+    try:
+        number = float(str(value).strip().replace(",", ".")) if value is not None else float(default)
+    except (TypeError, ValueError, OverflowError):
+        number = float(default)
+    if not math.isfinite(number):
+        number = float(default)
+    if minimum is not None:
+        number = max(float(minimum), number)
+    if maximum is not None:
+        number = min(float(maximum), number)
+    return number
+
+
+def normalize_llm_payload(payload, *, fallback_description: str = "") -> dict:
+    """Canonical schema used by every media path before touching SQL/embeddings/graph."""
+    if not isinstance(payload, dict):
+        payload = {"description": payload}
+    result = dict(payload)
+    result["description"] = ensure_str(result.get("description"), default=fallback_description, max_length=12000)
+    result["objects"] = ensure_list_of_str(result.get("objects"), max_items=24, item_limit=160)
+    result["tags"] = ensure_list_of_str(result.get("tags"), max_items=32, item_limit=100)
+    for key, limit in (
+        ("scene", 255), ("semantic_note", 500), ("media_type", 80),
+        ("visible_text", 12000), ("adult_reason", 1000), ("genre", 255),
+        ("mood", 255), ("audio_type", 80), ("artist", 512), ("album", 512),
+        ("title", 512), ("category", 120), ("reason", 1000),
+    ):
+        result[key] = ensure_str(result.get(key), max_length=limit)
+    result["adult_content"] = ensure_bool(result.get("adult_content"), False)
+    result["adult_confidence"] = ensure_float(result.get("adult_confidence"), 0.0, 0.0, 1.0)
+    if "confidence" in result:
+        result["confidence"] = ensure_float(result.get("confidence"), 0.0, 0.0, 1.0)
+    if "bpm" in result:
+        result["bpm"] = ensure_float(result.get("bpm"), 0.0, 0.0, 400.0)
+    result["_parse_quality"] = ensure_str(result.get("_parse_quality"), default="complete", max_length=24) or "complete"
+    return result
+
+
 def _strip_thinking_blocks(raw: str) -> str:
-    """Remove complete and truncated Qwen/Ollama thinking blocks from user-facing text."""
-    value = str(raw or "")
+    """Remove complete and truncated Qwen/Ollama thinking blocks and markdown fences."""
+    value = ensure_str(raw, max_length=200000)
     value = re.sub(r"(?is)<think>.*?</think>", "", value)
     value = re.sub(r"(?is)<think>.*$", "", value)
+    fence = chr(96) * 3
+    value = re.sub(r"(?im)^\s*" + re.escape(fence) + r"(?:json|javascript|js)?\s*$", "", value)
+    value = re.sub(r"(?m)^\s*" + re.escape(fence) + r"\s*$", "", value)
     return value.strip()
+
+
+def _extract_balanced_json(text: str) -> str:
+    """Extract the first JSON object while respecting escaped quotes and nested arrays."""
+    start = text.find("{")
+    if start < 0:
+        return ""
+    in_string = False
+    escaped = False
+    depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                lookahead = index + 1
+                while lookahead < len(text) and text[lookahead].isspace():
+                    lookahead += 1
+                following = text[lookahead] if lookahead < len(text) else ""
+                if following in {",", "}", "]", ":"} or not following:
+                    in_string = False
+        else:
+            if char == '"':
+                in_string = True
+            elif char in "{[":
+                depth += 1
+            elif char in "}]":
+                depth -= 1
+                if depth <= 0:
+                    return text[start:index + 1]
+    fragment = text[start:]
+    fragment = re.sub(r",\s*([}\]])", r"\1", fragment)
+    stack = []
+    in_string = False
+    escaped = False
+    for char in fragment:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            stack.append("}")
+        elif char == "[":
+            stack.append("]")
+        elif char in "}]":
+            if stack and stack[-1] == char:
+                stack.pop()
+    if in_string:
+        fragment += '"'
+    fragment = re.sub(r",\s*([}\]])", r"\1", fragment)
+    return fragment + "".join(reversed(stack))
+
+
+def _regex_recover_payload(text: str) -> dict:
+    """Last-resort field recovery when the original JSON cannot be decoded."""
+    recovered = {}
+    def string_field(name: str) -> str:
+        match = re.search(rf'["\']{re.escape(name)}["\']\s*:\s*["\']', text, re.IGNORECASE)
+        if not match:
+            return ""
+        start = match.end()
+        value = []
+        escaped = False
+        for index in range(start, min(len(text), start + 12000)):
+            char = text[index]
+            if escaped:
+                value.append(char)
+                escaped = False
+            elif char == "\\":
+                value.append(char)
+                escaped = True
+            elif char == '"':
+                lookahead = index + 1
+                while lookahead < len(text) and text[lookahead].isspace():
+                    lookahead += 1
+                if lookahead >= len(text) or text[lookahead] in ",}]":
+                    break
+                value.append(char)
+            else:
+                value.append(char)
+        return ensure_str("".join(value).replace("\\n", " "), max_length=12000)
+    for field in ("description", "scene", "semantic_note", "media_type", "visible_text", "adult_reason", "genre", "mood", "audio_type"):
+        value = string_field(field)
+        if value:
+            recovered[field] = value
+    for field in ("tags", "objects"):
+        match = re.search(rf'["\']{field}["\']\s*:\s*(\[[^]]*?\]|["\'][^"\']*["\'])', text, re.IGNORECASE | re.DOTALL)
+        if match:
+            recovered[field] = ensure_list_of_str(match.group(1).strip("[] \t\r\n\"'"), max_items=24)
+    bool_match = re.search(r'["\']adult_content["\']\s*:\s*(true|false|1|0|yes|no|да|нет)', text, re.IGNORECASE)
+    if bool_match:
+        recovered["adult_content"] = ensure_bool(bool_match.group(1))
+    float_match = re.search(r'["\']adult_confidence["\']\s*:\s*([-+]?\d+(?:[.,]\d+)?)', text, re.IGNORECASE)
+    if float_match:
+        recovered["adult_confidence"] = ensure_float(float_match.group(1), 0.0, 0.0, 1.0)
+    return recovered
+
+
+def fallback_media_payload(path: str | Path, context: str = "", raw: str = "", reason: str = "") -> dict:
+    """Create durable minimal metadata if Vision is blank, malformed or unavailable."""
+    clean_raw = _strip_thinking_blocks(raw)
+    raw_description = clean_raw if clean_raw and "{" not in clean_raw[:80] else ""
+    file_path = Path(str(path or ""))
+    stem = ensure_str(file_path.stem, default="Медиафайл", max_length=180)
+    folder = ensure_str(file_path.parent.name, default="", max_length=120)
+    description = raw_description or f"Файл «{stem}»" + (f" из каталога «{folder}»." if folder else ".")
+    tags = ensure_list_of_str([stem.replace("_", " ").replace("-", " "), folder], max_items=8, item_limit=80)
+    if not tags:
+        tags = ["медиафайл"]
+    return normalize_llm_payload({
+        "description": description, "objects": [], "tags": tags, "scene": folder,
+        "semantic_note": ensure_str(context, max_length=500) or folder or stem,
+        "media_type": "", "visible_text": "", "adult_content": False,
+        "adult_confidence": 0.0, "adult_reason": ensure_str(reason, max_length=500),
+        "_parse_quality": "partial",
+    }, fallback_description=description)
 
 
 def _complete_json_object(raw: str) -> bool:
@@ -46,7 +313,10 @@ def _complete_json_object(raw: str) -> bool:
 
 
 class VisionAnalysisError(RuntimeError):
-    """Terminal per-file Vision failure; the queue must continue with the next file."""
+    """Terminal per-file Vision failure; preserve the raw model output for self-healing."""
+    def __init__(self, message: str, raw_response: str = ""):
+        super().__init__(message)
+        self.raw_response = ensure_str(raw_response, max_length=20000)
 
 
 VISION_FILE_TIMEOUT_SECONDS = 45.0
