@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import services
 from app.services.stores import GraphStore
 
 
@@ -86,7 +85,7 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
             self.assertIn("сохранена без изменений", graph.warning)
             summary = graph.overview()
             self.assertTrue(summary["available"])
-            self.assertIn("Перестройте граф", summary["warning"])
+            self.assertIn("перестройте граф", summary["warning"].lower())
 
     def test_existing_fallback_directory_is_not_deleted_or_overwritten(self):
         with tempfile.TemporaryDirectory() as temp_dir:
