@@ -371,7 +371,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
        </div>}
       </div>
       <div className="catalog-actions" style={{display:'flex',gap:6,flexWrap:'wrap',justifyContent:'flex-end'}}>
-       <button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>
+       {c.is_blocked
+        ? <button className="primary-btn" onClick={()=>retryError(Number(c.blocked_job_id))} disabled={!c.blocked_job_id}><RefreshCw size={13}/> Повторить этап</button>
+        : <button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>}
        <button className="subtle-btn danger-hover" onClick={()=>catalogAction(c.id,'cancel')}><X size={13}/> Отменить</button>
       </div>
       <span className={`badge ${c.is_blocked?'error':'queued'}`}>{stateLabel}</span>
