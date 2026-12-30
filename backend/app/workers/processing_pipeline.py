@@ -864,7 +864,7 @@ class ProcessingPipelineMixin:
             db.commit()
 
     async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True):
-        """Video pipeline: extract timed speech, then frames/OCR, then Ollama Vision."""
+        """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
         for old in frame_dir.glob('*.jpg'):
