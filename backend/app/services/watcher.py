@@ -16,11 +16,11 @@ from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Catalog, MediaFile, Job, HashJob, Group, GroupFile
 from app.workers.hash_worker import hash_worker
-from app.services.metadata import IMAGE_EXT, VIDEO_EXT
+from app.services.metadata import IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
 from app.workers.processor import processor
 from app.services.realtime import hub
 
-ALLOWED = IMAGE_EXT | VIDEO_EXT
+ALLOWED = IMAGE_EXT | VIDEO_EXT | AUDIO_EXT
 
 class _Handler(FileSystemEventHandler):
     def __init__(self, owner): self.owner = owner
@@ -195,7 +195,7 @@ class CatalogWatcher:
                         item.status = 'pending'; item.progress = 0; item.error = ''; item.stage = 'hashing'; item.sha256=None; item.fast_hash=None; item.content_fingerprint=''; item.hash_status='pending'; item.analysis_fingerprint=''; item.analyzed_at=None
                         db.query(Job).filter(Job.file_id == item.id, Job.status.in_(['queued', 'error'])).delete(synchronize_session=False)
                 else:
-                    kind = 'video' if p.suffix.lower() in VIDEO_EXT else 'image'
+                    kind = 'audio' if p.suffix.lower() in AUDIO_EXT else 'video' if p.suffix.lower() in VIDEO_EXT else 'image'
                     item = MediaFile(path=resolved, name=p.name, extension=p.suffix.lower(), media_type=kind,
                                      size=stat.st_size, mtime=stat.st_mtime, status='pending', is_missing=False)
                     # Filesystem watcher, manual scans and full-disk discovery can

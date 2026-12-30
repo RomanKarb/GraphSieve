@@ -10,7 +10,7 @@ from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
-from app.workers.processor import processor, IMAGE, VIDEO
+from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -356,8 +356,21 @@ def media_dict(f, adult_state: str = "safe"):
         "location_label":getattr(f,"location_label",""),
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
         "duration":f.duration,"width":f.width,"height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
+        "is_raw":bool(getattr(f,"is_raw",False)),
+        "audio_title":getattr(f,"audio_title",""),"audio_artist":getattr(f,"audio_artist",""),
+        "audio_album":getattr(f,"audio_album",""),"audio_genre":getattr(f,"audio_genre",""),
+        "audio_year":getattr(f,"audio_year",""),"audio_type":getattr(f,"audio_type",""),
+        "audio_bpm":getattr(f,"audio_bpm",None),"audio_key":getattr(f,"audio_key",""),
+        "audio_scale":getattr(f,"audio_scale",""),"audio_mood":getattr(f,"audio_mood",""),
+        "audio_energy":float(getattr(f,"audio_energy",0) or 0),
+        "audio_rms":float(getattr(f,"audio_rms",0) or 0),
+        "audio_spectral_centroid":float(getattr(f,"audio_spectral_centroid",0) or 0),
+        "audio_sample_rate":int(getattr(f,"audio_sample_rate",0) or 0),
+        "audio_bitrate":int(getattr(f,"audio_bitrate",0) or 0),
+        "audio_has_vocals":bool(getattr(f,"audio_has_vocals",False)),
+        "audio_features":json.loads(getattr(f,"audio_features","{}") or "{}"),
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
-        "thumbnail_url":f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
+        "thumbnail_url":f'/api/media/{f.id}/preview' if f.media_type in ('image','audio') else f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
 
@@ -1002,7 +1015,7 @@ async def vector_reindex_start():
 
 def _scan_catalog_sync(catalog_id: int):
     """Reconcile a catalog without duplicate rows; apply current privacy/group policies to old files too."""
-    allowed = {x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
+    allowed = {x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()} | IMAGE | VIDEO | AUDIO
     adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
     found = skipped = errors = seen = changed_count = 0
     with SessionLocal() as db:
@@ -1121,7 +1134,7 @@ def _scan_catalog_sync(catalog_id: int):
                         else:
                             skipped += 1
                     if not previous:
-                        kind = 'video' if candidate.suffix.lower() in VIDEO else 'image'
+                        kind = 'audio' if candidate.suffix.lower() in AUDIO else 'video' if candidate.suffix.lower() in VIDEO else 'image'
                         media = MediaFile(path=path, name=candidate.name, extension=candidate.suffix.lower(), media_type=kind,
                             size=stat.st_size, mtime=stat.st_mtime, status='pending')
                         try:
@@ -1371,7 +1384,7 @@ def import_files(payload:dict,db:Session=Depends(get_db)):
     paths=payload.get('paths') or []
     if not isinstance(paths,list) or not paths: raise HTTPException(400,'Список путей пуст')
     imported=0; skipped=0; errors=[]; changed_items=[]
-    allowed={x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
+    allowed={x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()} | IMAGE | VIDEO | AUDIO
     for raw in paths[:500]:
         try:
             path=Path(str(raw).strip().strip('"')).expanduser()
@@ -1381,7 +1394,7 @@ def import_files(payload:dict,db:Session=Depends(get_db)):
             existing=db.scalar(select(MediaFile).where(MediaFile.path==resolved))
             if existing:
                 skipped+=1; changed_items.append({'id':existing.id,'path':existing.path,'name':existing.name,'media_type':existing.media_type}); continue
-            stat=path.stat(); kind='video' if path.suffix.lower() in VIDEO else 'image'
+            stat=path.stat(); kind='audio' if path.suffix.lower() in AUDIO else 'video' if path.suffix.lower() in VIDEO else 'image'
             media=MediaFile(path=resolved,name=path.name,extension=path.suffix.lower(),media_type=kind,size=stat.st_size,mtime=stat.st_mtime,status='queued')
             db.add(media); db.flush()
             hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
@@ -1811,7 +1824,7 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
     if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
-    if type in ('image','video'): stmt=stmt.where(MediaFile.media_type==type)
+    if type in ('image','video','audio'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
     if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
     if date:
@@ -1904,7 +1917,7 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
 
 @router.get('/media/{file_id}/preview')
 def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    """Return a cached thumbnail or generate one without waiting for AI analysis."""
+    """Return a compact cached preview without decoding large RAW files in model-sized memory."""
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
@@ -1915,50 +1928,76 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
         raise HTTPException(410,'Исходный файл недоступен.')
     folder=resolve_data_path(settings.data_dir)/'thumbnails'
     folder.mkdir(parents=True,exist_ok=True)
+
+    def send_thumbnail(path):
+        suffix=Path(path).suffix.lower()
+        mime='image/webp' if suffix=='.webp' else 'image/jpeg'
+        return FileResponse(path,media_type=mime,headers={'Cache-Control':'private, no-store'})
+
     existing=(folder/Path(media.thumbnail).name) if media.thumbnail else None
     if existing and existing.is_file():
-        return FileResponse(existing,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
-    target=folder/f'{media.id}.jpg'
-    if target.is_file():
-        media.thumbnail=target.name
+        # Lazily migrate old still-image/album-art thumbnails as users browse.
+        if media.media_type in ('image','audio') and existing.suffix.lower() != '.webp':
+            try:
+                if media.media_type == 'audio':
+                    from app.services.audio_analysis import extract_audio_metadata
+                    regenerated=extract_audio_metadata(str(source),media_id=media.id).get('thumbnail') or ''
+                else:
+                    from app.services.media_preview import create_media_thumbnail
+                    regenerated=create_media_thumbnail(source,media.id,max_side=360,quality=72)
+                if regenerated:
+                    media.thumbnail=Path(regenerated).name
+                    db.commit()
+                    compact=folder/Path(media.thumbnail).name
+                    if compact.is_file():
+                        try:
+                            if compact != existing:
+                                existing.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return send_thumbnail(compact)
+            except Exception:
+                # The cached preview remains usable when an optional RAW decoder
+                # is not installed yet; a later browse retries the conversion.
+                pass
+        return send_thumbnail(existing)
+    legacy=folder/f'{media.id}.jpg'
+    if legacy.is_file():
+        media.thumbnail=legacy.name
         db.commit()
-        return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+        return send_thumbnail(legacy)
     try:
         if media.media_type=='video' or source.suffix.lower() in VIDEO:
-            try:
-                ffmpeg=module_registry.binary_path('ffmpeg','ffmpeg')
-            except Exception:
-                ffmpeg=shutil.which('ffmpeg')
-            if not ffmpeg:
-                raise RuntimeError('FFmpeg не найден. Установи или включи модуль FFmpeg.')
+            ffmpeg=module_registry.binary_path('ffmpeg','ffmpeg')
             command=[str(ffmpeg),'-hide_banner','-loglevel','error','-i',str(source),'-ss','0.2',
-                     '-frames:v','1','-an','-vf','scale=720:720:force_original_aspect_ratio=decrease',
-                     '-q:v','4','-y',str(target)]
+                     '-frames:v','1','-an','-vf','scale=360:360:force_original_aspect_ratio=decrease',
+                     '-q:v','6','-y',str(legacy)]
             result=subprocess.run(command,capture_output=True,text=True,timeout=90,check=False,
                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-            if result.returncode!=0 or not target.is_file():
+            if result.returncode!=0 or not legacy.is_file():
                 detail=(result.stderr or result.stdout or 'FFmpeg не смог извлечь кадр').strip()[-1200:]
                 raise RuntimeError(detail)
+            media.thumbnail=legacy.name
+        elif media.media_type=='audio' or source.suffix.lower() in AUDIO:
+            from app.services.audio_analysis import extract_audio_metadata
+            audio_meta=extract_audio_metadata(str(source),media_id=media.id)
+            media.thumbnail=str(audio_meta.get('thumbnail') or '')
+            if not media.thumbnail:
+                raise RuntimeError('Не удалось создать миниатюру аудио.')
+            target=folder/Path(media.thumbnail).name
         else:
-            from PIL import Image, ImageOps
-            try:
-                from pillow_heif import register_heif_opener
-                register_heif_opener()
-            except Exception:
-                pass
-            with Image.open(source) as image:
-                image=ImageOps.exif_transpose(image)
-                image.thumbnail((720,720))
-                if image.mode not in ('RGB','L'):
-                    image=image.convert('RGB')
-                image.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
+            from app.services.media_preview import create_media_thumbnail
+            media.thumbnail=create_media_thumbnail(source,media.id,max_side=360,quality=72)
+            target=folder/Path(media.thumbnail).name
+        db.commit()
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(503,f'Не удалось создать предпросмотр: {exc}') from exc
-    media.thumbnail=target.name
-    db.commit()
-    return FileResponse(target,media_type='image/jpeg',headers={'Cache-Control':'private, no-store'})
+    final_path=(folder/Path(media.thumbnail).name) if media.thumbnail else (target if 'target' in locals() else legacy)
+    if not final_path.is_file():
+        raise HTTPException(503,'Миниатюра не была создана.')
+    return send_thumbnail(final_path)
 
 
 @router.get('/media/{file_id}/content')

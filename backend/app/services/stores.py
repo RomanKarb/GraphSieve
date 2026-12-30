@@ -164,6 +164,9 @@ class GraphStore:
                 "CREATE NODE TABLE IF NOT EXISTS FolderNode(path STRING, name STRING, PRIMARY KEY(path))",
                 "CREATE NODE TABLE IF NOT EXISTS AIGroupNode(id STRING, name STRING, PRIMARY KEY(id))",
                 "CREATE NODE TABLE IF NOT EXISTS MediaTypeNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS ArtistNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS GenreNode(name STRING, PRIMARY KEY(name))",
+                "CREATE NODE TABLE IF NOT EXISTS MoodNode(name STRING, PRIMARY KEY(name))",
                 "CREATE NODE TABLE IF NOT EXISTS TranscriptSegmentNode(id STRING, start_seconds DOUBLE, end_seconds DOUBLE, text STRING, speaker STRING, PRIMARY KEY(id))",
                 "CREATE REL TABLE IF NOT EXISTS ABOUT(FROM Media TO Topic)",
                 "CREATE REL TABLE IF NOT EXISTS IN_CATALOG(FROM Media TO CatalogNode)",
@@ -177,6 +180,9 @@ class GraphStore:
                 "CREATE REL TABLE IF NOT EXISTS IN_FOLDER(FROM Media TO FolderNode)",
                 "CREATE REL TABLE IF NOT EXISTS IN_AI_GROUP(FROM Media TO AIGroupNode)",
                 "CREATE REL TABLE IF NOT EXISTS OF_TYPE(FROM Media TO MediaTypeNode)",
+                "CREATE REL TABLE IF NOT EXISTS BY_ARTIST(FROM Media TO ArtistNode)",
+                "CREATE REL TABLE IF NOT EXISTS HAS_GENRE(FROM Media TO GenreNode)",
+                "CREATE REL TABLE IF NOT EXISTS HAS_MOOD(FROM Media TO MoodNode)",
                 "CREATE REL TABLE IF NOT EXISTS HAS_TRANSCRIPT(FROM Media TO TranscriptSegmentNode)",
                 "CREATE NODE TABLE IF NOT EXISTS AICluster(id STRING, name STRING, summary STRING, level INT64, parent_id STRING, catalog_path STRING, PRIMARY KEY(id))",
                 "CREATE REL TABLE IF NOT EXISTS CONTAINS_CLUSTER(FROM AICluster TO AICluster)",
@@ -233,6 +239,28 @@ class GraphStore:
         mid=self._esc(media_id); gid=self._esc(group_id); name=self._esc(group_name)
         self.conn.execute(f"MERGE (g:GroupNode {{id:'{gid}'}}) SET g.name='{name}'")
         self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (g:GroupNode {{id:'{gid}'}}) MERGE (m)-[:IN_GROUP]->(g)")
+    def add_audio_context(self, media_id, *, artist="", genre="", mood=""):
+        """Create searchable artist, genre and mood nodes for audio media."""
+        if not self.conn:
+            raise RuntimeError("Kuzu is not connected")
+        mid = self._esc(media_id)
+        for relation in ("BY_ARTIST", "HAS_GENRE", "HAS_MOOD"):
+            self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
+        for value, node, relation in (
+            (artist, "ArtistNode", "BY_ARTIST"),
+            (genre, "GenreNode", "HAS_GENRE"),
+            (mood, "MoodNode", "HAS_MOOD"),
+        ):
+            label = str(value or "").strip()[:255]
+            if not label:
+                continue
+            safe = self._esc(label)
+            self.conn.execute(f"MERGE (n:{node} {{name:'{safe}'}})")
+            self.conn.execute(
+                f"MATCH (m:Media {{id:'{mid}'}}), (n:{node} {{name:'{safe}'}}) "
+                f"MERGE (m)-[:{relation}]->(n)"
+            )
+
     def add_multimodal_context(self, media_id, *, people=None, location=None, folder=None,
                                groups=None, media_type="", transcript_segments=None):
         """Upsert entities and only refresh the relationship families supplied by the caller."""

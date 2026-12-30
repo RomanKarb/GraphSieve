@@ -21,6 +21,10 @@ MODULES = {
  'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision'],'package':'torch','packages':['torch','torchvision'],'install':'CUDA-сборка PyTorch для NVIDIA (CUDA 12.6, RTX 20/30/40/50 series compatible).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
  'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
+ 'rawpy': {'title':'RAW photo decoder (LibRaw)','kind':'python','binary':'','imports':['rawpy'],'package':'rawpy','install':'LibRaw decoder for camera RAW previews.','removable':True},
+ 'mutagen': {'title':'Audio metadata (Mutagen)','kind':'python','binary':'','imports':['mutagen'],'package':'mutagen','install':'Fast ID3/Vorbis/MP4 metadata reader.','removable':True},
+ 'soundfile': {'title':'Audio sample reader (SoundFile)','kind':'python','binary':'','imports':['soundfile'],'package':'soundfile','install':'Optional bounded audio sample reader.','removable':True},
+ 'webrtcvad': {'title':'Voice activity detection','kind':'python','binary':'','imports':['webrtcvad'],'package':'webrtcvad-wheels','install':'Optional fast speech/VAD gate for Whisper.','removable':True},
 }
 PIP_ALLOWLIST={pkg for v in MODULES.values() for pkg in ([v.get('package')] if v.get('package') else []) + v.get('packages',[]) + v.get('install_packages',[])}
 
