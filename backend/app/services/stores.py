@@ -238,18 +238,21 @@ class GraphStore:
                 "MERGE (p)-[:CONTAINS_CLUSTER]->(g)"
             )
 
-    def link_ai_media(self, cluster_id, media_id, path="", name="", description=""):
+    def link_ai_media(self, cluster_id, media_id, path="", name="", description="", catalog_path=""):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         cid=self._esc(cluster_id); mid=self._esc(media_id)
         p=self._esc(path); n=self._esc(name); d=self._esc(description)
+        catalog=self._esc(catalog_path)
         self.conn.execute(
             f"MERGE (m:Media {{id:'{mid}'}}) "
             f"SET m.path='{p}', m.name='{n}', m.description='{d}'"
         )
-        # A media file has one canonical AI leaf group. This also makes batch
-        # replay safe when Kuzu committed but the progress checkpoint did not.
+        # A media file has one canonical leaf per catalog. Overlapping catalog
+        # roots can still keep independent classifications for that same file.
+        # This also makes replay safe if Kuzu committed before the progress row.
         self.conn.execute(
-            f"MATCH ()-[r:CONTAINS_MEDIA]->(m:Media {{id:'{mid}'}}) DELETE r"
+            f"MATCH (old:AICluster)-[r:CONTAINS_MEDIA]->(m:Media {{id:'{mid}'}}) "
+            f"WHERE old.catalog_path='{catalog}' DELETE r"
         )
         self.conn.execute(
             f"MATCH (g:AICluster {{id:'{cid}'}}), (m:Media {{id:'{mid}'}}) "
@@ -307,11 +310,17 @@ class GraphStore:
             rows.append({"id":row[0],"name":row[1],"path":row[2],"description":row[3]})
         return rows
 
-    def ai_linked_media_ids(self):
+    def ai_linked_media_ids(self, catalog_path=None):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
-        result=self.conn.execute(
-            "MATCH (:AICluster)-[:CONTAINS_MEDIA]->(m:Media) RETURN DISTINCT m.id"
-        )
+        if catalog_path is None:
+            query="MATCH (:AICluster)-[:CONTAINS_MEDIA]->(m:Media) RETURN DISTINCT m.id"
+        else:
+            catalog=self._esc(catalog_path)
+            query=(
+                "MATCH (g:AICluster)-[:CONTAINS_MEDIA]->(m:Media) "
+                f"WHERE g.catalog_path='{catalog}' RETURN DISTINCT m.id"
+            )
+        result=self.conn.execute(query)
         values=set()
         while result.has_next():
             row=result.get_next()
