@@ -14,7 +14,7 @@ from app.services.modules import module_registry
 logger = logging.getLogger(__name__)
 _RAPID_OCR = None
 _RAPID_OCR_LOCK = threading.RLock()
-RAPID_CYRILLIC_MODEL = "cyrillic_PP-OCRv3_rec_mobile.onnx"
+RAPID_CYRILLIC_MODEL = "cyrillic_PP-OCRv5_rec_mobile.onnx"
 OCR_DET_UNCLIP_RATIO = 2.0
 
 
@@ -61,9 +61,14 @@ def _ocr_preprocessing_variants(pixels):
     import numpy as np
 
     gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+    block_size = min(31, min(gray.shape))
+    if block_size % 2 == 0:
+        block_size -= 1
+    if block_size < 3:
+        return []
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     adaptive = cv2.adaptiveThreshold(
-        clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9
+        clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block_size, 9
     )
     # A 2x2 close reconnects small separated printer dots without using a
     # broad dilation that can merge neighbouring glyphs.
@@ -189,7 +194,7 @@ def _tesseract_result(pixels, width: int, height: int, config: str) -> tuple[str
 
 
 def _rapid_ocr_engine():
-    """Load RapidOCR with the project-managed Cyrillic recognizer; detector stays default."""
+    """Load RapidOCR with the project-managed PP-OCRv5 Cyrillic recognizer; detector stays default."""
     global _RAPID_OCR
     with _RAPID_OCR_LOCK:
         if _RAPID_OCR is not None:
@@ -203,7 +208,7 @@ def _rapid_ocr_engine():
                 raise RuntimeError("CI: автозагрузка OCR-модели/словаря пропущена; установи проверенную пару через менеджер модулей.")
             module_registry.install("rapidocr_cyrillic", log=logger.info)
         if not module_registry.ocr_assets_valid():
-            raise RuntimeError("Не найдена или повреждена проверенная пара RapidOCR: модель cyrillic_PP-OCRv3_rec_mobile.onnx + cyrillic_dict.txt.")
+            raise RuntimeError("Не найдена или повреждена проверенная пара RapidOCR PP-OCRv5: модель cyrillic_PP-OCRv5_rec_mobile.onnx + ppocrv5_cyrillic_dict.txt.")
         from rapidocr_onnxruntime import RapidOCR
         # Expand DB text polygons before RapidOCR rectifies/crops them. This protects
         # leading/trailing glyphs; the detector clips expanded polygons to image edges.
