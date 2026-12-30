@@ -244,27 +244,13 @@ class ProcessingPipelineMixin:
         target = min(stages.values())
         queued = [job for job in jobs if stages[int(job.id)] == target and job.status == "queued"]
         processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
-        blocked = [job for job in jobs if stages[int(job.id)] == target and job.status == "error"]
-        blocked_context = {}
-        if blocked:
-            failed_job = blocked[0]
-            failed_media = db.get(MediaFile, failed_job.file_id)
-            failed_record = records_by_job.get(int(failed_job.id), {}).get(target)
-            blocked_context = {
-                "blocked_job_id": int(failed_job.id),
-                "blocked_file_id": int(failed_job.file_id),
-                "blocked_name": failed_media.name if failed_media else Path(failed_job.error or "Файл").name,
-                "blocked_path": failed_media.path if failed_media else "",
-                "blocked_error": str(failed_job.error or (failed_record.message if failed_record else "Неизвестная ошибка этапа"))[:4000],
-                "blocked_stage_key": failed_record.stage_key if failed_record else failed_job.stage,
-            }
+        # Terminal errors are deliberately absent from the query above.
+        # They remain visible on their file record but can never block peers.
         return {
             "stage_index": target,
             "queued_ids": [int(job.id) for job in queued],
             "processing_ids": [int(job.id) for job in processing],
-            "blocked_ids": [int(job.id) for job in blocked],
             "stage_by_job": stages,
-            **blocked_context,
         }
 
     def _finish_stage_slice(self, file_id, job_id, stage_index):
