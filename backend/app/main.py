@@ -219,7 +219,7 @@ async def startup():
             await _publish_initialization("configuration_warning", "Настройки загружены с предупреждением", str(exc)[:240], 18)
     await _publish_initialization("recovery", "Восстановление очередей", "Возвращаю незавершённые задачи в очередь после предыдущего запуска.", 28)
     with SessionLocal() as db:
-        db.execute(text("UPDATE jobs SET status='queued', stage='queued', worker_id='', lease_until=NULL WHERE status='processing'"))
+        db.execute(text("UPDATE jobs SET status='queued', stage=CASE WHEN stage IS NULL OR stage='' OR stage='starting' THEN 'queued' ELSE stage END, worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE hash_jobs SET status='pending', worker_id='', lease_until=NULL WHERE status='processing'"))
         db.execute(text("UPDATE visual_embedding_jobs SET status='pending' WHERE status='processing'"))
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))

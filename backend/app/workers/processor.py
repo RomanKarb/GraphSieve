@@ -9,7 +9,7 @@ from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, Medi
 from app.services.ai import OllamaService
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
-from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces
+from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
@@ -30,7 +30,7 @@ class ProcessingReset(Exception):
 
 _STAGE_PROGRESS = {
     "metadata": (1, "Метаданные и дата съёмки"),
-    "preprocessing": (2, "Локальная подготовка изображения"),
+    "preprocessing": (2, "Создание миниатюры"),
     "transcription": (2, "Whisper — субтитры с таймкодами"),
     "video_frames": (3, "Извлечение кадров видео"),
     "ocr": (3, "OCR — распознавание текста"),
@@ -230,9 +230,39 @@ class Processor:
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
+                active_catalog_id = processing_scope.get_active_catalog_id()
+                with SessionLocal() as gate_db:
+                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                if stage_barrier and stage_barrier["blocked_ids"]:
+                    blocked_count = len(stage_barrier["blocked_ids"])
+                    blocked_stage = int(stage_barrier["stage_index"])
+                    self.current = {
+                        "stage": "stage_blocked",
+                        "stage_index": blocked_stage,
+                        "stage_total": 7,
+                        "stage_label": f"Этап {blocked_stage}/7 заблокирован ошибкой",
+                        "warning": (
+                            f"{blocked_count} файл(ов) завершили этап {blocked_stage}/7 с ошибкой. "
+                            f"Этап {blocked_stage + 1}/7 не будет запущен, пока ошибки не исправлены."
+                        ),
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(2.0)
+                    continue
+                if stage_barrier and stage_barrier["processing_ids"] and not stage_barrier["queued_ids"]:
+                    self.current = {
+                        "stage": "stage_barrier_wait",
+                        "stage_index": int(stage_barrier["stage_index"]),
+                        "stage_total": 7,
+                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/7",
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(1.0)
+                    continue
+                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
+
                 loop_now = asyncio.get_running_loop().time()
-                # Validate Ollama before starting any AI task. Otherwise a missing
-                # model can fail hundreds of files one by one with opaque HTTP 404s.
+                # Validate Ollama only after the catalog has completed local stages 1-3.
                 with SessionLocal() as availability_db:
                     pending_query = select(Job.id).where(
                         Job.status == "queued",
@@ -247,21 +277,25 @@ class Processor:
                         ).where(availability_scope)
                     has_pending_ai = availability_db.scalar(pending_query.limit(1)) is not None
 
-                if has_pending_ai and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
+                model_stage_required = stage_target >= 4
+                if has_pending_ai and model_stage_required and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
                     self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
                                     "stage_label": "Ожидание восстановления Ollama",
                                     "warning": self.ollama_blocked_reason}
                     await asyncio.sleep(1.0)
                     continue
 
-                if has_pending_ai and loop_now >= self.ollama_preflight_at:
+                if has_pending_ai and model_stage_required and loop_now >= self.ollama_preflight_at:
                     try:
-                        # Vision and text generation are required to analyse media.
-                        # Embeddings are optional; their failure is recorded at stage 6
-                        # and must not stop the primary OCR/Whisper/Vision pipeline.
-                        for model_name in dict.fromkeys((settings.vision_model, settings.text_model)):
-                            if model_name:
-                                await self.ai.preflight(model_name)
+                        required_models = []
+                        if stage_target >= 4 and settings.vision_model:
+                            required_models.append(settings.vision_model)
+                        if stage_target >= 4 and settings.text_model:
+                            required_models.append(settings.text_model)
+                        if stage_target >= 6 and settings.embedding_model:
+                            required_models.append(settings.embedding_model)
+                        for model_name in dict.fromkeys(required_models):
+                            await self.ai.preflight(model_name)
                         self.ollama_blocked_reason = ""
                         self.ollama_retry_at = 0.0
                         self.ollama_preflight_at = asyncio.get_running_loop().time() + 300.0
@@ -274,10 +308,27 @@ class Processor:
                                         "warning": self.ollama_blocked_reason}
                         await asyncio.sleep(2.0)
                         continue
-                allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
-                if not allowed and settings.pause_heavy_on_pressure:
-                    self.current={"stage":"waiting_for_resources","progress":0,"resources":resource_state}
-                    await asyncio.sleep(wait_seconds); continue
+                needs_model_resources = (
+                    stage_target == 4
+                    or (stage_target == 5 and settings.auto_create_groups)
+                    or stage_target == 6
+                )
+                if needs_model_resources:
+                    allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(
+                        low_resource_mode=settings.low_resource_mode
+                    )
+                    if not allowed and settings.pause_heavy_on_pressure:
+                        self.current = {
+                            "stage": "waiting_for_resources",
+                            "stage_index": stage_target,
+                            "stage_total": 7,
+                            "progress": 0,
+                            "resources": resource_state,
+                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/7",
+                            "catalog_id": active_catalog_id,
+                        }
+                        await asyncio.sleep(wait_seconds)
+                        continue
                 with SessionLocal() as db:
                     now=datetime.utcnow()
                     query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
@@ -287,12 +338,33 @@ class Processor:
                     scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
                     if scope_filter is not None:
                         query = query.where(scope_filter)
-                    job = db.scalar(query.order_by(Job.id).limit(1))
+                    queued_jobs = db.scalars(query.order_by(Job.id)).all()
+                    effective_stage_by_job = stage_barrier.get("stage_by_job", {}) if stage_barrier else {}
+                    job = next((
+                        candidate for candidate in queued_jobs
+                        if effective_stage_by_job.get(int(candidate.id), self._stage_index_for_job(candidate)) == stage_target
+                    ), None)
                     if not job:
-                        await asyncio.sleep(1.0); continue
+                        await asyncio.sleep(1.0)
+                        continue
                     requested_stage = str(job.stage or "")
-                    start_stage = int(requested_stage.split(":", 1)[1]) if requested_stage.startswith("resume:") and requested_stage.split(":", 1)[1].isdigit() else 1
+                    start_stage = (
+                        int(requested_stage.split(":", 1)[1])
+                        if requested_stage.startswith("resume:") and requested_stage.split(":", 1)[1].isdigit()
+                        else self._stage_index_for_job(job)
+                    )
                     start_stage = max(1, min(7, start_stage))
+                    if start_stage > 1:
+                        prior_records = db.scalars(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == job.id,
+                            ProcessingStageRecord.stage_index < start_stage
+                        )).all()
+                        prior_by_index = {int(record.stage_index): record for record in prior_records}
+                        if any(
+                            idx not in prior_by_index or prior_by_index[idx].status not in {"completed", "skipped"}
+                            for idx in range(1, start_stage)
+                        ):
+                            start_stage = 1
                     job.status='processing'; job.stage='starting'; job.attempts += 1; job.retry_after=None
                     job.worker_id=f'ai-{os.getpid()}'; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=15)
                     file_id=job.file_id; job_id=job.id; db.commit()
@@ -302,7 +374,7 @@ class Processor:
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
                 try:
-                    await self.process(file_id, job_id, start_stage=start_stage)
+                    await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
                 except asyncio.CancelledError:
                     # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
                     # for the entire media file. Preserve the current stage for resume.
@@ -369,6 +441,19 @@ class Processor:
                         with SessionLocal() as db:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
                             active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
+                            stage_index = int(
+                                (self.current or {}).get("stage_index")
+                                or _STAGE_PROGRESS.get(active_stage, (1, ""))[0]
+                            )
+                            if active_stage not in _STAGE_PROGRESS:
+                                if stage_index == 2 and media and media.extension in VIDEO:
+                                    active_stage = "transcription"
+                                else:
+                                    active_stage = {
+                                        1: "metadata", 2: "preprocessing", 3: "ocr",
+                                        4: "visual_analysis", 5: "grouping",
+                                        6: "embedding", 7: "graph",
+                                    }.get(stage_index, "metadata")
                             error_text = str(exc)[:4000]
                             lowered_error = error_text.casefold()
                             is_ollama_failure = any(token in lowered_error for token in ("ollama", "/api/generate", "/api/chat", "/api/embed", "/v1/embeddings")) and any(marker in lowered_error for marker in ("404", "not found", "endpoint", "не найдена", "не установлен", "недоступ"))
@@ -378,13 +463,14 @@ class Processor:
                             if job:
                                 retryable = int(job.attempts or 0) < 3 and not is_ollama_failure
                                 job.status='queued' if retryable else 'error'
-                                job.error=error_text; job.stage=active_stage
+                                job.error=error_text
+                                job.stage=f"resume:{stage_index}" if retryable else active_stage
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                                 job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
                             if media:
                                 media.status='queued' if job and job.status=='queued' else 'error'
-                                media.error=error_text; media.stage=active_stage
-                            stage_index = int((self.current or {}).get("stage_index") or _STAGE_PROGRESS.get(active_stage, (1, ""))[0])
+                                media.error=error_text
+                                media.stage=f"resume:{stage_index}" if job and job.status=='queued' else active_stage
                             stage_record = db.scalar(select(ProcessingStageRecord).where(
                                 ProcessingStageRecord.job_id == job_id,
                                 ProcessingStageRecord.stage_index == stage_index
@@ -430,6 +516,17 @@ class Processor:
                     record.completed_at = now
                     record.message = record.message or "Этап завершён"
         else:
+            for required_index in range(1, stage_index):
+                previous_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index == required_index
+                ))
+                if previous_record is None or previous_record.status not in {"completed", "skipped"}:
+                    previous_status = previous_record.status if previous_record is not None else "отсутствует"
+                    raise RuntimeError(
+                        f"Этап {stage_index}/7 заблокирован: этап {required_index}/7 "
+                        f"не подтверждён (статус: {previous_status})."
+                    )
             for record in db.scalars(select(ProcessingStageRecord).where(
                 ProcessingStageRecord.job_id == job_id,
                 ProcessingStageRecord.stage_index < stage_index
@@ -442,8 +539,15 @@ class Processor:
                 ProcessingStageRecord.stage_index == stage_index
             ))
             normalized_label = label.casefold().strip()
-            skipped = normalized_label.startswith(("ocr отключён", "whisper отключён")) or normalized_label.endswith("— пропуск")
-            failed = normalized_label.startswith(("ocr ошибка", "ocr недоступен", "embeddings ошибка", "ошибка embedding"))
+            skipped = (
+                normalized_label.startswith(("ocr отключён", "whisper отключён"))
+                or normalized_label.endswith("— пропуск")
+                or (stage == "ocr" and "ocr отключён" in normalized_label)
+                or (stage == "transcription" and "whisper отключён" in normalized_label)
+            )
+            failed = normalized_label.startswith((
+                "ocr ошибка", "ocr недоступен", "embeddings ошибка", "ошибка embedding"
+            ))
             record_status = "failed" if failed else "skipped" if skipped else "processing"
             if record is None:
                 record = ProcessingStageRecord(job_id=job_id, file_id=media.id,
@@ -480,6 +584,89 @@ class Processor:
             "stage_total": 7,
             "stage_label": label,
         }
+
+    @staticmethod
+    def _stage_index_for_job(job, records_by_job=None):
+        stage = str(getattr(job, "stage", "") or "")
+        if stage.startswith("resume:"):
+            try:
+                index = max(1, min(7, int(stage.split(":", 1)[1])))
+            except (TypeError, ValueError):
+                index = 1
+        else:
+            index = _STAGE_PROGRESS.get(stage, (1, ""))[0]
+        if records_by_job is not None and index > 1:
+            records = records_by_job.get(int(job.id), {})
+            for required in range(1, index):
+                record = records.get(required)
+                if record is None or record.status not in {"completed", "skipped"}:
+                    return 1
+        return max(1, min(7, int(index)))
+
+    def _catalog_stage_barrier(self, db, catalog_id):
+        """Return the earliest stage still required by any file in the selected catalog scope."""
+        query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
+            Job.status.in_(("queued", "error", "processing")),
+            MediaFile.is_missing.is_(False),
+        )
+        scope = catalog_path_filter(db, catalog_id)
+        if scope is not None:
+            query = query.where(scope)
+        jobs = db.scalars(query.order_by(Job.id)).all()
+        if not jobs:
+            return None
+        records = db.scalars(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id.in_([int(job.id) for job in jobs])
+        )).all()
+        records_by_job = {}
+        for record in records:
+            records_by_job.setdefault(int(record.job_id), {})[int(record.stage_index)] = record
+        stages = {int(job.id): self._stage_index_for_job(job, records_by_job) for job in jobs}
+        target = min(stages.values())
+        return {
+            "stage_index": target,
+            "queued_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "queued"],
+            "processing_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "processing"],
+            "blocked_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "error"],
+            "stage_by_job": stages,
+        }
+
+    def _finish_stage_slice(self, file_id, job_id, stage_index):
+        """Persist a successful stage and return the file to the queue for the next catalog phase."""
+        with SessionLocal() as db:
+            job = db.get(Job, job_id)
+            media = db.get(MediaFile, file_id)
+            if not job or not media:
+                raise RuntimeError("Невозможно сохранить границу этапа: задача или медиафайл отсутствуют.")
+            record = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == job_id,
+                ProcessingStageRecord.stage_index == stage_index
+            ))
+            if record is None:
+                raise RuntimeError(f"Этап {stage_index}/7 не записан в журнал; следующий этап заблокирован.")
+            if record.status == "processing":
+                record.status = "completed"
+                record.completed_at = datetime.utcnow()
+                record.message = record.message or "Этап завершён"
+            elif record.status not in {"completed", "skipped"}:
+                raise RuntimeError(
+                    f"Этап {stage_index}/7 не завершён (статус: {record.status}). "
+                    "Переход к следующему этапу запрещён."
+                )
+            next_stage = min(7, int(stage_index) + 1)
+            job.status = "queued"
+            job.stage = f"resume:{next_stage}"
+            job.error = ""
+            job.attempts = 0
+            job.retry_after = None
+            job.lease_until = None
+            job.worker_id = ""
+            job.heartbeat_at = datetime.utcnow()
+            media.status = "queued"
+            media.stage = f"resume:{next_stage}"
+            media.error = ""
+            media.progress = int(stage_index / 7 * 100)
+            db.commit()
 
     @staticmethod
     def _ocr_is_enabled():
@@ -528,8 +715,33 @@ class Processor:
             im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
         return target.name
 
-    async def process(self, file_id, job_id, start_stage=1):
+    def _thumbnail_video(self, path, file_id):
+        """Create a lightweight poster frame before video scene/OCR analysis."""
+        from app.services.modules import module_registry
+        ffmpeg = module_registry.binary_path("ffmpeg", "ffmpeg")
+        thumb_dir = resolve_data_path(settings.data_dir) / "thumbnails"
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        target = thumb_dir / f"{file_id}.jpg"
+        command = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", "0", "-i", str(path), "-frames:v", "1",
+            "-vf", "scale=720:-2", "-q:v", "4", str(target),
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"FFmpeg не смог создать миниатюру видео: {exc}") from exc
+        if result.returncode != 0 or not target.is_file() or target.stat().st_size <= 0:
+            detail = (result.stderr or result.stdout or "FFmpeg не создал JPEG-кадр").strip()[-1200:]
+            raise RuntimeError(f"Не удалось создать миниатюру видео: {detail}")
+        return target.name
+
+    async def process(self, file_id, job_id, start_stage=1, end_stage=7):
         start_stage = max(1, min(7, int(start_stage or 1)))
+        end_stage = max(start_stage, min(7, int(end_stage or 7)))
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
@@ -609,10 +821,13 @@ class Processor:
             # Metadata and its derived catalog context must survive a resume from stage 2+.
             db.commit()
         await self._pause_checkpoint()
+        if end_stage == 1:
+            self._finish_stage_slice(file_id, job_id, 1)
+            return
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
-            if start_stage <= 2:
+            if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
@@ -624,7 +839,10 @@ class Processor:
                         preview_db.commit()
             else:
                 thumbnail=media.thumbnail or ''
-            if start_stage <= 3:
+            if end_stage == 2:
+                self._finish_stage_slice(file_id, job_id, 2)
+                return
+            if start_stage <= 3 and end_stage >= 3:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
@@ -634,14 +852,21 @@ class Processor:
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
-                    final_ocr_label = f"OCR ошибка — {ocr_message[:300]}"
+                    final_ocr_label = f"OCR недоступен — {ocr_message[:300]}"
                 else:
                     final_ocr_label = "OCR завершён — текст распознан" if ocr else "OCR завершён — текст не обнаружен"
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
                 await self._pause_checkpoint()
-                faces=await asyncio.to_thread(detect_faces,path)
+                if ocr_status in {"error", "unavailable"}:
+                    raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
+                if settings.enable_face_detection:
+                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path)
+                    if face_status != "completed":
+                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
+                else:
+                    faces = []
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -655,7 +880,10 @@ class Processor:
             else:
                 ocr=media.ocr_text or ''
                 faces=[]
-            if start_stage <= 4:
+            if end_stage == 3:
+                self._finish_stage_slice(file_id, job_id, 3)
+                return
+            if start_stage <= 4 and end_stage >= 4:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
@@ -674,20 +902,29 @@ class Processor:
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
         elif ext in VIDEO:
-            if start_stage <= 2:
+            if start_stage <= 2 and end_stage >= 2:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                        whisper_label="Создание миниатюры видео и Whisper" if self._whisper_is_enabled() else "Создание миниатюры видео; Whisper отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+                thumbnail = await asyncio.to_thread(self._thumbnail_video, path, file_id)
+                with SessionLocal() as preview_db:
+                    preview_media = preview_db.get(MediaFile, file_id)
+                    if preview_media:
+                        preview_media.thumbnail = thumbnail
+                        preview_db.commit()
                 try:
                     transcript=await self._transcribe(path)
                 finally:
                     await asyncio.to_thread(self._release_whisper_model)
                 if self._whisper_is_enabled():
-                    whisper_result_label = "Whisper завершён — речь распознана" if transcript else "Whisper завершён — речь не обнаружена"
+                    whisper_result_label = (
+                        "Миниатюра видео готова; Whisper завершён — речь распознана"
+                        if transcript else "Миниатюра видео готова; Whisper завершён — речь не обнаружена"
+                    )
                 else:
-                    whisper_result_label = "Whisper отключён — пропуск"
+                    whisper_result_label = "Миниатюра видео готова; Whisper отключён — пропуск"
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -699,11 +936,15 @@ class Processor:
                 await self._pause_checkpoint()
             else:
                 transcript=media.transcript or ''
-            if start_stage <= 4:
+            if end_stage == 2:
+                self._finish_stage_slice(file_id, job_id, 2)
+                return
+            if start_stage <= 4 and end_stage >= 3:
                 result=await self._analyze_video(
                     path,context,file_id,duration=float(meta.get('duration') or 0),
                     transcript=transcript,job_id=job_id,
-                    existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3
+                    existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3,
+                    run_vision=end_stage >= 4
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
@@ -717,6 +958,9 @@ class Processor:
                         "adult_reason":media.adult_reason or ""}
                 thumbnail=media.thumbnail or ''
                 ocr=media.ocr_text or ''
+            if end_stage == 3:
+                self._finish_stage_slice(file_id, job_id, 3)
+                return
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
@@ -724,7 +968,7 @@ class Processor:
         all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
-        if start_stage <= 4:
+        if start_stage <= 4 and end_stage >= 4:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
                 self._stage(db,job_id,media,'summarization',62)
@@ -735,7 +979,8 @@ class Processor:
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
                 media.thumbnail=thumbnail
-                media.face_count=len(faces)
+                if start_stage <= 3:
+                    media.face_count=len(faces)
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
                 adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
@@ -755,6 +1000,9 @@ class Processor:
                     media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
                     media.adult_source = "ai_suspected"
                 db.commit()
+            if end_stage == 4:
+                self._finish_stage_slice(file_id, job_id, 4)
+                return
         else:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
@@ -772,13 +1020,13 @@ class Processor:
         await self._pause_checkpoint()
 
         event_id=None; event_name=''; event_date=''
-        if start_stage <= 5:
+        if start_stage <= 5 and end_stage >= 5:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
                 self._stage(db,job_id,media,'grouping',70)
                 media.status='processing'
                 media.error=''
-                if faces:
+                if start_stage <= 3:
                     db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
                     for idx,face in enumerate(faces[:50]):
                         db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
@@ -818,16 +1066,25 @@ class Processor:
         with SessionLocal() as adult_check_db:
             current_media = adult_check_db.get(MediaFile, file_id)
             can_create_ai_groups = bool(current_media and not current_media.is_adult)
-        if start_stage <= 5 and settings.auto_create_groups and can_create_ai_groups:
+        if start_stage <= 5 and end_stage >= 5 and settings.auto_create_groups and can_create_ai_groups:
             await self._create_ai_groups(file_id,context,description,tags)
             await self._pause_checkpoint()
+        if end_stage == 5:
+            self._finish_stage_slice(file_id, job_id, 5)
+            return
 
-        if start_stage <= 6:
+        if start_stage <= 6 and end_stage >= 6:
             with SessionLocal() as stage_db:
                 stage_media=stage_db.get(MediaFile,file_id)
                 if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
             try:
+                if not getattr(self.vectors, "client", None):
+                    raise RuntimeError(
+                        f"Qdrant недоступен: {getattr(self.vectors, 'mode', 'клиент не инициализирован')}"
+                    )
                 vector=await self.ai.embed(all_text[:16000])
+                if not vector:
+                    raise RuntimeError("Embedding-модель вернула пустой вектор.")
                 await self._pause_checkpoint()
                 self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
                 await self._apply_semantic_groups(file_id,vector)
@@ -835,12 +1092,17 @@ class Processor:
             except ProcessingYield:
                 raise
             except Exception as exc:
-                warning=f'Не удалось создать семантический индекс: {exc}'
-                self.current={**(self.current or {}),"warning":warning}
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        self._stage(stage_db,job_id,stage_media,'embedding',78,stage_label=f"Embeddings ошибка — {str(exc)[:300]}")
+                        self._stage(
+                            stage_db, job_id, stage_media, 'embedding', 78,
+                            stage_label=f"Embeddings ошибка — {str(exc)[:300]}"
+                        )
+                raise RuntimeError(f"Этап 6/7 не выполнен: семантический индекс не создан: {exc}") from exc
+        if end_stage == 6:
+            self._finish_stage_slice(file_id, job_id, 6)
+            return
 
     
     
@@ -849,10 +1111,14 @@ class Processor:
             stage_media=stage_db.get(MediaFile,file_id)
             if stage_media: self._stage(stage_db,job_id,stage_media,'graph',92)
         try:
+            if not getattr(self.graph, "conn", None):
+                raise RuntimeError(
+                    f"Kuzu GraphStore недоступен: {getattr(self.graph, 'error', '') or 'соединение не установлено'}"
+                )
             self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
             for group_id,group_name in group_links: self.graph.add_group_link(str(file_id),str(group_id),group_name)
         except Exception as exc:
-            logger.warning("Графовый индекс для %s не обновлён: %s", path, exc)
+            raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
         await self._pause_checkpoint()
         # Only report "completed" after semantic indexing and graph work have run.
@@ -943,12 +1209,12 @@ class Processor:
         try:
             raw = await self.ai.generate(prompt)
             start, end = raw.find('{'), raw.rfind('}') + 1
-            data = json.loads(raw[start:end]) if start >= 0 and end > start else {}
-            suggestions = data.get('groups', []) if isinstance(data, dict) else []
-        except Exception:
-            return
-        if not isinstance(suggestions, list):
-            return
+            data = json.loads(raw[start:end]) if start >= 0 and end > start else None
+            if not isinstance(data, dict) or not isinstance(data.get('groups'), list):
+                raise ValueError("Текстовая модель вернула некорректный JSON групп.")
+            suggestions = data["groups"]
+        except Exception as exc:
+            raise RuntimeError(f"Этап 5/7: AI-группировка не завершена: {exc}") from exc
         with SessionLocal() as db:
             auto_count = db.scalar(select(__import__('sqlalchemy').func.count(Group.id)).where(Group.is_auto_generated.is_(True), Group.kind == 'semantic')) or 0
             for suggestion in suggestions[:2]:
@@ -1011,8 +1277,7 @@ class Processor:
                 prompt=f"{group.name}. {group.description}. Правила: {group.rules}. Примеры содержания этой группы."
                 key=(settings.embedding_model,group.id,group.name,group.description,group.rules)
                 if key not in self._group_vectors:
-                    try: self._group_vectors[key]=await self.ai.embed(prompt)
-                    except Exception: continue
+                    self._group_vectors[key] = await self.ai.embed(prompt)
                 gv=self._group_vectors[key]
                 if len(gv)!=len(vector): continue
                 dot=sum(a*b for a,b in zip(gv,vector)); na=math.sqrt(sum(a*a for a in gv)); nb=math.sqrt(sum(b*b for b in vector))
@@ -1050,7 +1315,7 @@ class Processor:
             if not frames:
                 raise RuntimeError("FFmpeg не смог извлечь кадры. Проверь модуль FFmpeg и доступность исходного видео.")
 
-            if job_id is not None:
+            if job_id is not None and not skip_ocr:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
@@ -1098,6 +1363,10 @@ class Processor:
                 ocr_context=existing_ocr or ""
                 final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
+                if settings.enable_ocr and not self._ocr_is_enabled():
+                    raise RuntimeError(
+                        "Этап 3/7 остановлен: OCR включён в настройках, но модуль Tesseract отключён или недоступен."
+                    )
                 if job_id is not None:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
@@ -1133,6 +1402,11 @@ class Processor:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
+                if ocr_failures:
+                    raise RuntimeError(
+                        "Этап 3/7 остановлен: OCR завершился с ошибкой хотя бы на одном кадре: "
+                        + "; ".join(ocr_failures[:3])
+                    )
 
             # Only now load the Ollama Vision model. Whisper was explicitly
             # released before entering this method.

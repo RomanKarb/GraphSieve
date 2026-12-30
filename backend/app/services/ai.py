@@ -276,7 +276,20 @@ class OllamaService:
                 "Не называй людей по имени, не угадывай точное место и дату. Отделяй факт от предположения.\n"
                 f"Контекст из имени и пути файла: {context or Path(path).name}")
         raw=await self.generate(prompt,settings.vision_model,[encoded])
-        return self.parse_json(raw)
+        result = self.parse_json(raw)
+        meaningful = any((
+            str(result.get("description") or "").strip(),
+            str(result.get("scene") or "").strip(),
+            result.get("objects"),
+            result.get("tags"),
+            str(result.get("visible_text") or "").strip(),
+        ))
+        if not meaningful:
+            raise RuntimeError(
+                f"Ollama Vision ({settings.vision_model}) вернула пустой результат. "
+                "Этап 4/7 нельзя считать завершённым."
+            )
+        return result
     @staticmethod
     def parse_json(raw:str):
         if not raw: return {'description':'','objects':[],'tags':[],'scene':'','visible_text':''}

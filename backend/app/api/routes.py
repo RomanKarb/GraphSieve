@@ -2308,8 +2308,8 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
 
 _PROCESSING_STAGES = [
     (1, "Метаданные и дата съёмки"),
-    (2, "Подготовка / Whisper для видео"),
-    (3, "Кадры видео и OCR"),
+    (2, "Создание миниатюр / Whisper для видео"),
+    (3, "Кадры видео, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
     (5, "Группировка и события"),
     (6, "Семантический индекс"),
@@ -2333,24 +2333,33 @@ def _catalog_path_contains(path_value: str, root_value: str) -> bool:
 
 
 def _resume_stage_for_job(db: Session, job: Job, media: MediaFile) -> int:
+    """Return a stage only when every earlier stage has a durable success/skip record."""
+    records=db.scalars(select(ProcessingStageRecord).where(
+        ProcessingStageRecord.job_id==job.id
+    )).all()
+    by_index={int(record.stage_index):record for record in records}
     stage=str(job.stage or "")
+    target=0
     if stage.startswith("resume:"):
-        try: return max(1,min(7,int(stage.split(":",1)[1])))
-        except (TypeError,ValueError): pass
-    current=_STAGE_INDEX_BY_KEY.get(stage) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
-    if current:
-        return max(1,min(7,current))
-    record=db.scalar(select(ProcessingStageRecord).where(
-        ProcessingStageRecord.job_id==job.id,
-        ProcessingStageRecord.status.in_(("processing","failed"))
-    ).order_by(ProcessingStageRecord.stage_index.desc()).limit(1))
-    if record:
-        return max(1,min(7,int(record.stage_index)))
-    completed=db.scalar(select(func.max(ProcessingStageRecord.stage_index)).where(
-        ProcessingStageRecord.job_id==job.id,
-        ProcessingStageRecord.status.in_(("completed","skipped"))
-    ))
-    return max(1,min(7,int(completed or 0)+1))
+        try: target=max(1,min(7,int(stage.split(":",1)[1])))
+        except (TypeError,ValueError): target=0
+    if not target:
+        target=_STAGE_INDEX_BY_KEY.get(stage) or _STAGE_INDEX_BY_KEY.get(str(media.stage or "")) or 0
+    if not target:
+        active=next((record for record in records if record.status in {"processing","failed","pending"}),None)
+        if active:
+            target=max(1,min(7,int(active.stage_index)))
+        else:
+            completed=max(
+                (int(record.stage_index) for record in records if record.status in {"completed","skipped"}),
+                default=0
+            )
+            target=max(1,min(7,completed+1))
+    for required in range(1,target):
+        record=by_index.get(required)
+        if record is None or record.status not in {"completed","skipped"}:
+            return 1
+    return max(1,min(7,target))
 
 
 def _disable_catalog_and_queues(db: Session, catalog: Catalog) -> dict:
@@ -2699,12 +2708,29 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         is_selected=int(active_catalog_id or 0)==catalog.id
         current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
         current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
-        stage_index=int(current_item.get('stage_index') or (1 if hash_is_current else 2)) if is_current else (
-            1 if hash_counts.get('pending',0)>0 else 2 if ai_counts.get('queued',0)>0 else 7
-        )
-        stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа') if is_current else (
-            'Хеширование' if stage_index==1 else 'Ожидание AI-анализа' if stage_index==2 else 'Очередь завершена'
-        )
+        if is_current:
+            stage_index=int(current_item.get('stage_index') or (1 if hash_is_current else 2))
+            stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа')
+        else:
+            stage_jobs=db.query(Job,MediaFile).join(MediaFile,Job.file_id==MediaFile.id).filter(
+                scope_filter,
+                Job.status.in_(("queued","error","processing"))
+            ).all()
+            stage_candidates=[
+                (_resume_stage_for_job(db,stage_job,stage_media),stage_job,stage_media)
+                for stage_job,stage_media in stage_jobs
+            ]
+            if stage_candidates:
+                stage_index=min(item[0] for item in stage_candidates)
+                blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status=="error"]
+                stage_title=_PROCESSING_STAGES[stage_index-1][1]
+                stage_label=(
+                    f"Этап {stage_index}/7 заблокирован: {len(blocked)} файл(ов) с ошибкой"
+                    if blocked else f"Этап {stage_index}/7: обработка всех файлов каталога"
+                )
+            else:
+                stage_index=1 if hash_counts.get('pending',0)>0 else 7
+                stage_label='Хеширование' if stage_index==1 else 'Очередь завершена'
         # The lower list is strictly for waiting catalogs. Active files are
         # represented once, in the AI TASK CONTROLLER above.
         has_queue=bool(hash_counts.get('pending',0) or ai_counts.get('queued',0))

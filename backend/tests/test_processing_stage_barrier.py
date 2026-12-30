@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-only
+from types import SimpleNamespace
+import unittest
+
+from app.workers.processor import Processor
+
+
+class ProcessingStageBarrierTests(unittest.TestCase):
+    @staticmethod
+    def _record(status):
+        return SimpleNamespace(status=status)
+
+    def test_resume_stage_requires_verified_prior_stages(self):
+        job = SimpleNamespace(id=12, stage="resume:4")
+        records = {12: {
+            1: self._record("completed"),
+            2: self._record("completed"),
+            3: self._record("completed"),
+        }}
+        self.assertEqual(Processor._stage_index_for_job(job, records), 4)
+
+    def test_failed_prior_stage_rewinds_job_to_stage_one(self):
+        job = SimpleNamespace(id=13, stage="resume:4")
+        records = {13: {
+            1: self._record("completed"),
+            2: self._record("completed"),
+            3: self._record("failed"),
+        }}
+        self.assertEqual(Processor._stage_index_for_job(job, records), 1)
+
+    def test_missing_prior_stage_journal_rewinds_job_to_stage_one(self):
+        job = SimpleNamespace(id=14, stage="embedding")
+        records = {14: {
+            1: self._record("completed"),
+            2: self._record("completed"),
+            4: self._record("completed"),
+            5: self._record("completed"),
+        }}
+        self.assertEqual(Processor._stage_index_for_job(job, records), 1)
+
+    def test_optional_skip_counts_as_a_verified_stage(self):
+        job = SimpleNamespace(id=15, stage="resume:4")
+        records = {15: {
+            1: self._record("completed"),
+            2: self._record("skipped"),
+            3: self._record("completed"),
+        }}
+        self.assertEqual(Processor._stage_index_for_job(job, records), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
