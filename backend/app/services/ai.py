@@ -128,7 +128,7 @@ class OllamaService:
                     empty_tags_seen = True
                     if attempt < 2:
                         await asyncio.sleep(0.8 * (attempt + 1))
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, ValueError, RuntimeError) as exc:
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.HTTPStatusError, ValueError, RuntimeError) as exc:
                 last_error = exc
                 logger.warning(
                     "Ollama model-list request failed: endpoint=%s/api/tags attempt=%s/3 error=%s",
