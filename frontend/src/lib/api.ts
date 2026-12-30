@@ -136,7 +136,18 @@ export const api = {
   populateGroup: (id: number) => request<any>(`/groups/${id}/populate`, { method: 'POST' }),
   addToGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'POST' }),
   removeFromGroup: (groupId: number, fileId: number) => request<any>(`/groups/${groupId}/files/${fileId}`, { method: 'DELETE' }),
-  jobs: (offset = 0, limit = 100, status?: string) => request<any>(`/jobs?offset=${offset}&limit=${limit}${status ? `&status_filter=${encodeURIComponent(status)}` : ''}`),
+  jobs: (offset = 0, limit = 100, status?: string, catalog_id?: number) => {
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    if (status) params.set('status_filter', status);
+    if (catalog_id) params.set('catalog_id', String(catalog_id));
+    return request<any>(`/jobs?${params.toString()}`);
+  },
+  hashJobs: (offset = 0, limit = 100, status?: string, catalog_id?: number) => {
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    if (status) params.set('status_filter', status);
+    if (catalog_id) params.set('catalog_id', String(catalog_id));
+    return request<any>(`/queue/hash-jobs?${params.toString()}`);
+  },
   hashQueue: () => request<any>('/queue/hash-status'),
   hashAudit: (catalog_id?: number) => request<any>(`/queue/hash-audit${catalog_id ? `?catalog_id=${catalog_id}` : ''}`),
   rebuildMissingHashes: (include_perceptual=true, catalog_id?: number) => request<any>(`/queue/hash/rebuild-missing?include_perceptual=${include_perceptual}${catalog_id ? `&catalog_id=${catalog_id}` : ''}`, { method: 'POST' }),
