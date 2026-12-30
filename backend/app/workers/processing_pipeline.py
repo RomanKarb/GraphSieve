@@ -1260,5 +1260,6 @@ class ProcessingPipelineMixin:
             text,language=await asyncio.to_thread(run)
             return f"[language: {language}]\n{text}" if text else ''
         except Exception as exc:
-            logger.exception('Ошибка транскрибации %s: %s',path,exc)
+            # The worker boundary logs the full exception once together with
+            # job/file/stage/retry context. Do not duplicate the traceback here.
             raise RuntimeError(f'Ошибка {engine} для файла {Path(path).name}: {exc}') from exc
