@@ -56,6 +56,35 @@ class OCRTests(unittest.TestCase):
         )
         self.assertGreater(latin_substitution["latin_only_ratio"], 0.0)
 
+    def test_split_detector_fragments_are_reread_as_full_words(self):
+        import numpy as np
+        from app.services.analysis import _rapid_recognize_merged_fragments
+
+        calls = []
+
+        class FakeEngine:
+            def __call__(self, crop, *, use_det, use_cls, use_rec):
+                calls.append((crop.shape, use_det, use_cls, use_rec))
+                return [["КОНТРОЛЬНЫЙ", 0.97]], [0.01]
+
+        pixels = np.full((120, 400, 3), 255, dtype=np.uint8)
+        blocks = [
+            {"text": "KOHTP", "x": 0.05, "y": 0.20, "width": 0.10, "height": 0.40, "confidence": 0.98},
+            {"text": "РОЛЬНЫЙ", "x": 0.155, "y": 0.205, "width": 0.13, "height": 0.39, "confidence": 0.95},
+            {"text": "КУПОН", "x": 0.45, "y": 0.20, "width": 0.12, "height": 0.40, "confidence": 0.96},
+        ]
+
+        text, merged = _rapid_recognize_merged_fragments(
+            FakeEngine(), pixels, blocks, width=400, height=120
+        )
+
+        self.assertEqual(text, "КОНТРОЛЬНЫЙ\\nКУПОН")
+        self.assertEqual([item["text"] for item in merged], ["КОНТРОЛЬНЫЙ", "КУПОН"])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0][1])
+        self.assertFalse(calls[0][2])
+        self.assertTrue(calls[0][3])
+
     def test_dot_matrix_preprocessing_variants_keep_bounded_source_dimensions(self):
         import numpy as np
         from app.services.analysis import _ocr_preprocessing_variants
