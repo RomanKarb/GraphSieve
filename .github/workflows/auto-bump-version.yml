@@ -1,0 +1,63 @@
+name: Auto Bump Version
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  bump-version:
+    # Запускаем только если PR действительно приняли (merged), а не просто закрыли
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачивание ветки main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Поднятие версии в version.json
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          from datetime import datetime, timezone
+
+          with open("version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          # Разбираем версию вида 0.13.10 и увеличиваем последнюю цифру (+1)
+          parts = [int(x) for x in data.get("version", "0.1.0").split(".")]
+          while len(parts) < 3:
+              parts.append(0)
+          parts[-1] += 1
+          new_version = ".".join(map(str, parts))
+
+          data["version"] = new_version
+          data["published_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          
+          pr_title = os.environ.get("PR_TITLE", "").strip()
+          pr_num = os.environ.get("PR_NUMBER", "")
+          if pr_title:
+              data["release_notes"] = f"{pr_title} (#{pr_num})"
+
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+
+          print(f"Версия успешно обновлена до {new_version}")
+          EOF
+
+      - name: Сохранение новой версии в репозиторий
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git add version.json
+          git commit -m "chore: bump version to $(python3 -c 'import json; print(json.load(open(\"version.json\"))[\"version\"])') [skip ci]"
+          git push origin main
