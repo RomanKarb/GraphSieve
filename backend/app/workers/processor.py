@@ -207,6 +207,33 @@ class Processor(ProcessingPipelineMixin):
 
 
     async def loop(self):
+        """Supervisor: restart the queue after an unexpected outer-loop exception."""
+        if self.running:
+            return
+        while not self.stop_requested:
+            try:
+                await self._loop_once()
+                return
+            except asyncio.CancelledError:
+                self.stop_requested = False
+                self.current = None
+                return
+            except Exception as worker_error:
+                logger.exception(
+                    "AI queue supervisor caught an uncaught worker exception; retrying the loop without losing queued jobs: %s",
+                    worker_error,
+                )
+                self.running = False
+                self.current = {
+                    "stage": "worker_recovery_wait",
+                    "stage_index": 0,
+                    "stage_total": 7,
+                    "stage_label": "Восстановление очереди после непредвиденной ошибки воркера",
+                    "error": str(worker_error)[:2000],
+                }
+                await asyncio.sleep(1.0)
+
+    async def _loop_once(self):
         self.running = True
         try:
             while not self.stop_requested:
@@ -219,7 +246,41 @@ class Processor(ProcessingPipelineMixin):
                 with SessionLocal() as gate_db:
                     stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
 
+                if stage_barrier and stage_barrier.get("recovery_required"):
+                    self.current = {
+                        "stage": "self_healing",
+                        "stage_index": int(stage_barrier.get("stage_index") or 1),
+                        "stage_total": 7,
+                        "progress": 0,
+                        "stage_label": stage_barrier.get("stage_label") or "ИИ-восстановление ошибок",
+                        "catalog_id": active_catalog_id,
+                        "failed_files": stage_barrier.get("failed_files") or [],
+                        "failure_ratio": stage_barrier.get("failure_ratio", 0.0),
+                    }
+                    await self._recover_failed_files(
+                        int(stage_barrier.get("stage_index") or 1),
+                        stage_barrier.get("failed_files") or [],
+                        int(stage_barrier.get("total_files") or 1),
+                        float(stage_barrier.get("failure_ratio") or 0.0),
+                        active_catalog_id,
+                    )
+                    await asyncio.sleep(0.1)
+                    continue
+
+                if stage_barrier and stage_barrier.get("recovery_running"):
+                    self.current = {
+                        "stage": "self_healing",
+                        "stage_index": int(stage_barrier.get("stage_index") or 1),
+                        "stage_total": 7,
+                        "stage_label": stage_barrier.get("stage_label") or "Ожидание восстановления",
+                        "catalog_id": active_catalog_id,
+                        "failed_files": stage_barrier.get("failed_files") or [],
+                    }
+                    await asyncio.sleep(1.0)
+                    continue
+
                 if stage_barrier and stage_barrier.get("blocked"):
+                    mass_failure = bool(stage_barrier.get("mass_failure"))
                     self.current = {
                         "stage": "stage_blocked",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
@@ -228,7 +289,14 @@ class Processor(ProcessingPipelineMixin):
                         "stage_label": stage_barrier.get("stage_label") or "Этап заблокирован после трёх попыток",
                         "catalog_id": active_catalog_id,
                         "failed_files": stage_barrier.get("failed_files") or [],
-                        "error": "После трёх попыток остались файлы с ошибками. Следующие этапы остановлены настройкой.",
+                        "mass_failure": mass_failure,
+                        "failure_ratio": stage_barrier.get("failure_ratio", 0.0),
+                        "error": (
+                            "Массовый сбой: более половины файлов этапа завершились ошибкой. "
+                            "Chat-восстановление отключено, проверь Ollama, диск и сетевые подключения."
+                            if mass_failure else
+                            "После трёх попыток и Chat-восстановления остались ошибки. Следующие этапы остановлены настройкой."
+                        ),
                     }
                     await asyncio.sleep(1.0)
                     continue
@@ -568,6 +636,9 @@ class Processor(ProcessingPipelineMixin):
                                 media.status = "error"
                                 media.error = error_text
                                 media.stage = active_stage
+                                raw_response = getattr(exc, "raw_response", "")
+                                if raw_response:
+                                    media.ai_raw_response = str(raw_response)[:24000]
                             if stage_record is None and job is not None:
                                 # Keep failures retryable even if the stage journal itself
                                 # was missing/corrupt when the worker raised the exception.
