@@ -533,13 +533,125 @@ function AppearanceBackupSettings({notify}:any){
  </>;
 }
 
+const DATABASE_TUNING_DEFAULTS = {
+  profile:'standard',batch_size:32,sqlite_cache_mb:64,qdrant_int8:false,
+  search_mode:'hybrid',score_threshold:0.30,
+  weights:{whisper:1.5,ocr:1.0,vision:1.0,graph:0.9},
+};
+function DatabasePerformanceSettings({notify}:any){
+  const [snapshot,setSnapshot]=useState<any>({settings:DATABASE_TUNING_DEFAULTS,storage:{}});
+  const [sync,setSync]=useState<any>({running:false,processed:0,total:0,error:''});
+  const [busy,setBusy]=useState('');
+  const [message,setMessage]=useState('');
+  const load=async()=>{
+    const result=await api.databasePerformance();
+    setSnapshot({settings:{...DATABASE_TUNING_DEFAULTS,...result.settings,weights:{...DATABASE_TUNING_DEFAULTS.weights,...(result.settings?.weights||{})}},storage:result.storage||{}});
+    setSync(result.graph_resync||{running:false,processed:0,total:0,error:''});
+  };
+  useEffect(()=>{load().catch((e:any)=>setMessage(e.message||'Не удалось загрузить состояние БД'))},[]);
+  useEffect(()=>{
+    if(!sync.running)return;
+    const timer=window.setInterval(()=>api.graphResyncStatus().then(setSync).catch(()=>{}),1500);
+    return()=>window.clearInterval(timer);
+  },[sync.running]);
+  const settings=snapshot.settings||DATABASE_TUNING_DEFAULTS;
+  const setField=(key:string,value:any)=>setSnapshot((v:any)=>({...v,settings:{...v.settings,[key]:value,profile:'custom'}}));
+  const setWeight=(key:string,value:number)=>setSnapshot((v:any)=>({...v,settings:{...v.settings,profile:'custom',weights:{...v.settings.weights,[key]:value}}}));
+  const selectProfile=(profile:string)=>{
+    const preset=profile==='large'?{batch_size:64,sqlite_cache_mb:128,qdrant_int8:true}:profile==='standard'?{batch_size:32,sqlite_cache_mb:64,qdrant_int8:false}:{};
+    setSnapshot((v:any)=>({...v,settings:{...v.settings,...preset,profile}}));
+  };
+  const save=async()=>{
+    setBusy('save');setMessage('');
+    try{
+      const result=await api.saveDatabasePerformance(settings);
+      setSnapshot((v:any)=>({...v,settings:result.settings||settings,storage:result.storage||v.storage}));
+      const notice=result.warning||'Параметры баз данных и гибридного поиска сохранены.';
+      setMessage(notice);notify(notice);
+    }catch(e:any){setMessage(e.message||'Не удалось сохранить настройки')}finally{setBusy('')}
+  };
+  const optimize=async()=>{
+    setBusy('optimize');setMessage('');
+    try{
+      const result=await api.optimizeDatabases();
+      setSnapshot((v:any)=>({...v,storage:result.storage||v.storage}));
+      const detail=(result.operations||[]).join(' · ');
+      const notice=detail?'Обслуживание завершено: '+detail:'Обслуживание завершено.';
+      setMessage(notice);notify(notice);
+    }catch(e:any){setMessage(e.message||'Ошибка обслуживания баз данных')}finally{setBusy('')}
+  };
+  const resync=async()=>{
+    setBusy('resync');setMessage('');
+    try{
+      const result=await api.resyncGraphFromSqlite();
+      setSync({running:!!result.started,processed:0,total:0,error:''});
+      setMessage(result.message||'Синхронизация графа запущена.');
+      if(!result.started)notify(result.message||'Синхронизация уже выполняется.');
+    }catch(e:any){setMessage(e.message||'Не удалось запустить синхронизацию')}finally{setBusy('')}
+  };
+  const storage=snapshot.storage||{};
+  const storageRows=[
+    ['SQLite',storage.sqlite?.bytes,'Файл базы данных и WAL'],
+    ['Qdrant',storage.qdrant?.bytes,storage.qdrant?.remote?'Внешний сервер · размер определяется на нём':'Локальная векторная коллекция'],
+    ['Kùzu',storage.kuzu?.bytes,'Граф связей и сущностей'],
+    ['Миниатюры',storage.thumbnails?.bytes,'Готовые превью медиа'],
+  ];
+  const Range=(props:any)=><label className="model-config"><span>{props.label}: {Number(props.value).toFixed(2)}</span><input className="range-control" type="range" min={props.min} max={props.max} step={props.step} value={props.value} onChange={e=>props.onChange(Number(e.target.value))}/><small>{props.description}</small></label>;
+  return <section className="database-performance-settings">
+    <div className="section-row"><div><h3>Базы данных и производительность поиска</h3><p>Профили для обычной медиатеки и архивов от 100 000 файлов. Настройки применяются к новым операциям записи и поиска; существующие данные не пересоздаются автоматически.</p></div><button className="subtle-btn" onClick={()=>load().catch((e:any)=>setMessage(e.message))} disabled={!!busy}><RefreshCw size={14}/> Обновить</button></div>
+    <div className="panel" style={{padding:18}}>
+      <b>Профиль нагрузки на БД и диск</b>
+      <p className="muted-copy">Большой архив увеличивает пакеты записи, кэш SQLite и включает INT8-квантизацию новых/активных коллекций Qdrant.</p>
+      <div className="preset-grid">
+        {[
+          ['standard','Обычный','До 20 000 файлов'],
+          ['large','Большой архив','100 000+ файлов'],
+          ['custom','Свой','Ручная настройка'],
+        ].map(([key,title,desc]:any)=><button type="button" className={'preset-card '+(settings.profile===key?'active':'')} key={key} onClick={()=>selectProfile(key)}><b>{title}</b><small>{desc}</small><em>{settings.profile===key?'Текущий профиль':'Выбрать'}</em></button>)}
+      </div>
+      <div className="preference-grid" style={{marginTop:16}}>
+        <label>Размер пакета записи<select value={settings.batch_size} onChange={e=>setField('batch_size',Number(e.target.value))}><option value={16}>16 файлов</option><option value={32}>32 файла</option><option value={64}>64 файла</option><option value={128}>128 файлов</option></select><small>Порог пакетной записи Qdrant и объём транзакций пересборки Kùzu.</small></label>
+        <label>Кэш SQLite в памяти<select value={settings.sqlite_cache_mb} onChange={e=>setField('sqlite_cache_mb',Number(e.target.value))}><option value={32}>32 МБ</option><option value={64}>64 МБ</option><option value={128}>128 МБ</option></select><small>Применяется на каждом новом соединении SQLite.</small></label>
+      </div>
+      <label className="policy-toggle" style={{marginTop:14}}><span><b>INT8-квантизация Qdrant</b><small>Снижает память хранения векторов примерно в 4 раза с небольшим компромиссом точности. Применяется средствами Qdrant, включая новые коллекции.</small></span><input type="checkbox" checked={!!settings.qdrant_int8} onChange={e=>setField('qdrant_int8',e.target.checked)}/><i/></label>
+    </div>
+    <div className="panel" style={{padding:18,marginTop:14}}>
+      <b>Точная настройка гибридного поиска</b>
+      <div className="preference-grid" style={{marginTop:14}}>
+        <label>Режим поиска<select value={settings.search_mode} onChange={e=>setField('search_mode',e.target.value)}><option value="hybrid">Гибридный — граф + векторы + текст</option><option value="strict">Строгий — фильтры и текст</option><option value="wide">Широкий — больше смысловых совпадений</option></select><small>Строгий режим не добавляет векторные и графовые расширения. Широкий расширяет список кандидатов по смыслу.</small></label>
+        <div><Range label="Минимальный порог сходства" value={settings.score_threshold} min={0.20} max={0.80} step={0.01} onChange={(v:number)=>setField('score_threshold',v)} description="Векторные совпадения ниже этого порога исключаются из выдачи."/></div>
+      </div>
+      <div className="section-row" style={{marginTop:16}}><div><b>Приоритеты источников</b><p>Множители влияют на ранжирование результатов. 0 отключает вклад источника.</p></div></div>
+      <div className="tuning-grid">
+        <Range label="Речь в видео (Whisper)" value={settings.weights.whisper} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('whisper',v)} description="Текст транскрипции и временные сегменты."/>
+        <Range label="Текст на фото (OCR)" value={settings.weights.ocr} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('ocr',v)} description="Распознанные надписи на изображениях."/>
+        <Range label="Описание сцены (Vision)" value={settings.weights.vision} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('vision',v)} description="Описание, теги и семантическая близость векторов."/>
+        <Range label="Люди и места (Граф)" value={settings.weights.graph} min={0} max={3} step={0.05} onChange={(v:number)=>setWeight('graph',v)} description="Связи людей, мест, папок и AI-групп."/>
+      </div>
+    </div>
+    <div className="panel" style={{padding:18,marginTop:14}}>
+      <div className="section-row"><div><b>Занимаемое место на диске</b><p>Размеры локальных баз и каталога миниатюр, включая служебные файлы SQLite WAL.</p></div></div>
+      <div className="settings-list">
+        {storageRows.map(([name,bytes,desc]:any)=><div className="settings-card" key={name}><div><b>{name}</b><p>{desc}</p></div><code>{bytes==null?(name==='Qdrant'&&storage.qdrant?.remote?'Внешняя БД':'—'):formatBytes(bytes)}</code></div>)}
+      </div>
+      <div className="inline-actions" style={{marginTop:14}}>
+        <button className="primary-btn" onClick={optimize} disabled={!!busy}>{busy==='optimize'?'Обслуживаю…':'Оптимизировать и сжать БД (VACUUM / Optimize)'}</button>
+        <button className="subtle-btn" onClick={()=>load().catch((e:any)=>setMessage(e.message))} disabled={!!busy}>Обновить размеры</button>
+      </div>
+      <div className="settings-card service-control" style={{marginTop:14}}><div className="service-control-copy"><b>Пересинхронизировать граф Kùzu с SQLite</b><p>Пересобрать узлы и связи людей, групп, мест и медиа по актуальным данным SQLite. Исходные файлы и векторы не затрагиваются.</p><small>{sync.running?'Обработано '+Number(sync.processed||0).toLocaleString('ru-RU')+' из '+Number(sync.total||0).toLocaleString('ru-RU'):sync.error?'Ошибка: '+sync.error:sync.finished_at?'Последняя синхронизация завершена':'Синхронизация не запускалась'}</small></div><button className="primary-btn" onClick={resync} disabled={!!busy||!!sync.running}>{sync.running?'Синхронизирую…':'Пересинхронизировать граф'}</button></div>
+    </div>
+    {message&&<div className="hint-box"><span>{message}</span></div>}
+    <div className="settings-actions"><button className="primary-btn" onClick={save} disabled={!!busy}>{busy==='save'?'Сохраняю…':'Сохранить настройки БД и поиска'}</button></div>
+  </section>;
+}
+
 function SettingsPage({notify,currentUser}:any){
   const settingsLocation=useLocation();const settingsNavigate=useNavigate();
   const settingsPath=settingsLocation.pathname;
   const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'>(settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
-  const [settingsSubTab,setSettingsSubTab]=useState<'processing'|'privacy'|'server'>(settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing');
+  const [settingsSubTab,setSettingsSubTab]=useState<'processing'|'privacy'|'server'|'databases'>(settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing');
   const goSettings=(path:string)=>settingsNavigate(path);
-  useEffect(()=>{setSettingsTab(settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
+  useEffect(()=>{setSettingsTab(settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
   const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'0.13.6'});const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const [updateCheck,setUpdateCheck]=useState<any>(null);
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
@@ -590,7 +702,9 @@ function SettingsPage({notify,currentUser}:any){
     {settingsTab==='modules'&&<ModulesSettings notify={notify} currentUser={currentUser}/>}
     {settingsTab==='logs'&&<SystemLogsSettings/>}
     {settingsTab==='general'&&<>
-    <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
+    <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='databases'?'active':''} onClick={()=>goSettings('/settings/general/databases')}>Базы данных и поиск</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
+    {settingsSubTab==='databases'&&(currentUser?.role==='owner'||currentUser?.role==='admin')&&<DatabasePerformanceSettings notify={notify}/>}
+    {settingsSubTab==='databases'&&currentUser?.role!=='owner'&&currentUser?.role!=='admin'&&<div className="hint-box"><span>Управление базами данных доступно владельцу или администратору системы.</span></div>}
     {settingsSubTab==='processing'&&<>
     <div className="settings-list"><div className="settings-card"><div><b>Локальная обработка</b><p>Файлы, индексы и AI-анализ остаются на этом ПК.</p></div><span className="badge completed">Local first</span></div><div className="settings-card"><div><b>Оригиналы файлов</b><p>GraphSieve не перемещает и не удаляет исходные файлы.</p></div><span className="badge completed">Только чтение</span></div><div className="settings-card"><div><b>Папка данных системы</b><p>{info?.data_dir||'Загружаю…'}</p></div><code>SQLite · thumbnails · cache</code></div><div className="settings-card"><div><b>Ресурсы компьютера</b><p>CPU: {info?.hardware?.cpu_percent==null?'—':`${info.hardware.cpu_percent}%`} · RAM: {info?.hardware?.ram_percent==null?'—':`${info.hardware.ram_percent}% (${formatBytes(info.hardware.ram_available)} свободно)`}</p></div><code>{info?.hardware?.gpu?`${info.hardware.gpu.name} · GPU ${info.hardware.gpu.utilization_percent}% · ${info.hardware.gpu.memory_used_mb}/${info.hardware.gpu.memory_total_mb} MB`:'GPU: нет данных / nvidia-smi недоступен'}</code></div></div>
 
