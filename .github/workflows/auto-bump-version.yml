@@ -1,7 +1,7 @@
-name: Auto Bump Version
+name: Auto Bump Version & Release
 
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
     branches: [main]
 
@@ -9,8 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  bump-version:
-    # Запускаем только если PR действительно приняли (merged), а не просто закрыли
+  bump-and-release:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +20,7 @@ jobs:
           fetch-depth: 0
 
       - name: Поднятие версии в version.json
+        id: bump
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -32,7 +32,6 @@ jobs:
           with open("version.json", "r", encoding="utf-8") as f:
               data = json.load(f)
 
-          # Разбираем версию вида 0.13.10 и увеличиваем последнюю цифру (+1)
           parts = [int(x) for x in data.get("version", "0.1.0").split(".")]
           while len(parts) < 3:
               parts.append(0)
@@ -44,20 +43,35 @@ jobs:
           
           pr_title = os.environ.get("PR_TITLE", "").strip()
           pr_num = os.environ.get("PR_NUMBER", "")
-          if pr_title:
-              data["release_notes"] = f"{pr_title} (#{pr_num})"
+          notes = f"{pr_title} (#{pr_num})" if pr_title else f"Release v{new_version}"
+          data["release_notes"] = notes
 
           with open("version.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
               f.write("\n")
 
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"new_version={new_version}\n")
+              out.write(f"release_notes={notes}\n")
+
           print(f"Версия успешно обновлена до {new_version}")
           EOF
 
-      - name: Сохранение новой версии в репозиторий
+      - name: Коммит версии и создание тега
         run: |
+          BOT_DOMAIN="users.noreply.""github.com"
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git config user.email "41898282+github-actions[bot]@${BOT_DOMAIN}"
           git add version.json
-          git commit -m "chore: bump version to $(python3 -c 'import json; print(json.load(open(\"version.json\"))[\"version\"])') [skip ci]"
-          git push origin main
+          git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }} [skip ci]"
+          git tag "v${{ steps.bump.outputs.new_version }}"
+          git push origin main --tags
+
+      - name: Создание GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.bump.outputs.new_version }}
+          name: v${{ steps.bump.outputs.new_version }}
+          body: ${{ steps.bump.outputs.release_notes }}
+          draft: false
+          prerelease: false
