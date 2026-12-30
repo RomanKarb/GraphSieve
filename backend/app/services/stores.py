@@ -266,6 +266,21 @@ class GraphStore:
             )
         return len(ids)
 
+    def clear_ai_clusters_for_catalog_paths(self, catalog_paths):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        paths=sorted({self._esc(path) for path in (catalog_paths or []) if str(path or "").strip()})
+        if not paths:
+            return 0
+        path_list="["+",".join("'" + path + "'" for path in paths)+"]"
+        result=self.conn.execute(
+            f"MATCH (g:AICluster) WHERE g.level=0 AND g.catalog_path IN {path_list} RETURN g.id"
+        )
+        roots=[]
+        while result.has_next():
+            row=result.get_next()
+            if row and row[0] is not None: roots.append(str(row[0]))
+        return self.clear_ai_clusters_for_roots(roots)
+
     def upsert_ai_cluster(self, cluster_id, name, summary="", level=1, parent_id="", catalog_path=""):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         cid=self._esc(cluster_id); title=self._esc(name); about=self._esc(summary)
