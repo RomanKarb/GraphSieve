@@ -304,6 +304,15 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   error:Number(jobCounts.error??jobs.filter(j=>j.status==='error').length)
  };
  const hashCounts=hash.counts||{};
+ const hashAuditMissing=Number(hashAudit.missing_core_hashes||0)+(hashAudit.perceptual_enabled&&hashAudit.perceptual_available?Number(hashAudit.missing_perceptual_hashes||0):0);
+ const hashQueuePending=Number(hashCounts.pending||0);
+ const hashQueueProcessing=Number(hashCounts.processing||0);
+ const hashQueueDone=Number(hashCounts.done||0);
+ const hashQueueFailed=Number(hashCounts.failed||0);
+ const hashQueueTotal=hashQueuePending+hashQueueProcessing+hashQueueDone+hashQueueFailed;
+ const hashCurrentProgress=Number(hash.current?.progress??hash.current?.progress_percent??NaN);
+ const hashProgress=Number.isFinite(hashCurrentProgress)?Math.max(0,Math.min(100,hashCurrentProgress)):(hashQueueTotal>0?Math.max(0,Math.min(100,((hashQueueDone+hashQueueFailed)/hashQueueTotal)*100)):0);
+ const hashCardVisible=!!(hash.running||stageIsHash||hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0);
  const paused=controllerPaused||!!hash.paused;
  const running=!!status.running||!!hash.running||paused||counts.processing>0;
  const stopping=!!status.stop_requested;
@@ -458,29 +467,33 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     <AlertCircle size={16}/>
     <span><b>{current.name||'Ошибка этапа обработки'}</b><br/>{current.error||current.warning||'Текущий этап заблокирован.'}</span>
    </div>}
-   <div className="hash-backfill-row">
-    <div>
-     <b>Проверка полноты первого этапа</b>
-     <small>
-      Не хватает SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>
-      {hashAudit.perceptual_enabled&&hashAudit.perceptual_available&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
-      {hashAudit.perceptual_enabled&&!hashAudit.perceptual_available&&<> · <strong>ImageHash не установлен — pHash недоступен</strong></>}
-     </small>
-     <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
+   {hashCardVisible&&<section className="hash-backfill-card">
+    <div className="hash-backfill-row">
+     <div>
+      <b>Проверка полноты первого этапа</b>
+      <small>
+       Не хватает SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>
+       {hashAudit.perceptual_enabled&&hashAudit.perceptual_available&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
+       {hashAudit.perceptual_enabled&&!hashAudit.perceptual_available&&<> · <strong>ImageHash не установлен — pHash недоступен</strong></>}
+      </small>
+      <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
+     </div>
+     <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!hashAudit.perceptual_available||!Number(hashAudit.missing_perceptual_hashes||0)))}>
+      <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
+     </button>
     </div>
-    <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!hashAudit.perceptual_available||!Number(hashAudit.missing_perceptual_hashes||0)))}>
-     <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
-    </button>
-   </div>
-   {(stageIsAi||stageIsHash)&&<div className="processing-stage-meta processing-stage-secondary">
-    <span>{stageIsAi?'Хеширование выполняется отдельной очередью':'Текущий hash-файл'}</span>
-    <span>{stageIsAi
-      ? `${hashCounts.processing??0} выполняются · ${hashCounts.pending??0} ожидают · ${hashCounts.done??0} проверено`
-      : (hash.current?.path||hash.current?.name||'Подготовка файлов')}</span>
-   </div>}
+    <div className="processing-stage-meta processing-stage-secondary">
+     <span>{stageIsHash?'Хеширование · отдельный этап':'Хеширование выполняется отдельной очередью'}</span>
+     <span>{hashCounts.processing??0} выполняются · {hashCounts.pending??0} ожидают · {hashCounts.done??0} проверено</span>
+    </div>
+    <div className="progress-track processing-stage-progress hash-queue-progress" role="progressbar" aria-label="Прогресс очереди хеширования" aria-valuemin={0} aria-valuemax={100} aria-valuenow={hashProgress}>
+     <i style={{width:hashProgress+'%'}}/>
+    </div>
+    <small className="muted">{stageIsHash&&hash.current?.path?('Текущий файл: '+hash.current.path):hashAuditMissing>0&&!(Number(hashCounts.pending||0)+Number(hashCounts.processing||0))?'Обнаружены недостающие хеши. Нажми «Досчитать недостающие хеши», чтобы поставить их в отдельную очередь.':'Полоса показывает прогресс отдельной очереди хеширования и не связана с прогрессом AI-этапа.'}</small>
+   </section>}
    {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
    {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
-   {stageIsAi&&<div className="ollama-live-widget">
+   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'))&&<div className="ollama-live-widget">
     <div className="ollama-live-heading">
      <div><b>{ollamaFileName||current.name||'Текущий файл'}</b><small>Потоковая генерация Ollama · {ollamaStartedAt!==null?'генерация выполняется':'ожидание генерации'}</small></div>
      <div className="ollama-live-stats">
