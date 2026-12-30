@@ -443,6 +443,33 @@ class GraphStore:
         )
         return int(result.get_next()[0]) if result.has_next() else 0
 
+    def ai_cluster_count(self, catalog_paths=None):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        if catalog_paths is None:
+            query="MATCH (g:AICluster) RETURN count(g)"
+        else:
+            paths=sorted({self._esc(path) for path in catalog_paths if str(path or "").strip()})
+            if not paths: return 0
+            path_list="["+",".join("'" + path + "'" for path in paths)+"]"
+            query=f"MATCH (g:AICluster) WHERE g.catalog_path IN {path_list} RETURN count(g)"
+        result=self.conn.execute(query)
+        return int(result.get_next()[0]) if result.has_next() else 0
+
+    def ai_media_count(self, catalog_paths=None):
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        if catalog_paths is None:
+            query="MATCH (:AICluster)-[:CONTAINS_MEDIA]->(m:Media) RETURN count(DISTINCT m)"
+        else:
+            paths=sorted({self._esc(path) for path in catalog_paths if str(path or "").strip()})
+            if not paths: return 0
+            path_list="["+",".join("'" + path + "'" for path in paths)+"]"
+            query=(
+                "MATCH (g:AICluster)-[:CONTAINS_MEDIA]->(m:Media) "
+                f"WHERE g.catalog_path IN {path_list} RETURN count(DISTINCT m)"
+            )
+        result=self.conn.execute(query)
+        return int(result.get_next()[0]) if result.has_next() else 0
+
     def prune_orphaned(self, valid_media_ids, valid_catalog_paths=()):
         """Remove graph data for deleted media/catalogs using bounded batch queries."""
         if not self.conn: raise RuntimeError("Kuzu is not connected")
