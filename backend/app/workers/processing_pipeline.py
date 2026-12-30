@@ -533,6 +533,7 @@ class ProcessingPipelineMixin:
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
                         "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "media_type":media.ai_media_type or ("видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
@@ -615,6 +616,7 @@ class ProcessingPipelineMixin:
             else:
                 result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
                         "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "media_type":media.ai_media_type or ("видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
@@ -640,6 +642,7 @@ class ProcessingPipelineMixin:
                 media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
                 media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
                 media.scene=result.get('scene') or ''
+                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('видеозапись' if ext in VIDEO else 'фото'))[:80]
                 media.thumbnail=thumbnail
                 adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
                 adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
@@ -763,7 +766,7 @@ class ProcessingPipelineMixin:
                     folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
                     people_names=[item["name"] for item in rich_people]
                     group_names=[item["name"] for item in rich_groups]
-                    enriched_text="\\n".join(filter(None,[
+                    enriched_text="\n".join(filter(None,[
                         all_text,
                         "Люди: "+", ".join(people_names) if people_names else "",
                         "Место: "+", ".join(str(location.get(key) or "") for key in ("country","region","city","label")) if any(location.get(key) for key in ("country","region","city","label")) else "",
@@ -783,6 +786,12 @@ class ProcessingPipelineMixin:
                         "city":location["city"],"location_label":location["label"],
                         "gps_lat":location["lat"],"gps_lon":location["lon"],
                         "taken_at":context_media.taken_at.isoformat() if context_media and context_media.taken_at else "",
+                        "season":(
+                            "зима" if context_media and context_media.taken_at and context_media.taken_at.month in (12,1,2) else
+                            "весна" if context_media and context_media.taken_at and context_media.taken_at.month in (3,4,5) else
+                            "лето" if context_media and context_media.taken_at and context_media.taken_at.month in (6,7,8) else
+                            "осень" if context_media and context_media.taken_at else ""
+                        ),
                     }
                 vector=await self.ai.embed(enriched_text[:24000])
                 await self._pause_checkpoint()

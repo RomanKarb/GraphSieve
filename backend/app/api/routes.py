@@ -3641,7 +3641,20 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             known_locations.update(str(value[0]).strip() for value in db.query(column).filter(column!='').distinct().all() if value[0])
         except Exception:
             pass
-    matched_locations=[value for value in known_locations if value.casefold() in folded]
+    def _russian_stem(token:str)->str:
+        token=token.casefold().replace('ё','е')
+        for suffix in ('иями','ями','ами','его','ого','ему','ому','ыми','ими','иях','ьям',
+                       'ая','яя','ое','ее','ый','ий','ой','ые','ие','ых','их','ую','юю',
+                       'ам','ям','ах','ях','ом','ем','ей','ю','а','я','ы','и','е','й'):
+            if len(token)>len(suffix)+2 and token.endswith(suffix):
+                return token[:-len(suffix)]
+        return token
+    query_stems={_russian_stem(token) for token in re.findall(r'[^\W_]+',folded,flags=re.UNICODE)}
+    matched_locations=[
+        value for value in known_locations
+        if value.casefold() in folded or
+        set(_russian_stem(token) for token in re.findall(r'[^\W_]+',value.casefold(),flags=re.UNICODE)).issubset(query_stems)
+    ]
 
     entity_terms=[p.name for p in matched_people]+[g.name for g in matched_groups]+[c.name for c in matched_catalogs]+matched_locations
     for entity in sorted(set(entity_terms),key=len,reverse=True):
@@ -3665,9 +3678,9 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     if matched_catalogs:
         folder_filters=[]
         for catalog in matched_catalogs:
-            root=str(catalog.path or '').rstrip('/\\\\')
+            root=str(catalog.path or '').rstrip('/\\')
             if root:
-                folder_filters.extend([MediaFile.path==root,MediaFile.path.like(root+'/%'),MediaFile.path.like(root+'\\\\%')])
+                folder_filters.extend([MediaFile.path==root,MediaFile.path.like(root+os.sep+'%'),MediaFile.path.like(root+'/%')])
         if folder_filters:
             stmt=stmt.where(or_(*folder_filters))
     if matched_locations:
@@ -3688,7 +3701,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     lexical=db.scalars(stmt.where(direct_filter).limit(250)).unique().all()
 
     # Timestamped transcript matching yields a precise seek target for the player.
-    tokens=re.findall(r'[^\\W_]+',core.casefold(),flags=re.UNICODE)[:10]
+    tokens=re.findall(r'[^\W_]+',core.casefold(),flags=re.UNICODE)[:10]
     segment_rows=[]
     if tokens:
         segment_predicates=[TranscriptSegment.text.ilike(f'%{token}%') for token in tokens if len(token)>1]
@@ -3743,6 +3756,14 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             best_segments[segment.media_id]=segment
     add_ranked(list(best_segments.keys()),1.5)
     add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),1.0)
+    graph_entity_ids=processor.graph.search_media_by_entities(
+        person_ids=[str(person.id) for person in matched_people],
+        group_ids=[str(group.id) for group in matched_groups if group.kind=='semantic'],
+        location_names=matched_locations,
+        folder_names=[catalog.name for catalog in matched_catalogs],
+        limit=500,
+    )
+    add_ranked(graph_entity_ids,0.9)
 
     found={f.id:f for f in lexical}
     candidate_ids=set(score_map)
@@ -3758,6 +3779,24 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         graph_rows=db.scalars(stmt.where(MediaFile.id.in_(graph_ids))).unique().all()
         found.update({f.id:f for f in graph_rows})
         add_ranked(graph_ids,0.45)
+    # Legacy media imported before timestamped segment storage is still seekable.
+    from types import SimpleNamespace
+    for media_item in found.values():
+        if media_item.id in best_segments or not media_item.transcript:
+            continue
+        try:
+            from app.services.multimodal import parse_transcript_segments
+            legacy_segments=parse_transcript_segments(media_item.id,media_item.transcript)
+        except Exception:
+            legacy_segments=[]
+        matched=[
+            item for item in legacy_segments
+            if any(token in item["text"].casefold() for token in tokens if len(token)>1)
+        ]
+        if matched:
+            earliest=min(matched,key=lambda item:item["start_seconds"])
+            best_segments[media_item.id]=SimpleNamespace(**earliest)
+            score_map[media_item.id]=score_map.get(media_item.id,0.0)+0.012
 
     session_id=_current_session(request)
     states={f.id:media_adult_state(db,f,actor,session_id) for f in found.values()}

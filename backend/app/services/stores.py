@@ -290,6 +290,8 @@ class GraphStore:
             self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (f:FolderNode {{path:'{folder_path}'}}) MERGE (m)-[:IN_FOLDER]->(f)")
 
         for group in groups or []:
+            if group.get("kind") and group.get("kind") != "semantic":
+                continue
             gid, name = self._esc(group.get("id")), self._esc(group.get("name"))
             if not gid or not name:
                 continue
@@ -314,6 +316,50 @@ class GraphStore:
                 f"SET s.start_seconds={start}, s.end_seconds={end}, s.text='{content}', s.speaker='{speaker}'"
             )
             self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}}), (s:TranscriptSegmentNode {{id:'{sid}'}}) MERGE (m)-[:HAS_TRANSCRIPT]->(s)")
+
+    def search_media_by_entities(self, *, person_ids=None, group_ids=None,
+                                 location_names=None, folder_names=None, limit=500):
+        """Return media matching every supplied entity family in the Kùzu graph."""
+        if not self.conn:
+            return []
+        clauses = ["MATCH (m:Media)"]
+        filters = []
+        if person_ids:
+            clauses.append("MATCH (m)-[:APPEARS_IN]->(p:PersonNode)")
+            values = ",".join("'" + self._esc(value) + "'" for value in person_ids)
+            filters.append(f"p.id IN [{values}]")
+        if group_ids:
+            clauses.append("MATCH (m)-[:IN_AI_GROUP]->(g:AIGroupNode)")
+            values = ",".join("'" + self._esc(value) + "'" for value in group_ids)
+            filters.append(f"g.id IN [{values}]")
+        if location_names:
+            clauses.append("MATCH (m)-[:AT_LOCATION]->(l:LocationNode)")
+            values = ",".join("'" + self._esc(value) + "'" for value in location_names)
+            filters.append(
+                f"(l.country IN [{values}] OR l.region IN [{values}] OR "
+                f"l.city IN [{values}] OR l.label IN [{values}])"
+            )
+        if folder_names:
+            clauses.append("MATCH (m)-[:IN_FOLDER]->(f:FolderNode)")
+            values = ",".join("'" + self._esc(value) + "'" for value in folder_names)
+            filters.append(f"f.name IN [{values}]")
+        if len(clauses) == 1:
+            return []
+        query = " ".join(clauses)
+        if filters:
+            query += " WHERE " + " AND ".join(filters)
+        query += f" RETURN DISTINCT m.id LIMIT {max(1,min(2000,int(limit)))}"
+        try:
+            result = self.conn.execute(query)
+            ids = []
+            while result.has_next():
+                row = result.get_next()
+                if row and str(row[0]).isdigit():
+                    ids.append(int(row[0]))
+            return ids
+        except Exception as exc:
+            self.error = str(exc)
+            return []
 
     def rename_person(self, profile_id, name, media_ids=None):
         """Update a stable Person node and ensure every linked media item has an edge."""
