@@ -519,7 +519,18 @@ class ProcessingPipelineMixin:
 
         chat_model = ensure_str(getattr(settings, "chat_model", "") or getattr(settings, "text_model", ""))
         if not chat_model:
-            logger.error("Self-healing has no Chat model configured; using the normal strict/partial policy.")
+            message = "ИИ-восстановление невозможно: Chat model и fallback Text model не настроены."
+            logger.error(message)
+            with SessionLocal() as db:
+                for item in failed_files:
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == int(item.get("job_id") or 0),
+                        ProcessingStageRecord.stage_index == int(stage_index),
+                    ))
+                    if record:
+                        record.recovery_status = "failed"
+                        record.recovery_message = message
+                db.commit()
             return {"recovered": 0, "failed": len(failed_files), "mass_failure": False}
 
         recovered_count = 0
