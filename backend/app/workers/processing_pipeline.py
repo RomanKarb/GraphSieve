@@ -27,6 +27,64 @@ VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
+
+def _safe_metadata_value(value, depth=0):
+    """Make EXIF/container metadata JSON-safe, bounded and free of unserializable objects."""
+    if depth >= 5:
+        return ensure_str(value, max_length=400)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return ensure_float(value, 0.0)
+    if isinstance(value, str):
+        return ensure_str(value, max_length=1200)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value[:1200]).decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        result = {}
+        for key, child in list(value.items())[:80]:
+            clean_key = ensure_str(key, max_length=120)
+            if not clean_key:
+                continue
+            result[clean_key] = _safe_metadata_value(child, depth + 1)
+        return result
+    if isinstance(value, (list, tuple, set)):
+        return [_safe_metadata_value(item, depth + 1) for item in list(value)[:80]]
+    isoformat = getattr(value, "isoformat", None)
+    if callable(isoformat):
+        try:
+            return ensure_str(isoformat(), max_length=120)
+        except Exception:
+            pass
+    return ensure_str(value, max_length=400)
+
+
+def _metadata_json(value) -> str:
+    """Serialize arbitrary metadata into a bounded JSON object for later Chat recovery."""
+    safe = _safe_metadata_value(value if isinstance(value, dict) else {})
+    if not isinstance(safe, dict):
+        safe = {}
+    encoded = json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > 24000:
+        compact = {}
+        for index, (key, item) in enumerate(safe.items()):
+            if index >= 35:
+                break
+            if isinstance(item, str):
+                compact[key] = item[:500]
+            elif isinstance(item, list):
+                compact[key] = item[:12]
+            elif isinstance(item, dict):
+                compact[key] = dict(list(item.items())[:12])
+            else:
+                compact[key] = item
+        compact["_truncated"] = True
+        encoded = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    return encoded[:24000] if len(encoded) <= 24000 else "{}"
+
+
 class ProcessingYield(Exception):
     """Raised when an operator switches the active catalog at a safe checkpoint."""
 
@@ -971,29 +1029,72 @@ class ProcessingPipelineMixin:
                 self._stage(db,job_id,media,'metadata',5)
                 size=Path(path).stat().st_size
                 if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
-                meta=await asyncio.to_thread(extract_metadata,path,file_id)
-                if not meta.get('taken_at'):
-                    meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
-                    meta['date_source']='filesystem_mtime'
-                media.taken_at=meta.get('taken_at')
-                media.date_source=meta.get('date_source','unknown')
-                media.duration=float(meta.get('duration') or 0)
-                media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
-                media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+                raw_meta = await asyncio.to_thread(extract_metadata, path, file_id)
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
+                if not isinstance(raw_meta, dict):
+                    logger.warning(
+                        "Metadata extractor returned %s for media_id=%s; continuing with safe defaults",
+                        type(raw_meta).__name__, file_id,
+                    )
+
+                taken_at = meta.get("taken_at")
+                if isinstance(taken_at, str):
+                    try:
+                        taken_at = datetime.fromisoformat(taken_at.strip().replace("Z", "+00:00"))
+                    except (TypeError, ValueError):
+                        taken_at = None
+                elif isinstance(taken_at, (int, float)):
+                    try:
+                        taken_at = datetime.fromtimestamp(ensure_float(taken_at, 0.0, minimum=0.0))
+                    except (OverflowError, OSError, ValueError):
+                        taken_at = None
+                if not isinstance(taken_at, datetime):
+                    taken_at = datetime.fromtimestamp(Path(path).stat().st_mtime)
+                    meta["date_source"] = "filesystem_mtime"
+                if taken_at.tzinfo is not None:
+                    taken_at = taken_at.replace(tzinfo=None)
+                meta["taken_at"] = taken_at
+
+                media.taken_at = taken_at
+                media.date_source = ensure_str(meta.get("date_source"), "unknown", 40)
+                media.duration = ensure_float(meta.get("duration"), 0.0, minimum=0.0, maximum=31536000.0)
+                media.width = int(ensure_float(meta.get("width"), 0.0, minimum=0.0, maximum=200000.0))
+                media.height = int(ensure_float(meta.get("height"), 0.0, minimum=0.0, maximum=200000.0))
+                media.gps_lat = (
+                    ensure_float(meta.get("gps_lat"), 0.0, minimum=-90.0, maximum=90.0)
+                    if meta.get("gps_lat") is not None else None
+                )
+                media.gps_lon = (
+                    ensure_float(meta.get("gps_lon"), 0.0, minimum=-180.0, maximum=180.0)
+                    if meta.get("gps_lon") is not None else None
+                )
+                media.source_metadata = _metadata_json(meta)
+                # Downstream stages only read these canonical types, while source_metadata
+                # retains the complete EXIF/container dictionary for future repair.
+                meta.update({
+                    "duration": media.duration,
+                    "width": media.width,
+                    "height": media.height,
+                    "gps_lat": media.gps_lat,
+                    "gps_lon": media.gps_lon,
+                })
                 media.is_raw = ext in RAW_EXT
                 if ext in AUDIO:
-                    media.audio_title = str(meta.get('title') or '')[:512]
-                    media.audio_artist = str(meta.get('artist') or '')[:512]
-                    media.audio_album = str(meta.get('album') or '')[:512]
-                    media.audio_genre = str(meta.get('genre') or '')[:255]
-                    media.audio_year = str(meta.get('year') or '')[:32]
-                    media.audio_bitrate = int(meta.get('bitrate') or 0)
-                    media.audio_sample_rate = int(meta.get('sample_rate') or 0)
-                    media.audio_metadata = json.dumps({
-                        key: meta.get(key) for key in ('title','artist','album','genre','year','bitrate','sample_rate','channels')
-                    }, ensure_ascii=False)
-                    if meta.get('thumbnail'):
-                        media.thumbnail = str(meta['thumbnail'])
+                    media.audio_title = ensure_str(meta.get("title"), max_length=512)
+                    media.audio_artist = ensure_str(meta.get("artist"), max_length=512)
+                    media.audio_album = ensure_str(meta.get("album"), max_length=512)
+                    media.audio_genre = ensure_str(meta.get("genre"), max_length=255)
+                    media.audio_year = ensure_str(meta.get("year"), max_length=32)
+                    media.audio_bitrate = int(ensure_float(meta.get("bitrate"), 0.0, minimum=0.0, maximum=100000000.0))
+                    media.audio_sample_rate = int(ensure_float(meta.get("sample_rate"), 0.0, minimum=0.0, maximum=1000000.0))
+                    media.audio_metadata = _metadata_json({
+                        key: meta.get(key) for key in (
+                            "title", "artist", "album", "genre", "year",
+                            "bitrate", "sample_rate", "channels",
+                        )
+                    })
+                    if meta.get("thumbnail"):
+                        media.thumbnail = ensure_str(meta["thumbnail"], max_length=4096)
                 if (
                     settings.enable_reverse_geocoding and media.gps_lat is not None and
                     media.gps_lon is not None and not media.location_label
@@ -1010,11 +1111,31 @@ class ProcessingPipelineMixin:
                         logger.warning("Reverse geocoding skipped for media %s: %s",file_id,geocode_error)
                 await self._pause_checkpoint()
             else:
-                meta={'taken_at':media.taken_at,'duration':media.duration,'width':media.width,
-                      'height':media.height,'gps_lat':media.gps_lat,'gps_lon':media.gps_lon,
-                      'title':media.audio_title,'artist':media.audio_artist,'album':media.audio_album,
-                      'genre':media.audio_genre,'year':media.audio_year,'bitrate':media.audio_bitrate,
-                      'sample_rate':media.audio_sample_rate}
+                try:
+                    stored_metadata = json.loads(media.source_metadata or "{}")
+                    meta = stored_metadata if isinstance(stored_metadata, dict) else {}
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "Stored source metadata is invalid for media_id=%s; rebuilding from typed columns",
+                        file_id,
+                        exc_info=True,
+                    )
+                    meta = {}
+                meta.update({
+                    "taken_at": media.taken_at.isoformat() if media.taken_at else "",
+                    "duration": ensure_float(media.duration),
+                    "width": int(ensure_float(media.width)),
+                    "height": int(ensure_float(media.height)),
+                    "gps_lat": ensure_float(media.gps_lat) if media.gps_lat is not None else None,
+                    "gps_lon": ensure_float(media.gps_lon) if media.gps_lon is not None else None,
+                    "title": ensure_str(media.audio_title),
+                    "artist": ensure_str(media.audio_artist),
+                    "album": ensure_str(media.audio_album),
+                    "genre": ensure_str(media.audio_genre),
+                    "year": ensure_str(media.audio_year),
+                    "bitrate": ensure_float(media.audio_bitrate),
+                    "sample_rate": ensure_float(media.audio_sample_rate),
+                })
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
