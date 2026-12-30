@@ -536,11 +536,12 @@ class ProcessingPipelineMixin:
                 image_context=context
                 if ocr:
                     image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
-                with scheduler.inference_lock():
-                    result=await self.ai.describe_image(
-                        path, context=image_context, media_id=file_id, file_name=name,
-                        is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
-                    )
+                self.ai.trace("-> Передаю изображение в Vision", media_id=file_id, file_name=name)
+                result = await self.ai.describe_image(
+                    path, context=image_context, media_id=file_id, file_name=name,
+                    is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
+                )
+                self.ai.trace("-> Vision вернула результат в pipeline", media_id=file_id, file_name=name)
                 await self._pause_checkpoint()
                 if not ocr:
                     ocr=str(result.get('visible_text') or '')
