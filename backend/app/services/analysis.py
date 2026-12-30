@@ -16,7 +16,9 @@ def extract_ocr_detailed(path: str) -> tuple[str, str, str]:
 
     try:
         if not module_registry.is_enabled('tesseract'):
-            return "", "skipped", "Модуль Tesseract отключён в настройках модулей."
+            return "", "unavailable", (
+                "OCR включён в настройках анализа, но модуль Tesseract отключён в «Настройки → Модули»."
+            )
         configured=module_registry.state.get('paths',{}).get('tesseract')
         if configured and Path(configured).is_file():
             pytesseract.pytesseract.tesseract_cmd=configured
@@ -43,19 +45,31 @@ def extract_ocr(path: str) -> str:
     text, _status, _message = extract_ocr_detailed(path)
     return text
 
-def detect_faces(path: str):
-    """Optional anonymous face-region detection. It does not identify people."""
+def detect_faces_detailed(path: str) -> tuple[list[dict], str, str]:
+    """Run optional anonymous face detection and report failures separately from no faces."""
     if not settings.enable_face_detection:
-        return []
+        return [], "skipped", "Обнаружение лиц отключено в настройках."
     try:
         import cv2
         image = cv2.imread(str(path))
         if image is None:
-            return []
+            return [], "error", "OpenCV не смог прочитать изображение."
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         cascade_path = str(Path(cv2.data.haarcascades) / 'haarcascade_frontalface_default.xml')
         detector = cv2.CascadeClassifier(cascade_path)
+        if detector.empty():
+            return [], "unavailable", f"Не найдена каскадная модель OpenCV: {cascade_path}"
         faces = detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(36,36))
-        return [{'x':int(x),'y':int(y),'width':int(w),'height':int(h)} for x,y,w,h in faces]
-    except Exception:
-        return []
+        return (
+            [{'x':int(x),'y':int(y),'width':int(w),'height':int(h)} for x,y,w,h in faces],
+            "completed",
+            "Лица обнаружены." if len(faces) else "Лица на изображении не обнаружены."
+        )
+    except Exception as exc:
+        return [], "error", f"Ошибка OpenCV при обнаружении лиц: {exc}"
+
+
+def detect_faces(path: str):
+    """Compatibility wrapper for callers that only need face rectangles."""
+    faces, _status, _message = detect_faces_detailed(path)
+    return faces
