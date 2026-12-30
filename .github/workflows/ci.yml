@@ -44,6 +44,11 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_graph_store_paths.py" -v
+      - name: Run database performance settings migration tests
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_database_performance_settings.py" -v
       - name: Run multimodal scoring and transcript tests (offline)
         env:
           PYTHONPATH: backend
