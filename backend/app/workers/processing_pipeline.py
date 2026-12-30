@@ -512,7 +512,7 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         ocr_label="OCR — выполнение" if self._ocr_is_enabled() else "OCR отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,analysis_path)
+                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,path)
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
@@ -534,7 +534,8 @@ class ProcessingPipelineMixin:
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
-                        evidence_media.ocr_text=ocr or ""
+                        from app.services.analysis import normalize_ocr_text
+                        evidence_media.ocr_text=normalize_ocr_text(ocr)
                         evidence_db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id==file_id).delete(synchronize_session=False)
                         for block in ocr_blocks:
                             evidence_db.add(MediaOCRBlock(

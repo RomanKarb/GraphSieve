@@ -62,6 +62,12 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_module_package_manager.py" -v
 
+      - name: Run OCR normalization and image sizing tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_ocr.py" -v
+
   frontend-build:
     name: Frontend production build (Node 22)
     runs-on: ubuntu-latest

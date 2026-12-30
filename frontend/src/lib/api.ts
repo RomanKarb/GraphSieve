@@ -124,6 +124,7 @@ export const api = {
   mediaForDate: (date: string) => request<any>(`/media?date=${encodeURIComponent(date)}&limit=100`),
   mediaDetail: (id:number) => request<any>(`/media/${id}`),
   ocrBlocks: (id:number) => request<any>(`/media/${id}/ocr-blocks`),
+  rescanOcr: (id:number) => request<any>(`/media/${id}/ocr/rescan`, { method: 'POST' }),
   duplicates: (page = 1) => request<any>(`/duplicates?page=${page}`),
   visualDuplicates: (mediaId: number, threshold = 8) => request<any>(`/duplicates/visual?media_id=${mediaId}&threshold=${threshold}`),
   groups: () => request<any[]>('/groups'),
