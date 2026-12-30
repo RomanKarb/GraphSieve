@@ -1379,6 +1379,16 @@ function Graph(){
   }catch(e:any){setMessage(e.message||'Не удалось очистить граф.')}
   finally{setBusy(false)}
  };
+ const cleanupLegacy=async()=>{
+  if(!await askConfirm('Удалить старый плоский граф из Kuzu: старые темы, каталоги, события, места, группы и связи. Медиаузлы, уже подключённые к новой AI-иерархии, и все AI-группы сохранятся. Оригинальные фото и видео не удаляются. Продолжить?'))return;
+  setBusy(true);
+  try{
+   const result=await api.cleanupLegacyGraph();
+   setMessage(`Старый плоский граф удалён: ${result.removed_legacy_nodes||0} старых узлов, включая ${result.removed_media_nodes||0} старых медиаузлов. Сохранено медиаузлов новой AI-иерархии: ${result.preserved_ai_media_nodes||0}. AI-групп осталось: ${result.remaining_ai_clusters||0}.`);
+   await load(parentId,0,false);
+  }catch(e:any){setMessage(e.message||'Не удалось удалить старый плоский граф.')}
+  finally{setBusy(false)}
+ };
  const openGroup=(item:any)=>setStack((previous:any[])=>[...previous,item]);
  const goRoot=()=>setStack([]);
  const goBack=()=>setStack((previous:any[])=>previous.slice(0,-1));
@@ -1409,7 +1419,8 @@ function Graph(){
         ? <button className="primary-btn" onClick={()=>runBuild({})} disabled={busy}><Sparkles size={15}/> Построить AI-граф</button>
         : <button className="primary-btn" onClick={()=>runBuild({incremental:true})} disabled={busy}><Sparkles size={15}/> Добавить новые файлы</button>}
     {built&&!status.active&&<button className="subtle-btn" onClick={()=>runBuild({})} disabled={busy}><RefreshCw size={15}/> Перестроить полностью</button>}
-    <button className="subtle-btn" onClick={cleanup} disabled={busy||status.active}><Database size={15}/> Очистить старые узлы</button>
+    <button className="subtle-btn" onClick={cleanupLegacy} disabled={busy||status.active}><Database size={15}/> Удалить старый плоский граф</button>
+    <button className="subtle-btn" onClick={cleanup} disabled={busy||status.active}><Database size={15}/> Очистить осиротевшие</button>
     <button className="subtle-btn" onClick={()=>load(parentId,0,false)} disabled={busy}><RefreshCw size={15}/> Обновить</button>
    </div>
   </div>

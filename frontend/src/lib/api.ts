@@ -184,6 +184,7 @@ export const api = {
   startGraphBuild: (payload: {resume?:boolean; incremental?:boolean} = {}) => request<any>('/graph/build', {method:'POST',body:JSON.stringify(payload)}),
   stopGraphBuild: () => request<any>('/graph/build/stop', {method:'POST'}),
   cleanupGraph: () => request<any>('/graph/cleanup', {method:'POST'}),
+  cleanupLegacyGraph: () => request<any>('/graph/cleanup/legacy', {method:'POST'}),
   chat: (message: string) => request<any>('/chat', { method: 'POST', body: JSON.stringify({ message }) }),
   mapPlaces: (bounds:any) => { const params=new URLSearchParams({north:String(bounds.north),south:String(bounds.south),east:String(bounds.east),west:String(bounds.west),zoom:String(bounds.zoom),media_type:String(bounds.media_type||'all')}); return request<any>(`/places/map?${params.toString()}`); },
   events: () => request<any[]>('/events'),

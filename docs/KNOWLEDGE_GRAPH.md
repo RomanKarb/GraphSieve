@@ -32,3 +32,13 @@ Original photos and videos are never deleted by graph cleanup.
 ## Scalability
 
 The API returns only the current branch, defaulting to 48 child groups or files per request. It does not construct an all-library node/edge payload. Opening a group requests that group's children and its first page of media only.
+
+
+## Removing the legacy flat graph
+
+The graph page has two separate cleanup actions:
+
+- **Remove legacy flat graph** deletes old Topic, CatalogNode, EventNode, GroupNode, DateNode, PlaceNode, and ObjectNode records and their legacy relationships. Media nodes that are not referenced by the AI hierarchy are deleted too.
+- **Clean orphaned nodes** removes graph records that no longer have corresponding SQLite media/catalog records.
+
+The legacy cleanup deliberately preserves AICluster nodes, their hierarchy edges, and Media nodes already linked to the hierarchy. It never deletes source files. Stop an active AI build before cleanup.
