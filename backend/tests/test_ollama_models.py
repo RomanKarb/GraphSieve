@@ -42,15 +42,19 @@ class OllamaBaseUrlTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-        with patch("app.services.modules.urllib.request.urlopen", return_value=FakeResponse()) as urlopen:
+        opener = Mock()
+        opener.open.return_value = FakeResponse()
+        with patch("app.services.modules.urllib.request.build_opener", return_value=opener) as build_opener:
             connected, error = check_ollama_connection(
                 "http://127.0.0.1:11434/api", timeout=6.0
             )
 
         self.assertTrue(connected, error)
-        request = urlopen.call_args.args[0]
+        proxy_handler = build_opener.call_args.args[0]
+        self.assertEqual(proxy_handler.proxies, {})
+        request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/version")
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 6.0)
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 6.0)
 
     def test_connection_check_falls_back_when_version_endpoint_is_missing(self):
         import urllib.error
@@ -67,21 +71,22 @@ class OllamaBaseUrlTests(unittest.TestCase):
         missing = urllib.error.HTTPError(
             "http://127.0.0.1:11434/api/version", 404, "Not Found", None, None
         )
-        with patch(
-            "app.services.modules.urllib.request.urlopen",
-            side_effect=[missing, FakeResponse()],
-        ) as urlopen:
+        opener = Mock()
+        opener.open.side_effect = [missing, FakeResponse()]
+        with patch("app.services.modules.urllib.request.build_opener", return_value=opener) as build_opener:
             connected, error = check_ollama_connection("http://127.0.0.1:11434", timeout=6.0)
 
         self.assertTrue(connected, error)
+        self.assertEqual(build_opener.call_count, 1)
+        self.assertEqual(build_opener.call_args.args[0].proxies, {})
         self.assertEqual(
-            [call.args[0].full_url for call in urlopen.call_args_list],
+            [call.args[0].full_url for call in opener.open.call_args_list],
             [
                 "http://127.0.0.1:11434/api/version",
                 "http://127.0.0.1:11434/api/tags",
             ],
         )
-        self.assertTrue(all(call.kwargs["timeout"] == 6.0 for call in urlopen.call_args_list))
+        self.assertTrue(all(call.kwargs["timeout"] == 6.0 for call in opener.open.call_args_list))
 
 
 class OllamaDiscoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -101,9 +106,10 @@ class OllamaDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         context.__aenter__.return_value = client
         context.__aexit__.return_value = False
 
-        with patch("app.services.ai.httpx.AsyncClient", return_value=context):
+        with patch("app.services.ai.httpx.AsyncClient", return_value=context) as client_factory:
             models = await service.models()
 
+        self.assertFalse(client_factory.call_args.kwargs["trust_env"])
         service.refresh_base.assert_called_once()
         client.get.assert_awaited_once_with("http://127.0.0.1:11434/api/tags")
         self.assertEqual(models[0]["name"], "qwen2.5vl:7b")
@@ -126,11 +132,38 @@ class OllamaDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         context.__aenter__.return_value = client
         context.__aexit__.return_value = False
 
+        with patch("app.services.ai.httpx.AsyncClient", return_value=context) as client_factory:
+            models = await service.models()
+
+        self.assertTrue(all(not call.kwargs["trust_env"] for call in client_factory.call_args_list))
+        self.assertEqual(models[0]["name"], "qwen2.5vl:7b")
+        self.assertEqual(service.models_source, "/v1/models (fallback)")
+
+    async def test_native_tags_accept_model_id_and_model_name_fields(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.refresh_base = Mock(return_value=service.base)
+        response = Mock()
+        response.raise_for_status = Mock()
+        response.json = Mock(return_value={
+            "models": [
+                {"model": "qwen3-vl:8b"},
+                {"id": "llava:7b"},
+                {"model_name": "minicpm-v:8b"},
+            ]
+        })
+        client = Mock()
+        client.get = AsyncMock(return_value=response)
+        context = AsyncMock()
+        context.__aenter__.return_value = client
+        context.__aexit__.return_value = False
+
         with patch("app.services.ai.httpx.AsyncClient", return_value=context):
             models = await service.models()
 
-        self.assertEqual(models[0]["name"], "qwen2.5vl:7b")
-        self.assertEqual(service.models_source, "/v1/models (fallback)")
+        self.assertEqual([item["name"] for item in models], [
+            "qwen3-vl:8b", "llava:7b", "minicpm-v:8b"
+        ])
 
 
 class OllamaPullTests(unittest.IsolatedAsyncioTestCase):
@@ -209,27 +242,57 @@ class OllamaModelNameTests(unittest.TestCase):
 
 
 class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
-    async def test_preflight_accepts_installed_latest_alias(self):
+    async def test_preflight_accepts_live_server_even_when_model_list_is_empty(self):
         service = object.__new__(OllamaService)
         service.base = "http://127.0.0.1:11434"
         service.refresh_base = Mock(return_value=service.base)
-        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text:latest"}])
+        service.models = AsyncMock(return_value=[])
 
-        result = await service.preflight("nomic-embed-text")
+        response = Mock()
+        response.raise_for_status = Mock()
+        client = Mock()
+        client.get = AsyncMock(return_value=response)
+        context = AsyncMock()
+        context.__aenter__.return_value = client
+        context.__aexit__.return_value = False
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=context) as client_factory:
+            result = await service.preflight("custom-vision-model:latest")
 
         self.assertTrue(result["ok"])
-        self.assertEqual(result["models"], ["nomic-embed-text:latest"])
-        service.refresh_base.assert_called_once()
+        self.assertEqual(result["model"], "custom-vision-model:latest")
+        self.assertEqual(result["health_endpoint"], "/api/version")
+        self.assertFalse(client_factory.call_args.kwargs["trust_env"])
+        service.models.assert_not_awaited()
+        client.get.assert_awaited_once_with("http://127.0.0.1:11434/api/version")
 
-    async def test_preflight_accepts_bare_installed_name_for_latest_config(self):
+    async def test_preflight_falls_back_to_tags_and_does_not_require_a_nonempty_list(self):
+        import httpx
+
         service = object.__new__(OllamaService)
         service.base = "http://127.0.0.1:11434"
         service.refresh_base = Mock(return_value=service.base)
-        service.models = AsyncMock(return_value=[{"name": "nomic-embed-text"}])
+        service.models = AsyncMock(return_value=[])
 
-        result = await service.preflight("nomic-embed-text:latest")
+        version_missing = httpx.Response(
+            404, request=httpx.Request("GET", "http://127.0.0.1:11434/api/version")
+        )
+        tags_ok = httpx.Response(
+            200, json={"models": []},
+            request=httpx.Request("GET", "http://127.0.0.1:11434/api/tags")
+        )
+        client = Mock()
+        client.get = AsyncMock(side_effect=[version_missing, tags_ok])
+        context = AsyncMock()
+        context.__aenter__.return_value = client
+        context.__aexit__.return_value = False
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=context):
+            result = await service.preflight("vision-selected-in-settings:latest")
 
         self.assertTrue(result["ok"])
+        self.assertEqual(result["health_endpoint"], "/api/tags")
+        service.models.assert_not_awaited()
 
 
 class OllamaThinkingOutputTests(unittest.TestCase):
