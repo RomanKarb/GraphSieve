@@ -7,6 +7,9 @@ import httpx
 from app.core.config import settings
 
 _OLLAMA_INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
+_THINKING_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
+_THINKING_CAPABILITY_TTL = 1800.0
+_THINKING_MODEL_PREFIXES = ("qwen3", "qwq", "deepseek-r1", "gpt-oss", "magistral", "command-a")
 
 
 def normalize_ollama_model_name(name: str | None) -> str:
@@ -200,6 +203,43 @@ class OllamaService:
                 raise RuntimeError('Некорректный ответ Ollama /api/ps')
             return models
 
+    async def _model_supports_thinking(self, client, model: str) -> bool:
+        """Read Ollama's advertised thinking capability, cached per model."""
+        key = str(model or "").strip().casefold()
+        now = time.monotonic()
+        cached = _THINKING_CAPABILITY_CACHE.get(key)
+        if cached and now - cached[0] < _THINKING_CAPABILITY_TTL:
+            return cached[1]
+
+        supports = key.startswith(_THINKING_MODEL_PREFIXES)
+        try:
+            response = await client.post(f"{self.base}/api/show", json={"model": model})
+            response.raise_for_status()
+            metadata = response.json().get("thinking")
+            values = metadata.get("values") if isinstance(metadata, dict) else None
+            if isinstance(values, list):
+                # Ollama uses [false] for models that explicitly do not support thinking.
+                supports = any(
+                    value is True
+                    or (isinstance(value, str) and value.strip().casefold() not in {"false", "off", "none", "0"})
+                    for value in values
+                )
+        except Exception:
+            # Keep custom/remote Ollama gateways usable when /api/show is unavailable.
+            pass
+
+        if len(_THINKING_CAPABILITY_CACHE) >= 128:
+            stale = [
+                name for name, (timestamp, _value) in _THINKING_CAPABILITY_CACHE.items()
+                if now - timestamp >= _THINKING_CAPABILITY_TTL
+            ]
+            for name in stale:
+                _THINKING_CAPABILITY_CACHE.pop(name, None)
+            if len(_THINKING_CAPABILITY_CACHE) >= 128:
+                _THINKING_CAPABILITY_CACHE.pop(next(iter(_THINKING_CAPABILITY_CACHE)))
+        _THINKING_CAPABILITY_CACHE[key] = (now, supports)
+        return supports
+
     async def generate(
         self,
         prompt: str,
@@ -220,26 +260,11 @@ class OllamaService:
             "assistant": "assistant_thinking",
             "grouping": "grouping_thinking",
         }
-        thinking = bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+        requested_thinking = bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
-        generation_options["num_predict"] = 1200 if thinking else 250
         if thinking_role == "vision":
             generation_options["num_ctx"] = 2048
-        system_prompt = "/no_think" if not thinking else ""
-
-        payload = {
-            "model": selected_model,
-            "prompt": prompt,
-            "think": thinking,
-            "stream": True,
-            "keep_alive": self.keep_alive,
-            "options": generation_options,
-        }
-        if system_prompt:
-            payload["system"] = system_prompt
-        if images:
-            payload["images"] = images
 
         started_at = time.time()
         context = dict(stream_context or {})
@@ -332,6 +357,22 @@ class OllamaService:
         try:
             async with _OLLAMA_INFERENCE_SEMAPHORE:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=15.0)) as client:
+                    thinking_supported = await self._model_supports_thinking(client, selected_model)
+                    thinking = requested_thinking and thinking_supported
+                    generation_options["num_predict"] = 1200 if thinking else 250
+                    system_prompt = "/no_think" if not thinking else ""
+                    payload = {
+                        "model": selected_model,
+                        "prompt": prompt,
+                        "think": thinking,
+                        "stream": True,
+                        "keep_alive": self.keep_alive,
+                        "options": generation_options,
+                    }
+                    if system_prompt:
+                        payload["system"] = system_prompt
+                    if images:
+                        payload["images"] = images
                     native_status = None
                     chat_status = None
                     try:
