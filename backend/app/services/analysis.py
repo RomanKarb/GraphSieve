@@ -289,7 +289,7 @@ def _rapid_recognize_merged_fragments(
             output_blocks.extend(merged or [dict(item) for item in cluster])
 
     output_blocks.sort(key=lambda item: (item["y"], item["x"]))
-    text = normalize_ocr_text("\\n".join(
+    text = normalize_ocr_text("\n".join(
         item["text"] for item in output_blocks if item.get("text")
     ))
     return text, output_blocks
