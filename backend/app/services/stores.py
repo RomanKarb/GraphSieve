@@ -112,7 +112,7 @@ class GraphStore:
         cn, cp = map(self._esc, (catalog_name, catalog_path))
         self.conn.execute(f"MERGE (m:Media {{id:'{mid}'}}) SET m.path='{p}', m.name='{n}', m.description='{d}'")
         # Re-analysis replaces stale derived links while preserving the node itself.
-        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS'):
+        for relation in ('ABOUT','IN_CATALOG','IN_EVENT','IN_GROUP','TAKEN_ON','AT_PLACE','DEPICTS','CONTAINS_MEDIA'):
             try: self.conn.execute(f"MATCH (m:Media {{id:'{mid}'}})-[r:{relation}]->() DELETE r")
             except Exception: pass
         self.conn.execute(f"MERGE (c:CatalogNode {{path:'{cp}'}}) SET c.name='{cn}'")
