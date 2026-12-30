@@ -31,11 +31,15 @@ def ollama_error_message(exc: Exception) -> str:
         "lookup registry.", "dns resolution", "name resolution",
     )
     timeout_markers = ("timed out", "timeout", "i/o timeout", "deadline exceeded")
+    network_markers = (
+        "all connection attempts failed", "connection refused", "connection reset",
+        "connecterror", "network is unreachable", "failed to establish a new connection",
+    )
     if any(marker in lowered for marker in dns_markers):
         return "Не удалось подключиться к серверу загрузки моделей Ollama (проверьте интернет, DNS или VPN)."
     if isinstance(exc, httpx.TimeoutException) or any(marker in lowered for marker in timeout_markers):
         return "Истекло время ожидания ответа Ollama. Проверьте соединение и повторите попытку."
-    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)):
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError)) or any(marker in lowered for marker in network_markers):
         return "Не удалось подключиться к серверу Ollama. Проверьте, запущена ли Ollama, и адрес сервера."
     safe = " ".join(raw.split()) or "Неизвестная ошибка."
     return f"Ошибка Ollama: {safe[:500]}"
