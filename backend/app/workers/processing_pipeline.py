@@ -1698,13 +1698,20 @@ class ProcessingPipelineMixin:
             # Face detection belongs to the early local evidence pass (stage 3).
             # Each selected video frame keeps its timestamp, while aligned crops
             # are persisted so stage 8 never needs to decode the original video.
+            video_quality = "complete"
             if settings.enable_face_detection and not skip_ocr:
                 video_faces = []
                 for frame_path, stamp in unique:
-                    detected, face_status, face_message = await asyncio.to_thread(
-                        detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
-                    )
+                    try:
+                        detected, face_status, face_message = await asyncio.to_thread(
+                            detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
+                        )
+                    except Exception as face_error:
+                        logger.warning("Face detection failed for video frame %s: %s", frame_path, face_error, exc_info=True)
+                        video_quality = "partial"
+                        continue
                     if face_status != "completed":
+                        video_quality = "partial"
                         logger.warning(
                             "Face detection skipped for video frame %s (%ss): %s",
                             frame_path, stamp, face_message,
@@ -1716,7 +1723,14 @@ class ProcessingPipelineMixin:
                     face_db.commit()
 
             # Generate the same 512px WebP gallery poster used by still images.
-            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
+            try:
+                thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
+            except Exception:
+                logger.exception("Could not create video thumbnail; reusing existing thumbnail: media_id=%s", file_id)
+                video_quality = "partial"
+                with SessionLocal() as thumb_db:
+                    thumb_media = thumb_db.get(MediaFile, file_id)
+                    thumb = ensure_str(thumb_media.thumbnail if thumb_media else "")
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
                 if preview_media:
@@ -1731,9 +1745,8 @@ class ProcessingPipelineMixin:
                 final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
                 if settings.enable_ocr and not self._ocr_is_enabled():
-                    raise RuntimeError(
-                        "Этап 3/7 остановлен: OCR включён в настройках, но модуль Tesseract отключён или недоступен."
-                    )
+                    logger.warning("OCR is enabled but unavailable; continuing video indexing without OCR: media_id=%s", file_id)
+                    video_quality = "partial"
                 if job_id is not None:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
@@ -1744,14 +1757,23 @@ class ProcessingPipelineMixin:
                 if self._ocr_is_enabled():
                     for frame_path,stamp in unique:
                         await self._pause_checkpoint()
-                        frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
+                        try:
+                            frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as ocr_error:
+                            logger.warning("OCR exception on video frame %s: %s", frame_path, ocr_error, exc_info=True)
+                            ocr_failures.append(str(ocr_error))
+                            video_quality = "partial"
+                            continue
                         await self._pause_checkpoint()
                         if ocr_status in {"error","unavailable"}:
-                            ocr_failures.append(ocr_message)
-                        elif frame_text:
-                            ocr_parts.append(f"[{int(stamp)}s] {frame_text}")
+                            ocr_failures.append(ensure_str(ocr_message, max_length=500))
+                            video_quality = "partial"
+                        elif ensure_str(frame_text):
+                            ocr_parts.append(f"[{int(stamp)}s] {ensure_str(frame_text, max_length=8000)}")
                     final_ocr_label = (
-                        f"OCR ошибка — {ocr_failures[0][:300]}" if ocr_failures
+                        "OCR частично недоступен — пропуск" if ocr_failures
                         else "Кадры извлечены; OCR завершён, текст распознан" if ocr_parts
                         else "Кадры извлечены; OCR завершён, текст не обнаружен"
                     )
@@ -1770,11 +1792,11 @@ class ProcessingPipelineMixin:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
                 if ocr_failures:
+                    video_quality = "partial"
                     logger.warning(
-                        "OCR failed for %s of %s video frames; retaining OCR from successful frames and continuing: %s",
+                        "OCR failed for %s of %s video frames; retaining successful OCR and continuing: %s",
                         len(ocr_failures), len(unique), "; ".join(ocr_failures[:3]),
                     )
-                    final_ocr_label = "OCR частично недоступен — пропуск"
 
             if not run_vision:
                 # Stage 3 persists speech, extracted-frame OCR and the poster.
@@ -1785,6 +1807,7 @@ class ProcessingPipelineMixin:
                     "tags": [],
                     "scene": "",
                     "semantic_note": "",
+                    "_quality": video_quality,
                     "visible_text": ocr_context,
                     "adult_content": False,
                     "adult_confidence": 0.0,
@@ -1803,6 +1826,8 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
             descriptions=[]
+            if not transcript and self._whisper_is_enabled():
+                video_quality = "partial"
             speech_context=transcript[:10000] if transcript else "Whisper отключён или речь не обнаружена."
             # Limit expensive LLM Vision calls to representative frames. Other extracted
             # frames remain available to OCR and the visual embedding/indexing pipeline.
@@ -1840,6 +1865,7 @@ class ProcessingPipelineMixin:
                 except asyncio.CancelledError:
                     raise
                 except Exception as frame_error:
+                    video_quality = "partial"
                     logger.warning(
                         "Vision failed for one video frame; keeping other evidence: media_id=%s file=%s timestamp=%s error=%s",
                         file_id, Path(path).name, int(stamp), frame_error,
@@ -1853,6 +1879,7 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
 
             if not descriptions:
+                video_quality = "partial"
                 descriptions.append(
                     f"[visual fallback] {fallback_media_description(Path(path).name, Path(path).parent.name)}"
                 )
@@ -1894,6 +1921,7 @@ class ProcessingPipelineMixin:
                 "repeat_penalty": 1.25,
                 "repeat_last_n": 128,
             }
+            raw = ""
             try:
                 raw = await self.ai.generate(
                     prompt,
@@ -1902,25 +1930,28 @@ class ProcessingPipelineMixin:
                     response_format="json",
                     stream_context=summary_stream_context,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception:
+                video_quality = "partial"
                 logger.exception(
-                    "Video summary generation failed: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
+                    "Video summary generation failed; deriving a summary from durable frame/OCR/Whisper evidence: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
                     file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
                 )
-                raise
             await self._pause_checkpoint()
 
             retry_compact = summary_stream_context.get("done_reason") == "length"
-            summary = None
-            try:
-                summary = self.ai.parse_json(raw, strict=True)
-            except Exception:
-                retry_compact = True
-                logger.warning(
-                    "Video summary JSON was incomplete; scheduling one compact retry: media_id=%s file=%s done_reason=%s",
-                    file_id, Path(path).name, summary_stream_context.get("done_reason"),
-                    exc_info=True,
-                )
+            summary = normalize_llm_payload(
+                self.ai.parse_json(raw, strict=False),
+                file_name=Path(path).name,
+                folder_name=Path(path).parent.name,
+                default_media_type="видеозапись",
+            )
+            if summary.get("_quality") == "partial" or not ensure_str(summary.get("description")):
+                retry_compact = bool(ensure_str(raw)) or retry_compact
+                video_quality = "partial"
+            if not ensure_str(raw):
+                retry_compact = False
 
             if retry_compact:
                 compact_prompt = (
@@ -1939,26 +1970,52 @@ class ProcessingPipelineMixin:
                     retry_options = {**summary_options, "num_predict": 1200}
                     retry_raw = await self.ai.generate(
                         compact_prompt,
-                        thinking_role="vision",
+                        model=getattr(settings, "text_model", None) or settings.vision_model,
+                        thinking_role="assistant",
                         thinking_override=False,
                         options=retry_options,
                         response_format="json",
                         stream_context=retry_context,
                     )
-                    summary = self.ai.parse_json(retry_raw, strict=True)
-                except Exception as exc:
+                    summary = normalize_llm_payload(
+                        self.ai.parse_json(retry_raw, strict=False),
+                        file_name=Path(path).name,
+                        folder_name=Path(path).parent.name,
+                        default_media_type="видеозапись",
+                    )
+                    if summary.get("_quality") == "partial":
+                        video_quality = "partial"
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    video_quality = "partial"
                     logger.exception(
-                        "Video compact summary retry failed: media_id=%s file=%s retry_done_reason=%s",
+                        "Video compact summary retry failed; preserving partial evidence summary: media_id=%s file=%s retry_done_reason=%s",
                         file_id, Path(path).name, retry_context.get("done_reason"),
                     )
-                    raise RuntimeError(
-                        f"Сводка видео не завершена после одной компактной попытки: {exc}"
-                    ) from exc
-            self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
-            summary['transcript']=transcript
-            summary['thumbnail']=thumb
-            summary['ocr_text']=ocr_context
-            summary['scene_frames']=[int(stamp) for _,stamp in unique]
+
+            summary = normalize_llm_payload(
+                summary,
+                file_name=Path(path).name,
+                folder_name=Path(path).parent.name,
+                default_media_type="видеозапись",
+            )
+            if not ensure_str(summary.get("description")):
+                summary["description"] = " ".join(
+                    [ensure_str(item) for item in descriptions[:5] if ensure_str(item)]
+                    + ([f"Речь: {ensure_str(transcript)[:1200]}"] if ensure_str(transcript) else [])
+                    + ([f"Текст в кадрах: {ensure_str(ocr_context)[:1200]}"] if ensure_str(ocr_context) else [])
+                ) or fallback_media_description(Path(path).name, Path(path).parent.name)
+                video_quality = "partial"
+            if not ensure_list_of_str(summary.get("tags")):
+                summary["tags"] = fallback_media_tags(Path(path).name, Path(path).parent.name)
+            summary["_quality"] = "partial" if video_quality == "partial" else ensure_str(summary.get("_quality"), "complete", 24)
+            summary["_raw_response"] = ensure_str(raw, max_length=24000)
+            self.ai.trace("-> JSON сводки видео распарсен/восстановлен", media_id=file_id, file_name=Path(path).name)
+            summary["transcript"] = ensure_str(transcript, max_length=20000)
+            summary["thumbnail"] = ensure_str(thumb)
+            summary["ocr_text"] = ensure_str(ocr_context, max_length=20000)
+            summary["scene_frames"] = [int(stamp) for _,stamp in unique]
             return summary
         finally:
             # Temporary frame files are disposable. Do not retain hundreds of
