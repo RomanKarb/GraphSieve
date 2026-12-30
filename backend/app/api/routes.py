@@ -1432,8 +1432,6 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         event_ids.extend(db.scalars(select(MediaEvent.event_id).where(MediaEvent.file_id==media_id)).all())
         try: processor.vectors.delete(media_id)
         except Exception as exc: logger.warning("Vector cleanup for media %s: %s",media_id,exc)
-        try: processor.graph.delete_media(media_id)
-        except Exception as exc: logger.warning("Graph cleanup for media %s: %s",media_id,exc)
         try:
             target=(thumbnails_dir/Path(media.thumbnail).name) if media.thumbnail else (thumbnails_dir/f'{media_id}.jpg')
             target.unlink(missing_ok=True)
@@ -1442,6 +1440,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             pass
 
     if delete_ids:
+        try:
+            processor.graph.delete_media_batch(delete_ids)
+        except Exception as exc:
+            logger.warning("Batch graph cleanup for catalog %s failed: %s", catalog_id, exc)
         for start in range(0,len(delete_ids),500):
             batch=delete_ids[start:start+500]
             db.query(ProcessingStageRecord).filter(ProcessingStageRecord.file_id.in_(batch)).delete(synchronize_session=False)
