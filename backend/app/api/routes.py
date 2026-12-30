@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO
 from app.services.ai import OllamaService
 from app.services.stores import GraphStore
@@ -21,11 +21,23 @@ from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
+from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
+from app.services.face_engine import ensure_face_models, face_models_status
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 logger=logging.getLogger(__name__)
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+
+def _face_mutation_guard(endpoint):
+    """Serialize user corrections against the background SFace clustering batch."""
+    from functools import wraps
+    @wraps(endpoint)
+    def guarded(*args, **kwargs):
+        with face_worker._mutation_lock:
+            return endpoint(*args, **kwargs)
+    return guarded
 from app.api.map_routes import map_router
 router.include_router(map_router)
 
@@ -3276,11 +3288,314 @@ def places_map(
     }
 
 
+@router.get('/faces/models')
+def faces_models_status(actor:User=Depends(require_user)):
+    return face_models_status()
+
+
+@router.post('/faces/models/download')
+async def faces_models_download(actor:User=Depends(require_admin)):
+    from app.services.realtime import hub
+    def progress(state):
+        hub.publish_threadsafe({"type":"faces.models.progress","models":state})
+    try:
+        paths=await asyncio.to_thread(ensure_face_models,progress,True)
+        return {"ok":True,"ready":True,"models":face_models_status(),"directory":str(next(iter(paths.values())).parent)}
+    except Exception as exc:
+        raise HTTPException(502,f"Не удалось загрузить YuNet/SFace: {exc}")
+
+
 @router.get('/faces')
 def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    rows=db.scalars(select(MediaFile).where(MediaFile.face_count>0,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast()).limit(500)).all()
-    visible=[media_dict(f) for f in rows if media_adult_state(db,f,actor,_current_session(request))=='safe']
-    return {"enabled":settings.enable_face_detection,"items":visible}
+    profiles=db.scalars(select(FaceProfile).order_by(FaceProfile.id)).all()
+    grouped={}
+    session_id=_current_session(request)
+    stmt=select(FaceRegion,MediaFile).join(MediaFile,MediaFile.id==FaceRegion.file_id).where(
+        FaceRegion.status=="clustered",
+        FaceRegion.profile_id.is_not(None),
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+    ).order_by(FaceRegion.id.desc())
+    for region,media in db.execute(stmt).yield_per(500):
+        if media_adult_state(db,media,actor,session_id)!="safe":
+            continue
+        profile_id=int(region.profile_id)
+        item=grouped.setdefault(profile_id,{
+            "face_count":0,"media_ids":set(),"photo_ids":set(),"video_ids":set(),
+            "avatar":None,"avatar_rank":-1.0,
+        })
+        item["face_count"]+=1
+        item["media_ids"].add(media.id)
+        if media.media_type=="video": item["video_ids"].add(media.id)
+        else: item["photo_ids"].add(media.id)
+        area=max(1,int(region.width or 0)*int(region.height or 0))
+        sharpness=float(getattr(region,"sharpness",0.0) or 0.0)
+        rank=float(region.score or 0)*0.55+min(area,2000000)/2000000*0.20+min(sharpness,1000.0)/1000.0*0.25
+        if rank>item["avatar_rank"]:
+            item["avatar_rank"]=rank
+            item["avatar"]=region.id
+
+    people=[]
+    singles=[]
+    for profile in profiles:
+        counts=grouped.get(profile.id)
+        if not counts or not counts["media_ids"]:
+            continue
+        card={
+            "id":profile.id,
+            "name":profile.name,
+            "manual_name":bool(profile.manual_name),
+            "is_single":len(counts["media_ids"])<=1,
+            "face_count":counts["face_count"],
+            "media_count":len(counts["media_ids"]),
+            "photo_count":len(counts["photo_ids"]),
+            "video_count":len(counts["video_ids"]),
+            "thumbnail_url":f"/api/faces/regions/{counts['avatar']}/thumbnail" if counts["avatar"] else None,
+        }
+        (singles if card["is_single"] else people).append(card)
+
+    sort_key=lambda item:(item["name"].casefold(),item["id"])
+    people.sort(key=sort_key)
+    singles.sort(key=sort_key)
+    return {
+        "enabled":bool(settings.enable_face_detection),
+        "profiles":people,
+        "singles":singles,
+        "total_profiles":len(people),
+        "total_singles":len(singles),
+        "worker":face_worker.status(),
+    }
+
+
+@router.get('/faces/profiles/{profile_id}/regions')
+def face_profile_regions(
+    profile_id:int,
+    request:Request,
+    after:int=Query(0,ge=0),
+    limit:int=Query(48,ge=1,le=100),
+    view:str=Query("faces",pattern="^(faces|media)$"),
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    profile=db.get(FaceProfile,profile_id)
+    if not profile: raise HTTPException(404,"Профиль человека не найден.")
+    stmt=select(FaceRegion,MediaFile).join(MediaFile,MediaFile.id==FaceRegion.file_id).where(
+        FaceRegion.profile_id==profile_id,
+        FaceRegion.status=="clustered",
+        FaceRegion.id>after,
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+    ).order_by(FaceRegion.id).limit(limit*4)
+    rows=db.execute(stmt).all()
+    items=[]
+    cursor=after
+    session_id=_current_session(request)
+    for region,media in rows:
+        cursor=region.id
+        if media_adult_state(db,media,actor,session_id)!="safe":
+            continue
+        media_payload=media_dict(media)
+        items.append({
+            "id":region.id,
+            "file_id":media.id,
+            "name":media.name,
+            "media_type":media.media_type,
+            "taken_at":media.taken_at.isoformat() if media.taken_at else None,
+            "frame_time":region.frame_time,
+            "x":region.x,"y":region.y,"width":region.width,"height":region.height,
+            "score":region.score,
+            "is_verified":bool(region.is_verified),
+            "thumbnail_url":f"/api/faces/regions/{region.id}/thumbnail",
+            "media_thumbnail_url":media_payload.get("thumbnail_url"),
+            "content_url":media_payload.get("content_url"),
+            "media":media_payload if view=="media" else None,
+        })
+        if len(items)>=limit: break
+    return {
+        "items":items,
+        "next_cursor":cursor if rows and (len(rows)>=limit*4 or len(items)>=limit) else None,
+        "has_more":bool(rows and (len(rows)>=limit*4 or len(items)>=limit)),
+        "limit":limit,
+    }
+
+
+@router.get('/faces/regions/{region_id}/thumbnail')
+def face_region_thumbnail(region_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    region=db.get(FaceRegion,region_id)
+    if not region or not region.thumbnail_path: raise HTTPException(404,"Кроп лица не найден.")
+    media=db.get(MediaFile,region.file_id)
+    if not media or media.is_missing or media.is_hidden: raise HTTPException(404,"Медиафайл недоступен.")
+    if media_adult_state(db,media,actor,_current_session(request))!="safe":
+        raise HTTPException(404,"Медиафайл недоступен.")
+    root=resolve_data_path(settings.data_dir).resolve()
+    path=(root/Path(region.thumbnail_path)).resolve()
+    try: path.relative_to(root)
+    except ValueError: raise HTTPException(400,"Недопустимый путь к миниатюре.")
+    if not path.is_file(): raise HTTPException(404,"Файл миниатюры отсутствует.")
+    return FileResponse(path,media_type="image/jpeg",headers={"Cache-Control":"private, max-age=86400"})
+
+
+@router.patch('/faces/profiles/{profile_id}')
+@_face_mutation_guard
+def rename_face_profile(profile_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    profile=db.get(FaceProfile,profile_id)
+    if not profile: raise HTTPException(404,"Профиль человека не найден.")
+    name=str(payload.get("name") or "").strip()
+    if not name or len(name)>120: raise HTTPException(400,"Имя должно содержать от 1 до 120 символов.")
+    profile.name=name
+    profile.manual_name=True
+    profile.updated_at=datetime.utcnow()
+    db.commit()
+    moved=face_worker.recompute_and_reevaluate([profile_id])
+    return {"ok":True,"id":profile.id,"name":profile.name,"manual_name":True,"reevaluated":moved}
+
+
+@router.post('/faces/profiles/{profile_id}/verify')
+@_face_mutation_guard
+def verify_face_regions(profile_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    profile=db.get(FaceProfile,profile_id)
+    if not profile: raise HTTPException(404,"Профиль человека не найден.")
+    ids=payload.get("region_ids") or []
+    ids=list({int(value) for value in ids if str(value).isdigit()})
+    if not ids: raise HTTPException(400,"Не выбраны лица для подтверждения.")
+    rows=db.scalars(select(FaceRegion).where(FaceRegion.id.in_(ids),FaceRegion.profile_id==profile_id)).all()
+    for row in rows:
+        row.is_verified=True
+    recompute_profile_centroid(db,profile)
+    db.commit()
+    moved=face_worker.recompute_and_reevaluate([profile_id])
+    return {"ok":True,"updated":len(rows),"reevaluated":moved}
+
+
+@router.post('/faces/regions/move')
+@_face_mutation_guard
+def move_face_regions(payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    ids=payload.get("region_ids") or []
+    ids=list({int(value) for value in ids if str(value).isdigit()})
+    if not ids: raise HTTPException(400,"Не выбраны лица для переназначения.")
+    rows=db.scalars(select(FaceRegion).where(FaceRegion.id.in_(ids))).all()
+    if len(rows)!=len(ids): raise HTTPException(404,"Некоторые выбранные лица уже удалены.")
+    source_ids={int(row.profile_id) for row in rows if row.profile_id}
+    target_id=payload.get("target_profile_id")
+    if target_id is not None:
+        target=db.get(FaceProfile,int(target_id))
+        if not target: raise HTTPException(404,"Целевой профиль не найден.")
+    else:
+        new_name=str(payload.get("new_name") or "").strip()
+        if not new_name: raise HTTPException(400,"Для нового профиля укажи имя.")
+        target=create_face_profile(db,new_name,manual_name=True)
+    for row in rows:
+        row.profile_id=target.id
+        row.status="clustered"
+        row.is_verified=True
+        row.is_single=False
+    for source_id in source_ids:
+        source=db.get(FaceProfile,source_id)
+        if source: recompute_profile_centroid(db,source)
+    recompute_profile_centroid(db,target)
+    db.commit()
+    moved=face_worker.recompute_and_reevaluate(list(source_ids|{target.id}))
+    return {"ok":True,"target_profile_id":target.id,"moved":len(rows),"reevaluated":moved}
+
+
+@router.post('/faces/profiles/merge')
+@_face_mutation_guard
+def merge_face_profiles(payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    source_id=int(payload.get("source_profile_id") or 0)
+    target_id=int(payload.get("target_profile_id") or 0)
+    if not source_id or not target_id or source_id==target_id:
+        raise HTTPException(400,"Выбери два разных профиля.")
+    source=db.get(FaceProfile,source_id)
+    target=db.get(FaceProfile,target_id)
+    if not source or not target: raise HTTPException(404,"Один из профилей не найден.")
+    rows=db.scalars(select(FaceRegion).where(FaceRegion.profile_id==source_id)).all()
+    for row in rows:
+        row.profile_id=target_id
+        row.is_verified=True
+        row.status="clustered"
+        row.is_single=False
+    if not target.manual_name and source.manual_name:
+        target.name=source.name
+        target.manual_name=True
+    db.delete(source)
+    recompute_profile_centroid(db,target)
+    db.commit()
+    moved=face_worker.recompute_and_reevaluate([target_id])
+    return {"ok":True,"merged":source_id,"into":target_id,"moved":len(rows),"reevaluated":moved}
+
+
+@router.post('/faces/regions/ignore')
+@_face_mutation_guard
+def ignore_face_regions(payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    ids=payload.get("region_ids") or []
+    ids=list({int(value) for value in ids if str(value).isdigit()})
+    if not ids: raise HTTPException(400,"Не выбраны лица для удаления.")
+    rows=db.scalars(select(FaceRegion).where(FaceRegion.id.in_(ids))).all()
+    affected_profiles={int(row.profile_id) for row in rows if row.profile_id}
+    for row in rows:
+        db.add(IgnoredFace(
+            file_id=row.file_id,frame_time=row.frame_time,x=row.x,y=row.y,
+            width=row.width,height=row.height
+        ))
+        media=db.get(MediaFile,row.file_id)
+        db.delete(row)
+        if media:
+            media.face_count=max(0,int(media.face_count or 0)-1)
+    for profile_id in affected_profiles:
+        profile=db.get(FaceProfile,profile_id)
+        if profile: recompute_profile_centroid(db,profile)
+    db.commit()
+    moved=face_worker.recompute_and_reevaluate(list(affected_profiles)) if affected_profiles else 0
+    return {"ok":True,"ignored":len(rows),"reevaluated":moved}
+
+
+@router.post('/faces/re-evaluate')
+def reevaluate_faces(actor:User=Depends(require_admin)):
+    try:
+        moved=face_worker.recompute_and_reevaluate()
+        return {"ok":True,"moved":moved,"message":f"Эталонные векторы пересчитаны; переназначено одиночных лиц: {moved}."}
+    except Exception as exc:
+        raise HTTPException(500,f"Не удалось пересчитать группы: {exc}")
+
+
+@router.post('/faces/rescan')
+@_face_mutation_guard
+def rescan_faces(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    if not settings.enable_face_detection:
+        raise HTTPException(409,"Сначала включи «Обнаружение лиц» в настройках анализа.")
+    # Keep user-confirmed assignments and the permanent ignore list. Remove
+    # only old/unverified automatic detections and rebuild them with YuNet.
+    db.query(FaceRegion).filter(
+        FaceRegion.is_verified.is_(False),
+        or_(
+            FaceRegion.profile_id.is_(None),
+            FaceRegion.profile_id.not_in(select(FaceProfile.id).where(FaceProfile.manual_name.is_(True))),
+        ),
+    ).delete(synchronize_session=False)
+    for profile in db.scalars(select(FaceProfile).where(FaceProfile.manual_name.is_(False))).all():
+        if db.scalar(select(FaceRegion.id).where(FaceRegion.profile_id==profile.id).limit(1)) is None:
+            db.delete(profile)
+    queued=face_worker.enqueue_all(db)
+    return {"ok":True,"queued":queued,"message":f"Очередь YuNet создана для {queued} файлов. Подтверждённые лица и список игнорирования сохранены."}
+
+
+@router.post('/faces/retry-errors')
+@_face_mutation_guard
+def retry_face_errors(actor:User=Depends(require_admin),db:Session=Depends(get_db)):
+    count=db.query(FaceRegion).filter(FaceRegion.status=="error").update(
+        {"status":"detected","error":""},synchronize_session=False
+    )
+    scan_count=db.query(FaceScanJob).filter(FaceScanJob.status=="error").update(
+        {"status":"pending","error":""},synchronize_session=False
+    )
+    db.commit()
+    face_worker.wake()
+    return {"ok":True,"queued":count+scan_count,"regions":count,"files":scan_count}
+
+
+@router.get('/faces/worker/status')
+def face_worker_status(actor:User=Depends(require_user)):
+    return face_worker.status()
 
 @router.post('/chat')
 async def memory_chat(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):

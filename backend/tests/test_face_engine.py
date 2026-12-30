@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -11,6 +13,7 @@ from app.services.face_engine import (
     feature_from_blob,
     feature_to_blob,
     normalized_feature,
+    ensure_face_models,
 )
 
 
@@ -43,6 +46,13 @@ class FaceEngineUnitTests(unittest.TestCase):
         self.assertTrue(_same_frame(existing, {"frame_time": 12.2}))
         self.assertFalse(_same_frame(existing, {"frame_time": 12.5}))
         self.assertFalse(_same_frame(existing, {"frame_time": None}))
+
+    def test_ci_mode_never_attempts_to_download_missing_weights(self):
+        with patch.dict(os.environ, {"CI": "true"}):
+            with patch("app.services.face_engine.face_models_status", return_value={"ready": False}):
+                with patch("app.services.face_engine.urllib.request.urlopen", side_effect=AssertionError("network access is forbidden")):
+                    with self.assertRaisesRegex(RuntimeError, "CI/offline"):
+                        ensure_face_models()
 
     def test_model_manifest_has_exact_opencv_zoo_checksums(self):
         self.assertEqual(MODEL_MANIFEST["yunet"]["size"], 232589)

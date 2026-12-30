@@ -12,6 +12,7 @@ import {MapPage} from './pages/MapPage';
 import {Processing} from './pages/ProcessingPage';
 import {Models} from './pages/ModelsPage';
 import {Graph} from './pages/GraphPage';
+import {FacesPage} from './pages/FacesPage';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
 function askConfirm(message:string):Promise<boolean>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'confirm',message,resolve}})));}
 function askInput(message:string):Promise<string|null>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'input',message,resolve}})));}
@@ -147,7 +148,7 @@ function AppShell(){
               <Route path="/models" element={<Models Empty={Empty} formatBytes={formatBytes}/>}/>
               <Route path="/knowledge-graph" element={<Graph askConfirm={askConfirm}/>}/>
               <Route path="/memory-chat" element={<ChatPage notify={notify}/>}/>
-              <Route path="/faces" element={<FacesPage notify={notify}/>}/>
+              <Route path="/faces" element={<FacesPage notify={notify} askConfirm={askConfirm} askInput={askInput}/>}/>
               <Route path="/duplicates" element={<DuplicatesPage notify={notify} currentUser={user}/>}/>
               <Route path="/settings/*" element={<SettingsPage notify={notify} currentUser={user}/>}/>
               <Route path="/accounts" element={<AccountsPage currentUser={user} notify={notify}/>}/>
@@ -734,6 +735,5 @@ function DuplicatesPage({notify,currentUser}:any){
  </>;
 }
 
-function FacesPage({notify}:any){const [data,setData]=useState<any>({items:[],enabled:false});const load=()=>api.faces().then(setData).catch((e:any)=>notify(e.message));useEffect(()=>{load()},[]);return <><div className="hint-box"><UserRound size={17}/><span>Функция обнаруживает прямоугольные области лиц локально через OpenCV. Она не устанавливает личности и не объединяет людей между фотографиями в надёжные профили.</span></div>{!data.enabled&&<div className="hint-box warning"><AlertCircle size={17}/><span>Обнаружение лиц выключено. Включи его в настройках, затем повторно обработай фотографии.</span></div>}<div className="section-row"><div><h3>Фотографии с обнаруженными лицами</h3><p>{data.items?.length||0} проиндексированных файлов</p></div><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить</button></div><div className="media-grid">{(data.items||[]).map((f:any)=><a className="media-card" href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><div className="media-thumb">{f.thumbnail_url?<img src={f.thumbnail_url}/>:<UserRound/>}</div><div className="media-meta"><b>{f.name}</b><small>{f.face_count} областей лица</small></div></a>)}</div></>}
 
 export default function App(){return <I18nProvider><BrowserRouter><AppShell/></BrowserRouter></I18nProvider>}

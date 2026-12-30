@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from datetime import datetime
-from sqlalchemy import String, Text, DateTime, Integer, Float, Boolean, ForeignKey, UniqueConstraint
+from sqlalchemy import String, Text, DateTime, Integer, Float, Boolean, ForeignKey, UniqueConstraint, LargeBinary
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.database import Base
 
@@ -199,7 +199,51 @@ class FaceRegion(Base):
     width: Mapped[int] = mapped_column(Integer, default=0)
     height: Mapped[int] = mapped_column(Integer, default=0)
     anonymous_cluster: Mapped[str] = mapped_column(String(80), default="")
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("face_profiles.id", ondelete="SET NULL"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="detected", index=True)
+    score: Mapped[float] = mapped_column(Float, default=0.0)
+    frame_time: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    landmarks: Mapped[str] = mapped_column(Text, default="[]")
+    thumbnail_path: Mapped[str] = mapped_column(String(1024), default="")
+    aligned_path: Mapped[str] = mapped_column(String(1024), default="")
+    detector_version: Mapped[str] = mapped_column(String(40), default="legacy")
+    feature: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_single: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    sharpness: Mapped[float] = mapped_column(Float, default=0.0)
+    error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class FaceProfile(Base):
+    __tablename__ = "face_profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), default="", index=True)
+    manual_name: Mapped[bool] = mapped_column(Boolean, default=False)
+    centroid: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    is_single: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+class IgnoredFace(Base):
+    __tablename__ = "ignored_faces"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    file_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    frame_time: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
+    x: Mapped[int] = mapped_column(Integer, default=0)
+    y: Mapped[int] = mapped_column(Integer, default=0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+class FaceScanJob(Base):
+    __tablename__ = "face_scan_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    file_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class User(Base):
     __tablename__ = "users"
