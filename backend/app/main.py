@@ -382,6 +382,9 @@ async def shutdown():
     watcher.stop()
     if processor.running:
         processor.stop()
+        # Give the event loop one turn to deliver the processor cancellation
+        # before the final synchronous drain of queued vector writes.
+        await asyncio.sleep(0)
     try:
         # Drain the bounded Qdrant upsert buffer before closing the local service.
         processor.vectors.flush()
