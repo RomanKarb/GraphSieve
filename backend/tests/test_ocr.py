@@ -22,19 +22,33 @@ class OCRTests(unittest.TestCase):
             def __init__(self, params=None, **kwargs):
                 captured.update(params or {})
 
+        class FakeModelType:
+            MOBILE = "mobile"
+
+        class FakeOCRVersion:
+            PPOCRV5 = "PP-OCRv5"
+
+        fake_typings = SimpleNamespace(ModelType=FakeModelType, OCRVersion=FakeOCRVersion)
         with (
             patch.object(analysis, "_RAPID_OCR", None),
             patch.object(analysis, "_RAPID_OCR_DEVICE", None),
             patch.object(analysis.module_registry, "model_path", return_value=Path("model.onnx")),
             patch.object(analysis.module_registry, "model_dictionary_path", return_value=Path("cyrillic_dict.txt")),
             patch.object(analysis.module_registry, "ocr_assets_valid", return_value=True),
-            patch.dict(sys.modules, {"rapidocr": SimpleNamespace(RapidOCR=FakeRapidOCR)}),
+            patch.dict(sys.modules, {
+                "rapidocr": SimpleNamespace(RapidOCR=FakeRapidOCR),
+                "rapidocr.utils": SimpleNamespace(),
+                "rapidocr.utils.typings": fake_typings,
+            }),
         ):
             analysis._rapid_ocr_engine(use_cuda=False)
 
         self.assertEqual(captured["Rec.model_path"], "model.onnx")
         self.assertEqual(captured["Rec.rec_keys_path"], "cyrillic_dict.txt")
         self.assertEqual(captured["Rec.lang_type"], "cyrillic")
+        self.assertEqual(captured["Det.ocr_version"], "PP-OCRv5")
+        self.assertEqual(captured["Det.model_type"], "mobile")
+        self.assertEqual(captured["Det.lang_type"], "ch")
         self.assertEqual(captured["Det.limit_side_len"], 1280)
         self.assertEqual(captured["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
         self.assertEqual(captured["EngineConfig.onnxruntime.inter_op_num_threads"], 1)
@@ -72,6 +86,43 @@ class OCRTests(unittest.TestCase):
         finally:
             settings.compute_device_mode = previous_mode
             analysis._OCR_DLL_HANDLES = previous_dll_handles
+
+    def test_balanced_compute_mode_requires_cuda_provider_instead_of_silent_cpu(self):
+        from app.services import analysis
+
+        original = settings.compute_device_mode
+        try:
+            settings.compute_device_mode = "balanced"
+            with (
+                patch.object(analysis, "_preload_ocr_cuda_libraries"),
+                patch.dict(sys.modules, {
+                    "onnxruntime": SimpleNamespace(
+                        get_available_providers=lambda: ["CPUExecutionProvider"]
+                    )
+                }),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "CUDAExecutionProvider"):
+                    analysis._ocr_cuda_decision()
+        finally:
+            settings.compute_device_mode = original
+
+    def test_auto_compute_mode_can_use_cpu_when_cuda_provider_is_missing(self):
+        from app.services import analysis
+
+        original = settings.compute_device_mode
+        try:
+            settings.compute_device_mode = "auto"
+            with (
+                patch.object(analysis, "_preload_ocr_cuda_libraries"),
+                patch.dict(sys.modules, {
+                    "onnxruntime": SimpleNamespace(
+                        get_available_providers=lambda: ["CPUExecutionProvider"]
+                    )
+                }),
+            ):
+                self.assertEqual(analysis._ocr_cuda_decision(), (False, False))
+        finally:
+            settings.compute_device_mode = original
 
     def test_workload_presets_select_fast_balanced_and_maximum_ocr_profiles(self):
         from app.services.analysis import _ocr_workload_profile
