@@ -39,6 +39,11 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_ollama_models.py" -v
+      - name: Run offline Kuzu path migration tests (no Kuzu engine required)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_graph_store_paths.py" -v
 
   frontend-build:
     name: Frontend production build (Node 22)

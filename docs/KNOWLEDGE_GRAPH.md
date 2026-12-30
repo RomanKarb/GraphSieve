@@ -42,3 +42,18 @@ The graph page has two separate cleanup actions:
 - **Clean orphaned nodes** removes graph records that no longer have corresponding SQLite media/catalog records.
 
 The legacy cleanup deliberately preserves AICluster nodes, their hierarchy edges, and Media nodes already linked to the hierarchy. It never deletes source files. Stop an active AI build before cleanup.
+
+
+## Kuzu 0.11+ database path migration
+
+Kuzu 0.11 switched from a directory-based database to a single database file. GraphSieve
+continues to accept the configured `kuzu_path` as a file path (the extension is optional).
+
+At startup, if the configured path is an empty directory left by an earlier release,
+GraphSieve removes only that empty directory and opens the same path as a Kuzu database file.
+A non-empty directory is never deleted or moved: GraphSieve preserves it and opens a sibling
+`.kuzu` file (or a versioned sibling if that path is already a directory). System settings
+show the selected database file and a warning that legacy directory data was preserved.
+The old database can be exported with the Kuzu version that created it and imported into a
+new database using Kuzu's `EXPORT DATABASE` / `IMPORT DATABASE` commands, or the AI graph
+can be rebuilt from the authoritative SQLite media/catalog data.
