@@ -63,8 +63,8 @@ export function getPreferredBentoSpan(item: BentoMediaItem, _index: number, _col
   }
 
   // Keep the visual rhythm compact: tiles may use only 1x1, 2x1 or 1x2 cells.
-  if (ratio >= 1.45) return { columnSpan: 2, rowSpan: 1 };
-  if (ratio <= 0.72) return { columnSpan: 1, rowSpan: 2 };
+  if (ratio > 1.2) return { columnSpan: 2, rowSpan: 1 };
+  if (ratio < 0.82) return { columnSpan: 1, rowSpan: 2 };
   return { columnSpan: 1, rowSpan: 1 };
 }
 
@@ -255,7 +255,7 @@ export function packBentoItems<T extends BentoMediaItem>(
     markRect(occupied, placement.row, placement.column, placement, true);
   }
 
-  closeBottomEdge(placements, occupied, columnCount);
+  // Keep the requested tile footprint; do not expand cards to fill the bottom edge.
   return placements;
 }
 
