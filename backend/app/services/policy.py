@@ -51,7 +51,7 @@ POLICY_KEYS = {
 }
 MODEL_KEYS = {
     "vision_model", "vision_image_size", "text_model", "embedding_model", "whisper_model", "video_frame_interval",
-    "video_max_frames", "enable_ocr", "enable_face_detection", "auto_grouping",
+    "video_max_frames", "enable_ocr", "ocr_profile", "enable_face_detection", "auto_grouping",
     "enable_scene_detection", "scene_detection_threshold", "scene_min_seconds", "enable_perceptual_hash",
     "enable_nudenet", "nudenet_threshold", "nsfw_score_threshold",
     "enable_ollama_nsfw_review", "nsfw_ollama_full_check",
