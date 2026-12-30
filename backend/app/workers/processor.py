@@ -294,15 +294,11 @@ class Processor(ProcessingPipelineMixin):
 
                 if has_pending_ai and model_stage_required and loop_now >= self.ollama_preflight_at:
                     try:
-                        required_models = []
-                        if stage_target >= 4 and settings.vision_model:
-                            required_models.append(settings.vision_model)
-                        if stage_target >= 4 and settings.text_model:
-                            required_models.append(settings.text_model)
-                        if stage_target >= 6 and settings.embedding_model:
-                            required_models.append(settings.embedding_model)
-                        for model_name in dict.fromkeys(required_models):
-                            await self.ai.preflight(model_name)
+                        # Only verify that the configured Ollama API answers HTTP.
+                        # Model discovery is advisory: never block on a tags-list parser
+                        # or Vision-name heuristic. Inference uses the selected setting
+                        # directly and Ollama itself reports an invalid model name.
+                        await self.ai.preflight()
                         self.ollama_blocked_reason = ""
                         self.ollama_retry_at = 0.0
                         self.ollama_preflight_at = asyncio.get_running_loop().time() + 300.0
