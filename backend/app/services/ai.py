@@ -419,6 +419,16 @@ class OllamaService:
             "json_closed_early": False,
             "suppressed_thinking_chunks": 0,
         }
+
+        def remember_stream_state():
+            if stream_context is not None:
+                stream_context["done_reason"] = (
+                    stream_state["done_reason"]
+                    or ("json_complete" if stream_state["json_closed_early"] else None)
+                )
+                stream_context["eval_count"] = stream_state["eval_count"]
+                stream_context["elapsed_seconds"] = round(time.monotonic() - request_started_at, 3)
+
         thinking = False
 
         async def publish(kind: str, **fields):
@@ -482,6 +492,7 @@ class OllamaService:
             # Each endpoint attempt owns its own terminal state. A done frame from
             # an empty generate response must not make a later chat stream look complete.
             stream_state["done"] = False
+            stream_state["done_reason"] = None
             stream_state["json_closed_early"] = False
             stream_state["eval_count"] = 0
             stream_state["output_chunks"] = 0
@@ -527,6 +538,7 @@ class OllamaService:
                     # object closes. Do not spend the remaining token budget on spaces.
                     if stop_on_json and _complete_json_object("".join(response_parts)):
                         stream_state["json_closed_early"] = True
+                        stream_state["done_reason"] = "json_complete"
                         self.trace(
                             "-> Получен полный JSON-объект; закрываю stream без ожидания хвостовых пробелов",
                             media_id=media_id,
@@ -574,6 +586,7 @@ class OllamaService:
                     await on_fragment(str(delta.get("content") or ""), False)
                     if choice.get("finish_reason") is not None:
                         stream_state["done"] = True
+                        stream_state["done_reason"] = choice.get("finish_reason")
                         self.trace(
                             "-> Получен terminal finish_reason",
                             media_id=media_id,
@@ -584,6 +597,7 @@ class OllamaService:
                         break
                     if stop_on_json and _complete_json_object("".join(response_parts)):
                         stream_state["json_closed_early"] = True
+                        stream_state["done_reason"] = "json_complete"
                         self.trace(
                             "-> Получен полный JSON-объект в OpenAI stream; закрываю соединение",
                             media_id=media_id,
@@ -599,11 +613,26 @@ class OllamaService:
         try:
             async with _ollama_inference_slot():
                 async with self._http_client(httpx.Timeout(connect=15.0, read=20.0, write=30.0, pool=15.0)) as client:
-                    thinking_supported = await self._model_supports_thinking(client, selected_model)
-                    thinking = requested_thinking and thinking_supported
                     if thinking_role == "vision":
-                        default_tokens = 1200 if thinking else 400
-                        max_tokens = 1500 if thinking else 400
+                        # Vision must follow the live /model-config value exactly.
+                        # Do not let a cached /api/show capability guess silently
+                        # override the operator's Think Mode switch.
+                        thinking = requested_thinking
+                    else:
+                        thinking_supported = await self._model_supports_thinking(client, selected_model)
+                        thinking = requested_thinking and thinking_supported
+                    if thinking_role == "vision":
+                        if thinking:
+                            default_tokens = 1500
+                            max_tokens = 1500
+                        elif thinking_override is False:
+                            # One compact retry may use a slightly larger budget,
+                            # while keeping the reasoning channel disabled.
+                            default_tokens = 1024
+                            max_tokens = 1024
+                        else:
+                            default_tokens = 768
+                            max_tokens = 768
                     else:
                         default_tokens = 512
                         max_tokens = 512
@@ -616,12 +645,20 @@ class OllamaService:
                         file_name=file_name,
                         model=selected_model,
                         response_format=response_format or "text",
+                        think_mode=thinking,
+                        num_predict=generation_options["num_predict"],
                     )
-                    system_prompt = "/no_think" if not thinking else ""
-                    inference_prompt = (
-                        str(prompt).rstrip() + "\n/no_think"
-                        if not thinking else str(prompt)
-                    )
+                    if thinking_role == "vision" and thinking:
+                        system_prompt = (
+                            "Внутри блока <think> думай максимально сжато "
+                            "(не более 2–3 коротких предложений), не повторяйся "
+                            "и сразу выводи финальный JSON."
+                        )
+                    elif not thinking:
+                        system_prompt = "/no_think"
+                    else:
+                        system_prompt = ""
+                    inference_prompt = str(prompt)
                     payload = {
                         "model": selected_model,
                         "prompt": inference_prompt,
@@ -647,6 +684,7 @@ class OllamaService:
                         if result.strip():
                             self.api_compatibility = "native-generate-stream"
                             succeeded = True
+                            remember_stream_state()
                             return result
                         empty_responses.append(f"{self.base}/api/generate: HTTP 200 без текстового ответа")
                         logger.warning(
@@ -687,6 +725,7 @@ class OllamaService:
                         if result.strip():
                             self.api_compatibility = "native-chat-stream-fallback"
                             succeeded = True
+                            remember_stream_state()
                             return result
                         empty_responses.append(f"{self.base}/api/chat: HTTP 200 без message.content")
                         logger.warning(
@@ -719,7 +758,7 @@ class OllamaService:
                             [{"role": "system", "content": system_prompt}] if system_prompt else []
                         ) + [{
                             "role": "user",
-                            "content": image_content if images else prompt,
+                            "content": image_content if images else inference_prompt,
                         }],
                         "stream": True,
                         "temperature": generation_options["temperature"],
@@ -757,6 +796,7 @@ class OllamaService:
                         )
                     self.api_compatibility = "openai-chat-stream-fallback"
                     succeeded = True
+                    remember_stream_state()
                     return result
         except Exception as exc:
             logger.exception(
