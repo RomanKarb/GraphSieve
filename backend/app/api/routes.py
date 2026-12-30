@@ -16,7 +16,7 @@ from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
 from app.services.content_access import current_session_id, media_adult_state, group_adult_state, safe_media_payload, _has_adult_marker
-from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, rebuild_graph_background
+from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, mark_graph_resync_queued, rebuild_graph_background
 from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
 from app.services.discovery import discovery
 from app.services.modules import module_registry
@@ -513,6 +513,8 @@ def start_database_graph_resync(background_tasks:BackgroundTasks, actor:User=Dep
         pass
     if processor.running:
         raise HTTPException(409, "Сначала приостанови обработку медиа, чтобы граф и SQLite не менялись одновременно.")
+    if not mark_graph_resync_queued():
+        return {"started": False, "message": "Синхронизация графа уже выполняется.", "status": graph_resync_status()}
     background_tasks.add_task(rebuild_graph_background)
     return {"started": True, "message": "Пересинхронизация Kùzu с SQLite запущена.", "status": graph_resync_status()}
 
@@ -4012,12 +4014,6 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         2 if core.casefold() in (f.transcript or '').casefold() else 3
     ))
     add_ranked(lexical_ranked,1.3)
-    add_ranked([int(row[0]) for row in fts_rows],1.0)
-    best_segments={}
-    for segment in segment_rows:
-        current=best_segments.get(segment.media_id)
-        if current is None or segment.start_seconds<current.start_seconds:
-            best_segments[segment.media_id]=segment
     # Independent OCR and scene/description ranks let users tune the four
     # semantic sources without changing exact name/path matching.
     ocr_rows=db.scalars(stmt.where(MediaFile.ocr_text.ilike(core_pattern)).limit(250)).unique().all()
