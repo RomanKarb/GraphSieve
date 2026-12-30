@@ -469,12 +469,13 @@ class Processor(ProcessingPipelineMixin):
                                 self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
                             retryable = bool(job and int(job.attempts or 0) < 3 and not is_ollama_failure)
                             retry_delay = 0
+                            attempt_number = int(job.attempts or 0) if job else 0
                             if job:
                                 job.status='queued' if retryable else 'error'
                                 job.error=error_text
                                 job.stage=f"resume:{stage_index}" if retryable else active_stage
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
-                                retry_delay = min(300, 15 * (2 ** max(0, int(job.attempts or 1) - 1))) if retryable else 0
+                                retry_delay = min(300, 15 * (2 ** max(0, attempt_number - 1))) if retryable else 0
                                 job.retry_after=datetime.utcnow()+timedelta(seconds=retry_delay) if retryable else None
                             if media:
                                 media.status='queued' if job and job.status=='queued' else 'error'
@@ -500,8 +501,8 @@ class Processor(ProcessingPipelineMixin):
                             ),
                             "job_id": job_id,
                             "file_id": file_id,
-                            "name": media.name if media else Path(queued_path).name,
-                            "path": media.path if media else queued_path,
+                            "name": Path(queued_path).name,
+                            "path": queued_path,
                             "catalog_id": queued_catalog_id,
                             "error": error_text,
                             "warning": error_text,
@@ -510,9 +511,9 @@ class Processor(ProcessingPipelineMixin):
                         if retryable:
                             logger.warning(
                                 "Ошибка обработки файла %s на этапе %s/7; попытка %s/3, повтор через %s сек.: %s",
-                                media.name if media else file_id,
+                                Path(queued_path).name or file_id,
                                 stage_index,
-                                int(job.attempts or 0) if job else 0,
+                                attempt_number,
                                 retry_delay,
                                 error_text,
                                 exc_info=(type(exc), exc, exc.__traceback__),
@@ -520,7 +521,7 @@ class Processor(ProcessingPipelineMixin):
                         else:
                             logger.error(
                                 "Обработка файла %s остановлена на этапе %s/7 после исчерпания попыток: %s",
-                                media.name if media else file_id,
+                                Path(queued_path).name or file_id,
                                 stage_index,
                                 error_text,
                                 exc_info=(type(exc), exc, exc.__traceback__),
