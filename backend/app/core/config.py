@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     video_max_frames: int = 20
     max_concurrent_tasks: int = 1
     enable_ocr: bool = True
+    ocr_profile: str = "auto"  # auto | fast | balanced | maximum
     enable_face_detection: bool = False
     face_similarity_threshold: int = 8
     auto_grouping: bool = True
