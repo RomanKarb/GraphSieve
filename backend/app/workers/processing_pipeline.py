@@ -684,6 +684,14 @@ class ProcessingPipelineMixin:
                                     stage_label=whisper_label)
                 try:
                     transcript = await self._transcribe(path)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as whisper_error:
+                    logger.warning(
+                        "Whisper failed for video %s; continuing with visual metadata and frames: %s",
+                        name, whisper_error, exc_info=True,
+                    )
+                    transcript = ""
                 finally:
                     await asyncio.to_thread(self._release_whisper_model)
                 whisper_result_label = (
@@ -1612,18 +1620,44 @@ class ProcessingPipelineMixin:
         frames=[]
         try:
             await self._pause_checkpoint()
-            frames=await asyncio.to_thread(
-                scene_frames, path, str(frame_dir),
-                interval_seconds=max(1,int(settings.video_frame_interval)),
-                max_frames=max(1,min(100,int(settings.video_max_frames))),
-                min_scene_seconds=float(settings.scene_min_seconds),
-                threshold=float(settings.scene_detection_threshold),
-                use_scenes=bool(settings.enable_scene_detection),
-                duration_seconds=float(duration or 0),
-            )
+            try:
+                frames=await asyncio.to_thread(
+                    scene_frames, path, str(frame_dir),
+                    interval_seconds=max(1,int(settings.video_frame_interval)),
+                    max_frames=max(1,min(100,int(settings.video_max_frames))),
+                    min_scene_seconds=float(settings.scene_min_seconds),
+                    threshold=float(settings.scene_detection_threshold),
+                    use_scenes=bool(settings.enable_scene_detection),
+                    duration_seconds=float(duration or 0),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Video frame extraction failed for media_id=%s path=%s", file_id, path)
+                frames = []
             await self._pause_checkpoint()
             if not frames:
-                raise RuntimeError("FFmpeg не смог извлечь кадры. Проверь модуль FFmpeg и доступность исходного видео.")
+                with SessionLocal() as fallback_db:
+                    fallback_media = fallback_db.get(MediaFile, file_id)
+                    fallback_thumbnail = ensure_str(fallback_media.thumbnail if fallback_media else "")
+                fallback = normalize_llm_payload({
+                    "description": fallback_media_description(Path(path).name, Path(path).parent.name),
+                    "tags": fallback_media_tags(Path(path).name, Path(path).parent.name),
+                    "visible_text": existing_ocr,
+                    "_quality": "partial",
+                    "_parse_level": "no_video_frames",
+                }, file_name=Path(path).name, folder_name=Path(path).parent.name, default_media_type="видеозапись")
+                fallback.update({
+                    "transcript": ensure_str(transcript),
+                    "thumbnail": fallback_thumbnail,
+                    "ocr_text": ensure_str(existing_ocr),
+                    "scene_frames": [],
+                })
+                logger.warning(
+                    "Video %s has no decodable frames; returning a partial metadata record instead of failing the file.",
+                    Path(path).name,
+                )
+                return fallback
 
             if job_id is not None and not skip_ocr:
                 with SessionLocal() as stage_db:
@@ -1671,7 +1705,11 @@ class ProcessingPipelineMixin:
                         detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
                     )
                     if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц в видео не выполнено: {face_message}")
+                        logger.warning(
+                            "Face detection skipped for video frame %s (%ss): %s",
+                            frame_path, stamp, face_message,
+                        )
+                        continue
                     video_faces.extend(detected)
                 with SessionLocal() as face_db:
                     persist_face_detections(face_db, file_id, video_faces)
@@ -1732,10 +1770,11 @@ class ProcessingPipelineMixin:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
                 if ocr_failures:
-                    raise RuntimeError(
-                        "Этап 3/7 остановлен: OCR завершился с ошибкой хотя бы на одном кадре: "
-                        + "; ".join(ocr_failures[:3])
+                    logger.warning(
+                        "OCR failed for %s of %s video frames; retaining OCR from successful frames and continuing: %s",
+                        len(ocr_failures), len(unique), "; ".join(ocr_failures[:3]),
                     )
+                    final_ocr_label = "OCR частично недоступен — пропуск"
 
             if not run_vision:
                 # Stage 3 persists speech, extracted-frame OCR and the poster.
@@ -1784,27 +1823,43 @@ class ProcessingPipelineMixin:
                     "-> Передаю кадр видео в Vision",
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
-                description = await self.ai.describe_image(
-                    frame_path, context=frame_context, media_id=file_id,
-                    file_name=Path(path).name, is_final=False,
-                )
+                try:
+                    description = await self.ai.describe_image(
+                        frame_path, context=frame_context, media_id=file_id,
+                        file_name=Path(path).name, is_final=False,
+                    )
+                    description = normalize_llm_payload(
+                        description,
+                        file_name=Path(path).name,
+                        folder_name=Path(path).parent.name,
+                        default_media_type="видеозапись",
+                    )
+                    visual_text = ensure_str(description.get("description"), max_length=5000)
+                    if visual_text:
+                        descriptions.append(f"[{int(stamp)}s] {visual_text}")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as frame_error:
+                    logger.warning(
+                        "Vision failed for one video frame; keeping other evidence: media_id=%s file=%s timestamp=%s error=%s",
+                        file_id, Path(path).name, int(stamp), frame_error,
+                        exc_info=True,
+                    )
+                    continue
                 self.ai.trace(
                     "-> Vision вернула результат кадра",
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
-                description = normalize_llm_payload(
-                    description,
-                    file_name=Path(path).name,
-                    folder_name=Path(path).parent.name,
-                    default_media_type="видеозапись",
-                )
-                visual_text = ensure_str(description.get("description"), max_length=5000)
-                if visual_text:
-                    descriptions.append(f"[{int(stamp)}s] {visual_text}")
                 await self._pause_checkpoint()
 
             if not descriptions:
-                raise RuntimeError("Ollama Vision не вернула описание ни одного кадра. Проверь адрес Ollama и назначенную Vision-модель.")
+                descriptions.append(
+                    f"[visual fallback] {fallback_media_description(Path(path).name, Path(path).parent.name)}"
+                )
+                logger.warning(
+                    "No video frame received a Vision description; final summary will use metadata, OCR and Whisper: media_id=%s file=%s",
+                    file_id, Path(path).name,
+                )
 
             # The final text-model pass now has the complete evidence set:
             # timestamps, speech, on-screen OCR and per-frame visual descriptions.
