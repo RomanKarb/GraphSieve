@@ -75,7 +75,7 @@ def ensure_list_of_str(value, *, max_items=24, max_length=160) -> list[str]:
             if isinstance(preferred, (list, tuple, set)):
                 values = list(preferred)
             elif isinstance(preferred, str):
-                values = re.split(r"[,;\\n\\r|]+", preferred) if preferred else []
+                values = re.split(r"[,;\n\r|]+", preferred) if preferred else []
             elif preferred is not None:
                 values = [preferred]
             else:
