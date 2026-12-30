@@ -390,7 +390,7 @@ class OllamaService:
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
         if thinking_role == "vision":
-            generation_options["num_ctx"] = max(8192, int(generation_options.get("num_ctx") or 0))
+            generation_options["num_ctx"] = 8192
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
         else:
