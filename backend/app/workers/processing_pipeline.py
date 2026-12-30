@@ -970,6 +970,7 @@ class ProcessingPipelineMixin:
                         "groups":rich_groups,"group_names":group_names,
                         "ai_groups":[item["name"] for item in rich_groups if item["kind"]=="semantic"],
                         "location":location,"country":location["country"],"region":location["region"],
+                        "location_region":location["region"],
                         "city":location["city"],"location_label":location["label"],
                         "gps_lat":location["lat"],"gps_lon":location["lon"],
                         "taken_at":context_media.taken_at.isoformat() if context_media and context_media.taken_at else "",
