@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import logging
 import threading
+from contextlib import contextmanager
 from app.core.config import settings, resolve_data_path
 
 logger = logging.getLogger(__name__)
@@ -269,9 +270,7 @@ class GraphStore:
         self.database_path = ''
         self._lock = threading.RLock()
 
-    from contextlib import contextmanager as _contextmanager
-
-    @_contextmanager
+    @contextmanager
     def transaction(self):
         """Group graph node/edge updates into one atomic Kùzu transaction."""
         if not self.conn:
