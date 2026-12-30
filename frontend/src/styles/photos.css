@@ -169,3 +169,8 @@
   .bento-grid .photo-tile { border-radius: 6px; }
   .bento-grid .photo-tile-caption { padding: 22px 6px 6px; font-size: 9px; }
 }
+
+/* Compact Apple Photos-style Bento layout shared by Gallery and Timeline. */
+.bento-grid{display:grid;grid-template-columns:repeat(var(--bento-columns,5),minmax(0,1fr));grid-auto-rows:var(--bento-cell-size,160px);gap:var(--bento-gap,6px);width:100%;align-items:stretch}
+.bento-grid-item{min-width:0;min-height:0;overflow:hidden;border-radius:8px}
+.bento-grid-item>*{width:100%;height:100%;min-width:0;min-height:0}
