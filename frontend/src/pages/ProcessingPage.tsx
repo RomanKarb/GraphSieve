@@ -480,7 +480,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    </div>}
    {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
    {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
-   {stageIsAi&&<div className="ollama-live-widget">
+   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'))&&<div className="ollama-live-widget">
     <div className="ollama-live-heading">
      <div><b>{ollamaFileName||current.name||'Текущий файл'}</b><small>Потоковая генерация Ollama · {ollamaStartedAt!==null?'генерация выполняется':'ожидание генерации'}</small></div>
      <div className="ollama-live-stats">
