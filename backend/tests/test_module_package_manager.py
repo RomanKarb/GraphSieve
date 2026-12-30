@@ -87,8 +87,10 @@ class PytorchCudaStackTests(unittest.TestCase):
 
     def test_pinned_torch_stack_uses_pip_with_extra_pypi_index(self):
         fake = subprocess.CompletedProcess(args=['pip'], returncode=0, stdout='ok', stderr='')
-        with patch.object(modules.subprocess, 'run', return_value=fake) as run, \\
-             patch.object(modules, '_stream_process', return_value=fake) as stream:
+        with (
+            patch.object(modules.subprocess, 'run', return_value=fake) as run,
+            patch.object(modules, '_stream_process', return_value=fake) as stream,
+        ):
             result = modules._run_python_package_manager(
                 'install',
                 ['torch==2.8.0', 'torchvision==0.23.0', 'torchaudio==2.8.0'],
