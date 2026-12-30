@@ -96,16 +96,25 @@ class GraphStore:
             graph_path.rmdir()
             return graph_path, ''
         except OSError:
+            try:
+                has_legacy_entries = next(graph_path.iterdir(), None) is not None
+            except OSError:
+                has_legacy_entries = True
+
             candidate = graph_path.with_name(graph_path.name + '.kuzu')
             version = 1
             while candidate.exists() and candidate.is_dir():
                 candidate = graph_path.with_name(f'{graph_path.name}.v{version}.kuzu')
                 version += 1
 
+            if has_legacy_entries:
+                reason = 'Найдена непустая папка старой базы Kuzu'
+            else:
+                reason = 'Не удалось безопасно заменить папку по старому пути Kuzu'
             warning = (
-                f'Найдена непустая папка старой базы Kuzu: {graph_path}. '
-                f'Она сохранена без изменений. Для текущей версии используется файл {candidate}. '
-                'Старые данные не удалены, но не импортированы автоматически. '
+                f'{reason}: {graph_path}. Она сохранена без изменений. '
+                f'Для текущей версии используется файл {candidate}. '
+                'Данные старой папки не удалены и не импортированы автоматически. '
                 'При необходимости перестройте граф знаний из каталога SQLite.'
             )
             return candidate, warning
@@ -114,14 +123,17 @@ class GraphStore:
         try:
             if self.conn is not None:
                 return True
+            self.error = ''
+            self.warning = ''
+            self.database_path = ''
             import kuzu
             configured_path = resolve_data_path(settings.kuzu_path)
             configured_path.parent.mkdir(parents=True, exist_ok=True)
             graph_path, migration_warning = self._prepare_database_path(configured_path)
-            self.db = kuzu.Database(str(graph_path))
-            self.conn = kuzu.Connection(self.db)
             self.database_path = str(graph_path)
             self.warning = migration_warning
+            self.db = kuzu.Database(str(graph_path))
+            self.conn = kuzu.Connection(self.db)
             statements = [
                 "CREATE NODE TABLE IF NOT EXISTS Media(id STRING, path STRING, name STRING, description STRING, PRIMARY KEY(id))",
                 "CREATE NODE TABLE IF NOT EXISTS Topic(name STRING, PRIMARY KEY(name))",
