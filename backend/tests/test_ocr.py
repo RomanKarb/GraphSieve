@@ -340,9 +340,11 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(normalize_ocr_text(r"ЭЛЕКТРОННЫЙ\\nДОКУМЕНТ"), "ЭЛЕКТРОННЫЙ\nДОКУМЕНТ")
         self.assertEqual(normalize_ocr_text("первая\r\nвторая"), "первая\nвторая")
 
-    def test_ocr_resolution_preserves_a_1544_by_4277_ticket(self):
+    def test_maximum_ocr_resolution_keeps_ticket_within_4096px_edge(self):
         image = Image.new("RGB", (1544, 4277), "white")
-        self.assertEqual(_ensure_ocr_resolution(image).size, (1544, 4277))
+        prepared = _ensure_ocr_resolution(image)
+        self.assertLessEqual(max(prepared.size), 4096)
+        self.assertLessEqual(prepared.width * prepared.height, 8_000_000)
 
     def test_ocr_does_not_upscale_small_receipts(self):
         image = Image.new("RGB", (600, 900), "white")
@@ -363,7 +365,7 @@ class OCRTests(unittest.TestCase):
 
             prepared = open_media_image(source_path, "ocr")
             try:
-                self.assertEqual(prepared.size, (1544, 4277))
+                self.assertLessEqual(max(prepared.size), 4096)
                 self.assertLessEqual(prepared.width * prepared.height, 8_000_000)
             finally:
                 prepared.close()
@@ -371,7 +373,7 @@ class OCRTests(unittest.TestCase):
     def test_ocr_caps_long_edge_and_total_pixels(self):
         image = Image.new("RGB", (6000, 4000), "white")
         prepared = _ensure_ocr_resolution(image)
-        self.assertLessEqual(max(prepared.size), 4608)
+        self.assertLessEqual(max(prepared.size), 4096)
         self.assertLessEqual(prepared.width * prepared.height, 8_000_000)
 
     def test_narrow_ticket_is_not_needlessly_reduced_to_2560px(self):
