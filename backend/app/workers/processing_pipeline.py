@@ -1102,7 +1102,11 @@ class ProcessingPipelineMixin:
             try:
                 (resolve_data_path(settings.data_dir) / "analysis_previews" / f"{file_id}.jpg").unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.debug(
+                    "Could not remove legacy analysis preview sidecar for media_id=%s",
+                    file_id,
+                    exc_info=True,
+                )
         # Only report "completed" after semantic indexing and graph work have run.
         with SessionLocal() as complete_db:
             completed_media=complete_db.get(MediaFile,file_id)
@@ -1293,9 +1297,11 @@ class ProcessingPipelineMixin:
         """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
-        for old in frame_dir.glob('*.jpg'):
-            try: old.unlink()
-            except OSError: pass
+        for old in frame_dir.glob("*.jpg"):
+            try:
+                old.unlink()
+            except OSError:
+                logger.debug("Could not remove stale video frame %s", old, exc_info=True)
         frames=[]
         try:
             await self._pause_checkpoint()
@@ -1332,8 +1338,17 @@ class ProcessingPipelineMixin:
                         hashes.append(current)
                         unique.append((frame_path,stamp))
                     except Exception:
+                        logger.debug(
+                            "Could not hash video frame %s for duplicate detection; retaining it",
+                            frame_path,
+                            exc_info=True,
+                        )
                         unique.append((frame_path,stamp))
             except Exception:
+                logger.debug(
+                    "Perceptual image hashing is unavailable; retaining all extracted frames",
+                    exc_info=True,
+                )
                 unique=frames
 
             if not unique:
@@ -1516,11 +1531,15 @@ class ProcessingPipelineMixin:
         finally:
             # Temporary frame files are disposable. Do not retain hundreds of
             # extracted images when a user resets or a model call fails.
-            for frame_path,_stamp in frames:
-                try: Path(frame_path).unlink(missing_ok=True)
-                except OSError: pass
-            try: frame_dir.rmdir()
-            except OSError: pass
+            for frame_path, _stamp in frames:
+                try:
+                    Path(frame_path).unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Could not remove temporary video frame %s", frame_path, exc_info=True)
+            try:
+                frame_dir.rmdir()
+            except OSError:
+                logger.debug("Could not remove non-empty temporary frame directory %s", frame_dir, exc_info=True)
 
     async def _transcribe(self,path):
         engine = "Whisper"
