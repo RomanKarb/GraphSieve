@@ -50,6 +50,10 @@ class VectorStore:
         return (
             ("media_type", PayloadSchemaType.KEYWORD),
             ("people[].name", PayloadSchemaType.KEYWORD),
+            ("people_names", PayloadSchemaType.KEYWORD),
+            ("people_ids", PayloadSchemaType.KEYWORD),
+            ("group_ids", PayloadSchemaType.KEYWORD),
+            ("catalog", PayloadSchemaType.KEYWORD),
             ("location_region", PayloadSchemaType.KEYWORD),
             ("folder_name", PayloadSchemaType.KEYWORD),
             ("ai_groups", PayloadSchemaType.KEYWORD),
@@ -221,7 +225,7 @@ class VectorStore:
             )
         return True
 
-    def search(self, vector: list[float], limit=40):
+    def search(self, vector: list[float], limit=40, query_filter=None):
         if not self.client or not vector:
             return []
         name = self.collection_name
@@ -229,7 +233,12 @@ class VectorStore:
         with self._lock:
             if not self.client.collection_exists(name):
                 return []
-            return self.client.query_points(name, query=vector, limit=limit).points
+            return self.client.query_points(
+                collection_name=name,
+                query=vector,
+                limit=limit,
+                query_filter=query_filter,
+            ).points
 
     @property
     def visual_collection_name(self):
