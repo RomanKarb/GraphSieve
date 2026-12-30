@@ -1447,6 +1447,12 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             if event: db.delete(event)
     db.delete(catalog)
     db.commit()
+    try:
+        # The catalog has been deleted, so remove its AI hierarchy as well.
+        # Shared media rows remain in other catalog branches and are preserved.
+        processor.graph.clear_ai_clusters_for_catalog_paths([root])
+    except Exception as exc:
+        logger.warning("AI graph cleanup for catalog %s failed: %s", catalog_id, exc)
     watcher.refresh()
     from app.services.realtime import hub
     hub.publish_threadsafe({'type':'library.changed','reason':'catalog-data-deleted','catalogs':[],'files':[]})
