@@ -27,7 +27,7 @@ ImageHash>=5.0.3,<6
 scenedetect>=0.7.4,<0.8
 
 # Unified RapidOCR v3 + CUDA-enabled ONNX Runtime (CPU EP remains available for fallback).
-rapidocr>=3.10.0,<4
+rapidocr==3.10.0
 onnxruntime-gpu==1.20.1
 
 # Lightweight audio metadata and bounded acoustic analysis
