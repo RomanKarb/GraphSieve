@@ -33,7 +33,6 @@ class ProcessingStageBarrierTests(unittest.TestCase):
         records = {14: {
             1: self._record("completed"),
             2: self._record("completed"),
-            3: self._record("completed"),
             4: self._record("completed"),
             5: self._record("completed"),
         }}
