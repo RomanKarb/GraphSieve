@@ -72,7 +72,14 @@ def ensure_list_of_str(value, *, max_items=24, max_length=160) -> list[str]:
             values = []
         elif isinstance(value, dict):
             preferred = next((value.get(key) for key in ("items", "values", "tags", "objects", "names") if value.get(key) is not None), None)
-            values = preferred if preferred is not None else list(value.values())
+            if isinstance(preferred, (list, tuple, set)):
+                values = list(preferred)
+            elif isinstance(preferred, str):
+                values = re.split(r"[,;\\n\\r|]+", preferred) if preferred else []
+            elif preferred is not None:
+                values = [preferred]
+            else:
+                values = list(value.values())
         elif isinstance(value, (list, tuple, set)):
             values = list(value)
         elif isinstance(value, str):
@@ -1302,11 +1309,14 @@ class OllamaService:
                 # Ollama may return a parseable prefix while still reporting that
                 # generation hit its token limit. Retry once to avoid accepting
                 # a response that was truncated after a misleading valid prefix.
-                if meaningful and (last_done_reason != "length" or is_retry):
+                is_partial = ensure_str(result.get("_quality"), "complete") == "partial"
+                if meaningful and (last_done_reason != "length" or is_retry) and (not is_partial or is_retry):
                     result["_quality"] = ensure_str(result.get("_quality"), "complete")
                     return result
 
-                if not meaningful:
+                if is_partial:
+                    last_error = "Ответ содержит только частично восстановленные поля; выполняется компактный повтор."
+                elif not meaningful:
                     last_error = "JSON валиден, но не содержит описания, сцены, объектов, тегов или видимого текста."
                 elif last_done_reason == "length":
                     last_error = "Ollama завершила генерацию по лимиту токенов (done_reason=length)."
@@ -1340,11 +1350,11 @@ class OllamaService:
             # Transport/model failures are retained for the stage-level Chat healer.
             # Bad-but-present model text is saved as a partial result and never kills
             # the file's remaining indexing stages.
-            if last_generation_error and not ensure_str(last_raw):
+            if not ensure_str(last_raw):
                 raise VisionAnalysisError(
                     message,
                     raw_response=last_raw,
-                    error_kind="generation",
+                    error_kind="generation" if last_generation_error else "empty_response",
                 )
 
             salvage = self.parse_json(last_raw, strict=False) if ensure_str(last_raw) else {}
@@ -1430,21 +1440,21 @@ class OllamaService:
             if score is None:
                 if '"adult_content"' not in raw and "'adult_content'" not in raw:
                     raise RuntimeError("Ollama Vision не вернула nsfw_score.")
-                score = 90 if bool(data.get("adult_content")) else 0
-            confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
-            try:
-                confidence = float(confidence or 0)
-                if confidence > 1:
-                    confidence /= 100.0
-            except (TypeError, ValueError):
-                confidence = 0.0
+                score = 90 if ensure_bool(data.get("adult_content"), False) else 0
+            score = ensure_float(score, 0.0, minimum=0.0, maximum=100.0)
+            confidence = ensure_float(
+                data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0))),
+                0.0,
+                minimum=0.0,
+                maximum=1.0,
+            )
             if not 0.0 < confidence <= 1.0:
                 raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
             return {
-                "score": max(0.0, min(100.0, float(score))),
+                "score": score,
                 "confidence": confidence,
-                "category": str(data.get("category") or "unknown").strip().casefold(),
-                "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
+                "category": ensure_str(data.get("category"), "unknown", 80).casefold(),
+                "reason": ensure_str(data.get("reason") or data.get("adult_reason"), max_length=500),
             }
         finally:
             del encoded
