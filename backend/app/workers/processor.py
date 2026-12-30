@@ -211,7 +211,7 @@ class Processor(ProcessingPipelineMixin):
                             self.current = {
                                 "stage": "waiting_for_hashes",
                                 "stage_index": 1,
-                                "stage_total": 7,
+                                "stage_total": 8,
                                 "stage_label": "Подготовка файлов · приоритетное хеширование",
                                 "hash_pending": int(hash_counts.get("pending", 0)),
                                 "hash_processing": int(hash_counts.get("processing", 0)),
@@ -227,9 +227,9 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "stage_blocked",
                         "stage_index": blocked_stage,
-                        "stage_total": 7,
+                        "stage_total": 8,
                         "progress": 0,
-                        "stage_label": f"Ошибка: этап {blocked_stage}/7 заблокирован",
+                        "stage_label": f"Ошибка: этап {blocked_stage}/8 заблокирован",
                         "job_id": stage_barrier.get("blocked_job_id"),
                         "file_id": stage_barrier.get("blocked_file_id"),
                         "name": stage_barrier.get("blocked_name", ""),
@@ -239,7 +239,7 @@ class Processor(ProcessingPipelineMixin):
                         "warning": (
                             f"{stage_barrier.get('blocked_name', 'Файл')}: "
                             f"{stage_barrier.get('blocked_error', 'Ошибка этапа')}. "
-                            f"Этап {blocked_stage + 1}/7 заблокирован до исправления ошибки."
+                            f"Этап {blocked_stage + 1}/8 заблокирован до исправления ошибки."
                         ),
                         "blocked_count": blocked_count,
                     }
@@ -249,8 +249,8 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "stage_barrier_wait",
                         "stage_index": int(stage_barrier["stage_index"]),
-                        "stage_total": 7,
-                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/7",
+                        "stage_total": 8,
+                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/8",
                         "catalog_id": active_catalog_id,
                     }
                     await asyncio.sleep(1.0)
@@ -260,7 +260,7 @@ class Processor(ProcessingPipelineMixin):
                     stage_log_signature = (active_catalog_id, stage_target)
                     if stage_log_signature != self._last_logged_catalog_stage:
                         logger.info(
-                            "Каталог %s: начат этап %s/7",
+                            "Каталог %s: начат этап %s/8",
                             active_catalog_id if active_catalog_id is not None else "без выбранного каталога",
                             stage_target,
                         )
@@ -284,7 +284,7 @@ class Processor(ProcessingPipelineMixin):
 
                 model_stage_required = stage_target >= 4
                 if has_pending_ai and model_stage_required and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
-                    self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
+                    self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 8,
                                     "stage_label": "Ожидание восстановления Ollama",
                                     "warning": self.ollama_blocked_reason,
                                     "catalog_id": active_catalog_id}
@@ -309,7 +309,7 @@ class Processor(ProcessingPipelineMixin):
                         self.ollama_blocked_reason = str(exc)[:1000]
                         self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
                         self.ollama_preflight_at = self.ollama_retry_at
-                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
+                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 8,
                                         "stage_label": "Ollama недоступна — AI-очередь приостановлена",
                                         "warning": self.ollama_blocked_reason,
                                         "catalog_id": active_catalog_id}
@@ -328,10 +328,10 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "waiting_for_resources",
                             "stage_index": stage_target,
-                            "stage_total": 7,
+                            "stage_total": 8,
                             "progress": 0,
                             "resources": resource_state,
-                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/7",
+                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/8",
                             "catalog_id": active_catalog_id,
                         }
                         await asyncio.sleep(wait_seconds)
@@ -379,7 +379,7 @@ class Processor(ProcessingPipelineMixin):
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/8"}
                 try:
                     await self.process(file_id, job_id, start_stage=start_stage, end_stage=stage_target)
                     with SessionLocal() as completed_db:
@@ -406,12 +406,12 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_barrier_wait" if waiting_for_active else "stage_queue_wait",
                             "stage_index": next_index,
-                            "stage_total": 7,
+                            "stage_total": 8,
                             "progress": 0,
                             "stage_label": (
-                                f"Этап {next_index}/7 · ожидание завершения текущих файлов"
+                                f"Этап {next_index}/8 · ожидание завершения текущих файлов"
                                 if waiting_for_active else
-                                f"Этап {next_index}/7 · ожидание следующего файла"
+                                f"Этап {next_index}/8 · ожидание следующего файла"
                             ),
                             "catalog_id": queued_catalog_id,
                         }
@@ -419,7 +419,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "catalog_completed",
                             "stage_index": 7,
-                            "stage_total": 7,
+                            "stage_total": 8,
                             "progress": 100,
                             "stage_label": "AI-конвейер каталога завершён",
                             "catalog_id": queued_catalog_id,
@@ -535,11 +535,11 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_retry_wait" if retryable else "stage_blocked",
                             "stage_index": stage_index,
-                            "stage_total": 7,
+                            "stage_total": 8,
                             "progress": 0,
                             "stage_label": (
-                                f"Ошибка этапа {stage_index}/7 · повтор через {retry_delay} сек."
-                                if retryable else f"Ошибка: этап {stage_index}/7 остановлен"
+                                f"Ошибка этапа {stage_index}/8 · повтор через {retry_delay} сек."
+                                if retryable else f"Ошибка: этап {stage_index}/8 остановлен"
                             ),
                             "job_id": job_id,
                             "file_id": file_id,
@@ -552,7 +552,7 @@ class Processor(ProcessingPipelineMixin):
                         }
                         if retryable:
                             logger.warning(
-                                "Ошибка обработки файла %s на этапе %s/7; попытка %s/3, повтор через %s сек.: %s",
+                                "Ошибка обработки файла %s на этапе %s/8; попытка %s/3, повтор через %s сек.: %s",
                                 Path(queued_path).name or file_id,
                                 stage_index,
                                 attempt_number,
@@ -562,7 +562,7 @@ class Processor(ProcessingPipelineMixin):
                             )
                         else:
                             logger.error(
-                                "Обработка файла %s остановлена на этапе %s/7 после исчерпания попыток: %s",
+                                "Обработка файла %s остановлена на этапе %s/8 после исчерпания попыток: %s",
                                 Path(queued_path).name or file_id,
                                 stage_index,
                                 error_text,

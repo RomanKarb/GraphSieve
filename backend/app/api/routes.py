@@ -1615,6 +1615,76 @@ def rebuild_missing_hashes(
     }
 
 
+@router.get('/queue/hash-jobs')
+def hash_jobs(
+    offset:int=Query(0,ge=0),
+    limit:int=Query(100,ge=1,le=500),
+    status_filter:str|None=None,
+    catalog_id:int|None=Query(None,ge=1),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Return paginated hash-queue details for the processing dashboard."""
+    allowed_statuses={None,'pending','processing','done','failed','cancelled'}
+    if status_filter not in allowed_statuses:
+        raise HTTPException(400,'Недопустимый статус задания хеширования.')
+
+    query=select(HashJob).join(MediaFile,MediaFile.id==HashJob.file_id).where(
+        MediaFile.is_missing.is_(False)
+    )
+    if catalog_id is not None:
+        catalog=db.get(Catalog,catalog_id)
+        if not catalog:
+            raise HTTPException(404,'Каталог не найден.')
+        if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
+            raise HTTPException(403,'Нет доступа к этому каталогу.')
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            query=query.where(scope_filter)
+    elif actor.role!='owner':
+        protected_catalogs=db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        allowed_filters=[
+            catalog_path_filter(db,item.id)
+            for item in protected_catalogs
+            if not _has_adult_marker(item.path,item.name)
+        ]
+        if allowed_filters:
+            query=query.where(or_(*allowed_filters))
+        else:
+            query=query.where(False)
+    if status_filter:
+        query=query.where(HashJob.status==status_filter)
+
+    filtered=query.subquery()
+    total=int(db.scalar(select(func.count()).select_from(filtered)) or 0)
+    rows=db.execute(
+        query.order_by(HashJob.id.desc()).offset(offset).limit(limit)
+    ).all()
+    items=[]
+    for job, in rows:
+        media=db.get(MediaFile,job.file_id)
+        if not media:
+            continue
+        state=media_adult_state(db,media,actor,_current_session(request))
+        if state=='forbidden':
+            continue
+        items.append({
+            'id':job.id,'file_id':job.file_id,
+            'file':'Контент 18+' if state=='locked' else media.name,
+            'path':'' if state=='locked' else media.path,
+            'status':job.status,'stage':'hashing',
+            'error':'' if state=='locked' else job.error,
+            'attempts':job.attempts,
+            'updated_at':job.updated_at.isoformat() if job.updated_at else None,
+        })
+    return {
+        'items':items,'total':total,'offset':offset,'limit':limit,
+        'has_more':offset+len(rows)<total,
+        'status_filter':status_filter,'catalog_id':catalog_id,
+    }
+
+
 @router.get('/queue/hash-errors')
 def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     total=int(db.scalar(select(func.count(HashJob.id)).where(HashJob.status=='failed')) or 0)
@@ -2073,34 +2143,85 @@ def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin)
 
 
 @router.get('/jobs')
-def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),status_filter:str|None=None,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    # Return true aggregate counts plus a bounded page; optional status filtering
-    # powers the dedicated error inspector without fetching the entire queue.
+def jobs(
+    offset:int=Query(0,ge=0),
+    limit:int=Query(100,ge=1,le=500),
+    status_filter:str|None=None,
+    catalog_id:int|None=Query(None,ge=1),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    # The dashboard describes the current state of each file, not its historical
+    # retry records. Use only the newest Job row per media file for counts and pages.
     allowed_statuses={None,'queued','processing','completed','error','cancelled'}
     if status_filter not in allowed_statuses:
         raise HTTPException(400,'Недопустимый фильтр статуса задачи.')
-    base_query=select(Job)
-    count_query=select(func.count(Job.id))
-    grouped_query=db.query(Job.status,func.count(Job.id))
+
+    latest_jobs=(
+        select(func.max(Job.id).label("job_id"))
+        .group_by(Job.file_id)
+        .subquery()
+    )
+    base_query=(
+        select(Job)
+        .join(latest_jobs,Job.id==latest_jobs.c.job_id)
+        .join(MediaFile,MediaFile.id==Job.file_id)
+        .where(MediaFile.is_missing.is_(False))
+    )
+    if catalog_id is not None:
+        catalog=db.get(Catalog,catalog_id)
+        if not catalog:
+            raise HTTPException(404,'Каталог не найден.')
+        if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
+            raise HTTPException(403,'Нет доступа к этому каталогу.')
+        scope_filter=catalog_path_filter(db,catalog_id)
+        if scope_filter is not None:
+            base_query=base_query.where(scope_filter)
+    elif actor.role!='owner':
+        protected_catalogs=db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        allowed_filters=[
+            catalog_path_filter(db,item.id)
+            for item in protected_catalogs
+            if not _has_adult_marker(item.path,item.name)
+        ]
+        if allowed_filters:
+            base_query=base_query.where(or_(*allowed_filters))
+        else:
+            base_query=base_query.where(False)
+
     if status_filter:
         base_query=base_query.where(Job.status==status_filter)
-        count_query=count_query.where(Job.status==status_filter)
-        grouped_query=grouped_query.filter(Job.status==status_filter)
-    total=int(db.scalar(count_query) or 0)
-    counts={str(status):int(count) for status,count in grouped_query.group_by(Job.status).all()}
+    filtered_query=base_query.subquery()
+    total=int(db.scalar(select(func.count()).select_from(filtered_query)) or 0)
+    counts={
+        str(status):int(count)
+        for status,count in db.execute(
+            select(filtered_query.c.status,func.count()).group_by(filtered_query.c.status)
+        ).all()
+    }
     output=[]
     rows=db.scalars(base_query.order_by(Job.id.desc()).offset(offset).limit(limit)).all()
-    for j in rows:
-        f=db.get(MediaFile,j.file_id)
-        if not f: continue
-        state=media_adult_state(db,f,actor,_current_session(request))
-        if state=='forbidden': continue
-        output.append({"id":j.id,"file_id":j.file_id,"file":"Контент 18+" if state=='locked' else f.name,
-                       "path":"" if state=='locked' else f.path,"status":j.status,"stage":j.stage,
-                       "error":"" if state=='locked' else j.error,"attempts":j.attempts,
-                       "updated_at":j.updated_at.isoformat() if j.updated_at else None})
-    return {"items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,
-            "has_more":offset+len(rows)<total,"status_filter":status_filter}
+    for job in rows:
+        media=db.get(MediaFile,job.file_id)
+        if not media:
+            continue
+        state=media_adult_state(db,media,actor,_current_session(request))
+        if state=='forbidden':
+            continue
+        output.append({
+            "id":job.id,"file_id":job.file_id,
+            "file":"Контент 18+" if state=='locked' else media.name,
+            "path":"" if state=='locked' else media.path,
+            "status":job.status,"stage":job.stage,
+            "error":"" if state=='locked' else job.error,
+            "attempts":job.attempts,
+            "updated_at":job.updated_at.isoformat() if job.updated_at else None,
+        })
+    return {
+        "items":output,"total":total,"offset":offset,"limit":limit,"counts":counts,
+        "has_more":offset+len(rows)<total,"status_filter":status_filter,"catalog_id":catalog_id,
+    }
 
 @router.post('/jobs/{job_id}/retry')
 def retry_job(job_id:int,db:Session=Depends(get_db)):
@@ -2124,7 +2245,7 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
     db.commit()
     processor.resume()
     processor.start()
-    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/7."}
+    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/8."}
 
 @router.post('/processing/restart-current')
 def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
@@ -2147,7 +2268,7 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
         'job_id':current['job_id'],
         'file_id':current['file_id'],
         'file':current['name'],
-        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/7."
+        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/8."
     }
 
 
@@ -2394,29 +2515,93 @@ def processing_stage_summary(
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(processed * 100 / total) if total else 100,
         })
-    # Stage 8: independent YuNet/SFace face worker, scoped to this catalog.
-    face_query = select(FaceScanJob.status, func.count(FaceScanJob.id)).join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+    # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
+    # including files that have not yet been added to FaceScanJob.
+    face_media_filters = (
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+        MediaFile.media_type.in_(("image", "video")),
+    )
+    face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
+    if scope_filter is not None:
+        face_media_query = face_media_query.where(scope_filter)
+    face_total = int(db.scalar(face_media_query) or 0)
+
+    face_query = (
+        select(FaceScanJob.status, func.count(FaceScanJob.id))
+        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+        .where(*face_media_filters)
+    )
     if scope_filter is not None:
         face_query = face_query.where(scope_filter)
-    face_counts = {str(state): int(count) for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()}
-    region_query = select(FaceRegion.status, func.count(FaceRegion.id)).join(MediaFile, FaceRegion.file_id == MediaFile.id)
+    face_counts = {
+        str(state): int(count)
+        for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()
+    }
+    region_query = (
+        select(FaceRegion.status, func.count(FaceRegion.id))
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters)
+    )
     if scope_filter is not None:
         region_query = region_query.where(scope_filter)
-    region_counts = {str(state): int(count) for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()}
-    face_total = sum(face_counts.values())
-    face_done = face_counts.get("completed", 0)
-    face_pending = face_counts.get("pending", 0)
-    face_processing = face_counts.get("processing", 0)
-    face_errors = face_counts.get("error", 0)
+    region_counts = {
+        str(state): int(count)
+        for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
+    }
+
+    scan_file_query = (
+        select(FaceScanJob.file_id, FaceScanJob.status)
+        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+        .where(*face_media_filters)
+    )
+    if scope_filter is not None:
+        scan_file_query = scan_file_query.where(scope_filter)
+    scan_file_states = db.execute(scan_file_query).all()
+
+    detected_region_query = (
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "detected")
+    )
+    if scope_filter is not None:
+        detected_region_query = detected_region_query.where(scope_filter)
+    detected_file_ids = set(db.scalars(detected_region_query).all())
+
+    error_region_query = (
+        select(FaceRegion.file_id)
+        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+        .where(*face_media_filters, FaceRegion.status == "error")
+    )
+    if scope_filter is not None:
+        error_region_query = error_region_query.where(scope_filter)
+    region_error_file_ids = set(db.scalars(error_region_query).all())
+
+    scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
+    scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
+    face_processing_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "processing"}
+    # A detection pass alone is not full completion: any un-vectorized or failed
+    # SFace region keeps its source file unfinished in stage 8.
+    face_error_file_ids = scan_error_file_ids | region_error_file_ids
+    face_done_file_ids = {
+        file_id for file_id, status in scan_status_by_file.items()
+        if status == "completed"
+        and file_id not in detected_file_ids
+        and file_id not in region_error_file_ids
+    }
+    face_done = len(face_done_file_ids)
+    face_processing = len(face_processing_file_ids)
+    face_errors = len(face_error_file_ids)
+    face_pending = max(0, face_total - face_done - face_processing - face_errors)
     face_status = face_worker.status()
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
         "description": "Обнаружение, выравнивание, построение 128D-векторов и группировка лиц по людям.",
         "total": face_total, "completed": face_done, "skipped": 0, "processed": face_done,
         "verified": face_done, "unverified": 0,
-        "remaining": face_pending + face_processing + face_errors,
+        "remaining": max(0, face_total - face_done),
         "queued": face_pending, "processing": face_processing, "errors": face_errors,
-        "progress": round(face_done * 100 / face_total) if face_total else 100,
+        "progress": round(face_done * 100 / face_total) if face_total else 0,
         "detected_faces": region_counts.get("detected", 0),
         "clustered_faces": region_counts.get("clustered", 0),
         "models_ready": bool(face_status.get("models", {}).get("ready")),
@@ -2566,7 +2751,7 @@ def restart_catalog_from_stage(
         "message": (
             f"Повторно поставлено {queued} файлов. "
             f"Задачи без достоверной истории этапов ({legacy_restarted_from_one}) запущены с этапа 1; "
-            f"остальные продолжаются с этапа {stage_index}/7. "
+            f"остальные продолжаются с этапа {stage_index}/8. "
             f"Свежая очередь ({left_at_stage_one}) остаётся на этапе 1."
         )
     }
@@ -2587,14 +2772,32 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
     if display_current and current_catalog:
         display_current={**display_current,'catalog_id':current_catalog.id,'catalog_name':current_catalog.name}
     output=[]
+    latest_jobs=(
+        select(func.max(Job.id).label("job_id"))
+        .group_by(Job.file_id)
+        .subquery()
+    )
     catalogs=db.scalars(select(Catalog).order_by(Catalog.id.asc())).all()
     for catalog in catalogs:
         if actor.role!='owner' and _has_adult_marker(catalog.path,catalog.name):
             continue
         scope_filter=catalog_path_filter(db,catalog.id)
         media_total=int(db.scalar(select(func.count(MediaFile.id)).where(scope_filter,MediaFile.is_missing.is_(False))) or 0)
-        hash_rows=db.query(HashJob.status,func.count(HashJob.id)).join(MediaFile,HashJob.file_id==MediaFile.id).filter(scope_filter).group_by(HashJob.status).all()
-        ai_rows=db.query(Job.status,func.count(Job.id)).join(MediaFile,Job.file_id==MediaFile.id).filter(scope_filter).group_by(Job.status).all()
+        hash_rows=(
+            db.query(HashJob.status,func.count(HashJob.id))
+            .join(MediaFile,HashJob.file_id==MediaFile.id)
+            .filter(scope_filter,MediaFile.is_missing.is_(False))
+            .group_by(HashJob.status)
+            .all()
+        )
+        ai_rows=(
+            db.query(Job.status,func.count(Job.id))
+            .join(latest_jobs,Job.id==latest_jobs.c.job_id)
+            .join(MediaFile,Job.file_id==MediaFile.id)
+            .filter(scope_filter,MediaFile.is_missing.is_(False))
+            .group_by(Job.status)
+            .all()
+        )
         hash_counts={str(status):int(count) for status,count in hash_rows}
         ai_counts={str(status):int(count) for status,count in ai_rows}
         is_selected=int(active_catalog_id or 0)==catalog.id
@@ -2617,10 +2820,17 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
         current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
 
-        stage_jobs=db.query(Job,MediaFile).join(MediaFile,Job.file_id==MediaFile.id).filter(
-            scope_filter,
-            Job.status.in_(("queued","error","processing"))
-        ).all()
+        stage_jobs=(
+            db.query(Job,MediaFile)
+            .join(latest_jobs,Job.id==latest_jobs.c.job_id)
+            .join(MediaFile,Job.file_id==MediaFile.id)
+            .filter(
+                scope_filter,
+                MediaFile.is_missing.is_(False),
+                Job.status.in_(("queued","error","processing"))
+            )
+            .all()
+        )
         stage_candidates=[
             (_resume_stage_for_job(db,stage_job,stage_media),stage_job,stage_media)
             for stage_job,stage_media in stage_jobs
@@ -2636,9 +2846,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
                 blocked_name=blocked[0][2].name
                 blocked_job_id=int(blocked[0][1].id)
                 blocked_error=str(blocked[0][1].error or "Ошибка этапа")[:1200]
-                stage_label=f"Этап {stage_index}/7 заблокирован ошибкой"
+                stage_label=f"Этап {stage_index}/8 заблокирован ошибкой"
             else:
-                stage_label=f"Этап {stage_index}/7: ожидает обработки"
+                stage_label=f"Этап {stage_index}/8: ожидает обработки"
         else:
             stage_index=1 if hash_counts.get('pending',0)>0 else 7
             stage_label='Подготовка файлов · хеширование' if stage_index==1 else 'Очередь завершена'
@@ -2681,15 +2891,21 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
             'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
             'current_path':current_item.get('path') or '',
-            'current_stage':current_stage,'stage_index':stage_index,'stage_total':7,'stage_label':stage_label,
+            'current_stage':current_stage,'stage_index':stage_index,'stage_total':8,'stage_label':stage_label,
             'stage_progress':int(current_item.get('progress') or 0) if is_current else 0,
             'ai_current_file':ai_current.get('name') if ai_is_current else '',
             'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
         })
+    current_payload={k:v for k,v in display_current.items() if k not in {'resources'}}
+    if current_payload:
+        current_payload['stage_total']=8
+    ai_current_payload={k:v for k,v in ai_current.items() if k not in {'resources'}}
+    if ai_current_payload:
+        ai_current_payload['stage_total']=8
     return {'items':output,'active_catalog_id':active_catalog_id,'current_catalog_id':current_catalog_id,
-            'current':{k:v for k,v in display_current.items() if k not in {'resources'}},
+            'current':current_payload,
             'current_catalog':({'id':current_catalog.id,'name':current_catalog.name,'path':current_catalog.path} if current_catalog else None),
-            'ai_current':{k:v for k,v in ai_current.items() if k not in {'resources'}},
+            'ai_current':ai_current_payload,
             'hash_current':{k:v for k,v in hash_current.items() if k not in {'resources'}},
             'paused':bool(processor.paused or hash_worker.paused)}
 

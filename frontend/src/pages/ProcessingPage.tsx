@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {useEffect,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2,AlertCircle,Cpu,Zap,Shield} from 'lucide-react';
+import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2,AlertCircle,Cpu,Shield} from 'lucide-react';
 import {api} from '../lib/api';
 
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',error:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty,Stat}:any){
@@ -23,6 +23,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const [controllerPaused,setControllerPaused]=useState(!!status.paused);
  const [errorOpen,setErrorOpen]=useState(false);
  const [errorKind,setErrorKind]=useState<'ai'|'hash'>('ai');
+ const [errorTitle,setErrorTitle]=useState('Ошибки AI-анализа');
+ const [errorStatus,setErrorStatus]=useState('error');
+ const [errorCatalogId,setErrorCatalogId]=useState<number|null>(null);
  const [errorItems,setErrorItems]=useState<any[]>([]);
  const [errorTotal,setErrorTotal]=useState(0);
  const [errorLoading,setErrorLoading]=useState(false);
@@ -93,20 +96,39 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   return()=>observer.disconnect();
  },[hasMore,loadingMore,jobs.length]);
 
- const openErrors=async(kind:'ai'|'hash')=>{
-  setErrorKind(kind);setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
+ const openQueueDetails=async(statusFilter:string,title:string)=>{
+  const catalogId=Number(activeCatalog?.id||0)||null;
+  setErrorKind('ai');setErrorTitle(title);setErrorStatus(statusFilter);setErrorCatalogId(catalogId);
+  setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
   try{
-   const page=kind==='ai'?await api.jobs(0,200,'error'):await api.hashErrors(0,200);
+   const page=await api.jobs(0,200,statusFilter,catalogId||undefined);
    setErrorItems(page.items||[]);
    setErrorTotal(Number(page.total||0));
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
  };
+ const openHashDetails=async(statusFilter:string,title:string)=>{
+  const catalogId=Number(activeCatalog?.id||0)||null;
+  setErrorKind('hash');setErrorTitle(title);setErrorStatus(statusFilter);setErrorCatalogId(catalogId);
+  setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
+  try{
+   const page=await api.hashJobs(0,200,statusFilter,catalogId||undefined);
+   setErrorItems(page.items||[]);
+   setErrorTotal(Number(page.total||0));
+   setErrorMore(!!page.has_more);
+  }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
+ };
+ const openErrors=async(kind:'ai'|'hash')=>{
+  if(kind==='ai')return openQueueDetails('error','Ошибки AI-анализа');
+  return openHashDetails('failed','Ошибки хеширования');
+ };
  const loadMoreErrors=async()=>{
   if(errorLoading||!errorMore)return;
   setErrorLoading(true);
   try{
-   const page=errorKind==='ai'?await api.jobs(errorItems.length,200,'error'):await api.hashErrors(errorItems.length,200);
+   const page=errorKind==='ai'
+    ?await api.jobs(errorItems.length,200,errorStatus,errorCatalogId||undefined)
+    :await api.hashJobs(errorItems.length,200,errorStatus,errorCatalogId||undefined);
    setErrorItems(v=>[...v,...(page.items||[])]);
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
@@ -114,7 +136,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const retryError=async(id:number)=>{
   try{
    const result=await api.retryJob(id);
-   notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/7`);
+   notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/8`);
    if(errorOpen)await openErrors('ai');
    await load();
   }catch(e:any){notify(e.message)}
@@ -150,7 +172,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   const currentFile=snapshot.name||'текущий файл';
   const expectedJobId=Number(snapshot.job_id||0);
   if(!expectedJobId){notify('Не удалось определить ID текущей AI-задачи. Обнови страницу.');return}
-  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/7? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
+  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/8? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
   try{
    const result=await api.restartCurrentAnalysis(expectedJobId);
    notify(result.message||'Текущий файл сброшен и возвращён в начало очереди');
@@ -187,11 +209,11 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
  const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
- const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||7);
+ const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
-  &&Number(current.stage_index||0)>0&&Number(current.stage_total||7)===7
+  &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
  );
  const stageIsBlocked=current.stage==='stage_blocked';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
@@ -201,13 +223,13 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
  const stageTitle=stageIsBlocked
-  ? `Ошибка: этап ${currentStageIndex||1}/7 остановлен`
+  ? `Ошибка: этап ${currentStageIndex||1}/8 остановлен`
   : stageIsRetryWait
-   ? `Этап ${currentStageIndex||1}/7 · ожидается повтор`
+   ? `Этап ${currentStageIndex||1}/8 · ожидается повтор`
    : stageIsQueueWait
-    ? `Этап ${currentStageIndex||1}/7 · очередь следующего файла`
+    ? `Этап ${currentStageIndex||1}/8 · очередь следующего файла`
     : stageIsBarrierWait
-     ? `Этап ${currentStageIndex||1}/7 · ожидание остальных файлов`
+     ? `Этап ${currentStageIndex||1}/8 · ожидание остальных файлов`
      : stageIsCatalogCompleted
       ? 'AI-конвейер каталога завершён'
       : stageIsOllama
@@ -254,7 +276,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   const candidates=Number(chosen?.processed??0)+Number(chosen?.unverified??0)+Number(chosen?.errors??0);
   const prompt=selectedStage===8
    ? `Повторно запустить умное распознавание лиц (YuNet + SFace) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; существующие профили и ручные подтверждения сохраняются.`
-   : `Повторно обработать ${candidates} файлов с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1.`;
+   : `Повторно обработать ${candidates} файлов с этапа ${selectedStage}/8 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1.`;
   if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
   try{
@@ -280,16 +302,16 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    </div>
    {stageIsAi&&activeCatalog?
     <div className="stats-grid compact-stats">
-     <Stat label="Ожидают AI" value={activeCatalog.ai_queued??0} sub="В очереди текущего каталога" icon={HardDrive}/>
-     <Stat label="В работе AI" value={activeCatalog.ai_processing??0} sub="Активные AI-задачи" icon={Cpu} color="orange"/>
-     <Stat label="Завершено AI" value={activeCatalog.ai_completed??0} sub={`Из ${activeCatalog.total??0} файлов каталога`} icon={CheckCircle2} color="green"/>
+     <Stat label="Ожидают AI" value={activeCatalog.ai_queued??0} sub="В очереди текущего каталога · нажми для списка" icon={HardDrive} onClick={()=>openQueueDetails('queued','AI-задачи в очереди')}/>
+     <Stat label="В работе AI" value={activeCatalog.ai_processing??0} sub="Активные AI-задачи · нажми для списка" icon={Cpu} color="orange" onClick={()=>openQueueDetails('processing','AI-задачи в работе')}/>
+     <Stat label="Завершено AI" value={activeCatalog.ai_completed??0} sub={`Из ${activeCatalog.total??0} файлов каталога · нажми для списка`} icon={CheckCircle2} color="green" onClick={()=>openQueueDetails('completed','Завершённые AI-задачи')}/>
      <Stat label="Ошибки AI" value={activeCatalog.ai_error??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('ai')}/>
     </div>:
     <div className="stats-grid compact-stats">
-     <Stat label="Ожидают хеширования" value={hashCounts.pending??0} sub="Очередь SQLite" icon={HardDrive}/>
-     <Stat label="Хешируются" value={hashCounts.processing??0} sub="XXH3 + SHA-256 · CPU" icon={Shield} color="orange"/>
-     <Stat label="Проверено" value={hashCounts.done??0} sub="Содержимое идентифицировано" icon={CheckCircle2} color="green"/>
-     <Stat label="Ошибки хеширования" value={hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
+     <Stat label="Ожидают хеширования" value={activeCatalog?.hash_pending??hashCounts.pending??0} sub="В очереди выбранного каталога · нажми для списка" icon={HardDrive} onClick={()=>openHashDetails('pending','Ожидают хеширования')}/>
+     <Stat label="Хешируются" value={activeCatalog?.hash_processing??hashCounts.processing??0} sub="XXH3 + SHA-256 · нажми для списка" icon={Shield} color="orange" onClick={()=>openHashDetails('processing','Хешируются сейчас')}/>
+     <Stat label="Проверено" value={activeCatalog?.hash_done??hashCounts.done??0} sub="Содержимое идентифицировано · нажми для списка" icon={CheckCircle2} color="green" onClick={()=>openHashDetails('done','Проверенные файлы')}/>
+     <Stat label="Ошибки хеширования" value={activeCatalog?.hash_failed??hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
     </div>}
    {stageIsAi&&<div className="processing-stage-meta">
     <span>Текущий этап: <b>{current.stage_label||statusLabel(current.stage)}</b></span>
@@ -352,7 +374,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    {current.stage&&<div className="current-task">
     <div className="progress-meta">
      <span>Текущий этап: {current.stage_label||statusLabel(current.stage)}</span>
-     <b>{currentStageIndex?currentStageIndex+'/7':statusLabel(current.stage)}</b>
+     <b>{currentStageIndex?currentStageIndex+'/8':statusLabel(current.stage)}</b>
     </div>
     <div className={`progress-track ${paused&&current.waiting_for_pause?'paused-progress':''}`}><i style={{width:currentProgress+'%'}}/></div>
     <small className="muted">Счётчик этапов показывает реальный шаг конвейера. Процент — доля пройденных этапов, а не оценка времени.</small>
@@ -368,8 +390,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Здесь отображаются только каталоги в очереди, на паузе или заблокированные ошибкой. Активно обрабатываемый каталог показан только в верхней карточке."/>:queuedCatalogs.map((c:any)=>{
      const queueCount=Number(c.hash_pending||0)+Number(c.hash_processing||0)+Number(c.ai_queued||0)+Number(c.ai_processing||0);
      const done=Number(c.ai_completed||0);
-     const stageIndex=Math.max(1,Math.min(7,Number(c.stage_index||1)));
-     const barWidth=stageIndex/7*100;
+     const stageIndex=Math.max(1,Math.min(8,Number(c.stage_index||1)));
+     const barWidth=stageIndex/8*100;
      const stateLabel=c.paused?'На паузе':c.is_blocked?'Ошибка этапа':'Ожидает запуска';
      return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
       <div className="catalog-icon"><FolderOpen size={18}/></div>
@@ -381,7 +403,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
         <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_processing||0} в работе · {c.ai_error||0} ошибок</span>
        </div>
        {(queueCount>0||c.has_errors)&&<div className="catalog-current-stage">
-        <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/7</b></div>
+        <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/8</b></div>
         <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
         {c.is_blocked&&<small style={{display:'block',marginTop:7,color:'var(--danger,#ef4444)',overflowWrap:'anywhere'}}><b>{c.blocked_file||'Ошибка этапа'}:</b> {c.blocked_error||'Этап остановлен'}</small>}
        </div>}
@@ -396,13 +418,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      </div>
     })}
    </div>
-  </div>
-
-  <div className="stats-grid compact-stats">
-   <Stat label="В очереди AI" value={counts.queued} sub="Все ожидающие задачи" icon={Activity}/>
-   <Stat label="В работе" value={counts.processing} sub="Активные задачи" icon={Zap} color="orange"/>
-   <Stat label="Завершено" value={counts.completed} sub="Полный анализ и индексация" icon={CheckCircle2} color="green"/>
-   <Stat label="Ошибки" value={counts.error} sub="Нажми, чтобы открыть список ошибок" icon={AlertCircle} color="violet" onClick={()=>openErrors('ai')}/>
   </div>
 
   <div className="section-row">
@@ -493,21 +508,21 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     <header className="processing-error-header">
      <div>
       <div className="eyebrow">{errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
-      <h2 id="processing-error-title">{errorKind==='ai'?'Ошибки AI-анализа':'Ошибки хеширования'}</h2>
-      <p>Всего ошибок: {errorTotal}. Здесь показаны реальные сообщения worker, а не только счётчик.</p>
+      <h2 id="processing-error-title">{errorTitle}</h2>
+      <p>Всего записей: {errorTotal}. Список соответствует выбранному каталогу и текущему статусу очереди.</p>
      </div>
      <button className="subtle-btn processing-error-close" onClick={()=>setErrorOpen(false)} aria-label="Закрыть окно ошибок"><X size={16}/></button>
     </header>
-    {errorKind==='hash'&&errorTotal>0&&<div className="processing-error-toolbar"><button className="subtle-btn" onClick={retryAllHashes}>Повторить все ошибки хеширования</button></div>}
+    {errorKind==='hash'&&errorStatus==='failed'&&errorTotal>0&&<div className="processing-error-toolbar"><button className="subtle-btn" onClick={retryAllHashes}>Повторить все ошибки хеширования</button></div>}
     <div className="processing-error-scroll">
-     {errorLoading&&!errorItems.length?<div className="photos-loading">Загружаю список…</div>:!errorItems.length?<Empty icon={CheckCircle2} title="Ошибок нет" desc="В выбранной очереди нет задач со статусом error/failed."/>:
+     {errorLoading&&!errorItems.length?<div className="photos-loading">Загружаю список…</div>:!errorItems.length?<Empty icon={CheckCircle2} title="Записей нет" desc="Для выбранного каталога и статуса задач не найдено."/>:
       <div className="processing-error-list">
        {errorItems.map((item:any)=><article className="processing-error-item" key={item.id}>
-        <div className="processing-error-heading"><b>{item.file}</b><span className="badge error">{statusLabel(item.stage||'error')}</span></div>
+        <div className="processing-error-heading"><b>{item.file}</b><span className={`badge ${item.status==='error'||item.status==='failed'?'error':item.status==='completed'||item.status==='done'?'completed':'queued'}`}>{statusLabel(item.status||item.stage||'pending')}</span></div>
         {item.path&&<small className="processing-error-path">{item.path}</small>}
-        <pre>{item.error||'Worker не сохранил подробное сообщение ошибки.'}</pre>
-        <div className="processing-error-footer"><small>Попыток: {item.attempts??'—'} · ID задачи: {item.id}</small>
-         {errorKind==='ai'&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
+        {(item.error||errorStatus==='error'||errorStatus==='failed')&&<pre>{item.error||'Worker не сохранил подробное сообщение ошибки.'}</pre>}
+        <div className="processing-error-footer"><small>Этап: {statusLabel(item.stage||'hashing')} · попыток: {item.attempts??'—'} · ID задачи: {item.id}</small>
+         {errorKind==='ai'&&errorStatus==='error'&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
         </div>
        </article>)}
       </div>}
