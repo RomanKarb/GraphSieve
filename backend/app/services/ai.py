@@ -101,7 +101,7 @@ class OllamaService:
 
     async def models(self):
         """List all models known to the Ollama daemon, including unloaded models."""
-        self.refresh_base()
+        self.base = self.refresh_base()
         last_error = None
         empty_tags_seen = False
         timeout = httpx.Timeout(30.0, connect=8.0)
@@ -143,7 +143,7 @@ class OllamaService:
         # the OpenAI-compatible endpoint only. Use it as a fallback, not as the
         # primary endpoint, and preserve the names/details the UI needs.
         try:
-            self.refresh_base()
+            self.base = self.refresh_base()
             async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
                 response = await client.get(f'{self.base}/v1/models')
                 response.raise_for_status()
@@ -181,7 +181,7 @@ class OllamaService:
 
     async def preflight(self, model: str | None = None):
         """Verify the configured Ollama API and selected model before resuming AI work."""
-        self.refresh_base()
+        self.base = self.refresh_base()
         try:
             installed = await self.models()
         except Exception as exc:
@@ -212,7 +212,7 @@ class OllamaService:
 
     async def running_models(self):
         """Return models currently resident in RAM/VRAM (Ollama /api/ps)."""
-        self.refresh_base()
+        self.base = self.refresh_base()
         async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as client:
             response = await client.get(f'{self.base}/api/ps')
             response.raise_for_status()
@@ -274,7 +274,7 @@ class OllamaService:
         Only the current request's rolling token tail is retained for live UI;
         complete output is assembled transiently because callers need to parse it.
         """
-        self.refresh_base()
+        self.base = self.refresh_base()
         selected_model = model or settings.text_model
         role_fields = {
             "vision": "vision_thinking",
@@ -686,7 +686,7 @@ class OllamaService:
         except Exception: pass
         return {'description':raw.strip(),'objects':[],'tags':[],'scene':'','media_type':'','visible_text':'','adult_content':False,'adult_confidence':0.0,'adult_reason':''}
     async def embed(self,text:str,model:str|None=None):
-        self.refresh_base()
+        self.base = self.refresh_base()
         selected_model=model or settings.embedding_model
         async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
             try:
@@ -711,7 +711,7 @@ class OllamaService:
             return vector
     async def pull(self, name: str, on_progress=None):
         """Pull a model via Ollama's NDJSON stream and verify it appears in /api/tags."""
-        self.refresh_base()
+        self.base = self.refresh_base()
         selected = str(name or "").strip()
         if not selected or len(selected) > 120 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", selected):
             raise ValueError("Некорректное имя модели Ollama.")
@@ -837,7 +837,7 @@ class OllamaService:
         )
 
     async def unload(self,name:str):
-        self.refresh_base()
+        self.base = self.refresh_base()
         async with httpx.AsyncClient(timeout=httpx.Timeout(40.0, connect=10.0)) as client:
             response=await client.post(f'{self.base}/api/generate',json={'model':name,'keep_alive':0,'prompt':'','stream':False})
             if response.status_code == 404:
@@ -851,7 +851,7 @@ class OllamaService:
         self, messages:list[dict], model:str|None=None, *,
         think:bool|None=None, options:dict|None=None,
     ):
-        self.refresh_base()
+        self.base = self.refresh_base()
         selected_model=model or settings.text_model
         chat_options={'temperature':0.2, **dict(options or {})}
         payload={
