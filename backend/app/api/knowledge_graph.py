@@ -21,7 +21,7 @@ def _graph():
 
 
 def _allowed_catalog_paths(db):
-    catalogs = db.scalars(select(Catalog)).all()
+    catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
     return {
         item.path for item in catalogs
         if not _has_adult_marker(item.path, item.name)
