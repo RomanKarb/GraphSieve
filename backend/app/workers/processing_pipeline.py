@@ -527,6 +527,19 @@ class ProcessingPipelineMixin:
                     record.message = ensure_str(record.message or item["error"], max_length=16000)
                 if media:
                     media.analysis_quality = "partial"
+                    if not ensure_str(media.description):
+                        media.description = fallback_media_description(
+                            media.name,
+                            Path(media.path).parent.name,
+                            media.taken_at.isoformat() if media.taken_at else "",
+                        )
+                    if not ensure_list_of_str(media.tags):
+                        media.tags = json.dumps(
+                            fallback_media_tags(media.name, Path(media.path).parent.name),
+                            ensure_ascii=False,
+                        )
+                    if not ensure_str(media.ai_media_type):
+                        media.ai_media_type = ensure_str(media.media_type, "unknown", 80)
                     media.status = "completed" if failed_stage >= 7 else "queued"
                     media.stage = "completed" if failed_stage >= 7 else f"resume:{failed_stage + 1}"
                     media.progress = 100 if failed_stage >= 7 else max(0, failed_stage * 12)
