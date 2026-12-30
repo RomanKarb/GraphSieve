@@ -17,6 +17,10 @@ from app.services.processing_scope import processing_scope, catalog_path_filter,
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import persist_face_detections
 from app.services.modules import module_registry
+from app.services.ai import (
+    ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
+    normalize_llm_payload, fallback_media_description, fallback_media_tags,
+)
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -848,15 +852,19 @@ class ProcessingPipelineMixin:
                     self.ai.trace("-> JSON сводки аудио распарсен успешно", media_id=file_id, file_name=name)
                 except Exception as summary_error:
                     logger.exception("Audio LLM summary skipped for %s: %s", name, summary_error)
-                tags = summary.get('tags') if isinstance(summary.get('tags'),list) else []
-                combined_tags = tags + (audio_features.get('tags') or [])
-                tags = list(dict.fromkeys([str(tag).strip()[:80] for tag in combined_tags if str(tag).strip()]))[:24]
-                genre = str(summary.get('genre') or meta.get('genre') or '').strip()[:255]
-                mood = str(summary.get('mood') or audio_features.get('mood') or '').strip()[:255]
-                audio_type = str(summary.get('audio_type') or audio_features.get('audio_type') or 'аудио').strip()[:80]
-                description = str(summary.get('description') or (
-                    f"{audio_type}. {genre + '. ' if genre else ''}{mood + '.' if mood else ''}"
-                )).strip()
+                tags = ensure_list_of_str(summary.get("tags"), max_items=24, max_length=80)
+                combined_tags = tags + ensure_list_of_str(audio_features.get("tags"), max_items=24, max_length=80)
+                tags = ensure_list_of_str(combined_tags, max_items=24, max_length=80)
+                genre = ensure_str(summary.get("genre") or meta.get("genre") or "", max_length=255)
+                mood = ensure_str(summary.get("mood") or audio_features.get("mood") or "", max_length=255)
+                audio_type = ensure_str(summary.get("audio_type") or audio_features.get("audio_type") or "аудио", max_length=80)
+                description = ensure_str(
+                    summary.get("description") or (
+                        f"{audio_type}. {genre + '. ' if genre else ''}{mood + '.' if mood else ''}"
+                    ),
+                    fallback_media_description(name, Path(path).parent.name),
+                    8000,
+                )
                 result = {
                     "description": description, "objects": [], "tags": tags,
                     "scene": mood, "media_type": audio_type,
@@ -875,7 +883,16 @@ class ProcessingPipelineMixin:
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
-        description=(result.get('description') or '').strip()
+        result = normalize_llm_payload(
+            result,
+            file_name=name,
+            folder_name=Path(path).parent.name,
+            date_text=ensure_str(meta.get("date") or meta.get("taken_at") or ""),
+            default_media_type="аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото",
+        )
+        if not result["tags"]:
+            result["tags"] = fallback_media_tags(name, Path(path).parent.name)
+        description = ensure_str(result.get("description"), fallback_media_description(name, Path(path).parent.name), 8000)
         audio_context_text = ""
         if ext in AUDIO:
             audio_context_text = " ".join(filter(None,[
@@ -883,8 +900,10 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        semantic_note = str(result.get('semantic_note') or '').strip()
-        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
+        objects = ensure_list_of_str(result.get("objects"), max_items=12, max_length=120)
+        tags = ensure_list_of_str(result.get("tags"), max_items=24, max_length=100)
+        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(tags)] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
@@ -896,18 +915,25 @@ class ProcessingPipelineMixin:
                 media.description=description
                 media.transcript=transcript
                 media.ocr_text=ocr
-                media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
-                media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
-                media.scene=result.get('scene') or ''
-                media.semantic_note=str(result.get('semantic_note') or '').strip()[:500]
-                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('аудио' if ext in AUDIO else 'видеозапись' if ext in VIDEO else 'фото'))[:80]
+                media.tags=json.dumps(tags,ensure_ascii=False)
+                media.objects=json.dumps(objects,ensure_ascii=False)
+                media.scene=ensure_str(result.get("scene"), max_length=255)
+                media.semantic_note=semantic_note
+                media.analysis_quality=ensure_str(result.get("_quality"), "complete", 24)
+                media.ai_raw_response=ensure_str(result.get("_raw_response"), max_length=24000)
+                media.ai_media_type=ensure_str(result.get("media_type") or media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                 if ext in AUDIO:
-                    media.audio_type=str(result.get('media_type') or media.audio_type or '')[:80]
-                    media.audio_genre=str(result.get('genre') or media.audio_genre or '')[:255]
-                    media.audio_mood=str(result.get('mood') or media.audio_mood or '')[:255]
+                    media.audio_type=ensure_str(result.get("audio_type") or result.get("media_type") or media.audio_type or "", max_length=80)
+                    media.audio_genre=ensure_str(result.get("genre") or media.audio_genre or "", max_length=255)
+                    media.audio_mood=ensure_str(result.get("mood") or media.audio_mood or "", max_length=255)
                 media.thumbnail=thumbnail
-                adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
-                adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
+                adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, minimum=0.0, maximum=1.0)
+                adult_flag = bool(
+                    media.adult_source != "reviewed"
+                    and settings.auto_classify_adult
+                    and ensure_bool(result.get("adult_content"), False)
+                    and adult_confidence >= ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
+                )
                 adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
                 path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
                 if path_hint:
@@ -916,13 +942,17 @@ class ProcessingPipelineMixin:
                     media.is_adult = True
                     media.adult_classification = 'confirmed'
                     media.adult_confidence = 1.0 if path_hint else adult_confidence
-                    media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
+                    media.adult_reason = ensure_str(
+                        "Обнаружен маркер 18+ в пути каталога." if path_hint else
+                        result.get("adult_reason") or "Автоматическая локальная классификация AI.",
+                        max_length=1000,
+                    )
                     media.adult_source = 'folder' if path_hint else 'ai'
                 elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
                     media.is_adult = True
                     media.adult_classification = "suspected"
                     media.adult_confidence = adult_confidence
-                    media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
+                    media.adult_reason = ensure_str(result.get("adult_reason") or "Нужна ручная проверка.", max_length=1000)
                     media.adult_source = "ai_suspected"
                 db.commit()
             self.ai.trace(
@@ -1762,7 +1792,13 @@ class ProcessingPipelineMixin:
                     "-> Vision вернула результат кадра",
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
-                visual_text=(description.get('description') or '').strip()
+                description = normalize_llm_payload(
+                    description,
+                    file_name=Path(path).name,
+                    folder_name=Path(path).parent.name,
+                    default_media_type="видеозапись",
+                )
+                visual_text = ensure_str(description.get("description"), max_length=5000)
                 if visual_text:
                     descriptions.append(f"[{int(stamp)}s] {visual_text}")
                 await self._pause_checkpoint()
