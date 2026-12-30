@@ -22,7 +22,7 @@ from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
-from app.services.face_engine import ensure_face_models, face_models_status
+from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
@@ -35,7 +35,7 @@ def _face_mutation_guard(endpoint):
     from functools import wraps
     @wraps(endpoint)
     def guarded(*args, **kwargs):
-        with face_worker._mutation_lock:
+        with _persist_lock, face_worker._mutation_lock:
             return endpoint(*args, **kwargs)
     return guarded
 from app.api.map_routes import map_router

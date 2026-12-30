@@ -401,7 +401,7 @@ function Gallery({notify,currentUser}:any){
  const load=async(next=1,append=false)=>{const r=await api.media(next,type,q);setItems(v=>append?[...v,...(r.items||[])]:r.items||[]);setPage(r.page||next);setPages(r.pages||1);setTotal(r.total||0)};
  useEffect(()=>{setBusy(true);setItems([]);load(1).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))},[type]);
  useEffect(()=>{const onChange=()=>load(1).catch(()=>{});window.addEventListener('rosh:library-changed',onChange);return()=>window.removeEventListener('rosh:library-changed',onChange)},[type,q]);
- useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then(setSelected).catch(()=>{})},[selected?.id]);
+ useEffect(()=>{if(selected)api.mediaDetail?.(selected.id).then((detail:any)=>setSelected((current:any)=>current?.id===detail.id?{...detail,seek_to:current.seek_to}:detail)).catch(()=>{})},[selected?.id]);
  useEffect(()=>{
    const params=new URLSearchParams(window.location.search);
    const mediaId=Number(params.get('faceMediaId'));
