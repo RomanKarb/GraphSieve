@@ -1387,11 +1387,6 @@ class ProcessingPipelineMixin:
             if any(group.auto_created_from == generation_marker for group in existing_archive_groups):
                 return
 
-            for old_group in existing_archive_groups:
-                db.query(GroupFile).filter(GroupFile.group_id == old_group.id).delete(synchronize_session=False)
-                db.delete(old_group)
-            db.flush()
-
             prompt = (
                 "Ты архитектор смысловой структуры личного медиаархива. Предложи компактный набор полезных "
                 "тематических групп ТОЛЬКО по статистике реальных файлов ниже. Не используй общие шаблонные "
@@ -1437,7 +1432,7 @@ class ProcessingPipelineMixin:
                 )
                 raise RuntimeError(f"Этап 5/7: генерация смысловых групп архива не завершена: {exc}") from exc
 
-            created = []
+            plans = []
             for item in suggestions[:max_groups]:
                 if not isinstance(item, dict):
                     continue
@@ -1472,24 +1467,43 @@ class ProcessingPipelineMixin:
                     score = hits / max(1, len(group_terms))
                     if score >= threshold:
                         matches.append(media["id"])
-                if len(matches) < min_group_size:
-                    continue
+                if len(matches) >= min_group_size:
+                    plans.append({
+                        "name": name,
+                        "description": group_description,
+                        "keywords": normalized_keywords,
+                        "threshold": threshold,
+                        "matches": matches,
+                    })
+
+            # Never remove the last good generated groups until the replacement
+            # generation and coverage checks have completed successfully.
+            for old_group in existing_archive_groups:
+                db.query(GroupFile).filter(GroupFile.group_id == old_group.id).delete(synchronize_session=False)
+                db.delete(old_group)
+            db.flush()
+
+            created = []
+            for plan in plans:
                 group = Group(
-                    name=name,
-                    description=group_description,
+                    name=plan["name"],
+                    description=plan["description"],
                     kind="semantic",
-                    rules=" ".join(normalized_keywords),
+                    rules=" ".join(plan["keywords"]),
                     auto_enabled=bool(settings.auto_fill_groups),
-                    threshold=threshold,
+                    threshold=plan["threshold"],
                     is_auto_generated=True,
                     auto_created_from=generation_marker,
                 )
                 db.add(group)
                 db.flush()
                 if settings.auto_fill_groups:
-                    for matched_id in matches:
+                    for matched_id in plan["matches"]:
                         db.add(GroupFile(group_id=group.id, file_id=matched_id, source="archive-ai"))
-                created.append({"name": name, "files": len(matches) if settings.auto_fill_groups else 0})
+                created.append({
+                    "name": plan["name"],
+                    "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
+                })
 
             db.commit()
             self.ai.trace(
