@@ -6,6 +6,7 @@
 
 .photo-month{content-visibility:auto;contain-intrinsic-size:720px}.lazy-photo-host,.lazy-photo-host img,.lazy-photo-placeholder{width:100%;height:100%;display:block}.lazy-photo-host img{object-fit:cover}.lazy-photo-placeholder{background:linear-gradient(100deg,#171d29 20%,#202838 38%,#171d29 62%);background-size:300% 100%;animation:photoPlaceholder 1.8s ease-in-out infinite}@keyframes photoPlaceholder{0%{background-position:100% 0}100%{background-position:0 0}}
 
+.photo-dimension-progress{align-self:center;color:var(--muted);font-size:10px;font-variant-numeric:tabular-nums}
 .photo-loading-settings{margin:0 0 12px auto;width:max-content;max-width:100%;font-size:10px;color:#aab3c4}.photo-loading-settings summary{cursor:pointer;color:#aab3c4;padding:7px 10px;border:1px solid var(--border);border-radius:8px}.photo-loading-settings>div{display:flex;gap:14px;flex-wrap:wrap;padding:12px;background:#111722;border:1px solid var(--border);border-radius:9px;margin-top:6px}.photo-loading-settings label{display:grid;gap:6px;min-width:190px}.photo-loading-settings input{width:100%;accent-color:var(--accent)}
 
 .photo-scale-tabs{margin-left:4px}.photo-scale-tabs button{font-size:10px;padding:7px 9px}
@@ -51,7 +52,7 @@
   grid-template-columns: repeat(var(--bento-columns, 5), minmax(0, 1fr));
   grid-auto-rows: var(--bento-cell-size, 160px);
   grid-auto-flow: dense;
-  gap: var(--bento-gap, 6px);
+  gap: var(--bento-gap, 5px);
   width: 100%;
   min-width: 0;
   columns: auto;
@@ -160,7 +161,7 @@
 }
 
 @media (max-width: 1024px) {
-  .bento-grid.photo-mosaic { --bento-gap: 6px; }
+  .bento-grid.photo-mosaic { --bento-gap: 5px; }
 }
 
 @media (max-width: 650px) {
