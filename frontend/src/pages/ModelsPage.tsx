@@ -6,7 +6,7 @@ import {api} from '../lib/api';
 export function Models({Empty,formatBytes}:any){
  const [data,setData]=useState<any>({models:[],connected:false});
  const [runningModels,setRunningModels]=useState<any[]>([]);
- const [cfg,setCfg]=useState<any>({vision_model:'llava:7b',text_model:'qwen2.5:7b',embedding_model:'nomic-embed-text',whisper_model:'small',video_frame_interval:12,video_max_frames:20,ollama_keep_alive:'30s'});
+ const [cfg,setCfg]=useState<any>({vision_model:'llava:7b',text_model:'qwen2.5:7b',embedding_model:'nomic-embed-text',whisper_model:'small',video_frame_interval:12,video_max_frames:20,ollama_keep_alive:'15m',vision_thinking:false,assistant_thinking:true,grouping_thinking:false});
  const [refresh,setRefresh]=useState(0);const [saving,setSaving]=useState(false);const [pullName,setPullName]=useState('');const [pulling,setPulling]=useState(false);const [activePull,setActivePull]=useState('');const [activePullRole,setActivePullRole]=useState<string|null>(null);const [pullLog,setPullLog]=useState<string[]>([]);const [message,setMessage]=useState('');const [reindex,setReindex]=useState<any>({running:false,processed:0,total:0});
  const [recommendations,setRecommendations]=useState<any>({});
  const [configDirty,setConfigDirty]=useState(false);
@@ -164,6 +164,21 @@ export function Models({Empty,formatBytes}:any){
    <label className="model-config"><span>Удержание Ollama в памяти</span><small>Через выбранное время после последнего запроса Ollama автоматически выгрузит модель из RAM/VRAM. Установленные файлы на диске не удаляются.</small><select value={cfg.ollama_keep_alive||'30s'} onChange={e=>updateConfig('ollama_keep_alive',e.target.value)}>{[['10s','10 секунд'],['15s','15 секунд'],['30s','30 секунд'],['1m','1 минута'],['2m','2 минуты'],['5m','5 минут'],['0','Сразу после ответа']].map(([value,label]:any)=><option key={value} value={value}>{label}</option>)}</select></label>
    <label className="model-config"><span>Интервал кадров видео: {cfg.video_frame_interval||12} сек.</span><small>Как часто извлекать кадры для visual AI</small><input className="range-control" type="range" min="2" max="60" value={cfg.video_frame_interval||12} style={{'--range-progress':`${(((cfg.video_frame_interval||12)-2)/58)*100}%`} as any} onChange={e=>updateConfig('video_frame_interval',Number(e.target.value))}/></label>
    <label className="model-config"><span>Максимум кадров на видео: {cfg.video_max_frames||20}</span><small>Ограничение нагрузки и длительности анализа</small><input className="range-control" type="range" min="4" max="60" value={cfg.video_max_frames||20} style={{'--range-progress':`${(((cfg.video_max_frames||20)-4)/56)*100}%`} as any} onChange={e=>updateConfig('video_max_frames',Number(e.target.value))}/></label>
+  </div>
+  <div className="section-row"><div><h3>Режим размышлений (Thinking Mode)</h3><p>Независимые настройки глубины рассуждений Ollama для трёх задач. Для Vision и группировки по умолчанию выбран быстрый режим.</p></div></div>
+  <div className="thinking-toggle-grid">
+   <div className="policy-toggle compact-policy thinking-toggle">
+    <span><b>Анализ медиа · Vision</b><small>Описание фото и кадров видео. Выключено по умолчанию для быстрой индексации.</small></span>
+    <label className="switch-control"><input type="checkbox" checked={!!cfg.vision_thinking} onChange={e=>updateConfig('vision_thinking',e.target.checked)} aria-label="Thinking Mode для Vision"/><span/></label>
+   </div>
+   <div className="policy-toggle compact-policy thinking-toggle">
+    <span><b>Поиск и чат · Assistant</b><small>Глубокий разбор сложных запросов и ответов по локальной медиатеке.</small></span>
+    <label className="switch-control"><input type="checkbox" checked={!!cfg.assistant_thinking} onChange={e=>updateConfig('assistant_thinking',e.target.checked)} aria-label="Thinking Mode для поиска и чата"/><span/></label>
+   </div>
+   <div className="policy-toggle compact-policy thinking-toggle">
+    <span><b>ИИ-группировка · Grouping</b><small>Размышления при выборе тематических категорий. По умолчанию выключено.</small></span>
+    <label className="switch-control"><input type="checkbox" checked={!!cfg.grouping_thinking} onChange={e=>updateConfig('grouping_thinking',e.target.checked)} aria-label="Thinking Mode для группировки"/><span/></label>
+   </div>
   </div>
   <div className="reindex-panel"><div><b>Переиндексация векторов</b><small>Нужна после смены embedding-модели. Повторно использует готовые описания, OCR и транскрипции — без повторного анализа фото и видео.</small>{reindex.running&&<div className="progress-track"><i style={{width:`${reindex.total?100*reindex.processed/reindex.total:0}%`}}/></div>}<small>{reindex.running?`Обработано ${reindex.processed} из ${reindex.total} · ошибок ${reindex.errors||0}`:reindex.error?`Ошибка: ${reindex.error}`:reindex.errors?`Готово с ошибками: ${reindex.errors}. ${reindex.last_error||''}`:`Модель: ${reindex.model||cfg.embedding_model}`}</small></div><button className="subtle-btn" onClick={rebuild} disabled={reindex.running||!data.connected}>Перестроить векторы</button></div>
   <button className="primary-btn save-models" style={configDirty?{boxShadow:'0 0 0 2px var(--accent, #e87932)'}:undefined} onClick={save} disabled={saving||!configDirty}>{saving?'Сохранение…':configDirty?'Сохранить выбранные модели':'Настройки сохранены'}</button>{message&&<div className="hint-box">{message}</div>}

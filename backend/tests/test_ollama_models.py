@@ -48,6 +48,14 @@ class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
 
 
+class OllamaThinkingOutputTests(unittest.TestCase):
+    def test_parse_json_discards_think_blocks(self):
+        raw = '<think>Reasoning must not reach the JSON parser.</think>\\n{"description":"Семейный снимок","tags":["семья"]}'
+        parsed = OllamaService.parse_json(raw)
+        self.assertEqual(parsed["description"], "Семейный снимок")
+        self.assertEqual(parsed["tags"], ["семья"])
+
+
 class OllamaNetworkMessageTests(unittest.TestCase):
     def test_dns_errors_are_translated_to_actionable_russian_message(self):
         message = ollama_error_message(

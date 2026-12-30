@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import base64, json
+import asyncio, base64, json, re, time
+from collections import deque
 from io import BytesIO
 from pathlib import Path
 import httpx
 from app.core.config import settings
+
+_OLLAMA_INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
 
 
 def normalize_ollama_model_name(name: str | None) -> str:
@@ -98,7 +101,7 @@ class OllamaService:
     def keep_alive(self) -> str | int:
         # Keep models warm for a short interval between nearby stages, then let
         # Ollama release their VRAM automatically while the machine is idle.
-        value = str(getattr(settings, "ollama_keep_alive", "30s") or "30s")
+        value = str(getattr(settings, "ollama_keep_alive", "15m") or "15m")
         return 0 if value == "0" else value
 
     async def models(self):
@@ -197,98 +200,229 @@ class OllamaService:
                 raise RuntimeError('Некорректный ответ Ollama /api/ps')
             return models
 
-    async def generate(self,prompt:str,model:str|None=None,images:list[str]|None=None,options:dict|None=None):
-        selected_model=model or settings.text_model
-        options=options or {'temperature':0.15}
-        payload={'model':selected_model,'prompt':prompt,'stream':False,'keep_alive':self.keep_alive,'options':options}
-        if images: payload['images']=images
-        async with httpx.AsyncClient(timeout=600) as client:
-            native_status = None
+    async def generate(
+        self,
+        prompt: str,
+        model: str | None = None,
+        images: list[str] | None = None,
+        options: dict | None = None,
+        thinking_role: str = "assistant",
+        stream_context: dict | None = None,
+    ):
+        """Stream Ollama output while serializing all inference requests.
+
+        Only the current request's rolling token tail is retained for live UI;
+        complete output is assembled transiently because callers need to parse it.
+        """
+        selected_model = model or settings.text_model
+        role_fields = {
+            "vision": "vision_thinking",
+            "assistant": "assistant_thinking",
+            "grouping": "grouping_thinking",
+        }
+        thinking = bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+        generation_options = dict(options or {})
+        generation_options["temperature"] = 0.2
+        generation_options["num_predict"] = 1200 if thinking else 250
+        if thinking_role == "vision":
+            generation_options["num_ctx"] = 2048
+        if not thinking and not prompt.lstrip().startswith("/no_think"):
+            prompt = "/no_think\n" + prompt
+
+        payload = {
+            "model": selected_model,
+            "prompt": prompt,
+            "think": thinking,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": generation_options,
+        }
+        if images:
+            payload["images"] = images
+
+        started_at = time.time()
+        context = dict(stream_context or {})
+        media_id = context.get("media_id")
+        file_name = context.get("file_name") or context.get("filename") or ""
+        is_final = bool(context.get("is_final", True))
+        token_tail = deque(maxlen=12)
+        response_parts: list[str] = []
+        succeeded = False
+
+        async def publish(kind: str, **fields):
+            if not stream_context:
+                return
             try:
-                response=await client.post(f'{self.base}/api/generate',json=payload)
-                response.raise_for_status()
-                self.api_compatibility='native-generate'
-                return response.json().get('response','')
-            except httpx.HTTPStatusError as exc:
-                body=(exc.response.text or "").strip()[:1200]
-                if self._is_model_not_found(exc):
+                from app.services.realtime import hub
+                await hub.publish({
+                    "type": f"ollama.generation.{kind}",
+                    "media_id": media_id,
+                    "file_name": file_name,
+                    "generation_started_at": started_at,
+                    "started_at": started_at,
+                    "is_final": is_final,
+                    **fields,
+                })
+            except Exception:
+                # A disconnected UI must never fail local media analysis.
+                pass
+
+        async def on_fragment(fragment: str, is_thinking: bool = False):
+            if not fragment:
+                return
+            if is_thinking:
+                token_tail.append(fragment)
+            else:
+                response_parts.append(fragment)
+                token_tail.append(fragment)
+            await publish(
+                "token",
+                token=fragment,
+                thinking=is_thinking,
+                tail="".join(token_tail),
+            )
+
+        async def consume_native(client, url: str, request_payload: dict, mode: str):
+            async with client.stream("POST", url, json=request_payload) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
                     try:
-                        available = await self.models()
-                        available_names = sorted({
-                            str(item.get("name") or item.get("model") or "")
-                            for item in available if isinstance(item, dict)
+                        item = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if item.get("error"):
+                        raise RuntimeError(str(item["error"]))
+                    if mode == "generate":
+                        await on_fragment(str(item.get("thinking") or ""), True)
+                        await on_fragment(str(item.get("response") or ""), False)
+                    else:
+                        message = item.get("message") or {}
+                        await on_fragment(str(message.get("thinking") or ""), True)
+                        await on_fragment(str(message.get("content") or ""), False)
+                    if item.get("done"):
+                        break
+            return "".join(response_parts)
+
+        async def consume_openai(client, url: str, request_payload: dict):
+            async with client.stream("POST", url, json=request_payload) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        item = json.loads(data)
+                        delta = (item.get("choices") or [{}])[0].get("delta") or {}
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    await on_fragment(str(delta.get("reasoning_content") or delta.get("thinking") or ""), True)
+                    await on_fragment(str(delta.get("content") or ""), False)
+            return "".join(response_parts)
+
+        await publish("started", model=selected_model)
+        try:
+            async with _OLLAMA_INFERENCE_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=15.0)) as client:
+                    native_status = None
+                    chat_status = None
+                    try:
+                        result = await consume_native(
+                            client, f"{self.base}/api/generate", payload, "generate"
+                        )
+                        self.api_compatibility = "native-generate-stream"
+                        succeeded = True
+                        return result
+                    except httpx.HTTPStatusError as exc:
+                        body = (exc.response.text or "").strip()[:1200]
+                        if self._is_model_not_found(exc):
+                            raise RuntimeError(
+                                f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
+                                f"Ответ: {body or 'HTTP 404'}"
+                            ) from exc
+                        if not self._is_missing_endpoint(exc):
+                            raise RuntimeError(
+                                f"Ollama API {self.base}/api/generate вернул HTTP "
+                                f"{exc.response.status_code}: {body or 'сервер не передал пояснение'}"
+                            ) from exc
+                        native_status = exc.response.status_code
+
+                    chat_payload = {
+                        "model": selected_model,
+                        "messages": [{"role": "user", "content": prompt, "images": images or []}],
+                        "think": thinking,
+                        "stream": True,
+                        "keep_alive": self.keep_alive,
+                        "options": generation_options,
+                    }
+                    try:
+                        result = await consume_native(
+                            client, f"{self.base}/api/chat", chat_payload, "chat"
+                        )
+                        self.api_compatibility = "native-chat-stream-fallback"
+                        succeeded = True
+                        return result
+                    except httpx.HTTPStatusError as exc:
+                        body = (exc.response.text or "").strip()[:1200]
+                        if self._is_model_not_found(exc):
+                            raise RuntimeError(
+                                f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
+                                f"Ответ: {body or 'HTTP 404'}"
+                            ) from exc
+                        if not self._is_missing_endpoint(exc):
+                            raise RuntimeError(
+                                f"Ollama API {self.base}/api/chat вернул HTTP "
+                                f"{exc.response.status_code}: {body or 'сервер не передал пояснение'}"
+                            ) from exc
+                        chat_status = exc.response.status_code
+
+                    image_content = [{"type": "text", "text": prompt}]
+                    for encoded in images or []:
+                        image_content.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
                         })
-                    except Exception:
-                        available_names = []
-                    raise RuntimeError(
-                        f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
-                        f"Ответ: {body or 'HTTP 404'}. "
-                        f"Установленные модели: {', '.join(available_names[:20]) or 'не удалось получить список'}. "
-                        "Установи эту модель или выбери установленную в «AI-модели»."
-                    ) from exc
-                if not self._is_missing_endpoint(exc):
-                    raise RuntimeError(
-                        f"Ollama API {self.base}/api/generate вернул HTTP {exc.response.status_code}: "
-                        f"{body or 'сервер не передал пояснение'}"
-                    ) from exc
-                native_status = exc.response.status_code
-
-            # Native /api/chat supports both text and base64 images and is the
-            # preferred fallback when a local proxy omits /api/generate.
-            chat_payload={
-                'model':selected_model,
-                'messages':[{'role':'user','content':prompt,'images':images or []}],
-                'stream':False,
-                'keep_alive':self.keep_alive,
-                'options':options,
-            }
-            chat_status = None
-            try:
-                response=await client.post(f'{self.base}/api/chat',json=chat_payload)
-                response.raise_for_status()
-                self.api_compatibility='native-chat-fallback'
-                return response.json().get('message',{}).get('content','')
-            except httpx.HTTPStatusError as exc:
-                body=(exc.response.text or "").strip()[:1200]
-                if self._is_model_not_found(exc):
-                    raise RuntimeError(
-                        f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. Ответ: {body}"
-                    ) from exc
-                if not self._is_missing_endpoint(exc):
-                    raise RuntimeError(
-                        f"Ollama API {self.base}/api/chat вернул HTTP {exc.response.status_code}: "
-                        f"{body or 'сервер не передал пояснение'}"
-                    ) from exc
-                chat_status = exc.response.status_code
-
-            # Last resort for OpenAI-compatible Ollama gateways. The standard
-            # API route above remains first because it carries Ollama keep_alive
-            # and native image payloads without translation.
-            content=[{'type':'text','text':prompt}]
-            for encoded in images or []:
-                content.append({'type':'image_url','image_url':{'url':f'data:image/jpeg;base64,{encoded}'}})
-            openai_payload={
-                'model':selected_model,
-                'messages':[{'role':'user','content':content if images else prompt}],
-                'stream':False,
-                'temperature':float(options.get('temperature',0.15)),
-            }
-            try:
-                response=await client.post(f'{self.base}/v1/chat/completions',json=openai_payload)
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                body=(exc.response.text or "").strip()[:1200]
-                raise RuntimeError(
-                    f'Ollama не предоставляет рабочий endpoint генерации для модели "{selected_model}". '
-                    f'/api/generate вернул HTTP {native_status}; '
-                    f'/api/chat вернул HTTP {chat_status}; '
-                    f'/v1/chat/completions вернул HTTP {exc.response.status_code}. '
-                    f'Последний ответ сервера: {body or "без тела ответа"}. '
-                    f'Проверь, что {self.base} — адрес именно Ollama, а не другого сервиса.'
-                ) from exc
-            self.api_compatibility='openai-chat-fallback'
-            return response.json().get('choices',[{}])[0].get('message',{}).get('content','')
-    async def describe_image(self,path:str,context:str=''):
+                    openai_payload = {
+                        "model": selected_model,
+                        "messages": [{
+                            "role": "user",
+                            "content": image_content if images else prompt,
+                        }],
+                        "stream": True,
+                        "temperature": generation_options["temperature"],
+                        "max_tokens": generation_options["num_predict"],
+                    }
+                    try:
+                        result = await consume_openai(
+                            client, f"{self.base}/v1/chat/completions", openai_payload
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        body = (exc.response.text or "").strip()[:1200]
+                        raise RuntimeError(
+                            f'Ollama не предоставляет рабочий endpoint генерации для модели "{selected_model}". '
+                            f"/api/generate вернул HTTP {native_status}; /api/chat вернул HTTP {chat_status}; "
+                            f"/v1/chat/completions вернул HTTP {exc.response.status_code}. "
+                            f"Последний ответ сервера: {body or 'без тела ответа'}."
+                        ) from exc
+                    self.api_compatibility = "openai-chat-stream-fallback"
+                    succeeded = True
+                    return result
+        except Exception as exc:
+            await publish("failed", error=str(exc)[:500], elapsed_seconds=max(0.0, time.time() - started_at))
+            raise
+        finally:
+            elapsed = max(0.0, time.time() - started_at)
+            if succeeded:
+                await publish("completed", elapsed_seconds=elapsed, tail="".join(token_tail))
+            token_tail.clear()
+    async def describe_image(self,path:str,context:str='',media_id:int|None=None,file_name:str|None=None,is_final:bool=True):
         # Resize/compress before sending to Ollama: original archives may contain 40-100 MP images.
         from PIL import Image, ImageOps
         try:
@@ -299,10 +433,11 @@ class OllamaService:
         buffer=BytesIO()
         with Image.open(path) as source:
             image=ImageOps.exif_transpose(source)
-            image.thumbnail((1600,1600))
+            max_side = 512 if bool(getattr(settings, 'low_resource_mode', False)) else 768
+            image.thumbnail((max_side,max_side))
             if image.mode not in ('RGB','L'):
                 image=image.convert('RGB')
-            image.save(buffer,format='JPEG',quality=84,optimize=True)
+            image.save(buffer,format='JPEG',quality=85,optimize=True)
         encoded=base64.b64encode(buffer.getvalue()).decode('ascii')
         prompt=("Проанализируй изображение для личного архива. Отвечай по-русски строго JSON-объектом. "
                 "Поля: description (содержательное описание сцены), objects (массив объектов), "
@@ -314,7 +449,12 @@ class OllamaService:
                 "Учитывай имя файла и контекст каталога как подсказки для темы, но не считай их доказательством содержимого. "
                 "Не называй людей по имени, не угадывай точное место и дату. Отделяй факт от предположения.\n"
                 f"Контекст из имени и пути файла: {context or Path(path).name}")
-        raw=await self.generate(prompt,settings.vision_model,[encoded])
+        raw=await self.generate(
+            prompt, settings.vision_model, [encoded],
+            options={'temperature': 0.2, 'num_ctx': 2048},
+            thinking_role='vision',
+            stream_context={'media_id': media_id, 'file_name': file_name or Path(path).name, 'is_final': is_final},
+        )
         result = self.parse_json(raw)
         meaningful = any((
             str(result.get("description") or "").strip(),
@@ -335,7 +475,7 @@ class OllamaService:
         buffer = BytesIO()
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source)
-            image.thumbnail((1280, 1280))
+            image.thumbnail((768, 768))
             if image.mode not in ("RGB", "L"):
                 image = image.convert("RGB")
             image.save(buffer, format="JPEG", quality=82, optimize=True)
@@ -351,7 +491,7 @@ class OllamaService:
             "Высокий балл ставь только при однозначно видимом явном контенте. "
             "confidence — уверенность именно в оценке."
         )
-        raw = await self.generate(prompt, settings.vision_model, [encoded])
+        raw = await self.generate(prompt, settings.vision_model, [encoded], options={'temperature': 0.2, 'num_ctx': 2048}, thinking_role='vision')
         data = self.parse_json(raw)
         score = data.get("nsfw_score", data.get("score"))
         if score is None:
@@ -378,6 +518,8 @@ class OllamaService:
     @staticmethod
     def parse_json(raw:str):
         if not raw: return {'description':'','objects':[],'tags':[],'scene':'','visible_text':''}
+        # Qwen3/Qwen3.5 may prepend private reasoning; never feed it to JSON parsing.
+        raw = re.sub(r'(?is)<think>.*?</think>', '', str(raw)).strip()
         try:
             start=raw.find('{'); end=raw.rfind('}')+1
             data=json.loads(raw[start:end]) if start>=0 and end>start else None

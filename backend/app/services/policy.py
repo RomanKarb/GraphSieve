@@ -57,7 +57,7 @@ MODEL_KEYS = {
     "enable_ollama_nsfw_review", "nsfw_ollama_full_check",
     "enable_reverse_geocoding", "enable_siglip", "siglip_model", "siglip_device", "compute_device_mode",
     "resource_cpu_limit", "resource_memory_limit", "resource_gpu_free_mb", "pause_heavy_on_pressure",
-    "ollama_keep_alive",
+    "ollama_keep_alive", "vision_thinking", "assistant_thinking", "grouping_thinking",
 }
 
 

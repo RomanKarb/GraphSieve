@@ -378,7 +378,7 @@ class ProcessingPipelineMixin:
             video_fingerprint=(f"{settings.video_frame_interval}|{settings.video_max_frames}|scenes={settings.enable_scene_detection}:{settings.scene_detection_threshold}:{settings.scene_min_seconds}" if ext in VIDEO else "not-video")
             # Bump this whenever the order or semantics of the analysis pipeline changes.
             # Older "completed" records must not be skipped under the new evidence-first flow.
-            pipeline_version = "whisper-ocr-before-ollama-v3-location-aware"
+            pipeline_version = "whisper-ocr-before-ollama-v4-streaming-vision"
             model_fingerprint=hashlib.sha256((
                 f"{pipeline_version}|{media.content_fingerprint}|{settings.vision_model}|{settings.text_model}|"
                 f"{settings.embedding_model}|{settings.whisper_model}|{video_fingerprint}|"
@@ -540,7 +540,10 @@ class ProcessingPipelineMixin:
                 if ocr:
                     image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
                 with scheduler.inference_lock():
-                    result=await self.ai.describe_image(path, context=image_context)
+                    result=await self.ai.describe_image(
+                        path, context=image_context, media_id=file_id, file_name=name,
+                        is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
+                    )
                 await self._pause_checkpoint()
                 if not ocr:
                     ocr=str(result.get('visible_text') or '')
@@ -621,7 +624,7 @@ class ProcessingPipelineMixin:
                     path,context,file_id,duration=float(meta.get('duration') or 0),
                     transcript=transcript,job_id=job_id,
                     existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3,
-                    run_vision=end_stage >= 4
+                    run_vision=end_stage >= 4,end_stage=end_stage
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
@@ -740,7 +743,7 @@ class ProcessingPipelineMixin:
             current_media = adult_check_db.get(MediaFile, file_id)
             can_create_ai_groups = bool(current_media and not current_media.is_adult)
         if start_stage <= 5 and end_stage >= 5 and settings.auto_create_groups and can_create_ai_groups:
-            await self._create_ai_groups(file_id,context,description,tags)
+            await self._create_ai_groups(file_id,context,description,tags,file_name=name)
             await self._pause_checkpoint()
         if end_stage == 5:
             self._finish_stage_slice(file_id, job_id, 5)
@@ -931,7 +934,7 @@ class ProcessingPipelineMixin:
                         media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
                         media.adult_confidence=1.0; media.adult_reason='Материал входит в защищённую группу 18+.'
 
-    async def _create_ai_groups(self, file_id, context, description, tags):
+    async def _create_ai_groups(self, file_id, context, description, tags, file_name=''):
         """Ask the local text model for at most two reusable topics; avoid one group per file."""
         if not settings.auto_create_groups:
             return
@@ -963,7 +966,10 @@ class ProcessingPipelineMixin:
             + f'\nКонтекст: {context[:1800]}\nОписание: {description[:2500]}\nТеги: {", ".join(map(str, tags[:20]))}'
         )
         try:
-            raw = await self.ai.generate(prompt)
+            raw = await self.ai.generate(
+                prompt, thinking_role='grouping',
+                stream_context={'media_id': file_id, 'file_name': file_name, 'is_final': True},
+            )
             start, end = raw.find('{'), raw.rfind('}') + 1
             data = json.loads(raw[start:end]) if start >= 0 and end > start else None
             if not isinstance(data, dict) or not isinstance(data.get('groups'), list):
@@ -1048,7 +1054,7 @@ class ProcessingPipelineMixin:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True,end_stage=7):
         """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
@@ -1207,7 +1213,10 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
             descriptions=[]
             speech_context=transcript[:10000] if transcript else "Whisper отключён или речь не обнаружена."
-            for frame_path,stamp in unique:
+            # Limit expensive LLM Vision calls to representative frames. Other extracted
+            # frames remain available to OCR and the visual embedding/indexing pipeline.
+            vision_frames = unique if len(unique) <= 3 else [unique[0], unique[len(unique) // 2], unique[-1]]
+            for frame_path,stamp in vision_frames:
                 await self._pause_checkpoint()
                 nearby_context=""
                 if ocr_context:
@@ -1220,7 +1229,10 @@ class ProcessingPipelineMixin:
                     + nearby_context
                 )
                 with scheduler.inference_lock():
-                    description=await self.ai.describe_image(frame_path,context=frame_context)
+                    description=await self.ai.describe_image(
+                        frame_path, context=frame_context, media_id=file_id,
+                        file_name=Path(path).name, is_final=False,
+                    )
                 visual_text=(description.get('description') or '').strip()
                 if visual_text:
                     descriptions.append(f"[{int(stamp)}s] {visual_text}")
@@ -1248,7 +1260,13 @@ class ProcessingPipelineMixin:
             )
             await self._pause_checkpoint()
             with scheduler.inference_lock():
-                raw=await self.ai.generate(prompt)
+                raw=await self.ai.generate(
+                    prompt, thinking_role='vision',
+                    stream_context={
+                        'media_id': file_id, 'file_name': Path(path).name,
+                        'is_final': (end_stage < 5 or not bool(settings.auto_create_groups)),
+                    },
+                )
             await self._pause_checkpoint()
             summary=self.ai.parse_json(raw)
             summary['transcript']=transcript
