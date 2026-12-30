@@ -41,7 +41,7 @@ def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
     if profile == "lightbox":
         return OCR_FACE_MAX_SIDE, OCR_FACE_MAX_PIXELS, 92
     if profile in {"thumbnail", "gallery"}:
-        return 512, 512 * 512, 80
+        return 640, 640 * 640, 82
     raise ValueError(f"Неизвестный профиль изображения: {profile}")
 
 
@@ -145,48 +145,47 @@ def prepare_media_image_bytes(path: str | Path, profile: str = "vision") -> byte
     return payload
 
 
-def _save_compact(image: Image.Image, target_base: Path, max_side: int = 512, quality: int = 80) -> str:
+def _save_compact(image: Image.Image, target_base: Path, max_side: int = 640, quality: int = 82) -> str:
     target_base.parent.mkdir(parents=True, exist_ok=True)
     image = limit_image(image, "thumbnail")
-    if image.size != (max_side, max_side) and max_side != 512:
+    if max_side > 0:
         image.thumbnail((max_side, max_side), _resampling())
     webp_path = target_base.with_suffix(".webp")
     try:
-        image.save(webp_path, "WEBP", quality=80, method=5)
+        image.save(webp_path, "WEBP", quality=quality, method=5)
         return webp_path.name
     except Exception:
-        # Keep the requested pixel and quality targets if Pillow lacks WebP support.
         jpeg_path = target_base.with_suffix(".jpg")
-        image.save(jpeg_path, "JPEG", quality=80, optimize=True, progressive=False)
+        image.save(jpeg_path, "JPEG", quality=quality, optimize=True, progressive=False)
         return jpeg_path.name
 
 
-def create_media_thumbnail(path: str | Path, media_id: int, max_side: int = 512, quality: int = 80) -> str:
-    """Create a compact 512px WebP gallery thumbnail from the original/RAW."""
+def create_media_thumbnail(path: str | Path, media_id: int, max_side: int = 640, quality: int = 82) -> str:
+    """Create a compact 640px WebP gallery thumbnail from the original/RAW."""
     image = open_media_image(path, "thumbnail")
-    if max_side != 512:
+    if max_side > 0:
         image.thumbnail((max_side, max_side), _resampling())
     target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
     try:
-        return _save_compact(image, target, max_side=512, quality=80)
+        return _save_compact(image, target, max_side=max_side, quality=quality)
     finally:
         del image
 
 
 
 def create_media_thumbnail_from_bytes(data: bytes, media_id: int) -> str:
-    """Create a 512px WebP thumbnail from an in-memory image payload."""
+    """Create a 640px WebP thumbnail from an in-memory image payload."""
     with Image.open(BytesIO(data)) as source:
         image = limit_image(source, "thumbnail")
     target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
     try:
-        return _save_compact(image, target, max_side=512, quality=80)
+        return _save_compact(image, target, max_side=640, quality=82)
     finally:
         del image
 
 
 def create_video_thumbnail(path: str | Path, media_id: int, frame_time: float = 0.2) -> str:
-    """Extract one 512px video poster to an FFmpeg pipe; do not create a temp JPEG."""
+    """Extract one 640px video poster to an FFmpeg pipe; do not create a temp JPEG."""
     import subprocess
     from app.services.modules import module_registry
 
@@ -196,7 +195,7 @@ def create_video_thumbnail(path: str | Path, media_id: int, frame_time: float = 
     command = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-ss", str(max(0.0, frame_time)),
         "-i", str(path), "-frames:v", "1", "-an",
-        "-vf", "scale=512:512:force_original_aspect_ratio=decrease",
+        "-vf", "scale=640:640:force_original_aspect_ratio=decrease",
         "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
     completed = subprocess.run(
@@ -210,12 +209,12 @@ def create_video_thumbnail(path: str | Path, media_id: int, frame_time: float = 
     return create_media_thumbnail_from_bytes(completed.stdout, media_id)
 
 
-def save_cover_thumbnail(data: bytes, media_id: int, max_side: int = 512, quality: int = 80) -> str:
+def save_cover_thumbnail(data: bytes, media_id: int, max_side: int = 640, quality: int = 82) -> str:
     """Decode bounded embedded album artwork and store it as a compact thumbnail."""
     with Image.open(BytesIO(data)) as source:
         image = limit_image(source, "thumbnail")
     target = resolve_data_path(settings.data_dir) / "thumbnails" / str(media_id)
     try:
-        return _save_compact(image, target, max_side=512, quality=80)
+        return _save_compact(image, target, max_side=max_side, quality=quality)
     finally:
         del image
