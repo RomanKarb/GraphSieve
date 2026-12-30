@@ -2094,10 +2094,25 @@ def jobs(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),status_filter
 def retry_job(job_id:int,db:Session=Depends(get_db)):
     job=db.get(Job,job_id)
     if not job: raise HTTPException(404,'Задача не найдена')
-    job.status='queued'; job.stage='queued'; job.error=''; job.attempts=0; job.retry_after=None; job.lease_until=None; job.worker_id=''
     media=db.get(MediaFile,job.file_id)
-    if media: media.status='queued'; media.stage='queued'; media.progress=0; media.error=''; media.analysis_fingerprint=''
-    db.commit(); processor.start(); return {"ok":True}
+    resume_stage=_resume_stage_for_job(db,job,media) if media else 1
+    # Keep verified earlier stages and regenerate the failed stage onward.
+    for record in db.scalars(select(ProcessingStageRecord).where(
+        ProcessingStageRecord.job_id==job.id,
+        ProcessingStageRecord.stage_index>=resume_stage
+    )).all():
+        db.delete(record)
+    job.status='queued'
+    job.stage=f"resume:{resume_stage}" if resume_stage>1 else 'queued'
+    job.error='';job.attempts=0;job.retry_after=None;job.lease_until=None;job.worker_id=''
+    if media:
+        media.status='queued';media.stage=job.stage
+        media.progress=max(0,(resume_stage-1)*12)
+        media.error='';media.analysis_fingerprint=''
+    db.commit()
+    processor.resume()
+    processor.start()
+    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/7."}
 
 @router.post('/processing/restart-current')
 def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
@@ -2555,11 +2570,13 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         blocked=[]
         blocked_name=''
         blocked_error=''
+        blocked_job_id=None
         if stage_candidates:
             stage_index=min(item[0] for item in stage_candidates)
             blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status=="error"]
             if blocked:
                 blocked_name=blocked[0][2].name
+                blocked_job_id=int(blocked[0][1].id)
                 blocked_error=str(blocked[0][1].error or "Ошибка этапа")[:1200]
                 stage_label=f"Этап {stage_index}/7 заблокирован ошибкой"
             else:
@@ -2601,7 +2618,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'ai_processing':ai_counts.get('processing',0),'ai_completed':ai_counts.get('completed',0),
             'ai_error':ai_counts.get('error',0),'ai_cancelled':ai_counts.get('cancelled',0),
             'has_queue':has_queue,'has_errors':has_errors,'is_blocked':bool(blocked),
-            'blocked_file':blocked_name,'blocked_error':blocked_error,
+            'blocked_job_id':blocked_job_id,'blocked_file':blocked_name,'blocked_error':blocked_error,
             'state':state,'is_current':is_current,'is_ai_current':ai_is_current,
             'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
             'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
