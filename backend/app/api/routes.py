@@ -2575,7 +2575,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         has_errors=bool(ai_counts.get('error',0) or hash_counts.get('failed',0))
         has_queue=bool(
             hash_counts.get('pending',0)
+            or hash_counts.get('processing',0)
             or ai_counts.get('queued',0)
+            or ai_counts.get('processing',0)
             or ai_counts.get('error',0)
             or hash_counts.get('failed',0)
         )
