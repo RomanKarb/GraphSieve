@@ -1573,7 +1573,27 @@ class OllamaService:
 
     async def embed(self, text: str, model: str | None = None):
         self.base = self.refresh_base()
-        selected_model = model or settings.embedding_model
+        selected_model = ensure_str(model or settings.embedding_model)
+        input_text = ensure_str(text, max_length=32000)
+        if not input_text:
+            raise RuntimeError("Пустой текст нельзя отправить в embedding-модель.")
+
+        def normalize_vector(value, source: str) -> list[float]:
+            if isinstance(value, dict):
+                value = value.get("embedding") or value.get("vector")
+            if not isinstance(value, (list, tuple)) or not value:
+                raise RuntimeError(f"{source}: embedding отсутствует или имеет неверный тип.")
+            vector = []
+            for item in value:
+                try:
+                    number = float(item)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise RuntimeError(f"{source}: embedding содержит нечисловое значение.") from exc
+                if number != number or number in (float("inf"), float("-inf")):
+                    raise RuntimeError(f"{source}: embedding содержит NaN/Infinity.")
+                vector.append(number)
+            return vector
+
         async with _ollama_inference_slot():
             timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
             async with self._http_client(timeout) as client:
@@ -1582,32 +1602,37 @@ class OllamaService:
                         f"{self.base}/api/embed",
                         json={
                             "model": selected_model,
-                            "input": text,
+                            "input": input_text,
                             "keep_alive": -1,
                             "options": {"num_ctx": 2048},
                         },
                     )
                     response.raise_for_status()
                     data = response.json()
-                    embeddings = data.get("embeddings") or []
-                    if not embeddings:
+                    if not isinstance(data, dict):
+                        raise RuntimeError("Ollama /api/embed вернула не JSON-объект.")
+                    embeddings = data.get("embeddings")
+                    if not isinstance(embeddings, list) or not embeddings:
                         raise RuntimeError("Ollama не вернула embedding. Проверь embedding-модель.")
                     self.api_compatibility = getattr(self, "api_compatibility", "native-api")
-                    return embeddings[0]
+                    return normalize_vector(embeddings[0], "Ollama /api/embed")
                 except httpx.HTTPStatusError as native_error:
                     if not self._is_missing_endpoint(native_error):
                         raise
 
                 response = await client.post(
                     f"{self.base}/v1/embeddings",
-                    json={"model": selected_model, "input": text},
+                    json={"model": selected_model, "input": input_text},
                 )
                 response.raise_for_status()
                 data = response.json()
-                items = data.get("data") or []
-                vector = items[0].get("embedding") if items and isinstance(items[0], dict) else None
-                if not vector:
+                if not isinstance(data, dict):
+                    raise RuntimeError("Ollama /v1/embeddings вернула не JSON-объект.")
+                items = data.get("data")
+                first_item = items[0] if isinstance(items, list) and items else None
+                if not isinstance(first_item, dict):
                     raise RuntimeError("Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.")
+                vector = normalize_vector(first_item.get("embedding"), "Ollama /v1/embeddings")
                 self.api_compatibility = "openai-embeddings-fallback"
                 return vector
 
@@ -1755,7 +1780,7 @@ class OllamaService:
                     "model": selected_model,
                     "messages": openai_messages,
                     "stream": False,
-                    "temperature": float(chat_options.get("temperature", 0.2)),
+                    "temperature": ensure_float(chat_options.get("temperature"), 0.2, minimum=0.0, maximum=2.0),
                     "max_tokens": chat_options["num_predict"],
                     "stop": chat_options["stop"],
                 }
