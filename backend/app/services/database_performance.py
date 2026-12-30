@@ -182,8 +182,10 @@ def database_storage_stats() -> dict[str, Any]:
 
     try:
         from app.workers.processor import processor
+        qdrant_mode = processor.vectors.mode
         graph_path = Path(processor.graph.database_path) if processor.graph.database_path else resolve_data_path(settings.kuzu_path)
     except Exception:
+        qdrant_mode = "unknown"
         graph_path = resolve_data_path(settings.kuzu_path)
     if graph_path.is_dir():
         graph_bytes = _path_size(graph_path)
@@ -196,7 +198,7 @@ def database_storage_stats() -> dict[str, Any]:
     thumbnail_bytes = _path_size(data_dir / "thumbnails")
     return {
         "sqlite": {"bytes": sqlite_bytes, "path": str(sqlite_path) if sqlite_path else None},
-        "qdrant": {"bytes": qdrant_bytes, "path": str(qdrant_path) if qdrant_path else None, "remote": not bool(settings.qdrant_local)},
+        "qdrant": {"bytes": qdrant_bytes, "path": str(qdrant_path) if qdrant_path else None, "remote": not bool(settings.qdrant_local), "mode": qdrant_mode},
         "kuzu": {"bytes": graph_bytes, "path": str(graph_path)},
         "thumbnails": {"bytes": thumbnail_bytes, "path": str(data_dir / "thumbnails")},
     }
