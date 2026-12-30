@@ -4020,10 +4020,8 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                 must_conditions.append(FieldCondition(
                     key="group_ids",match=MatchAny(any=[str(group.id) for group in matched_groups])
                 ))
-            if matched_catalogs:
-                must_conditions.append(FieldCondition(
-                    key="catalog",match=MatchAny(any=[catalog.name for catalog in matched_catalogs])
-                ))
+            # Catalog matching is path-prefix based in SQLite and can include
+            # nested roots; do not narrow ANN candidates by an exact catalog label.
         location_conditions=[]
         if search_mode != "wide" and matched_locations and len(matched_locations) <= 100:
             # Avoid silently narrowing results if the archive has many distinct
@@ -4033,8 +4031,12 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                 FieldCondition(key=field,match=MatchAny(any=location_values))
                 for field in ("country","location_region","city","location_label")
             ]
-        if must_conditions or location_conditions:
-            vector_filter=Filter(must=must_conditions,should=location_conditions or None)
+        if location_conditions:
+            # Nested should filter makes one location match mandatory while
+            # preserving OR semantics across country/region/city/label fields.
+            must_conditions.append(Filter(should=location_conditions))
+        if must_conditions:
+            vector_filter=Filter(must=must_conditions)
     except Exception:
         # Keep semantic search available if an optional Qdrant filter cannot be built
         # (for example, when a library is connected to an older remote server).
