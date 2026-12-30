@@ -350,7 +350,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    </div>
    <div className="catalog-list" style={{marginTop:14}}>
     {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Здесь отображаются только каталоги в очереди, на паузе или заблокированные ошибкой. Активно обрабатываемый каталог показан только в верхней карточке."/>:queuedCatalogs.map((c:any)=>{
-     const queueCount=Number(c.hash_pending||0)+Number(c.ai_queued||0);
+     const queueCount=Number(c.hash_pending||0)+Number(c.hash_processing||0)+Number(c.ai_queued||0)+Number(c.ai_processing||0);
      const done=Number(c.ai_completed||0);
      const stageIndex=Math.max(1,Math.min(7,Number(c.stage_index||1)));
      const barWidth=stageIndex/7*100;
@@ -362,7 +362,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
        <small title={c.path}>{c.path}</small>
        <div style={{display:'flex',gap:12,flexWrap:'wrap',marginTop:7,fontSize:9,color:'#8b97aa'}}>
         <span>Хеши: {c.hash_done||0} готово · {c.hash_pending||0} в очереди · {c.hash_processing||0} сейчас</span>
-        <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_error||0} ошибок</span>
+        <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_processing||0} в работе · {c.ai_error||0} ошибок</span>
        </div>
        {(queueCount>0||c.has_errors)&&<div className="catalog-current-stage">
         <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/7</b></div>
