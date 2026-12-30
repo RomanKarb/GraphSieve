@@ -1100,8 +1100,8 @@ class ProcessingPipelineMixin:
                 if not ocr:
                     ocr=str(result.get('visible_text') or '')
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":ensure_list_of_str(media.objects, max_items=12, max_length=120),
+                        "tags":ensure_list_of_str(media.tags, max_items=24, max_length=100), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -1191,8 +1191,8 @@ class ProcessingPipelineMixin:
                 thumbnail=result.pop('thumbnail','') or thumbnail
                 ocr=result.pop('ocr_text','')
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":ensure_list_of_str(media.objects, max_items=12, max_length=120),
+                        "tags":ensure_list_of_str(media.tags, max_items=24, max_length=100), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -1257,6 +1257,11 @@ class ProcessingPipelineMixin:
                 if audio_features.get('voice_present') and self._whisper_is_enabled():
                     try:
                         transcript = await self._transcribe(path)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as whisper_error:
+                        logger.warning("Whisper failed for audio %s; continuing without transcript: %s", name, whisper_error, exc_info=True)
+                        transcript = ""
                     finally:
                         await asyncio.to_thread(self._release_whisper_model)
                 with SessionLocal() as evidence_db:
@@ -1320,7 +1325,8 @@ class ProcessingPipelineMixin:
                         summary = parsed
                     self.ai.trace("-> JSON сводки аудио распарсен успешно", media_id=file_id, file_name=name)
                 except Exception as summary_error:
-                    logger.exception("Audio LLM summary skipped for %s: %s", name, summary_error)
+                    summary = {"_quality": "partial"}
+                    logger.exception("Audio LLM summary failed for %s; retaining acoustic metadata and Whisper evidence: %s", name, summary_error)
                 tags = ensure_list_of_str(summary.get("tags"), max_items=24, max_length=80)
                 combined_tags = tags + ensure_list_of_str(audio_features.get("tags"), max_items=24, max_length=80)
                 tags = ensure_list_of_str(combined_tags, max_items=24, max_length=80)
@@ -1342,8 +1348,8 @@ class ProcessingPipelineMixin:
                     "genre": genre, "mood": mood,
                 }
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":ensure_list_of_str(media.objects, max_items=12, max_length=120),
+                        "tags":ensure_list_of_str(media.tags, max_items=24, max_length=100), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or media.audio_type or "аудио",
                         "visible_text":"", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -1436,13 +1442,13 @@ class ProcessingPipelineMixin:
         else:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
-                tags=json.loads(media.tags or "[]")
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                tags=ensure_list_of_str(media.tags, max_items=24, max_length=100)
+                result={"description":media.description or "", "objects":ensure_list_of_str(media.objects, max_items=12, max_length=120),
                         "tags":tags, "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "visible_text":media.ocr_text or "",
                         "adult_content":bool(media.is_adult), "adult_confidence":float(media.adult_confidence or 0),
                         "adult_reason":media.adult_reason or ""}
-                description=(media.description or '').strip()
+                description=ensure_str(media.description, max_length=8000)
                 ocr=media.ocr_text or ''
                 transcript=media.transcript or ''
                 thumbnail=media.thumbnail or ''
@@ -1478,7 +1484,7 @@ class ProcessingPipelineMixin:
                     if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
                         db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
                     event_id=event.id; event_name=event.name; event_date=day
-                tags=result.get('tags') or []
+                tags=ensure_list_of_str(result.get("tags"))
                 self._apply_rule_groups(db,media,all_text,tags)
                 self._apply_folder_group_membership(db, media)
                 group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
@@ -1486,7 +1492,7 @@ class ProcessingPipelineMixin:
         else:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
-                tags=result.get('tags') or []
+                tags=ensure_list_of_str(result.get("tags"))
                 link=db.scalar(select(MediaEvent).where(MediaEvent.file_id==file_id).order_by(MediaEvent.id.desc()).limit(1))
                 if link:
                     event=db.get(Event,link.event_id)
@@ -1560,7 +1566,7 @@ class ProcessingPipelineMixin:
                     ]))
                     payload={
                         "path":path,"name":name,"type":'audio' if ext in AUDIO else 'video' if ext in VIDEO else 'image',
-                        "media_type":ai_media_type,"tags":result.get('tags') or [],
+                        "media_type":ai_media_type,"tags":ensure_list_of_str(result.get("tags")),
                         "audio":{"title":context_media.audio_title if context_media else "",
                                  "artist":context_media.audio_artist if context_media else "",
                                  "album":context_media.audio_album if context_media else "",
