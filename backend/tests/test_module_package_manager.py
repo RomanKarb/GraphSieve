@@ -54,11 +54,11 @@ class PytorchCudaStackTests(unittest.TestCase):
             root = Path(directory)
             backend = root / 'backend'
             backend.mkdir()
-            (backend / 'requirements.txt').write_text('whisperx==3.8.6\\n', encoding='utf-8')
+            (backend / 'requirements.txt').write_text('whisperx==3.8.6\n', encoding='utf-8')
             with (
                 patch.object(modules, '_project_root', return_value=root),
                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
-                     args=['python'], returncode=0, stdout='1\\n', stderr=''
+                     args=['python'], returncode=0, stdout='1\n', stderr=''
                  )),
             ):
                 packages = modules._pytorch_install_packages('python')
@@ -76,7 +76,7 @@ class PytorchCudaStackTests(unittest.TestCase):
             with (
                 patch.object(modules, '_project_root', return_value=root),
                 patch.object(modules.subprocess, 'run', return_value=subprocess.CompletedProcess(
-                     args=['python'], returncode=0, stdout='0\\n', stderr=''
+                     args=['python'], returncode=0, stdout='0\n', stderr=''
                  )),
             ):
                 packages = modules._pytorch_install_packages('python')
