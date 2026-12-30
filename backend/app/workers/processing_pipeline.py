@@ -212,9 +212,13 @@ class ProcessingPipelineMixin:
         return True
 
     def _catalog_stage_barrier(self, db, catalog_id):
-        """Return the earliest stage still required by any file in the selected catalog scope."""
+        """Return the earliest runnable stage; terminally failed files never block their peers.
+
+        A file in error remains visible in the library and stage summary, but it
+        is no longer runnable. It must not hold the catalog-wide phase barrier.
+        """
         query = select(Job).join(MediaFile, Job.file_id == MediaFile.id).where(
-            Job.status.in_(("queued", "error", "processing")),
+            Job.status.in_(("queued", "processing")),
             MediaFile.is_missing.is_(False),
         )
         scope = catalog_path_filter(db, catalog_id)
