@@ -1607,16 +1607,24 @@ class OllamaService:
         response_format: str | dict | None = None,
     ):
         self.base = self.refresh_base()
-        selected_model = model or settings.text_model
-        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **dict(options or {})}
+        selected_model = ensure_str(model or getattr(settings, "chat_model", "") or settings.text_model)
+        supplied_options = options if isinstance(options, dict) else {}
+        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **supplied_options}
         chat_options["num_ctx"] = 2048
         default_tokens = 1200 if think is True else 400 if think is False else 512
         max_tokens = 1500 if think is True else 400 if think is False else 512
         chat_options["num_predict"] = max(
             32,
-            min(max_tokens, int(chat_options.get("num_predict") or default_tokens)),
+            min(max_tokens, int(ensure_float(chat_options.get("num_predict"), default_tokens))),
         )
-        chat_messages = [dict(message) for message in messages]
+        source_messages = messages if isinstance(messages, (list, tuple)) else [messages]
+        chat_messages = []
+        for message in source_messages:
+            if isinstance(message, dict):
+                chat_messages.append(dict(message))
+            else:
+                chat_messages.append({"role": "user", "content": ensure_str(message)})
+
         if think is not None:
             system_message = next(
                 (message for message in chat_messages if message.get("role") == "system"),
@@ -1662,14 +1670,18 @@ class OllamaService:
                     response = await client.post(f"{self.base}/api/chat", json=payload)
                     response.raise_for_status()
                     native_body = response.json()
+                    if not isinstance(native_body, dict):
+                        native_body = {}
                     native_message = native_body.get("message") or {}
-                    native_content = str(native_message.get("content") or "")
-                    if native_content.strip():
+                    if not isinstance(native_message, dict):
+                        native_message = {"content": native_message}
+                    native_content = ensure_str(native_message.get("content"))
+                    if native_content:
                         return native_content
                     native_empty = (
                         "HTTP 200, но поле message.content пустое "
-                        f"(done_reason={native_body.get('done_reason') or 'не указан'}, "
-                        f"eval_count={native_body.get('eval_count') or 0})"
+                        f"(done_reason={ensure_str(native_body.get('done_reason'), 'не указан')}, "
+                        f"eval_count={ensure_str(native_body.get('eval_count'), '0')})"
                     )
                     logger.warning(
                         "Ollama /api/chat вернула пустое message.content: model=%s; %s",
@@ -1682,16 +1694,34 @@ class OllamaService:
 
                 openai_messages = []
                 for message in chat_messages:
-                    message_content = message.get("content") or ""
-                    message_images = message.get("images") or []
-                    if message_images or isinstance(message_content, list):
+                    message_content = message.get("content")
+                    raw_images = message.get("images") or []
+                    if isinstance(raw_images, (str, bytes)):
+                        message_images = [ensure_str(raw_images)]
+                    elif isinstance(raw_images, (list, tuple)):
+                        message_images = [ensure_str(item) for item in raw_images if ensure_str(item)]
+                    else:
+                        message_images = []
+                    if message_images or isinstance(message_content, (list, dict)):
                         content_parts = []
                         if isinstance(message_content, list):
-                            content_parts.extend(message_content)
-                        elif str(message_content).strip():
-                            content_parts.append({"type": "text", "text": str(message_content)})
+                            for part in message_content:
+                                if isinstance(part, dict):
+                                    content_parts.append(part)
+                                else:
+                                    text_part = ensure_str(part)
+                                    if text_part:
+                                        content_parts.append({"type": "text", "text": text_part})
+                        elif isinstance(message_content, dict):
+                            text_part = ensure_str(message_content)
+                            if text_part:
+                                content_parts.append({"type": "text", "text": text_part})
+                        else:
+                            text_part = ensure_str(message_content)
+                            if text_part:
+                                content_parts.append({"type": "text", "text": text_part})
                         for encoded_image in message_images:
-                            image_value = str(encoded_image or "").strip()
+                            image_value = ensure_str(encoded_image)
                             if not image_value:
                                 continue
                             image_url = (
@@ -1700,8 +1730,10 @@ class OllamaService:
                             )
                             content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
                         message_content = content_parts
+                    else:
+                        message_content = ensure_str(message_content)
                     openai_messages.append({
-                        "role": message.get("role") or "user",
+                        "role": ensure_str(message.get("role"), "user"),
                         "content": message_content,
                     })
 
@@ -1727,9 +1759,17 @@ class OllamaService:
                 )
                 response.raise_for_status()
                 openai_body = response.json()
-                openai_message = (openai_body.get("choices") or [{}])[0].get("message") or {}
-                openai_content = str(openai_message.get("content") or "")
-                if openai_content.strip():
+                if not isinstance(openai_body, dict):
+                    openai_body = {}
+                choices = openai_body.get("choices") or []
+                first_choice = choices[0] if isinstance(choices, list) and choices else {}
+                if not isinstance(first_choice, dict):
+                    first_choice = {}
+                openai_message = first_choice.get("message") or {}
+                if not isinstance(openai_message, dict):
+                    openai_message = {"content": openai_message}
+                openai_content = ensure_str(openai_message.get("content"))
+                if openai_content:
                     return openai_content
                 raise RuntimeError(
                     f"Ollama chat вернула пустой ответ для модели {selected_model}: "
