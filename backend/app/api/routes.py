@@ -3630,6 +3630,7 @@ async def models():
                 "warning":getattr(service,'models_warning',''),"url":service.base}
     except Exception as exc:
         friendly = ollama_error_message(exc)
+        logger.exception("Ollama model discovery failed: base_url=%s error=%s",service.base,friendly)
         return {"models":[],"connected":False,"error":friendly,"source":"/api/tags","url":service.base}
 
 
@@ -3639,7 +3640,9 @@ async def running_models():
         models=await OllamaService().running_models()
         return {"models":models,"connected":True}
     except Exception as exc:
-        return {"models":[],"connected":False,"error":ollama_error_message(exc)}
+        friendly=ollama_error_message(exc)
+        logger.exception("Ollama running-model query failed: error=%s",friendly)
+        return {"models":[],"connected":False,"error":friendly}
 
 
 @router.post('/models/pull')
