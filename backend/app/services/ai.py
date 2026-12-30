@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, gc, json, logging, re, time
+import asyncio, base64, gc, json, logging, re, time, threading
+from contextlib import asynccontextmanager
 from collections import deque
 from io import BytesIO
 from pathlib import Path
@@ -9,7 +10,31 @@ from app.services.modules import module_registry, normalize_ollama_base_url, oll
 
 logger = logging.getLogger(__name__)
 
-_OLLAMA_INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
+_OLLAMA_INFERENCE_LOCK = threading.Lock()
+
+
+@asynccontextmanager
+async def _ollama_inference_slot():
+    """Serialize Ollama requests across loops without blocking an event loop."""
+    while not _OLLAMA_INFERENCE_LOCK.acquire(blocking=False):
+        await asyncio.sleep(0.025)
+    try:
+        yield
+    finally:
+        _OLLAMA_INFERENCE_LOCK.release()
+
+
+def _complete_json_object(raw: str) -> bool:
+    """Return true as soon as the first complete top-level JSON object exists."""
+    value = re.sub(r"(?is)<think>.*?</think>", "", str(raw or "")).lstrip()
+    start = value.find("{")
+    if start < 0:
+        return False
+    try:
+        parsed, _end = json.JSONDecoder().raw_decode(value, start)
+        return isinstance(parsed, dict)
+    except json.JSONDecodeError:
+        return False
 _THINKING_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
 _THINKING_CAPABILITY_TTL = 1800.0
 _THINKING_MODEL_PREFIXES = ("qwen3", "qwq", "deepseek-r1", "gpt-oss", "magistral", "command-a")
@@ -99,6 +124,18 @@ class OllamaService:
         self.models_warning = ""
         self.base = self.refresh_base()
 
+    def trace(self, message: str, *, media_id=None, file_name: str | None = None, **fields):
+        """Write an immediate console + backend.log trace for pipeline boundaries."""
+        label = str(file_name or (f"media_id={media_id}" if media_id is not None else "без файла"))
+        extras = " ".join(f"{key}={value}" for key, value in fields.items() if value is not None)
+        line = f"[{time.strftime('%H:%M:%S')}] {message} | файл={label}"
+        if media_id is not None:
+            line += f" | media_id={media_id}"
+        if extras:
+            line += f" | {extras}"
+        print(line, flush=True)
+        logger.info("%s", line)
+
     def refresh_base(self) -> str:
         """Pick up and normalize the current URL from system/module settings."""
         value = settings.ollama_url
@@ -142,10 +179,8 @@ class OllamaService:
 
     @property
     def keep_alive(self) -> str | int:
-        # Keep models warm for a short interval between nearby stages, then let
-        # Ollama release their VRAM automatically while the machine is idle.
-        value = str(getattr(settings, "ollama_keep_alive", "15m") or "15m")
-        return 0 if value == "0" else value
+        # Keep active Ollama models resident between files; unload() explicitly sends 0.
+        return -1
 
     async def models(self):
         """List installed models from Ollama without relying on process environment proxies."""
@@ -291,8 +326,12 @@ class OllamaService:
                     for value in values
                 )
         except Exception:
-            # Keep custom/remote Ollama gateways usable when /api/show is unavailable.
-            pass
+            # /api/show is optional for compatible gateways, but never hide why it failed.
+            logger.warning(
+                "Ollama /api/show capability probe failed for model=%s; using name-based fallback",
+                model,
+                exc_info=True,
+            )
 
         if len(_THINKING_CAPABILITY_CACHE) >= 128:
             stale = [
@@ -315,6 +354,7 @@ class OllamaService:
         thinking_role: str = "assistant",
         stream_context: dict | None = None,
         thinking_override: bool | None = None,
+        response_format: str | dict | None = None,
     ):
         """Stream Ollama output while serializing all inference requests.
 
@@ -334,8 +374,17 @@ class OllamaService:
         )
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
-        if thinking_role == "vision":
-            generation_options["num_ctx"] = 2048
+        generation_options["num_ctx"] = 2048
+        requested_tokens = int(generation_options.get("num_predict") or 512)
+        generation_options["num_predict"] = max(32, min(512, requested_tokens))
+        stop_sequences = generation_options.get("stop") or []
+        if isinstance(stop_sequences, str):
+            stop_sequences = [stop_sequences]
+        generation_options["stop"] = list(dict.fromkeys([
+            *[str(item) for item in stop_sequences if str(item)],
+            "\n\n\n",
+            "```",
+        ]))
 
         started_at = time.time()
         context = dict(stream_context or {})
