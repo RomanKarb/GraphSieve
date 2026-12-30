@@ -23,7 +23,7 @@ function mapGeoPoint(x:number,y:number,zoom:number){
 }
 function clampMapZoom(value:number){return Math.max(2,Math.min(19,Math.round(value)))}
 
-function MapPage(){
+export function MapPage(){
  const mapRef=useRef<HTMLDivElement|null>(null);
  const dragRef=useRef<any>(null);
  const [view,setView]=useState({lat:20,lon:0,zoom:2});
