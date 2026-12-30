@@ -47,17 +47,17 @@ def check_ollama_connection(base_url: str, timeout: float = 6.0) -> tuple[bool, 
  except Exception as exc:
   return False, str(exc)
  errors = []
+ opener = (
+  urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  if not ollama_uses_environment_proxy(base)
+  else urllib.request.build_opener()
+ )
  for endpoint in ('/api/version', '/api/tags'):
   request = urllib.request.Request(
    base + endpoint,
    headers={'Accept': 'application/json', 'User-Agent': 'GraphSieve'},
   )
   try:
-   opener = (
-    urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    if not ollama_uses_environment_proxy(base)
-    else urllib.request.build_opener()
-   )
    with opener.open(request, timeout=timeout) as response:
     if int(getattr(response, 'status', 200) or 200) == 200:
      return True, ''
