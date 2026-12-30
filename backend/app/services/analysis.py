@@ -13,7 +13,9 @@ from app.services.modules import module_registry
 
 logger = logging.getLogger(__name__)
 _RAPID_OCR = None
+_RAPID_OCR_DEVICE = None
 _RAPID_OCR_LOCK = threading.RLock()
+_OCR_DLL_HANDLES = None
 RAPID_CYRILLIC_MODEL = "cyrillic_PP-OCRv5_rec_mobile.onnx"
 OCR_DET_UNCLIP_RATIO = 2.0
 
@@ -311,8 +313,13 @@ def _rapid_recognize_merged_fragments(
                     getattr(recognized_output, "scores", None) or (),
                 )
             else:
+                legacy_rows = recognized_output[0] if (
+                    isinstance(recognized_output, tuple)
+                    and len(recognized_output) == 2
+                    and isinstance(recognized_output[0], (list, tuple))
+                ) else recognized_output
                 recognized_items = (
-                    (item[0], item[1]) for item in (recognized_output or [])
+                    (item[0], item[1]) for item in (legacy_rows or [])
                     if item and len(item) >= 2
                 )
 
@@ -625,7 +632,7 @@ def _extract_ocr_blocks_detailed_impl(path: str) -> tuple[str, str, str, list[di
     fast_pixels = None
     engine = None
     rapid_error = ""
-    strict_gpu = False
+    strict_gpu = str(getattr(settings, "compute_device_mode", "auto") or "auto").lower() == "gpu"
     use_cuda = False
     try:
         # Stage 1 is always capped at 1280 px / 1.6 MP, including for large camera photos.
