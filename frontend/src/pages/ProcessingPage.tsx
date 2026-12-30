@@ -181,27 +181,38 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
- const queuedCatalogs=catalogs.filter((c:any)=>c.has_queue&&!c.is_current&&!c.is_ai_current&&!c.is_hash_current);
+ const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||7);
- const currentProgress=currentStageIndex?Math.max(0,Math.min(100,currentStageIndex/currentStageTotal*100)):0;
- const stageIsAi=!!(current.job_id&&current.stage&&current.stage!=='hashing');
- const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!stageIsAi&&!!hash.running);
+ const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
+ const stageIsAi=!!(
+  current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
+  &&Number(current.stage_index||0)>0&&Number(current.stage_total||7)===7
+ );
+ const stageIsBlocked=current.stage==='stage_blocked';
+ const stageIsRetryWait=current.stage==='stage_retry_wait';
  const stageIsOllama=current.stage==='waiting_for_ollama';
- const stageTitle=stageIsOllama
-  ? 'Ollama недоступна — AI-очередь приостановлена'
-  : stageIsAi
-   ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
-   : stageIsHash?'Подготовка файлов · Хеширование':'Индексация и AI-обработка';
- const stageDescription=stageIsOllama
-  ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
-  : stageIsAi
-   ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · Файл: ${current.name||current.path||'—'} · Всего файлов: ${activeCatalog?.total??'—'}`
-   : stageIsHash
-    ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
-    : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
- const stageBadge=paused?'На паузе':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
- const stageBadgeClass=paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
+ const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
+ const stageTitle=stageIsBlocked
+  ? `Ошибка: этап ${currentStageIndex||1}/7 остановлен`
+  : stageIsRetryWait
+   ? `Этап ${currentStageIndex||1}/7 · ожидается повтор`
+   : stageIsOllama
+    ? 'Ollama недоступна — AI-очередь приостановлена'
+    : stageIsAi
+     ? `Этап ${currentStageIndex||1} · ${current.stage_label||statusLabel(current.stage)}`
+     : stageIsHash?'Подготовка файлов · Хеширование':'Индексация и AI-обработка';
+ const stageDescription=stageIsBlocked||stageIsRetryWait
+  ? (current.warning||current.error||'Этап остановлен из-за ошибки.')
+  : stageIsOllama
+   ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
+   : stageIsAi
+    ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${current.name||current.path?'Файл: '+(current.name||current.path):'Ожидание очереди'} · Всего файлов: ${activeCatalog?.total??'—'}`
+    : stageIsHash
+     ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
+     : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
+ const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsRetryWait?'Ожидание повтора':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
+ const stageBadgeClass=stageIsBlocked?'error':paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  const refreshStageSummary=async(catalogId:number)=>{
   setStageSummaryLoading(true);
@@ -268,6 +279,10 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     <span>Текущий этап: <b>{current.stage_label||statusLabel(current.stage)}</b></span>
     <span><b>{currentStageIndex||1}/{currentStageTotal}</b></span>
    </div>}
+   {stageIsBlocked&&<div className="hint-box warning" style={{marginTop:10,alignItems:'flex-start'}}>
+    <AlertCircle size={16}/>
+    <span><b>{current.name||'Ошибка этапа обработки'}</b><br/>{current.error||current.warning||'Текущий этап заблокирован.'}</span>
+   </div>}
    <div className="hash-backfill-row">
     <div>
      <b>Проверка полноты первого этапа</b>
@@ -289,6 +304,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
       : (hash.current?.path||hash.current?.name||'Подготовка файлов')}</span>
    </div>}
    {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
+   {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
    <div className="hint-box" style={{marginTop:10}}>
     <Cpu size={16}/>
     <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
@@ -333,12 +349,12 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     <button className="subtle-btn" onClick={load}><RefreshCw size={14}/> Обновить</button>
    </div>
    <div className="catalog-list" style={{marginTop:14}}>
-    {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Активный каталог отображается выше в AI TASK CONTROLLER. Здесь появятся только остальные каталоги, ожидающие запуска."/>:queuedCatalogs.map((c:any)=>{
+    {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Здесь отображаются только каталоги в очереди, на паузе или заблокированные ошибкой. Активно обрабатываемый каталог показан только в верхней карточке."/>:queuedCatalogs.map((c:any)=>{
      const queueCount=Number(c.hash_pending||0)+Number(c.ai_queued||0);
      const done=Number(c.ai_completed||0);
      const stageIndex=Math.max(1,Math.min(7,Number(c.stage_index||1)));
      const barWidth=stageIndex/7*100;
-     const stateLabel=c.paused?'На паузе':'Ожидает запуска';
+     const stateLabel=c.paused?'На паузе':c.is_blocked?'Ошибка этапа':'Ожидает запуска';
      return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
       <div className="catalog-icon"><FolderOpen size={18}/></div>
       <div className="catalog-info" style={{minWidth:0}}>
@@ -348,16 +364,17 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
         <span>Хеши: {c.hash_done||0} готово · {c.hash_pending||0} в очереди · {c.hash_processing||0} сейчас</span>
         <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_error||0} ошибок</span>
        </div>
-       {queueCount>0&&<div className="catalog-current-stage">
-        <div className="progress-meta"><span>{c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>{c.stage_index||1}/7</b></div>
+       {(queueCount>0||c.has_errors)&&<div className="catalog-current-stage">
+        <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/7</b></div>
         <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
+        {c.is_blocked&&<small style={{display:'block',marginTop:7,color:'var(--danger,#ef4444)',overflowWrap:'anywhere'}}><b>{c.blocked_file||'Ошибка этапа'}:</b> {c.blocked_error||'Этап остановлен'}</small>}
        </div>}
       </div>
       <div className="catalog-actions" style={{display:'flex',gap:6,flexWrap:'wrap',justifyContent:'flex-end'}}>
        <button className="primary-btn" onClick={()=>catalogAction(c.id,'start')}><Play size={13}/> Старт</button>
        <button className="subtle-btn danger-hover" onClick={()=>catalogAction(c.id,'cancel')}><X size={13}/> Отменить</button>
       </div>
-      <span className="badge queued">{stateLabel}</span>
+      <span className={`badge ${c.is_blocked?'error':'queued'}`}>{stateLabel}</span>
      </div>
     })}
    </div>
