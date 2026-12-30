@@ -2308,8 +2308,8 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
 
 _PROCESSING_STAGES = [
     (1, "Метаданные и дата съёмки"),
-    (2, "Подготовка / Whisper для видео"),
-    (3, "Кадры видео и OCR"),
+    (2, "Создание миниатюр / Whisper для видео"),
+    (3, "Кадры видео, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
     (5, "Группировка и события"),
     (6, "Семантический индекс"),
