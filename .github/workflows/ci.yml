@@ -56,6 +56,12 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_audio_analysis.py" -v
 
+      - name: Run local module package-manager tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_module_package_manager.py" -v
+
   frontend-build:
     name: Frontend production build (Node 22)
     runs-on: ubuntu-latest
