@@ -139,16 +139,16 @@ def remove_derived_indexes(media_rows: list[MediaFile]) -> tuple[int, int, list[
             if len(warnings) < 10:
                 warnings.append("Qdrant не подключился; удаление векторных точек не подтверждено.")
 
-        if graph_ready:
-            try:
-                graph.delete_media(int(media.id))
-            except Exception as exc:
-                graph_errors += 1
-                warnings.append(f"Граф file #{media.id}: {exc}")
-        else:
-            graph_errors += 1
-            if len(warnings) < 10:
-                warnings.append("Kuzu не подключился; удаление узлов графа не подтверждено.")
+    if graph_ready and media_rows:
+        try:
+            graph.delete_media_batch([int(media.id) for media in media_rows])
+        except Exception as exc:
+            graph_errors = len(media_rows)
+            warnings.append(f"Пакетная очистка Kuzu не выполнена: {exc}")
+    elif not graph_ready:
+        graph_errors = len(media_rows)
+        if media_rows:
+            warnings.append("Kuzu не подключился; удаление узлов графа не подтверждено.")
 
     return vector_errors, graph_errors, warnings
 
