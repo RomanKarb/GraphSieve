@@ -1,10 +1,71 @@
 # SPDX-License-Identifier: GPL-3.0-only
-from pathlib import Path
+"""Local OCR and face-analysis adapters. Heavy dependencies are loaded lazily."""
+from __future__ import annotations
+import logging
+import os
+import re
 import threading
+from pathlib import Path
+from typing import Any
 from app.core.config import settings
+from app.services.modules import module_registry
 
+logger = logging.getLogger(__name__)
 _RAPID_OCR = None
 _RAPID_OCR_LOCK = threading.RLock()
+RAPID_CYRILLIC_MODEL = "cyrillic_PP-OCRv3_rec_mobile.onnx"
+
+
+def normalize_ocr_text(value: Any) -> str:
+    """Convert serialized newline escapes (including double-escaped JSON text) to line breaks."""
+    text = str(value or "")
+    text = re.sub(r"\\+r\\+n", "\n", text)
+    text = re.sub(r"\\+[nr]", "\n", text)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _ensure_ocr_resolution(image):
+    """Upscale small source images for OCR, but never downscale high-resolution originals."""
+    from PIL import Image
+    width, height = image.size
+    longest = max(width, height)
+    if 640 <= longest < 1600:
+        target = 1600 if longest >= 1000 else 1280
+        scale = min(2.0, target / max(1, longest))
+        if scale > 1:
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            image = image.resize((max(1, round(width * scale)), max(1, round(height * scale))), resampling)
+    return image
+
+
+def _ocr_pixels(path: str):
+    """Decode the original image, retaining its full detail for receipts and narrow tickets."""
+    import numpy as np
+    from app.services.media_preview import open_media_image
+    image = _ensure_ocr_resolution(open_media_image(path))
+    pixels = np.asarray(image.convert("RGB"))
+    return pixels, int(pixels.shape[1]), int(pixels.shape[0])
+
+
+def _rapid_ocr_engine():
+    """Load RapidOCR with the project-managed Cyrillic recognizer; detector stays default."""
+    global _RAPID_OCR
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR is not None:
+            return _RAPID_OCR
+        model_path = module_registry.model_path("rapidocr_cyrillic")
+        if not model_path.is_file():
+            if "rapidocr_cyrillic" in module_registry.state.get("disabled", []):
+                raise RuntimeError("Кириллическая модель RapidOCR отключена в менеджере модулей.")
+            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes", "on"}:
+                raise RuntimeError("CI: автозагрузка OCR-модели пропущена; установи её через менеджер модулей.")
+            module_registry.install("rapidocr_cyrillic", log=logger.info)
+        if not model_path.is_file():
+            raise RuntimeError(f"Файл кириллической модели OCR не найден: {model_path}")
+        from rapidocr_onnxruntime import RapidOCR
+        # Override recognition only; keep RapidOCR's standard detector and angle classifier.
+        _RAPID_OCR = RapidOCR(rec_model_path=str(model_path))
+        return _RAPID_OCR
 
 
 def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
@@ -12,146 +73,104 @@ def extract_ocr_blocks_detailed(path: str) -> tuple[str, str, str, list[dict]]:
     if not settings.enable_ocr:
         return "", "skipped", "OCR отключён в настройках.", []
     try:
-        from PIL import Image, ImageOps
-        import numpy as np
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            width, height = image.size
-            pixels = np.asarray(image)
+        pixels, width, height = _ocr_pixels(path)
     except Exception as exc:
         return "", "error", f"Не удалось открыть изображение для OCR: {exc}", []
 
-    # RapidOCR ONNX runtime is optional and lazy. Missing package/weights fall
-    # back to the configured Tesseract binary without a network dependency.
+    rapid_error = ""
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        global _RAPID_OCR
-        with _RAPID_OCR_LOCK:
-            if _RAPID_OCR is None:
-                _RAPID_OCR = RapidOCR()
-            engine = _RAPID_OCR
+        engine = _rapid_ocr_engine()
         result, _elapsed = engine(pixels)
         blocks, text_lines = [], []
         for item in result or []:
             if not item or len(item) < 3:
                 continue
-            polygon, recognized, confidence = item[0], str(item[1] or "").strip(), float(item[2] or 0)
+            polygon, recognized, confidence = item[0], normalize_ocr_text(item[1]).strip(), float(item[2] or 0)
             if not recognized:
                 continue
-            xs = [float(point[0]) for point in polygon]
-            ys = [float(point[1]) for point in polygon]
-            left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+            points = [(float(point[0]), float(point[1])) for point in polygon]
+            left, top = min(p[0] for p in points), min(p[1] for p in points)
+            right, bottom = max(p[0] for p in points), max(p[1] for p in points)
             blocks.append({
                 "text": recognized,
                 "x": max(0.0, min(1.0, left / max(1, width))),
                 "y": max(0.0, min(1.0, top / max(1, height))),
-                "width": max(0.0, min(1.0, (right-left) / max(1, width))),
-                "height": max(0.0, min(1.0, (bottom-top) / max(1, height))),
-                "confidence": max(0.0, min(1.0, confidence)),
+                "width": max(0.0, min(1.0, (right - left) / max(1, width))),
+                "height": max(0.0, min(1.0, (bottom - top) / max(1, height))),
+                "confidence": max(0.0, min(1.0, float(confidence))),
             })
             text_lines.append(recognized)
-        return "\\n".join(text_lines), "completed", "RapidOCR ONNX: rus+eng.", blocks
-    except Exception:
-        pass
+        return normalize_ocr_text("\n".join(text_lines)), "completed", "RapidOCR ONNX: Cyrillic PP-OCRv3 (rus+eng).", blocks
+    except Exception as exc:
+        rapid_error = str(exc)
+        logger.warning("RapidOCR Cyrillic recognition unavailable; trying Tesseract fallback: %s", exc)
 
     try:
         import pytesseract
         from pytesseract import Output
-        from app.services.modules import module_registry
-        if not module_registry.is_enabled('tesseract'):
-            return "", "unavailable", "RapidOCR недоступен, а модуль Tesseract отключён.", []
-        configured = module_registry.state.get('paths', {}).get('tesseract')
+        if not module_registry.is_enabled("tesseract"):
+            detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
+            return "", "unavailable", detail + "Модуль Tesseract отключён или не установлен.", []
+        configured = module_registry.state.get("paths", {}).get("tesseract")
         if configured and Path(configured).is_file():
             pytesseract.pytesseract.tesseract_cmd = configured
         elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
             pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
         else:
-            binary = module_registry.binary_path('tesseract', 'tesseract')
+            binary = module_registry.binary_path("tesseract", "tesseract")
             if not binary or not Path(binary).is_file():
-                return "", "unavailable", "Не найдены локальные OCR-модели RapidOCR или исполняемый файл Tesseract.", []
+                detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
+                return "", "unavailable", detail + "Не найдены кириллическая модель RapidOCR или исполняемый файл Tesseract.", []
             pytesseract.pytesseract.tesseract_cmd = binary
-        try:
-            data = pytesseract.image_to_data(pixels, lang='rus+eng', output_type=Output.DICT)
-        except Exception as exc:
-            return "", "unavailable", f"Для Tesseract обязателен языковой пакет rus+eng: {exc}", []
+        data = pytesseract.image_to_data(pixels, lang="rus+eng", output_type=Output.DICT)
         lines = {}
-        for index, value in enumerate(data.get('text', [])):
-            recognized = str(value or '').strip()
+        for index, value in enumerate(data.get("text", [])):
+            recognized = normalize_ocr_text(value).strip()
             if not recognized:
                 continue
             try:
-                confidence = max(0.0, min(1.0, float(data['conf'][index]) / 100.0))
+                confidence = max(0.0, min(1.0, float(data["conf"][index]) / 100.0))
             except (TypeError, ValueError, KeyError):
                 confidence = 0.0
-            key = (data.get('block_num', [0])[index], data.get('par_num', [0])[index],
-                   data.get('line_num', [0])[index])
-            entry = lines.setdefault(key, {"words": [], "left": [], "top": [], "right": [], "bottom": [], "confidence": []})
-            left, top = int(data['left'][index]), int(data['top'][index])
-            entry['words'].append(recognized); entry['left'].append(left); entry['top'].append(top)
-            entry['right'].append(left + int(data['width'][index]))
-            entry['bottom'].append(top + int(data['height'][index]))
-            entry['confidence'].append(confidence)
+            key = (int(data["block_num"][index]), int(data["par_num"][index]), int(data["line_num"][index]))
+            line = lines.setdefault(key, {"words": [], "left": [], "top": [], "right": [], "bottom": [], "confidence": []})
+            line["words"].append(recognized)
+            left, top = int(data["left"][index]), int(data["top"][index])
+            line["left"].append(left)
+            line["top"].append(top)
+            line["right"].append(left + int(data["width"][index]))
+            line["bottom"].append(top + int(data["height"][index]))
+            line["confidence"].append(confidence)
         blocks = []
-        for entry in lines.values():
-            text_line = " ".join(entry['words']).strip()
-            if not text_line:
-                continue
-            left, top = min(entry['left']), min(entry['top'])
-            right, bottom = max(entry['right']), max(entry['bottom'])
+        for line in lines.values():
+            left, top = min(line["left"]), min(line["top"])
+            right, bottom = max(line["right"]), max(line["bottom"])
             blocks.append({
-                "text": text_line,
+                "text": " ".join(line["words"]),
                 "x": max(0.0, min(1.0, left / max(1, width))),
                 "y": max(0.0, min(1.0, top / max(1, height))),
-                "width": max(0.0, min(1.0, (right-left) / max(1, width))),
-                "height": max(0.0, min(1.0, (bottom-top) / max(1, height))),
-                "confidence": sum(entry['confidence']) / max(1, len(entry['confidence'])),
+                "width": max(0.0, min(1.0, (right - left) / max(1, width))),
+                "height": max(0.0, min(1.0, (bottom - top) / max(1, height))),
+                "confidence": sum(line["confidence"]) / max(1, len(line["confidence"])),
             })
-        return "\\n".join(block['text'] for block in blocks), "completed", "Tesseract rus+eng.", blocks
+        status_message = "Tesseract rus+eng." if not rapid_error else f"Tesseract rus+eng (fallback после RapidOCR: {rapid_error[:160]})."
+        return normalize_ocr_text("\n".join(block["text"] for block in blocks)), "completed", status_message, blocks
     except Exception as exc:
-        return "", "error", f"Ошибка локального OCR: {exc}", []
+        detail = f"RapidOCR: {rapid_error}. " if rapid_error else ""
+        return "", "unavailable", detail + f"Для Tesseract необходимы языковые данные rus+eng: {exc}", []
 
 
 def extract_ocr_detailed(path: str) -> tuple[str, str, str]:
-    """Run OCR and return text, truthful status, and a diagnostic message."""
-    if not settings.enable_ocr:
-        return "", "skipped", "OCR отключён в настройках."
-    try:
-        import pytesseract
-        from PIL import Image
-        from app.services.modules import module_registry
-    except Exception as exc:
-        return "", "unavailable", f"Не удалось загрузить OCR-зависимости: {exc}"
-
-    try:
-        if not module_registry.is_enabled('tesseract'):
-            return "", "unavailable", (
-                "OCR включён в настройках анализа, но модуль Tesseract отключён в «Настройки → Модули»."
-            )
-        configured=module_registry.state.get('paths',{}).get('tesseract')
-        if configured and Path(configured).is_file():
-            pytesseract.pytesseract.tesseract_cmd=configured
-        elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
-            pytesseract.pytesseract.tesseract_cmd=settings.tesseract_cmd
-        else:
-            binary=module_registry.binary_path('tesseract','tesseract')
-            if not binary or not Path(binary).is_file():
-                return "", "unavailable", "Исполняемый файл Tesseract не найден. Укажи путь в «Настройки → Модули»."
-            pytesseract.pytesseract.tesseract_cmd=binary
-        with Image.open(path) as image:
-            image.thumbnail((2200, 2200))
-            try:
-                text=pytesseract.image_to_string(image, lang='rus+eng').strip()
-            except Exception:
-                text=pytesseract.image_to_string(image, lang='eng').strip()
-        return text, "completed", "Текст распознан." if text else "OCR выполнен; текст на изображении не обнаружен."
-    except Exception as exc:
-        return "", "error", f"Ошибка Tesseract: {exc}"
+    """Compatibility entry point; use the same Cyrillic-capable OCR pipeline."""
+    text, status, message, _blocks = extract_ocr_blocks_detailed(path)
+    return normalize_ocr_text(text), status, message
 
 
 def extract_ocr(path: str) -> str:
     """Compatibility wrapper for callers that only need the recognized text."""
-    text, _status, _message, _blocks = extract_ocr_blocks_detailed(path)
-    return text
+    text, _status, _message = extract_ocr_detailed(path)
+    return normalize_ocr_text(text)
+
 
 def detect_faces_detailed(path: str, media_id: int | None = None, frame_time: float | None = None):
     """Run YuNet detection, alignment and local face-crop persistence."""
