@@ -14,9 +14,15 @@ RAW_EXT = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw",
 }
 AI_IMAGE_SIZES = (768, 1024, 1280)
-OCR_FACE_MAX_SIDE = 2048
-OCR_FACE_NARROW_MAX_SIDE = 2560
-OCR_FACE_MAX_PIXELS = 4_000_000
+# OCR keeps materially more source detail than face previews: a 1544x4277
+# ticket is only 6.6 MP and must not be reduced to ~923x2560 before reading
+# the dot-matrix glyphs. The 8 MP ceiling still bounds peak CPU memory.
+OCR_MAX_SIDE = 4096
+OCR_NARROW_MAX_SIDE = 4608
+OCR_MAX_PIXELS = 8_000_000
+FACE_MAX_SIDE = 2048
+FACE_NARROW_MAX_SIDE = 2560
+FACE_MAX_PIXELS = 4_000_000
 
 
 def _resampling():
@@ -33,13 +39,15 @@ def _vision_max_side() -> int:
 
 def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
     """Return (long-edge pixels, total pixels, in-memory JPEG quality)."""
-    if profile in {"ocr", "faces"}:
-        return OCR_FACE_MAX_SIDE, OCR_FACE_MAX_PIXELS, 92
+    if profile == "ocr":
+        return OCR_MAX_SIDE, OCR_MAX_PIXELS, 95
+    if profile == "faces":
+        return FACE_MAX_SIDE, FACE_MAX_PIXELS, 92
     if profile in {"vision", "siglip", "nudenet"}:
         side = _vision_max_side()
         return side, side * side, 90
     if profile == "lightbox":
-        return OCR_FACE_MAX_SIDE, OCR_FACE_MAX_PIXELS, 92
+        return FACE_MAX_SIDE, FACE_MAX_PIXELS, 92
     if profile in {"thumbnail", "gallery"}:
         return 640, 640 * 640, 82
     raise ValueError(f"Неизвестный профиль изображения: {profile}")
@@ -65,8 +73,9 @@ def should_collect_image_garbage(path: str | Path) -> bool:
 def limit_image(image: Image.Image, profile: str = "vision") -> Image.Image:
     """Return a detached RGB image under both the profile's edge and pixel caps.
 
-    Images are only reduced, never enlarged. Extremely elongated documents get a
-    2560px edge allowance while retaining the same 4 MP hard ceiling.
+    Images are only reduced, never enlarged. OCR receives an 8 MP / 4608 px
+    budget so long tickets retain their original glyph sampling; face and
+    vision consumers keep their stricter independent limits.
     """
     max_side, max_pixels, _quality = image_profile_limits(profile)
     oriented = ImageOps.exif_transpose(image)
@@ -74,8 +83,10 @@ def limit_image(image: Image.Image, profile: str = "vision") -> Image.Image:
     if width <= 0 or height <= 0:
         raise ValueError("Исходное изображение имеет нулевой размер.")
     edge_limit = max_side
-    if profile in {"ocr", "faces"} and max(width, height) / max(1, min(width, height)) > 2.5:
-        edge_limit = OCR_FACE_NARROW_MAX_SIDE
+    if profile == "ocr" and max(width, height) / max(1, min(width, height)) > 2.5:
+        edge_limit = OCR_NARROW_MAX_SIDE
+    elif profile == "faces" and max(width, height) / max(1, min(width, height)) > 2.5:
+        edge_limit = FACE_NARROW_MAX_SIDE
     scale = min(
         1.0,
         edge_limit / max(width, height),
@@ -117,8 +128,10 @@ def _decode_source(path: Path, profile: str = "vision") -> Image.Image:
         # Other Pillow formats ignore draft and are bounded immediately afterwards.
         try:
             max_side, _max_pixels, _quality = image_profile_limits(profile)
-            if profile in {"ocr", "faces"} and max(source.size) / max(1, min(source.size)) > 2.5:
-                max_side = OCR_FACE_NARROW_MAX_SIDE
+            if profile == "ocr" and max(source.size) / max(1, min(source.size)) > 2.5:
+                max_side = OCR_NARROW_MAX_SIDE
+            elif profile == "faces" and max(source.size) / max(1, min(source.size)) > 2.5:
+                max_side = FACE_NARROW_MAX_SIDE
             # JPEG draft only supports coarse 1/2, 1/4 and 1/8 decoder scales.
             # For normal document scans it can throw away 25-50% of the useful
             # glyph pixels before the precise bounded LANCZOS resize below.
