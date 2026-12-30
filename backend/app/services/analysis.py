@@ -3,27 +3,45 @@ from pathlib import Path
 from app.core.config import settings
 
 
-def extract_ocr(path: str) -> str:
+def extract_ocr_detailed(path: str) -> tuple[str, str, str]:
+    """Run OCR and return text, truthful status, and a diagnostic message."""
     if not settings.enable_ocr:
-        return ''
+        return "", "skipped", "OCR отключён в настройках."
     try:
         import pytesseract
         from PIL import Image
         from app.services.modules import module_registry
-        if not module_registry.is_enabled('tesseract'):return ''
+    except Exception as exc:
+        return "", "unavailable", f"Не удалось загрузить OCR-зависимости: {exc}"
+
+    try:
+        if not module_registry.is_enabled('tesseract'):
+            return "", "skipped", "Модуль Tesseract отключён в настройках модулей."
         configured=module_registry.state.get('paths',{}).get('tesseract')
-        if configured and Path(configured).is_file():pytesseract.pytesseract.tesseract_cmd=configured
-        elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():pytesseract.pytesseract.tesseract_cmd=settings.tesseract_cmd
-        else:pytesseract.pytesseract.tesseract_cmd=module_registry.binary_path('tesseract','tesseract')
+        if configured and Path(configured).is_file():
+            pytesseract.pytesseract.tesseract_cmd=configured
+        elif settings.tesseract_cmd and Path(settings.tesseract_cmd).is_file():
+            pytesseract.pytesseract.tesseract_cmd=settings.tesseract_cmd
+        else:
+            binary=module_registry.binary_path('tesseract','tesseract')
+            if not binary or not Path(binary).is_file():
+                return "", "unavailable", "Исполняемый файл Tesseract не найден. Укажи путь в «Настройки → Модули»."
+            pytesseract.pytesseract.tesseract_cmd=binary
         with Image.open(path) as image:
             image.thumbnail((2200, 2200))
             try:
-                return pytesseract.image_to_string(image, lang='rus+eng').strip()
+                text=pytesseract.image_to_string(image, lang='rus+eng').strip()
             except Exception:
-                return pytesseract.image_to_string(image, lang='eng').strip()
-    except Exception:
-        return ''
+                text=pytesseract.image_to_string(image, lang='eng').strip()
+        return text, "completed", "Текст распознан." if text else "OCR выполнен; текст на изображении не обнаружен."
+    except Exception as exc:
+        return "", "error", f"Ошибка Tesseract: {exc}"
 
+
+def extract_ocr(path: str) -> str:
+    """Compatibility wrapper for callers that only need the recognized text."""
+    text, _status, _message = extract_ocr_detailed(path)
+    return text
 
 def detect_faces(path: str):
     """Optional anonymous face-region detection. It does not identify people."""

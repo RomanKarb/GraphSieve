@@ -8,11 +8,15 @@ from app.core.config import settings
 class OllamaService:
     def __init__(self):
         self.base=settings.ollama_url.rstrip('/')
+        if self.base.casefold().endswith('/api'):
+            self.base=self.base[:-4]
         self.models_source = '/api/tags'
         self.models_warning = ''
         try:
             from app.services.modules import module_registry
             self.base=str(module_registry.state.get('ollama_url') or self.base).rstrip('/')
+            if self.base.casefold().endswith('/api'):
+                self.base=self.base[:-4]
         except Exception: pass
     @staticmethod
     def _is_missing_endpoint(exc: httpx.HTTPStatusError) -> bool:
@@ -90,6 +94,31 @@ class OllamaService:
             return []
         raise RuntimeError(f'Ollama не вернула список установленных моделей ({self.base}): {last_error}')
 
+    async def preflight(self, model: str | None = None):
+        """Verify the configured Ollama API and selected model before resuming AI work."""
+        try:
+            installed = await self.models()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Не удалось получить список моделей Ollama с {self.base}/api/tags. "
+                f"Проверь, что Ollama запущена и URL содержит только схему, хост и порт. Причина: {exc}"
+            ) from exc
+        names = {
+            str(item.get("name") or item.get("model") or "").strip()
+            for item in installed if isinstance(item, dict)
+        }
+        names.discard("")
+        if not names:
+            raise RuntimeError(f"Ollama доступна по адресу {self.base}, но не установлено ни одной модели. Установи Vision-модель в разделе «AI-модели».")
+        selected = str(model or settings.vision_model or "").strip()
+        if selected and names and selected not in names:
+            raise RuntimeError(
+                f"Модель Ollama '{selected}' не установлена. Доступные модели: "
+                + ", ".join(sorted(names)[:20])
+                + ". Установи модель или выбери существующую в настройках GraphSieve."
+            )
+        return {"ok": True, "base_url": self.base, "model": selected, "models": sorted(names)}
+
     async def running_models(self):
         """Return models currently resident in RAM/VRAM (Ollama /api/ps)."""
         async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
@@ -115,7 +144,15 @@ class OllamaService:
                 return response.json().get('response','')
             except httpx.HTTPStatusError as exc:
                 if not self._is_missing_endpoint(exc):
-                    raise
+                    body=(exc.response.text or "").strip()[:1200]
+                    if exc.response.status_code == 404:
+                        raise RuntimeError(
+                            f"Ollama вернула HTTP 404 для модели '{selected_model}' на {self.base}/api/generate. "
+                            f"Ответ сервера: {body or 'пустой ответ'}. Проверь наличие модели через настройки → AI-модели."
+                        ) from exc
+                    raise RuntimeError(
+                        f"Ollama API {self.base}/api/generate вернул HTTP {exc.response.status_code}: {body}"
+                    ) from exc
                 native_status = exc.response.status_code
 
             # Native /api/chat supports both text and base64 images and is the
@@ -135,7 +172,10 @@ class OllamaService:
                 return response.json().get('message',{}).get('content','')
             except httpx.HTTPStatusError as exc:
                 if not self._is_missing_endpoint(exc):
-                    raise
+                    body=(exc.response.text or "").strip()[:1200]
+                    raise RuntimeError(
+                        f"Ollama API {self.base}/api/chat вернул HTTP {exc.response.status_code}: {body}"
+                    ) from exc
                 chat_status = exc.response.status_code
 
             # Last resort for OpenAI-compatible Ollama gateways. The standard

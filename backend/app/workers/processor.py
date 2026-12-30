@@ -5,11 +5,11 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
 from app.services.ai import OllamaService
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
-from app.services.analysis import extract_ocr, detect_faces
+from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
@@ -57,6 +57,8 @@ class Processor:
         self._whisper_model = None
         self._whisper_name = None
         self._event_loop = None
+        self.ollama_blocked_reason = ""
+        self.ollama_retry_at = 0.0
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -152,6 +154,8 @@ class Processor:
                 media.analysis_fingerprint = ""
                 media.analyzed_at = None
                 db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
+            if job:
+                db.query(ProcessingStageRecord).filter(ProcessingStageRecord.job_id == job_id).delete()
             db.commit()
         try:
             self.vectors.delete(file_id)
@@ -180,6 +184,41 @@ class Processor:
             while not self.stop_requested:
                 if self.paused:
                     await asyncio.sleep(.4); continue
+                # Hashing is an independent first-stage queue. Drain it before
+                # starting another expensive AI file, without consulting VRAM.
+                try:
+                    from app.workers.hash_worker import hash_worker
+                    hash_counts = hash_worker.status().get("counts") or {}
+                    if not hash_worker.paused and (int(hash_counts.get("pending", 0)) > 0 or int(hash_counts.get("processing", 0)) > 0):
+                        self.current = {
+                            "stage": "waiting_for_hashes", "stage_index": 1, "stage_total": 7,
+                            "stage_label": "Приоритетный пересчёт недостающих хешей",
+                            "hash_pending": int(hash_counts.get("pending", 0)),
+                            "hash_processing": int(hash_counts.get("processing", 0)),
+                        }
+                        await asyncio.sleep(.5)
+                        continue
+                except Exception:
+                    logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
+                if self.ollama_blocked_reason:
+                    if asyncio.get_running_loop().time() < self.ollama_retry_at:
+                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
+                                        "stage_label": "Ожидание восстановления Ollama",
+                                        "warning": self.ollama_blocked_reason}
+                        await asyncio.sleep(1.0)
+                        continue
+                    try:
+                        await self.ai.preflight(settings.vision_model)
+                        self.ollama_blocked_reason = ""
+                        self.ollama_retry_at = 0.0
+                    except Exception as exc:
+                        self.ollama_blocked_reason = str(exc)[:1000]
+                        self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
+                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 7,
+                                        "stage_label": "Ollama недоступна — AI-очередь приостановлена",
+                                        "warning": self.ollama_blocked_reason}
+                        await asyncio.sleep(2.0)
+                        continue
                 allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
                 if not allowed and settings.pause_heavy_on_pressure:
                     self.current={"stage":"waiting_for_resources","progress":0,"resources":resource_state}
@@ -196,6 +235,9 @@ class Processor:
                     job = db.scalar(query.order_by(Job.id).limit(1))
                     if not job:
                         await asyncio.sleep(1.0); continue
+                    requested_stage = str(job.stage or "")
+                    start_stage = int(requested_stage.split(":", 1)[1]) if requested_stage.startswith("resume:") and requested_stage.split(":", 1)[1].isdigit() else 1
+                    start_stage = max(1, min(7, start_stage))
                     job.status='processing'; job.stage='starting'; job.attempts += 1; job.retry_after=None
                     job.worker_id=f'ai-{os.getpid()}'; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=15)
                     file_id=job.file_id; job_id=job.id; db.commit()
@@ -203,9 +245,9 @@ class Processor:
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":1,"stage_total":7,"stage_label":"Метаданные и дата съёмки"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":7,"stage_label":f"Продолжение с этапа {start_stage}/7"}
                 try:
-                    await self.process(file_id, job_id)
+                    await self.process(file_id, job_id, start_stage=start_stage)
                 except ProcessingReset:
                     self.reset_current_file(job_id, file_id)
                     logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
@@ -213,12 +255,21 @@ class Processor:
                     # Put the partially processed file back without counting an error.
                     with SessionLocal() as db:
                         job = db.get(Job, job_id); media = db.get(MediaFile, file_id)
+                        resume_at = int((self.current or {}).get("stage_index") or start_stage or 1)
+                        resume_marker = f"resume:{max(1, min(7, resume_at))}"
                         if job:
-                            job.status = 'queued'; job.stage = 'queued'; job.error = ''
+                            job.status = 'queued'; job.stage = resume_marker; job.error = ''
                             job.attempts = max(0, int(job.attempts or 0) - 1)
                             job.lease_until = None; job.worker_id = ''; job.retry_after = None
                         if media:
-                            media.status = 'queued'; media.stage = 'queued'; media.progress = 0; media.error = ''
+                            media.status = 'queued'; media.stage = resume_marker; media.progress = max(0, (resume_at - 1) * 12); media.error = ''
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == job_id,
+                            ProcessingStageRecord.status == 'processing'
+                        ))
+                        if stage_record:
+                            stage_record.status = 'pending'
+                            stage_record.started_at = None
                         db.commit()
                 except Exception as exc:
                     if self.reset_target_job_id == job_id:
@@ -227,15 +278,30 @@ class Processor:
                     else:
                         with SessionLocal() as db:
                             job=db.get(Job,job_id); media=db.get(MediaFile,file_id)
+                            active_stage = str((self.current or {}).get("stage") or (job.stage if job else "error"))
+                            error_text = str(exc)[:4000]
+                            is_ollama_failure = ("ollama" in error_text.casefold() or "/api/generate" in error_text.casefold() or "/api/chat" in error_text.casefold()) and ("404" in error_text or "not found" in error_text.casefold() or "endpoint" in error_text.casefold())
+                            if is_ollama_failure:
+                                self.ollama_blocked_reason = error_text[:1000]
+                                self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
                             if job:
-                                retryable = int(job.attempts or 0) < 3
+                                retryable = int(job.attempts or 0) < 3 and not is_ollama_failure
                                 job.status='queued' if retryable else 'error'
-                                job.error=str(exc)[:4000]; job.stage='retry_wait' if retryable else 'error'
+                                job.error=error_text; job.stage=active_stage
                                 job.lease_until=None; job.heartbeat_at=datetime.utcnow()
                                 job.retry_after=datetime.utcnow()+timedelta(seconds=min(300,15*(2**max(0,int(job.attempts or 1)-1)))) if retryable else None
                             if media:
                                 media.status='queued' if job and job.status=='queued' else 'error'
-                                media.error=str(exc)[:4000]; media.stage='retry_wait' if job and job.status=='queued' else 'error'
+                                media.error=error_text; media.stage=active_stage
+                            stage_index = int((self.current or {}).get("stage_index") or _STAGE_PROGRESS.get(active_stage, (1, ""))[0])
+                            stage_record = db.scalar(select(ProcessingStageRecord).where(
+                                ProcessingStageRecord.job_id == job_id,
+                                ProcessingStageRecord.stage_index == stage_index
+                            ))
+                            if stage_record:
+                                stage_record.status = 'pending' if job and job.status == 'queued' else 'failed'
+                                stage_record.message = error_text
+                                stage_record.completed_at = None if job and job.status == 'queued' else datetime.utcnow()
                             db.commit()
                 self.current=None
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
@@ -244,16 +310,63 @@ class Processor:
             self.running=False
 
     def _stage(self, db, job_id, media, stage, progress, stage_label=None):
+        now = datetime.utcnow()
+        stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
+        label = stage_label or default_label
+        job = db.get(Job, job_id)
+        if stage == "completed":
+            for index in range(1, 8):
+                record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index == index
+                ))
+                if record is None:
+                    record = ProcessingStageRecord(job_id=job_id, file_id=media.id, stage_index=index,
+                                                   stage_key="completed", status="completed",
+                                                   message="Этап завершён", started_at=now, completed_at=now)
+                    db.add(record)
+                elif record.status not in {"skipped", "failed"}:
+                    record.status = "completed"
+                    record.completed_at = now
+                    record.message = record.message or "Этап завершён"
+        else:
+            for record in db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == job_id,
+                ProcessingStageRecord.stage_index < stage_index
+            )).all():
+                if record.status in {"pending", "processing"}:
+                    record.status = "completed"
+                    record.completed_at = now
+            record = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == job_id,
+                ProcessingStageRecord.stage_index == stage_index
+            ))
+            normalized_label = label.casefold().strip()
+            skipped = normalized_label.startswith(("ocr отключён", "whisper отключён")) or normalized_label.endswith("— пропуск")
+            failed = normalized_label.startswith(("ocr ошибка", "ocr недоступен"))
+            record_status = "failed" if failed else "skipped" if skipped else "processing"
+            if record is None:
+                record = ProcessingStageRecord(job_id=job_id, file_id=media.id,
+                                               stage_index=stage_index, stage_key=stage,
+                                               status=record_status,
+                                               message=label, attempts=1,
+                                               started_at=now, completed_at=now if record_status in {"skipped", "failed"} else None)
+                db.add(record)
+            else:
+                record.stage_key = stage
+                record.status = record_status
+                record.message = label
+                record.attempts = max(1, int(record.attempts or 0))
+                record.started_at = record.started_at or now
+                record.completed_at = now if record_status in {"skipped", "failed"} else None
         media.stage = stage
         media.progress = progress
-        job = db.get(Job, job_id)
         if job:
             job.stage = stage
-            job.updated_at = datetime.utcnow()
-            job.heartbeat_at = datetime.utcnow()
-            job.lease_until = datetime.utcnow() + timedelta(minutes=15)
+            job.updated_at = now
+            job.heartbeat_at = now
+            job.lease_until = now + timedelta(minutes=15)
         db.commit()
-        stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         previous = self.current or {}
         self.current = {
             **previous,
@@ -265,7 +378,7 @@ class Processor:
             "progress": progress,
             "stage_index": stage_index,
             "stage_total": 7,
-            "stage_label": stage_label or default_label,
+            "stage_label": label,
         }
 
     @staticmethod
@@ -315,7 +428,8 @@ class Processor:
             im.convert('RGB').save(target,'JPEG',quality=84,optimize=True)
         return target.name
 
-    async def process(self, file_id, job_id):
+    async def process(self, file_id, job_id, start_stage=1):
+        start_stage = max(1, min(7, int(start_stage or 1)))
         with SessionLocal() as db:
             media=db.get(MediaFile,file_id)
             if not media: raise FileNotFoundError(f'Media id {file_id} not found')
@@ -331,27 +445,30 @@ class Processor:
                 f"ocr={settings.enable_ocr}|faces={settings.enable_face_detection}|"
                 f"audio_engine={module_registry.state.get('audio_engine','faster_whisper') if module_registry else 'unknown'}"
             ).encode('utf-8')).hexdigest()
-            if media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
+            if start_stage == 1 and media.status == 'completed' and media.analysis_fingerprint == model_fingerprint:
                 job=db.get(Job,job_id)
                 if job:
                     job.status='completed'; job.stage='skipped_cached'; job.error=''; job.lease_until=None
                 db.commit()
                 return
             if not Path(path).is_file(): raise FileNotFoundError(path)
-            self._stage(db,job_id,media,'metadata',5)
-            size=Path(path).stat().st_size
-            if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
-            meta=await asyncio.to_thread(extract_metadata,path)
-            if not meta.get('taken_at'):
-                # Preserve a usable timeline while explicitly marking the weaker filesystem timestamp.
-                meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
-                meta['date_source']='filesystem_mtime'
-            media.taken_at=meta.get('taken_at')
-            media.date_source=meta.get('date_source','unknown')
-            media.duration=float(meta.get('duration') or 0)
-            media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
-            media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
-            await self._pause_checkpoint()
+            if start_stage <= 1:
+                self._stage(db,job_id,media,'metadata',5)
+                size=Path(path).stat().st_size
+                if size > settings.max_file_size_mb * 1024 * 1024: raise ValueError(f'Файл больше лимита {settings.max_file_size_mb} МБ')
+                meta=await asyncio.to_thread(extract_metadata,path)
+                if not meta.get('taken_at'):
+                    meta['taken_at']=datetime.fromtimestamp(Path(path).stat().st_mtime)
+                    meta['date_source']='filesystem_mtime'
+                media.taken_at=meta.get('taken_at')
+                media.date_source=meta.get('date_source','unknown')
+                media.duration=float(meta.get('duration') or 0)
+                media.width=int(meta.get('width') or 0); media.height=int(meta.get('height') or 0)
+                media.gps_lat=meta.get('gps_lat'); media.gps_lon=meta.get('gps_lon')
+                await self._pause_checkpoint()
+            else:
+                meta={'taken_at':media.taken_at,'duration':media.duration,'width':media.width,
+                      'height':media.height,'gps_lat':media.gps_lat,'gps_lon':media.gps_lon}
             # Hashing is a separate durable stage. Keep a compatibility fallback for
             # files imported manually by older API paths that have no hash record yet.
             if not media.sha256:
@@ -389,65 +506,102 @@ class Processor:
             context=(f"Имя файла: {name}. Путь: {path}. Каталог: {catalog_name}. "
                      "Имя каталога является подсказкой контекста, а не доказательством содержания. "
                      +location_context)
+            # Metadata and its derived catalog context must survive a resume from stage 2+.
+            db.commit()
         await self._pause_checkpoint()
         result={"description":"","objects":[],"tags":[],"scene":"","visible_text":"","adult_content":False,"adult_confidence":0.0,"adult_reason":""}
         transcript=''; thumbnail=''; ocr=''; faces=[]
         if ext in IMAGE:
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
-            thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
-            with SessionLocal() as preview_db:
-                preview_media=preview_db.get(MediaFile,file_id)
-                if preview_media:
-                    preview_media.thumbnail=thumbnail
-                    preview_db.commit()
-
-            # Run inexpensive local extractors before loading an Ollama Vision model.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media:
-                    ocr_label="OCR — распознавание текста" if self._ocr_is_enabled() else "OCR отключён — пропуск"
-                    self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-            ocr=await asyncio.to_thread(extract_ocr,path)
-            await self._pause_checkpoint()
-            faces=await asyncio.to_thread(detect_faces,path)
-            await self._pause_checkpoint()
-            # Perceptual hashes belong to the dedicated HashWorker stage.
-            # AI analysis must never recompute them or fail if ImageHash is absent.
-            # The first-stage worker fills missing pHash values independently.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
-            image_context=context
-            if ocr:
-                image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
-            with scheduler.inference_lock():
-                result=await self.ai.describe_image(path, context=image_context)
-            await self._pause_checkpoint()
-            if not ocr:
-                ocr=str(result.get('visible_text') or '')
+            if start_stage <= 2:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'preprocessing',12)
+                thumbnail=await asyncio.to_thread(self._thumbnail_image,path,file_id)
+                with SessionLocal() as preview_db:
+                    preview_media=preview_db.get(MediaFile,file_id)
+                    if preview_media:
+                        preview_media.thumbnail=thumbnail
+                        preview_db.commit()
+            else:
+                thumbnail=media.thumbnail or ''
+            if start_stage <= 3:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        ocr_label="OCR — выполнение" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                        self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
+                ocr, ocr_status, ocr_message = await asyncio.to_thread(extract_ocr_detailed,path)
+                if ocr_status == "skipped":
+                    final_ocr_label = "OCR отключён — пропуск"
+                elif ocr_status in {"error", "unavailable"}:
+                    final_ocr_label = f"OCR ошибка — {ocr_message[:300]}"
+                else:
+                    final_ocr_label = "OCR завершён — текст распознан" if ocr else "OCR завершён — текст не обнаружен"
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
+                await self._pause_checkpoint()
+                faces=await asyncio.to_thread(detect_faces,path)
+                await self._pause_checkpoint()
+            else:
+                ocr=media.ocr_text or ''
+                faces=[]
+            if start_stage <= 4:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
+                image_context=context
+                if ocr:
+                    image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
+                with scheduler.inference_lock():
+                    result=await self.ai.describe_image(path, context=image_context)
+                await self._pause_checkpoint()
+                if not ocr:
+                    ocr=str(result.get('visible_text') or '')
+            else:
+                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "visible_text":ocr, "adult_content":bool(media.is_adult),
+                        "adult_confidence":float(media.adult_confidence or 0),
+                        "adult_reason":media.adult_reason or ""}
         elif ext in VIDEO:
-            # Speech is transcribed first, so the frame model receives time-coded
-            # dialogue instead of analysing the video without its audio context.
-            with SessionLocal() as stage_db:
-                stage_media=stage_db.get(MediaFile,file_id)
-                if stage_media:
-                    whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
-                    self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
-            try:
-                transcript=await self._transcribe(path)
-            finally:
-                await asyncio.to_thread(self._release_whisper_model)
-            await self._pause_checkpoint()
-            result=await self._analyze_video(
-                path,context,file_id,duration=float(meta.get('duration') or 0),
-                transcript=transcript,job_id=job_id
-            )
-            await self._pause_checkpoint()
-            transcript=result.pop('transcript','')
-            thumbnail=result.pop('thumbnail','')
-            ocr=result.pop('ocr_text','')
+            if start_stage <= 2:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media:
+                        whisper_label="Whisper — субтитры с таймкодами" if self._whisper_is_enabled() else "Whisper отключён — пропуск"
+                        self._stage(stage_db,job_id,stage_media,'transcription',20,stage_label=whisper_label)
+                try:
+                    transcript=await self._transcribe(path)
+                finally:
+                    await asyncio.to_thread(self._release_whisper_model)
+                if self._whisper_is_enabled():
+                    whisper_result_label = "Whisper завершён — речь распознана" if transcript else "Whisper завершён — речь не обнаружена"
+                else:
+                    whisper_result_label = "Whisper отключён — пропуск"
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'transcription',22,stage_label=whisper_result_label)
+                await self._pause_checkpoint()
+            else:
+                transcript=media.transcript or ''
+            if start_stage <= 4:
+                result=await self._analyze_video(
+                    path,context,file_id,duration=float(meta.get('duration') or 0),
+                    transcript=transcript,job_id=job_id
+                )
+                await self._pause_checkpoint()
+                transcript=result.pop('transcript','')
+                thumbnail=result.pop('thumbnail','')
+                ocr=result.pop('ocr_text','')
+            else:
+                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "",
+                        "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
+                        "adult_confidence":float(media.adult_confidence or 0),
+                        "adult_reason":media.adult_reason or ""}
+                thumbnail=media.thumbnail or ''
+                ocr=media.ocr_text or ''
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
@@ -455,84 +609,120 @@ class Processor:
         all_text='\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
-        with SessionLocal() as db:
-            media=db.get(MediaFile,file_id)
-            self._stage(db,job_id,media,'summarization',62)
-            media.description=description
-            media.transcript=transcript
-            media.ocr_text=ocr
-            media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
-            media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
-            media.scene=result.get('scene') or ''
-            media.thumbnail=thumbnail
-            media.face_count=len(faces)
-            adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
-            adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
-            adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-            path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
-            if path_hint:
-                adult_flag = True
-            if adult_flag:
-                media.is_adult = True
-                media.adult_classification = 'confirmed'
-                media.adult_confidence = 1.0 if path_hint else adult_confidence
-                media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
-                media.adult_source = 'folder' if path_hint else 'ai'
-            elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
-                # Conservative privacy policy: an uncertain positive result stays hidden
-                # until a human reviews it. It is not silently treated as safe.
-                media.is_adult = True
-                media.adult_classification = "suspected"
-                media.adult_confidence = adult_confidence
-                media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
-                media.adult_source = "ai_suspected"
-            self._stage(db,job_id,media,'grouping',70)
-            media.status='processing'
-            media.error=''
-            if faces:
-                db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
-                for idx,face in enumerate(faces[:50]):
-                    db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
-            event_id=None; event_name=''; event_date=''
-            if media.taken_at:
-                day=media.taken_at.strftime('%Y-%m-%d')
-                event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
-                event=db.scalar(select(Event).where(Event.event_key==event_key))
-                if not event:
-                    event=Event(event_key=event_key,name=f"{catalog_name} · {day}",date_start=media.taken_at,date_end=media.taken_at,description='Автоматически сгруппировано по каталогу и дате съёмки.',source='folder-date')
-                    db.add(event); db.flush()
-                else:
-                    event.date_start=min(event.date_start or media.taken_at,media.taken_at)
-                    event.date_end=max(event.date_end or media.taken_at,media.taken_at)
-                if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
-                    db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
-                event_id=event.id; event_name=event.name; event_date=day
-            tags=result.get('tags') or []
-            self._apply_rule_groups(db,media,all_text,tags)
-            self._apply_folder_group_membership(db, media)
-            group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
-            db.commit()
+        if start_stage <= 4:
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                self._stage(db,job_id,media,'summarization',62)
+                media.description=description
+                media.transcript=transcript
+                media.ocr_text=ocr
+                media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
+                media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
+                media.scene=result.get('scene') or ''
+                media.thumbnail=thumbnail
+                media.face_count=len(faces)
+                adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
+                adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
+                adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
+                path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
+                if path_hint:
+                    adult_flag = True
+                if adult_flag:
+                    media.is_adult = True
+                    media.adult_classification = 'confirmed'
+                    media.adult_confidence = 1.0 if path_hint else adult_confidence
+                    media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
+                    media.adult_source = 'folder' if path_hint else 'ai'
+                elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
+                    media.is_adult = True
+                    media.adult_classification = "suspected"
+                    media.adult_confidence = adult_confidence
+                    media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
+                    media.adult_source = "ai_suspected"
+                db.commit()
+        else:
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                tags=json.loads(media.tags or "[]")
+                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                        "tags":tags, "scene":media.scene or "", "visible_text":media.ocr_text or "",
+                        "adult_content":bool(media.is_adult), "adult_confidence":float(media.adult_confidence or 0),
+                        "adult_reason":media.adult_reason or ""}
+                description=(media.description or '').strip()
+                ocr=media.ocr_text or ''
+                transcript=media.transcript or ''
+                thumbnail=media.thumbnail or ''
+        all_text='\\n'.join(x for x in [description, ocr, transcript, context, ' '.join(result.get('tags') or [])] if x)
+        self._check_stop_boundary()
+        await self._pause_checkpoint()
 
+        event_id=None; event_name=''; event_date=''
+        if start_stage <= 5:
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                self._stage(db,job_id,media,'grouping',70)
+                media.status='processing'
+                media.error=''
+                if faces:
+                    db.query(FaceRegion).filter(FaceRegion.file_id==file_id).delete()
+                    for idx,face in enumerate(faces[:50]):
+                        db.add(FaceRegion(file_id=file_id,face_index=idx,**face))
+                if media.taken_at:
+                    day=media.taken_at.strftime('%Y-%m-%d')
+                    event_key=f"catalog:{catalog_id or catalog_path}|day:{day}"
+                    event=db.scalar(select(Event).where(Event.event_key==event_key))
+                    if not event:
+                        event=Event(event_key=event_key,name=f"{catalog_name} · {day}",date_start=media.taken_at,date_end=media.taken_at,description='Автоматически сгруппировано по каталогу и дате съёмки.',source='folder-date')
+                        db.add(event); db.flush()
+                    else:
+                        event.date_start=min(event.date_start or media.taken_at,media.taken_at)
+                        event.date_end=max(event.date_end or media.taken_at,media.taken_at)
+                    if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event.id,MediaEvent.file_id==file_id)):
+                        db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
+                    event_id=event.id; event_name=event.name; event_date=day
+                tags=result.get('tags') or []
+                self._apply_rule_groups(db,media,all_text,tags)
+                self._apply_folder_group_membership(db, media)
+                group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
+                db.commit()
+        else:
+            with SessionLocal() as db:
+                media=db.get(MediaFile,file_id)
+                tags=result.get('tags') or []
+                link=db.scalar(select(MediaEvent).where(MediaEvent.file_id==file_id).order_by(MediaEvent.id.desc()).limit(1))
+                if link:
+                    event=db.get(Event,link.event_id)
+                    if event:
+                        event_id=event.id
+                        event_name=event.name
+                        event_date=event.date_start.strftime('%Y-%m-%d') if event.date_start else ''
+                group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
         # AI-based topic assignment consumes the completed OCR/transcript/Vision
         # context. It belongs before vector indexing, not hidden inside that step.
         await self._pause_checkpoint()
-        if settings.auto_create_groups and not media.is_adult:
+        with SessionLocal() as adult_check_db:
+            current_media = adult_check_db.get(MediaFile, file_id)
+            can_create_ai_groups = bool(current_media and not current_media.is_adult)
+        if start_stage <= 5 and settings.auto_create_groups and can_create_ai_groups:
             await self._create_ai_groups(file_id,context,description,tags)
             await self._pause_checkpoint()
 
-        with SessionLocal() as stage_db:
-            stage_media=stage_db.get(MediaFile,file_id)
-            if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
-        try:
-            vector=await self.ai.embed(all_text[:16000])
-            await self._pause_checkpoint()
-            self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
-            await self._apply_semantic_groups(file_id,vector)
-            await self._pause_checkpoint()
-        except ProcessingYield:
-            raise
-        except Exception as exc:
-            self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
+        if start_stage <= 6:
+            with SessionLocal() as stage_db:
+                stage_media=stage_db.get(MediaFile,file_id)
+                if stage_media: self._stage(stage_db,job_id,stage_media,'embedding',78)
+            try:
+                vector=await self.ai.embed(all_text[:16000])
+                await self._pause_checkpoint()
+                self.vectors.upsert(file_id,vector,{"path":path,"name":name,"type":'video' if ext in VIDEO else 'image',"tags":result.get('tags') or [],"catalog":catalog_name})
+                await self._apply_semantic_groups(file_id,vector)
+                await self._pause_checkpoint()
+            except ProcessingYield:
+                raise
+            except Exception as exc:
+                self.current={**(self.current or {}),"warning":f'Не удалось создать семантический индекс: {exc}'}
+    
+    
 
         with SessionLocal() as stage_db:
             stage_media=stage_db.get(MediaFile,file_id)
@@ -787,15 +977,29 @@ class Processor:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media:
-                        label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "OCR отключён — пропуск"
+                        label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
                         self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
+            ocr_failures=[]
             if self._ocr_is_enabled():
                 for frame_path,stamp in unique:
                     await self._pause_checkpoint()
-                    text=await asyncio.to_thread(extract_ocr,frame_path)
+                    frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
                     await self._pause_checkpoint()
-                    if text:
-                        ocr_parts.append(f"[{int(stamp)}s] {text}")
+                    if ocr_status in {"error","unavailable"}:
+                        ocr_failures.append(ocr_message)
+                    elif frame_text:
+                        ocr_parts.append(f"[{int(stamp)}s] {frame_text}")
+                final_ocr_label = (
+                    f"OCR ошибка — {ocr_failures[0][:300]}" if ocr_failures
+                    else "Кадры извлечены; OCR завершён, текст распознан" if ocr_parts
+                    else "Кадры извлечены; OCR завершён, текст не обнаружен"
+                )
+            else:
+                final_ocr_label = "Кадры извлечены; OCR отключён"
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media=stage_db.get(MediaFile,file_id)
+                    if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
 
             # Only now load the Ollama Vision model. Whisper was explicitly
             # released before entering this method.

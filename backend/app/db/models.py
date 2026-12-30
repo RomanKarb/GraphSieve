@@ -109,6 +109,23 @@ class Job(Base):
     retry_after: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     worker_id: Mapped[str] = mapped_column(String(80), default="")
 
+class ProcessingStageRecord(Base):
+    """Durable per-file progress for the seven-step AI pipeline."""
+    __tablename__ = "processing_stage_records"
+    __table_args__ = (UniqueConstraint("job_id", "stage_index", name="uq_processing_stage_job_index"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    file_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    stage_index: Mapped[int] = mapped_column(Integer, index=True)
+    stage_key: Mapped[str] = mapped_column(String(50), default="")
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class HashJob(Base):
     """Durable lightweight hashing queue, independent from expensive AI analysis."""
     __tablename__ = "hash_jobs"

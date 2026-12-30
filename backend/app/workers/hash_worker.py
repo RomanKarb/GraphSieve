@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Persistent low-priority hashing queue, separate from AI inference."""
 from __future__ import annotations
-import hashlib, os, threading, time, uuid
+import hashlib, logging, os, threading, time, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import HashJob, MediaFile, Job, NudeDetectionJob
 from app.core.config import settings
-from app.services.processing_scope import processing_scope, catalog_path_filter
+from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 
 try:
     import xxhash
@@ -17,6 +17,9 @@ except Exception:  # graceful fallback; XXH3 is an optional acceleration
 
 class HashYield(Exception):
     """Raised when a catalog switch reaches a safe hashing checkpoint."""
+
+
+logger = logging.getLogger(__name__)
 
 
 class HashWorker:
@@ -70,7 +73,11 @@ class HashWorker:
         self._stop.set(); self._resume_gate.set(); self._wake.set()
         if self._thread and self._thread.is_alive(): self._thread.join(timeout=5)
 
-    def wake(self): self._wake.set()
+    def wake(self):
+        self._wake.set()
+        # A previous uncaught exception must never leave the durable queue asleep.
+        if (not self._thread or not self._thread.is_alive()) and not self._stop.is_set():
+            self.start(self._loop)
 
     def enqueue(self, db, media: MediaFile, queue_ai: bool = False):
         job = db.scalar(select(HashJob).where(HashJob.file_id == media.id))
@@ -93,7 +100,7 @@ class HashWorker:
         with SessionLocal() as db:
             query=select(HashJob).join(MediaFile, HashJob.file_id == MediaFile.id).where(
                 or_((HashJob.status == "pending") & or_(HashJob.retry_after.is_(None), HashJob.retry_after <= now),
-                    (HashJob.status == "processing") & (HashJob.lease_until < now)))
+                    (HashJob.status == "processing") & or_(HashJob.lease_until.is_(None), HashJob.lease_until <= now)))
             scope_filter=catalog_path_filter(db, processing_scope.get_active_catalog_id())
             if scope_filter is not None:
                 query=query.where(scope_filter)
@@ -103,16 +110,26 @@ class HashWorker:
             job.worker_id=self.worker_id; job.heartbeat_at=now; job.lease_until=now+timedelta(minutes=10)
             db.commit(); return job.id, job.file_id
 
-    def _hash(self, path: str):
+    @staticmethod
+    def _hash(path: str, progress_callback=None, checkpoint=None, stop_event=None):
         sha=hashlib.sha256()
         fast=xxhash.xxh3_128() if xxhash else hashlib.blake2b(digest_size=16)
+        bytes_read=0
+        last_callback=time.monotonic()
         with open(path,"rb",buffering=1024*1024) as stream:
             for chunk in iter(lambda: stream.read(4*1024*1024), b""):
-                self._pause_checkpoint()
-                if self._stop.is_set():
+                if checkpoint:
+                    checkpoint()
+                if stop_event is not None and stop_event.is_set():
                     raise RuntimeError("Хеширование остановлено оператором")
+                bytes_read += len(chunk)
                 sha.update(chunk); fast.update(chunk)
-        self._pause_checkpoint()
+                now=time.monotonic()
+                if progress_callback and now-last_callback >= 5:
+                    progress_callback(bytes_read)
+                    last_callback=now
+        if progress_callback:
+            progress_callback(bytes_read)
         return fast.hexdigest(), sha.hexdigest()
 
     def _process(self, job_id: int, file_id: int):
@@ -120,10 +137,13 @@ class HashWorker:
             job=db.get(HashJob,job_id); media=db.get(MediaFile,file_id)
             if not job or not media: return
             path=media.path; expected_size=media.size; expected_mtime=media.mtime; perceptual_only=bool(job.perceptual_only)
-        with SessionLocal() as scope_db:
-            current_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, path)
-        self.current={"job_id":job_id,"file_id":file_id,"path":path,"catalog_id":current_catalog_id,"stage_index":1,"stage_total":7,"stage_label":"Хеширование"}
+        self.current={"job_id":job_id,"file_id":file_id,"path":path,"catalog_id":None,
+                      "stage":"hashing","stage_index":1,"stage_total":7,"stage_label":"Хеширование",
+                      "bytes_done":0,"bytes_total":expected_size,"progress":0}
         try:
+            with SessionLocal() as scope_db:
+                current_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, path)
+            self.current={**self.current,"catalog_id":current_catalog_id}
             stat=Path(path).stat()
             if stat.st_size != expected_size or stat.st_mtime != expected_mtime:
                 raise RuntimeError("Файл изменился после индексации; требуется повторная индексация")
@@ -139,7 +159,20 @@ class HashWorker:
                         media.perceptual_hash=phash; job.status='done'; job.error=''; job.lease_until=None; job.heartbeat_at=datetime.utcnow(); job.perceptual_only=False
                         db.commit()
                 return
-            fast,sha=self._hash(path)
+            def heartbeat(bytes_done):
+                total=max(1,int(expected_size or 0))
+                self.current={**(self.current or {}),"bytes_done":int(bytes_done),
+                              "bytes_total":int(expected_size or 0),
+                              "progress":min(100,int(bytes_done*100/total))}
+                now=datetime.utcnow()
+                with SessionLocal() as heartbeat_db:
+                    active=heartbeat_db.get(HashJob,job_id)
+                    if active and active.status=="processing" and active.worker_id==self.worker_id:
+                        active.heartbeat_at=now
+                        active.lease_until=now+timedelta(minutes=10)
+                        active.updated_at=now
+                        heartbeat_db.commit()
+            fast,sha=self._hash(path,progress_callback=heartbeat,checkpoint=self._pause_checkpoint,stop_event=self._stop)
             phash=None
             self._pause_checkpoint()
             if settings.enable_perceptual_hash and Path(path).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}:
@@ -247,6 +280,8 @@ class HashWorker:
                 if job:
                     job.status="pending" if job.attempts < 3 else "failed"
                     job.error=str(exc); job.lease_until=None; job.heartbeat_at=datetime.utcnow()
+                    job.worker_id=""
+                    job.updated_at=datetime.utcnow()
                     job.retry_after=datetime.utcnow()+timedelta(seconds=min(60, 5 * max(1, job.attempts))) if job.status=="pending" else None
                 if media and not perceptual_only: media.hash_status="pending" if job and job.status=="pending" else "error"
                 db.commit()
@@ -272,9 +307,33 @@ class HashWorker:
                     continue
             except Exception:
                 pass
-            claimed=self._claim()
+            try:
+                claimed=self._claim()
+            except Exception as exc:
+                logger.exception("Не удалось получить следующее задание хеширования: %s", exc)
+                self._wake.wait(1.0)
+                self._wake.clear()
+                continue
             if claimed:
-                self._process(*claimed)
+                try:
+                    self._process(*claimed)
+                except Exception as exc:
+                    # No single malformed row/path is allowed to terminate the worker thread.
+                    logger.exception("Неперехваченная ошибка HashWorker для задания %s: %s", claimed[0], exc)
+                    with SessionLocal() as db:
+                        job=db.get(HashJob,claimed[0])
+                        media=db.get(MediaFile,claimed[1])
+                        if job and job.status=="processing":
+                            job.status="pending" if int(job.attempts or 0)<3 else "failed"
+                            job.error=str(exc)[:4000]
+                            job.worker_id=""
+                            job.lease_until=None
+                            job.heartbeat_at=datetime.utcnow()
+                            job.retry_after=datetime.utcnow()+timedelta(seconds=10) if job.status=="pending" else None
+                        if media and job and job.status!="processing":
+                            media.hash_status="pending" if job.status=="pending" else "error"
+                        db.commit()
+                    self.current=None
                 time.sleep(0.03 if not settings.low_resource_mode else 0.15)
                 continue
             self._wake.wait(1.0); self._wake.clear()

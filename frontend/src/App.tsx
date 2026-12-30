@@ -663,6 +663,12 @@ function Processing({status,notify}:any){
  const [errorTotal,setErrorTotal]=useState(0);
  const [errorLoading,setErrorLoading]=useState(false);
  const [errorMore,setErrorMore]=useState(false);
+ const [stageSummaryOpen,setStageSummaryOpen]=useState(false);
+ const [stageSummary,setStageSummary]=useState<any>(null);
+ const [stageCatalogId,setStageCatalogId]=useState<number|null>(null);
+ const [selectedStage,setSelectedStage]=useState(1);
+ const [stageSummaryLoading,setStageSummaryLoading]=useState(false);
+ const [stageRestartBusy,setStageRestartBusy]=useState(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
   if(!errorOpen)return;
@@ -828,6 +834,42 @@ function Processing({status,notify}:any){
  const stageBadge=paused?'На паузе':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
  const stageBadgeClass=paused?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
+ const refreshStageSummary=async(catalogId:number)=>{
+  setStageSummaryLoading(true);
+  try{
+   const result=await api.processingStageSummary(catalogId);
+   setStageSummary(result);
+   setSelectedStage((current:number)=>Math.min(7,Math.max(1,current)));
+  }catch(e:any){notify(e.message||'Не удалось загрузить сводку этапов')}
+  finally{setStageSummaryLoading(false)}
+ };
+ const openStageSummary=()=>{
+  const id=Number(activeCatalog?.id||catalogs.find((item:any)=>item.is_selected)?.id||catalogs[0]?.id||0);
+  if(!id){notify('Сначала добавь или выбери каталог для обработки.');return}
+  setStageCatalogId(id);
+  setStageSummaryOpen(true);
+  void refreshStageSummary(id);
+ };
+ useEffect(()=>{
+  if(!stageSummaryOpen||!stageCatalogId)return;
+  const timer=window.setInterval(()=>{void refreshStageSummary(stageCatalogId)},5000);
+  return()=>window.clearInterval(timer);
+ },[stageSummaryOpen,stageCatalogId]);
+ const restartFromSelectedStage=async()=>{
+  if(!stageCatalogId)return;
+  const chosen=stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage);
+  const total=Number(stageSummary?.total_files??0);
+  if(!await askConfirm(`Повторно обработать ${total} файлов каталога с этапа ${selectedStage}/7 — «${chosen?.label||'этап'}»? Предыдущие результаты сохранятся, а выбранный этап и следующие будут выполнены заново.`))return;
+  setStageRestartBusy(true);
+  try{
+   const result=await api.restartFromStage(stageCatalogId,selectedStage);
+   notify(result.message||'Каталог поставлен в очередь на повторный анализ');
+   setStageSummaryOpen(false);
+   await load();
+  }catch(e:any){notify(e.message||'Не удалось перезапустить этап')}
+  finally{setStageRestartBusy(false)}
+ };
+
  return <>
   <div className="panel processing-stage-overview" style={{marginBottom:18,padding:20}}>
    <div className="panel-title">
@@ -835,7 +877,10 @@ function Processing({status,notify}:any){
      <h3>{stageTitle}</h3>
      <p>{stageDescription}</p>
     </div>
-    <span className={`badge ${stageBadgeClass}`}>{stageBadge}</span>
+    <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
+     <button className="subtle-btn" onClick={openStageSummary}><Activity size={14}/> Сводка этапов</button>
+     <span className={`badge ${stageBadgeClass}`}>{stageBadge}</span>
+    </div>
    </div>
    {stageIsAi&&activeCatalog?
     <div className="stats-grid compact-stats">
@@ -971,6 +1016,56 @@ function Processing({status,notify}:any){
   </div>
   {hasMore&&<div id="jobs-sentinel" className="jobs-sentinel">{loadingMore?'Загружаю следующие задачи…':'Прокрути ниже для загрузки следующих задач'}</div>}
 
+  {stageSummaryOpen&&createPortal(<div className="modal-backdrop processing-error-backdrop" onClick={()=>setStageSummaryOpen(false)}>
+   <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="processing-stage-summary-title" onClick={(e:any)=>e.stopPropagation()}>
+    <header className="processing-error-header">
+     <div>
+      <div className="eyebrow">PIPELINE DIAGNOSTICS</div>
+      <h2 id="processing-stage-summary-title">Сводка этапов обработки</h2>
+      <p>Реальные статусы задач и результаты, сохранённые worker в базе данных. Whisper применяется к видео, OCR — к изображениям и кадрам видео.</p>
+     </div>
+     <button className="subtle-btn processing-error-close" onClick={()=>setStageSummaryOpen(false)} aria-label="Закрыть сводку"><X size={16}/></button>
+    </header>
+    <div className="processing-error-scroll" style={{padding:18}}>
+     <label style={{display:'grid',gap:7,marginBottom:14}}>
+      <span className="muted">Каталог</span>
+      <select className="dialog-input" value={stageCatalogId||''} onChange={e=>{const id=Number(e.target.value);setStageCatalogId(id);void refreshStageSummary(id)}}>
+       {catalogs.map((item:any)=><option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
+     </label>
+     <div className="hint-box" style={{marginBottom:14}}>
+      <b>{stageSummary?.total_files??'—'}</b>
+      <span>Файлов в выбранном каталоге · сводка обновляется каждые 5 секунд.</span>
+     </div>
+     {stageSummaryLoading&&!stageSummary?<div className="photos-loading">Загружаю статистику…</div>:<div style={{display:'grid',gap:9}}>
+      {(stageSummary?.stages||[]).map((stage:any)=>(
+       <button key={stage.index} type="button" onClick={()=>setSelectedStage(Number(stage.index))}
+        style={{textAlign:'left',padding:13,borderRadius:12,border:selectedStage===Number(stage.index)?'1px solid var(--accent, #e87932)':'1px solid var(--line, rgba(148,163,184,.18))',background:selectedStage===Number(stage.index)?'rgba(232,121,50,.09)':'rgba(15,23,42,.35)',color:'inherit',cursor:'pointer'}}>
+        <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
+         <b>{stage.index}. {stage.label}</b>
+         <span className="badge">{stage.progress}%</span>
+        </div>
+        <div className="progress-track" style={{marginTop:9}}><i style={{width:`${stage.progress}%`}}/></div>
+        <div style={{display:'flex',flexWrap:'wrap',gap:12,marginTop:8,fontSize:12,color:'var(--muted, #94a3b8)'}}>
+         <span>Обработано: <b>{stage.processed}</b></span>
+         <span>Осталось: <b>{stage.remaining}</b></span>
+         <span>В очереди: <b>{stage.queued}</b></span>
+         <span>В работе: <b>{stage.processing}</b></span>
+         <span>Ошибки: <b>{stage.errors}</b></span>
+         {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
+        </div>
+       </button>
+      ))}
+     </div>}
+     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
+      <small className="muted">Выбран этап {selectedStage}/7. Предыдущие результаты не удаляются.</small>
+      <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
+       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Перезапустить с этапа ${selectedStage}`}
+      </button>
+     </div>
+    </div>
+   </section>
+  </div>,document.body)}
   {errorOpen&&createPortal(<div className="modal-backdrop processing-error-backdrop" onClick={()=>setErrorOpen(false)}>
    <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="processing-error-title" onClick={(e:any)=>e.stopPropagation()}>
     <header className="processing-error-header">
