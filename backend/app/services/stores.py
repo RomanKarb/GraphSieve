@@ -97,15 +97,36 @@ class VectorStore:
                     # prevent vector writes or make the collection unavailable.
                     logger.debug("Qdrant payload index %s on %s was not changed: %s", field_name, name, exc)
             self._prepared_collections.add(name)
-        if self._int8_enabled() and name not in self._quantized_collections:
-            try:
-                self.client.update_collection(
-                    collection_name=name,
-                    quantization_config=self._scalar_quantization(),
-                )
-                self._quantized_collections.add(name)
-            except Exception as exc:
-                logger.warning("Qdrant INT8 quantization could not be enabled for %s: %s", name, exc)
+        if self.mode != "embedded-local":
+            if self._int8_enabled() and name not in self._quantized_collections:
+                try:
+                    self.client.update_collection(
+                        collection_name=name,
+                        quantization_config=self._scalar_quantization(),
+                    )
+                    self._quantized_collections.add(name)
+                except Exception as exc:
+                    logger.warning("Qdrant INT8 quantization could not be enabled for %s: %s", name, exc)
+            elif not self._int8_enabled():
+                # Disabling the toggle also removes a previously persisted INT8
+                # configuration, including when the server was restarted since it
+                # was enabled. Do not send unsupported updates to embedded-local.
+                try:
+                    collection = self.client.get_collection(name)
+                    current_quantization = getattr(
+                        getattr(collection, "config", None),
+                        "quantization_config",
+                        None,
+                    )
+                    if current_quantization is not None:
+                        from qdrant_client.models import Disabled
+                        self.client.update_collection(
+                            collection_name=name,
+                            quantization_config=Disabled.DISABLED,
+                        )
+                    self._quantized_collections.discard(name)
+                except Exception as exc:
+                    logger.warning("Qdrant INT8 quantization could not be disabled for %s: %s", name, exc)
         return True
 
     @staticmethod
