@@ -8,6 +8,7 @@ from app.core.config import settings, resolve_data_path
 MODULES = {
  'ollama': {'title':'Ollama','kind':'service','binary':'ollama','imports':[],'url':'http://127.0.0.1:11434','install':'Install Ollama via winget or https://ollama.com/download','external_id':'Ollama.Ollama'},
  'tesseract': {'title':'Tesseract OCR','kind':'binary','binary':'tesseract','imports':[],'install':'winget install --id UB-Mannheim.TesseractOCR -e','external_id':'UB-Mannheim.TesseractOCR'},
+ 'rapidocr_cyrillic': {'title':'RapidOCR · Кириллическая модель','kind':'model','binary':'','imports':[],'project_managed':True,'removable':False,'install':'Автозагрузка cyrillic_PP-OCRv3_rec_mobile.onnx (rus + eng) в backend/data/models/ocr/.'},
  'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
  'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
  'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect','removable':True},
@@ -172,6 +173,9 @@ class ModuleRegistry:
   self.install_state=self._load_install_state()
   self.install_lock=threading.RLock()
   self.state=self._load()
+ def model_path(self,key):
+  if key != 'rapidocr_cyrillic':raise ValueError('Unknown local model')
+  return resolve_data_path(settings.data_dir)/'models'/'ocr'/'cyrillic_PP-OCRv3_rec_mobile.onnx'
  def _load_install_state(self):
   try:return json.loads(self.install_state_path.read_text(encoding='utf-8'))
   except Exception:return {}
@@ -209,6 +213,9 @@ class ModuleRegistry:
   except Exception:return False
  def _check(self,key,meta,deep=False):
   custom=self.state.get('paths',{}).get(key)
+  if key=='rapidocr_cyrillic':
+   model=self.model_path(key)
+   return model.is_file(),(str(model) if model.is_file() else ''),'project-model' if model.is_file() else 'missing'
   if meta['kind']=='python':
    python_executable=self._module_python(key)
    ok=self._python_present(meta.get('imports',[]),python_executable)
@@ -376,6 +383,42 @@ class ModuleRegistry:
   if not meta:raise ValueError('Unknown module')
   def say(message):
    if log: log(message)
+  if key == 'rapidocr_cyrillic':
+   model_path=self.model_path(key)
+   model_path.parent.mkdir(parents=True,exist_ok=True)
+   partial=model_path.with_suffix(model_path.suffix+'.part')
+   expected='1efb65bdc460af1c0e8733d005b20952b17ca5aac10ddb56c968333791c5eaa3'
+   url='https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile.onnx'
+   if model_path.is_file():
+    digest=hashlib.sha256(model_path.read_bytes()).hexdigest()
+    if digest==expected:
+     say('Кириллическая модель RapidOCR уже установлена и проверена по SHA-256.')
+     return self.scan()
+    say('Найдена модель RapidOCR с неверной контрольной суммой; заменяю безопасным файлом.')
+    model_path.unlink(missing_ok=True)
+   partial.unlink(missing_ok=True)
+   say('Скачиваю кириллическую модель RapidOCR (rus + eng)…')
+   request=urllib.request.Request(url,headers={'User-Agent':'GraphSieve'})
+   try:
+    with urllib.request.urlopen(request,timeout=60) as response, partial.open('wb') as output:
+     total=int(response.headers.get('Content-Length') or 0)
+     if total>100*1024*1024:raise RuntimeError('Размер OCR-модели превышает допустимый лимит 100 МБ.')
+     done=0
+     while True:
+      chunk=response.read(1024*1024)
+      if not chunk:break
+      output.write(chunk);done+=len(chunk)
+      if done>100*1024*1024:raise RuntimeError('Загрузка OCR-модели превысила допустимый лимит 100 МБ.')
+      if total and log:say(f'Загрузка OCR-модели: {done*100//total}% ({done//1048576} / {max(1,total//1048576)} МБ)')
+    digest=hashlib.sha256(partial.read_bytes()).hexdigest()
+    if digest!=expected:raise RuntimeError(f'SHA-256 кириллической модели не совпал: {digest}')
+    if partial.stat().st_size<1024*1024:raise RuntimeError('Скачанный файл OCR-модели слишком мал и повреждён.')
+    os.replace(partial,model_path)
+    say(f'Модель установлена: {model_path} · SHA-256 подтверждён.')
+    return self.scan()
+   except Exception:
+    partial.unlink(missing_ok=True)
+    raise
   if key == 'whisper_cpp':
    if os.name != 'nt': raise ValueError('Автоматическая установка whisper.cpp сейчас поддерживается только в Windows x64.')
    tools_dir=_project_root()/'.runtime'/'tools'/'whisper.cpp'; tools_dir.mkdir(parents=True,exist_ok=True)
