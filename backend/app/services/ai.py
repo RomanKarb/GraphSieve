@@ -1170,6 +1170,47 @@ class OllamaService:
                 ("adult_confidence", 0.0), ("adult_reason", ""),
             ]:
                 data.setdefault(key, default)
+
+            # The public archive schema intentionally stores object names only.
+            # Older/local models sometimes ignore the prompt and emit detector
+            # objects with bbox/position dictionaries; normalize them here so
+            # they cannot pollute SQLite, embeddings, or graph labels.
+            raw_objects = data.get("objects")
+            if not isinstance(raw_objects, list):
+                raw_objects = []
+            normalized_objects = []
+            seen_objects = set()
+            for item in raw_objects:
+                if isinstance(item, dict):
+                    value = item.get("name") or item.get("label") or item.get("object")
+                elif isinstance(item, (str, int, float)):
+                    value = item
+                else:
+                    value = None
+                label = " ".join(str(value or "").split())[:120]
+                key = label.casefold()
+                if label and key not in seen_objects:
+                    seen_objects.add(key)
+                    normalized_objects.append(label)
+                if len(normalized_objects) >= 12:
+                    break
+            data["objects"] = normalized_objects
+
+            raw_tags = data.get("tags")
+            if not isinstance(raw_tags, list):
+                raw_tags = []
+            normalized_tags = []
+            seen_tags = set()
+            for item in raw_tags:
+                label = " ".join(str(item or "").split())[:80]
+                key = label.casefold()
+                if label and key not in seen_tags:
+                    seen_tags.add(key)
+                    normalized_tags.append(label)
+                if len(normalized_tags) >= 12:
+                    break
+            data["tags"] = normalized_tags
+            data["semantic_note"] = " ".join(str(data.get("semantic_note") or "").split())[:500]
             return data
         except Exception as exc:
             logger.warning(
