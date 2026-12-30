@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     auto_ai_analysis: bool = False
     auto_create_groups: bool = True
     auto_fill_groups: bool = True
+    # After three per-stage attempts, hold later stages until the operator retries/resets.
+    block_analysis_on_stage_errors: bool = True
     auto_classify_adult: bool = True
     adult_classification_threshold: float = 0.86
     adult_shield_enabled: bool = True
