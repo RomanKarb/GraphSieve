@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.db.database import SessionLocal
 from app.db.models import Catalog, KnowledgeGraphBuildState, MediaFile
 from app.services.ai import OllamaService
+from app.services.content_access import _has_adult_marker
 from app.workers.processor import processor
 
 
@@ -206,9 +207,12 @@ class GraphIntelligence:
 
             with SessionLocal() as db:
                 state = _state_row(db)
-                catalogs = db.scalars(
-                    select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id.asc())
-                ).all()
+                catalogs = [
+                    item for item in db.scalars(
+                        select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id.asc())
+                    ).all()
+                    if not _has_adult_marker(item.path, item.name)
+                ]
                 selected_mode = (state.mode or "full") if resume else ("incremental" if incremental else "full")
                 linked_ids_by_catalog = {}
                 total = 0
