@@ -1,17 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from pathlib import Path
 import hashlib
+import logging
+import threading
 from app.core.config import settings, resolve_data_path
 
+logger = logging.getLogger(__name__)
+
+
 class VectorStore:
+    """Qdrant adapter with bounded, timer-flushed upsert batches."""
+
     def __init__(self):
-        self.client = None; self.mode = 'unavailable'
-        import threading
-        self._lock=threading.RLock()
+        self.client = None
+        self.mode = "unavailable"
+        self._lock = threading.RLock()
+        self._buffers: dict[str, dict[int, object]] = {}
+        self._flush_timer = None
+        self._prepared_collections: set[str] = set()
+        self._quantized_collections: set[str] = set()
+
     @property
     def collection_name(self):
-        suffix=hashlib.sha1(settings.embedding_model.encode('utf-8')).hexdigest()[:8]
-        return f'{settings.qdrant_collection}_{suffix}'
+        suffix = hashlib.sha1(settings.embedding_model.encode("utf-8")).hexdigest()[:8]
+        return f"{settings.qdrant_collection}_{suffix}"
+
     def connect(self):
         try:
             from qdrant_client import QdrantClient
@@ -19,31 +32,187 @@ class VectorStore:
                 local_path = resolve_data_path(settings.qdrant_local_path)
                 local_path.mkdir(parents=True, exist_ok=True)
                 self.client = QdrantClient(path=str(local_path))
-                self.mode = 'embedded-local'
+                self.mode = "embedded-local"
             else:
                 self.client = QdrantClient(url=settings.qdrant_url, timeout=5)
-                self.mode = 'remote-local-network'
+                self.mode = "remote-local-network"
+            self.apply_collection_settings()
             return True
         except Exception as exc:
-            self.client = None; self.mode = f'unavailable: {exc}'
+            self.client = None
+            self.mode = f"unavailable: {exc}"
             return False
-    def upsert(self, file_id: int, vector: list[float], payload: dict):
-        if not self.client or not vector: return
-        from qdrant_client.models import PointStruct, VectorParams, Distance
-        name = self.collection_name
+
+    @staticmethod
+    def _payload_indexes():
+        from qdrant_client.models import PayloadSchemaType
+        return (
+            ("media_type", PayloadSchemaType.KEYWORD),
+            ("people[].name", PayloadSchemaType.KEYWORD),
+            ("location_region", PayloadSchemaType.KEYWORD),
+            ("folder_name", PayloadSchemaType.KEYWORD),
+            ("ai_groups", PayloadSchemaType.KEYWORD),
+            ("is_nsfw", PayloadSchemaType.BOOL),
+            ("year", PayloadSchemaType.INTEGER),
+        )
+
+    def _ensure_collection(self, name: str, vector_size: int | None = None):
+        if not self.client:
+            return False
+        from qdrant_client.models import Distance, VectorParams
+        exists = self.client.collection_exists(name)
+        if not exists:
+            if not vector_size:
+                return False
+            kwargs = {
+                "collection_name": name,
+                "vectors_config": VectorParams(size=int(vector_size), distance=Distance.COSINE),
+            }
+            if self._int8_enabled():
+                kwargs["quantization_config"] = self._scalar_quantization()
+            self.client.create_collection(**kwargs)
+        if name not in self._prepared_collections:
+            for field_name, field_schema in self._payload_indexes():
+                try:
+                    self.client.create_payload_index(
+                        collection_name=name,
+                        field_name=field_name,
+                        field_schema=field_schema,
+                        wait=True,
+                    )
+                except Exception as exc:
+                    # Existing indexes are expected; unsupported nested schemas should not
+                    # prevent vector writes or make the collection unavailable.
+                    logger.debug("Qdrant payload index %s on %s was not changed: %s", field_name, name, exc)
+            self._prepared_collections.add(name)
+        if self._int8_enabled() and name not in self._quantized_collections:
+            try:
+                self.client.update_collection(
+                    collection_name=name,
+                    quantization_config=self._scalar_quantization(),
+                )
+                self._quantized_collections.add(name)
+            except Exception as exc:
+                logger.warning("Qdrant INT8 quantization could not be enabled for %s: %s", name, exc)
+        return True
+
+    @staticmethod
+    def _int8_enabled() -> bool:
+        try:
+            from app.services.database_performance import load_database_settings
+            return bool(load_database_settings().get("qdrant_int8", False))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _scalar_quantization():
+        from qdrant_client.models import ScalarQuantization, ScalarQuantizationConfig, ScalarType
+        return ScalarQuantization(
+            scalar=ScalarQuantizationConfig(
+                type=ScalarType.INT8,
+                quantile=0.99,
+                always_ram=False,
+            )
+        )
+
+    def _batch_size(self) -> int:
+        try:
+            from app.services.database_performance import load_database_settings
+            return int(load_database_settings().get("batch_size", 32))
+        except Exception:
+            return 32
+
+    def _schedule_flush_locked(self):
+        if self._flush_timer is not None:
+            return
+        self._flush_timer = threading.Timer(2.0, self._flush_from_timer)
+        self._flush_timer.daemon = True
+        self._flush_timer.start()
+
+    def _flush_from_timer(self):
+        try:
+            self.flush()
+        except Exception:
+            logger.exception("Timed Qdrant batch upsert failed; points remain buffered")
+        finally:
+            with self._lock:
+                if any(self._buffers.values()):
+                    self._schedule_flush_locked()
+
+    def _buffer_upsert(self, name: str, file_id: int, vector: list[float], payload: dict):
+        if not self.client or not vector:
+            return
+        from qdrant_client.models import PointStruct
+        point = PointStruct(id=int(file_id), vector=vector, payload=payload or {})
         with self._lock:
-            if not self.client.collection_exists(name):
-                self.client.create_collection(name, vectors_config=VectorParams(size=len(vector), distance=Distance.COSINE))
-            self.client.upsert(name, [PointStruct(id=file_id, vector=vector, payload=payload)])
+            buffer = self._buffers.setdefault(name, {})
+            buffer[int(file_id)] = point
+            should_flush = len(buffer) >= self._batch_size()
+            if not should_flush:
+                self._schedule_flush_locked()
+        if should_flush:
+            self.flush(name)
+
+    def flush(self, collection_name: str | None = None) -> int:
+        """Flush buffered points in bounded batches; failed points remain queued for retry."""
+        if not self.client:
+            return 0
+        written = 0
+        with self._lock:
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
+            names = [collection_name] if collection_name else list(self._buffers)
+            batch_size = max(1, min(128, self._batch_size()))
+            for name in names:
+                buffer = self._buffers.get(name)
+                if not buffer:
+                    continue
+                points = list(buffer.values())
+                self._ensure_collection(name, len(points[0].vector))
+                for start in range(0, len(points), batch_size):
+                    chunk = points[start:start + batch_size]
+                    try:
+                        self.client.upsert(collection_name=name, points=chunk, wait=True)
+                    except Exception:
+                        # Keep this chunk and every later point buffered for a later retry.
+                        self._schedule_flush_locked()
+                        raise
+                    for point in chunk:
+                        buffer.pop(int(point.id), None)
+                    written += len(chunk)
+                if not buffer:
+                    self._buffers.pop(name, None)
+            if any(self._buffers.values()):
+                self._schedule_flush_locked()
+        return written
+
+    def apply_collection_settings(self):
+        """Apply optional quantization and metadata indexes to existing active collections."""
+        if not self.client:
+            return
+        with self._lock:
+            for name in (self.collection_name, self.visual_collection_name):
+                try:
+                    if self.client.collection_exists(name):
+                        self._ensure_collection(name)
+                except Exception as exc:
+                    logger.warning("Could not apply Qdrant collection settings to %s: %s", name, exc)
+
+    def upsert(self, file_id: int, vector: list[float], payload: dict):
+        self._buffer_upsert(self.collection_name, file_id, vector, payload)
+
     def update_payload(self, file_id: int, payload: dict):
-        """Patch metadata for a single already-indexed point without re-embedding it."""
+        """Patch metadata for an already indexed point after flushing pending upserts."""
         if not self.client or not payload:
             return False
         from qdrant_client.models import PointIdsList
-        name=self.collection_name
+        name = self.collection_name
         with self._lock:
             if not self.client.collection_exists(name):
                 return False
+        self.flush(name)
+        with self._lock:
             self.client.set_payload(
                 collection_name=name,
                 payload=payload,
@@ -52,40 +221,44 @@ class VectorStore:
         return True
 
     def search(self, vector: list[float], limit=40):
-        if not self.client or not vector: return []
-        name=self.collection_name
+        if not self.client or not vector:
+            return []
+        name = self.collection_name
+        self.flush(name)
         with self._lock:
-            if not self.client.collection_exists(name): return []
+            if not self.client.collection_exists(name):
+                return []
             return self.client.query_points(name, query=vector, limit=limit).points
 
     @property
     def visual_collection_name(self):
-        suffix=hashlib.sha1((settings.siglip_model + ':visual').encode('utf-8')).hexdigest()[:8]
-        return f'{settings.qdrant_collection}_visual_{suffix}'
+        suffix = hashlib.sha1((settings.siglip_model + ":visual").encode("utf-8")).hexdigest()[:8]
+        return f"{settings.qdrant_collection}_visual_{suffix}"
 
     def upsert_visual(self, file_id: int, vector: list[float], payload: dict):
-        if not self.client or not vector: return
-        from qdrant_client.models import PointStruct, VectorParams, Distance
-        name=self.visual_collection_name
-        with self._lock:
-            if not self.client.collection_exists(name):
-                self.client.create_collection(name, vectors_config=VectorParams(size=len(vector), distance=Distance.COSINE))
-            self.client.upsert(name,[PointStruct(id=file_id,vector=vector,payload=payload)])
+        self._buffer_upsert(self.visual_collection_name, file_id, vector, payload)
 
     def search_visual(self, vector: list[float], limit=40):
-        if not self.client or not vector: return []
-        name=self.visual_collection_name
+        if not self.client or not vector:
+            return []
+        name = self.visual_collection_name
+        self.flush(name)
         with self._lock:
-            if not self.client.collection_exists(name): return []
-            return self.client.query_points(name,query=vector,limit=limit).points
+            if not self.client.collection_exists(name):
+                return []
+            return self.client.query_points(name, query=vector, limit=limit).points
 
     def delete(self, file_id: int):
-        name=self.collection_name
-        if self.client:
-            from qdrant_client.models import PointIdsList
-            for collection in (name, self.visual_collection_name):
+        if not self.client:
+            return
+        from qdrant_client.models import PointIdsList
+        with self._lock:
+            for buffer in self._buffers.values():
+                buffer.pop(int(file_id), None)
+            for collection in (self.collection_name, self.visual_collection_name):
                 if self.client.collection_exists(collection):
-                    with self._lock: self.client.delete(collection, points_selector=PointIdsList(points=[file_id]))
+                    self.client.delete(collection, points_selector=PointIdsList(points=[int(file_id)]))
+
 
 class GraphStore:
     def __init__(self):
@@ -94,6 +267,26 @@ class GraphStore:
         self.error = ''
         self.warning = ''
         self.database_path = ''
+        self._lock = threading.RLock()
+
+    from contextlib import contextmanager as _contextmanager
+
+    @_contextmanager
+    def transaction(self):
+        """Group graph node/edge updates into one atomic Kùzu transaction."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        with self._lock:
+            self.conn.execute("BEGIN TRANSACTION")
+            try:
+                yield
+                self.conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    logger.exception("Kùzu transaction rollback failed")
+                raise
 
     @staticmethod
     def _prepare_database_path(graph_path: Path) -> tuple[Path, str]:
