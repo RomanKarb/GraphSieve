@@ -653,6 +653,17 @@ class ProcessingPipelineMixin:
                         audio_features = {}
                 except Exception:
                     audio_features = {}
+                try:
+                    source_metadata = json.loads(media.source_metadata or "{}")
+                    if not isinstance(source_metadata, dict):
+                        source_metadata = {}
+                except Exception:
+                    logger.warning(
+                        "Stored source EXIF/container metadata is malformed during recovery: media_id=%s",
+                        file_id,
+                        exc_info=True,
+                    )
+                    source_metadata = {}
 
                 context_data = {
                     "file_name": ensure_str(media.name, max_length=512),
@@ -668,6 +679,7 @@ class ProcessingPipelineMixin:
                         "latitude": ensure_float(media.gps_lat) if media.gps_lat is not None else None,
                         "longitude": ensure_float(media.gps_lon) if media.gps_lon is not None else None,
                     },
+                    "exif_and_container_metadata": source_metadata,
                     "audio_metadata": audio_metadata,
                     "audio_features": audio_features,
                     "ocr_text": ensure_str(media.ocr_text, max_length=12000),
