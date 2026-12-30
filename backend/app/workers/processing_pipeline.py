@@ -340,10 +340,10 @@ class ProcessingPipelineMixin:
             pass
 
     def _thumbnail_image(self, path, file_id):
-        return create_media_thumbnail(path, file_id, max_side=512, quality=80)
+        return create_media_thumbnail(path, file_id, max_side=640, quality=82)
 
     def _thumbnail_video(self, path, file_id):
-        """Create a bounded 512px WebP poster directly from an FFmpeg memory pipe."""
+        """Create a bounded 640px WebP poster directly from an FFmpeg memory pipe."""
         return create_video_thumbnail(path, file_id, frame_time=0.2)
 
 
@@ -1314,7 +1314,7 @@ class ProcessingPipelineMixin:
                     face_db.commit()
 
             # Generate the same 512px WebP gallery poster used by still images.
-            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=512, quality=80)
+            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
             with SessionLocal() as preview_db:
                 preview_media=preview_db.get(MediaFile,file_id)
                 if preview_media:
