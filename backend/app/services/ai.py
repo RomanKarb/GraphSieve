@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, gc, json, re, time
+import asyncio, base64, gc, json, logging, re, time
 from collections import deque
 from io import BytesIO
 from pathlib import Path
 import httpx
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 _OLLAMA_INFERENCE_SEMAPHORE = asyncio.Semaphore(1)
 _THINKING_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
@@ -248,6 +250,7 @@ class OllamaService:
         options: dict | None = None,
         thinking_role: str = "assistant",
         stream_context: dict | None = None,
+        thinking_override: bool | None = None,
     ):
         """Stream Ollama output while serializing all inference requests.
 
@@ -260,7 +263,10 @@ class OllamaService:
             "assistant": "assistant_thinking",
             "grouping": "grouping_thinking",
         }
-        requested_thinking = bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+        requested_thinking = (
+            bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+            if thinking_override is None else bool(thinking_override)
+        )
         generation_options = dict(options or {})
         generation_options["temperature"] = 0.2
         if thinking_role == "vision":
@@ -375,13 +381,20 @@ class OllamaService:
                         payload["images"] = images
                     native_status = None
                     chat_status = None
+                    empty_responses: list[str] = []
                     try:
                         result = await consume_native(
                             client, f"{self.base}/api/generate", payload, "generate"
                         )
-                        self.api_compatibility = "native-generate-stream"
-                        succeeded = True
-                        return result
+                        if result.strip():
+                            self.api_compatibility = "native-generate-stream"
+                            succeeded = True
+                            return result
+                        empty_responses.append(f"{self.base}/api/generate: HTTP 200 без текстового ответа")
+                        logger.warning(
+                            "Ollama /api/generate завершила поток без текста: model=%s, images=%s",
+                            selected_model, bool(images),
+                        )
                     except httpx.HTTPStatusError as exc:
                         body = (exc.response.text or "").strip()[:1200]
                         if self._is_model_not_found(exc):
@@ -410,9 +423,15 @@ class OllamaService:
                         result = await consume_native(
                             client, f"{self.base}/api/chat", chat_payload, "chat"
                         )
-                        self.api_compatibility = "native-chat-stream-fallback"
-                        succeeded = True
-                        return result
+                        if result.strip():
+                            self.api_compatibility = "native-chat-stream-fallback"
+                            succeeded = True
+                            return result
+                        empty_responses.append(f"{self.base}/api/chat: HTTP 200 без message.content")
+                        logger.warning(
+                            "Ollama /api/chat завершила поток без message.content: model=%s, images=%s",
+                            selected_model, bool(images),
+                        )
                     except httpx.HTTPStatusError as exc:
                         body = (exc.response.text or "").strip()[:1200]
                         if self._is_model_not_found(exc):
@@ -453,10 +472,17 @@ class OllamaService:
                         body = (exc.response.text or "").strip()[:1200]
                         raise RuntimeError(
                             f'Ollama не предоставляет рабочий endpoint генерации для модели "{selected_model}". '
-                            f"/api/generate вернул HTTP {native_status}; /api/chat вернул HTTP {chat_status}; "
+                            f"/api/generate вернул HTTP {native_status}; /api/chat вернул HTTP {chat_status}. "
                             f"/v1/chat/completions вернул HTTP {exc.response.status_code}. "
+                            f"Пустые ответы: {'; '.join(empty_responses) or 'нет'}. "
                             f"Последний ответ сервера: {body or 'без тела ответа'}."
                         ) from exc
+                    if not result.strip():
+                        empty_responses.append(f"{self.base}/v1/chat/completions: HTTP 200 без choices.message.content")
+                        raise RuntimeError(
+                            f"Ollama вернула пустой ответ от всех доступных endpoint'ов модели {selected_model}: "
+                            f"{'; '.join(empty_responses)}."
+                        )
                     self.api_compatibility = "openai-chat-stream-fallback"
                     succeeded = True
                     return result
@@ -491,6 +517,7 @@ class OllamaService:
         )
         try:
             last_raw = ""
+            last_error = ""
             for attempt in range(2):
                 prompt = base_prompt if attempt == 0 else (
                     "Предыдущая попытка не вернула содержательный ответ. Повтори анализ изображения. "
@@ -498,37 +525,56 @@ class OllamaService:
                     "или простой объект. Не объясняй ход рассуждений и не возвращай пустые массивы вместо описания.\n"
                     + base_prompt
                 )
-                if attempt == 0:
-                    last_raw=await self.generate(
-                        prompt, settings.vision_model, [encoded],
-                        options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
-                        thinking_role='vision',
-                        stream_context={
-                            'media_id': media_id, 'file_name': file_name or Path(path).name,
-                            'is_final': False,
-                        },
-                    )
-                else:
-                    # An HTTP 200 empty stream from /api/generate must not be
-                    # treated as the only possible response. Retry via Ollama's
-                    # image-capable /api/chat route with the same bounded pixels.
-                    try:
-                        last_raw=await self.chat(
-                            [{'role':'user','content':prompt,'images':[encoded]}],
-                            model=settings.vision_model, think=False,
-                            options={'temperature':0.1,'num_ctx':2048,'num_predict':512},
-                        )
-                    except Exception:
-                        # Some older multimodal models expose only /api/generate.
+                try:
+                    if attempt == 0:
                         last_raw=await self.generate(
                             prompt, settings.vision_model, [encoded],
                             options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
                             thinking_role='vision',
                             stream_context={
                                 'media_id': media_id, 'file_name': file_name or Path(path).name,
-                                'is_final': is_final,
+                                'is_final': False,
                             },
                         )
+                    else:
+                        # Try the non-streaming chat API first. Some Ollama builds
+                        # return HTTP 200 with an empty message.content for VL models.
+                        try:
+                            last_raw=await self.chat(
+                                [{'role':'user','content':prompt,'images':[encoded]}],
+                                model=settings.vision_model, think=False,
+                                options={'temperature':0.1,'num_ctx':2048,'num_predict':512},
+                            )
+                        except Exception as chat_error:
+                            last_error=str(chat_error)[:1000]
+                            logger.warning(
+                                "Ollama Vision chat fallback failed for media %s; retrying with /api/generate and thinking disabled: %s",
+                                media_id or Path(path).name, chat_error,
+                                exc_info=(type(chat_error), chat_error, chat_error.__traceback__),
+                            )
+                            last_raw=""
+
+                        if not str(last_raw or "").strip():
+                            # Force /no_think on the final fallback. A thinking-only
+                            # response is not a usable visual description or JSON.
+                            last_raw=await self.generate(
+                                prompt, settings.vision_model, [encoded],
+                                options={'temperature': 0.1, 'num_ctx': 2048, 'num_predict': 512},
+                                thinking_role='vision',
+                                stream_context={
+                                    'media_id': media_id, 'file_name': file_name or Path(path).name,
+                                    'is_final': is_final,
+                                },
+                                thinking_override=False,
+                            )
+                except Exception as attempt_error:
+                    last_error=str(attempt_error)[:1000]
+                    logger.exception(
+                        "Ollama Vision attempt %s/2 failed: model=%s media=%s",
+                        attempt + 1, settings.vision_model, media_id or Path(path).name,
+                    )
+                    last_raw=""
+
                 result = self.parse_json(last_raw)
                 meaningful = any((
                     str(result.get("description") or "").strip(),
@@ -539,9 +585,17 @@ class OllamaService:
                 ))
                 if meaningful:
                     return result
+                if not str(last_raw or "").strip():
+                    last_error = last_error or "Все доступные endpoint'ы Ollama вернули пустой текст (HTTP 200 без содержимого)."
+                logger.warning(
+                    "Ollama Vision returned no usable JSON: attempt=%s/2 model=%s media=%s response_chars=%s",
+                    attempt + 1, settings.vision_model, media_id or Path(path).name,
+                    len(str(last_raw or "")),
+                )
+            error_detail = f" Последняя ошибка API: {last_error}." if last_error else ""
             raise RuntimeError(
-                f"Ollama Vision ({settings.vision_model}) вернула пустой результат после 2 попыток "
-                f"(ответ последней попытки: {len(str(last_raw or ''))} символов). "
+                f"Ollama Vision ({settings.vision_model}) не вернула содержательный JSON после 2 попыток "
+                f"(последний ответ: {len(str(last_raw or ''))} символов).{error_detail} "
                 "Этап 4/7 оставлен незавершённым; следующий этап не запускается."
             )
         finally:
@@ -663,16 +717,40 @@ class OllamaService:
         if think is not None:
             payload['think']=bool(think)
         async with httpx.AsyncClient(timeout=300) as client:
+            native_empty = ""
             try:
                 response=await client.post(f'{self.base}/api/chat',json=payload)
                 response.raise_for_status()
-                return response.json().get('message',{}).get('content','')
+                native_body=response.json()
+                native_message=native_body.get('message') or {}
+                native_content=str(native_message.get('content') or '')
+                if native_content.strip():
+                    return native_content
+                native_empty=(
+                    "HTTP 200, но поле message.content пустое "
+                    f"(done_reason={native_body.get('done_reason') or 'не указан'}, "
+                    f"eval_count={native_body.get('eval_count') or 0})"
+                )
+                logger.warning(
+                    "Ollama /api/chat вернула пустое message.content: model=%s; %s",
+                    selected_model, native_empty,
+                )
             except httpx.HTTPStatusError as native_error:
                 if not self._is_missing_endpoint(native_error):
                     raise
+                native_empty=f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
             response=await client.post(f'{self.base}/v1/chat/completions',json={
                 'model':selected_model,'messages':messages,'stream':False,
                 'temperature':float(chat_options.get('temperature',0.2)),
             })
             response.raise_for_status()
-            return response.json().get('choices',[{}])[0].get('message',{}).get('content','')
+            openai_body=response.json()
+            openai_message=(openai_body.get('choices') or [{}])[0].get('message') or {}
+            openai_content=str(openai_message.get('content') or '')
+            if openai_content.strip():
+                return openai_content
+            raise RuntimeError(
+                f"Ollama chat вернула пустой ответ для модели {selected_model}: "
+                f"/api/chat — {native_empty or 'пустое message.content'}; "
+                "/v1/chat/completions — пустое choices[0].message.content."
+            )
