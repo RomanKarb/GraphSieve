@@ -388,6 +388,7 @@ class GraphStore:
         result=self.conn.execute(
             f"MATCH (g:AICluster) WHERE {where} "
             "OPTIONAL MATCH (g)-[:CONTAINS_CLUSTER]->(child:AICluster) "
+            "WHERE child.catalog_path=g.catalog_path "
             "WITH g, count(DISTINCT child) AS child_groups "
             "OPTIONAL MATCH (g)-[:CONTAINS_MEDIA]->(m:Media) "
             "RETURN g.id, g.name, g.summary, g.level, g.parent_id, g.catalog_path, "
