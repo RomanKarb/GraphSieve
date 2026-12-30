@@ -22,11 +22,13 @@ class OCRTests(unittest.TestCase):
             def __init__(self, **kwargs):
                 captured.update(kwargs)
 
-        with patch.object(analysis, "_RAPID_OCR", None), \\
-             patch.object(analysis.module_registry, "model_path", return_value=Path("model.onnx")), \\
-             patch.object(analysis.module_registry, "model_dictionary_path", return_value=Path("cyrillic_dict.txt")), \\
-             patch.object(analysis.module_registry, "ocr_assets_valid", return_value=True), \\
-             patch.dict(sys.modules, {"rapidocr_onnxruntime": SimpleNamespace(RapidOCR=FakeRapidOCR)}):
+        with (
+            patch.object(analysis, "_RAPID_OCR", None),
+            patch.object(analysis.module_registry, "model_path", return_value=Path("model.onnx")),
+            patch.object(analysis.module_registry, "model_dictionary_path", return_value=Path("cyrillic_dict.txt")),
+            patch.object(analysis.module_registry, "ocr_assets_valid", return_value=True),
+            patch.dict(sys.modules, {"rapidocr_onnxruntime": SimpleNamespace(RapidOCR=FakeRapidOCR)}),
+        ):
             analysis._rapid_ocr_engine()
 
         self.assertEqual(captured["rec_model_path"], "model.onnx")
