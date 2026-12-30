@@ -5,3 +5,8 @@ transformers>=4.45,<5
 # Install a compatible torch build from https://pytorch.org/get-started/locally/
 # NudeNet has additional runtime/model requirements and downloads its detector weights on first use.
 nudenet>=3.4,<4
+
+# Optional camera RAW and bounded audio decoding helpers; CI does not require these.
+rawpy>=0.21,<1
+soundfile>=0.12,<1
+webrtcvad-wheels>=2.0.14,<3

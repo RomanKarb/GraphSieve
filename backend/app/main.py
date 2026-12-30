@@ -60,7 +60,17 @@ def migrate_existing_database():
     inspector = inspect(engine)
     additions = {
         'catalogs': {'watch': "BOOLEAN DEFAULT 0", 'scan_status': "VARCHAR(30) DEFAULT 'idle'", 'scan_seen': 'INTEGER DEFAULT 0', 'scan_added': 'INTEGER DEFAULT 0', 'scan_errors': 'INTEGER DEFAULT 0', 'scan_error': "TEXT DEFAULT ''", 'auto_discovered': 'BOOLEAN DEFAULT 0', 'parent_catalog_id': 'INTEGER', 'last_scanned_at': 'DATETIME'},
-        'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0', 'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0',
+        'media_files': {'perceptual_hash': 'VARCHAR(32)', 'visual_embedding_status': "VARCHAR(20) DEFAULT 'disabled'", 'adult_detector_confidence': 'FLOAT DEFAULT 0', 'fast_hash': 'VARCHAR(64)', 'hash_status': "VARCHAR(20) DEFAULT 'pending'", 'content_fingerprint': "VARCHAR(160) DEFAULT ''", 'analysis_fingerprint': "VARCHAR(160) DEFAULT ''", 'date_source': "VARCHAR(40) DEFAULT 'unknown'", 'duration': 'FLOAT DEFAULT 0',
+            'is_raw': 'BOOLEAN DEFAULT 0', 'audio_title': "VARCHAR(512) DEFAULT ''",
+            'audio_artist': "VARCHAR(512) DEFAULT ''", 'audio_album': "VARCHAR(512) DEFAULT ''",
+            'audio_genre': "VARCHAR(255) DEFAULT ''", 'audio_year': "VARCHAR(32) DEFAULT ''",
+            'audio_type': "VARCHAR(80) DEFAULT ''", 'audio_metadata': "TEXT DEFAULT '{}'",
+            'audio_features': "TEXT DEFAULT '{}'", 'audio_bpm': 'FLOAT', 'audio_key': "VARCHAR(16) DEFAULT ''",
+            'audio_scale': "VARCHAR(16) DEFAULT ''", 'audio_mood': "VARCHAR(255) DEFAULT ''",
+            'audio_energy': 'FLOAT DEFAULT 0', 'audio_rms': 'FLOAT DEFAULT 0',
+            'audio_spectral_centroid': 'FLOAT DEFAULT 0', 'audio_sample_rate': 'INTEGER DEFAULT 0',
+            'audio_bitrate': 'INTEGER DEFAULT 0', 'audio_has_vocals': 'BOOLEAN DEFAULT 0',
+            'duplicate_of': 'INTEGER', 'width': 'INTEGER DEFAULT 0', 'height': 'INTEGER DEFAULT 0', 'gps_lat': 'FLOAT', 'gps_lon': 'FLOAT', 'ocr_text': "TEXT DEFAULT ''", 'face_count': 'INTEGER DEFAULT 0', 'is_adult': 'BOOLEAN DEFAULT 0',
             'nsfw_nudenet_score': 'FLOAT DEFAULT 0', 'nsfw_llm_score': 'FLOAT DEFAULT 0',
             'nsfw_final_score': 'FLOAT DEFAULT 0', 'is_nsfw': 'BOOLEAN DEFAULT 0',
             'nsfw_category': "VARCHAR(40) DEFAULT 'unknown'", 'ai_media_type': "VARCHAR(80) DEFAULT ''",
@@ -114,6 +124,7 @@ def migrate_existing_database():
             "CREATE INDEX IF NOT EXISTS ix_media_ocr_blocks_media_id ON media_ocr_blocks(media_id)",
             "CREATE INDEX IF NOT EXISTS ix_transcript_segments_media_id ON transcript_segments(media_id)",
             "CREATE INDEX IF NOT EXISTS ix_media_files_nsfw_final_score ON media_files(nsfw_final_score)",
+            "CREATE INDEX IF NOT EXISTS ix_media_files_is_raw ON media_files(is_raw)",
         ):
             try:
                 conn.execute(text(index_sql))

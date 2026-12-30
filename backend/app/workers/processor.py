@@ -8,7 +8,7 @@ from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
 from app.services.ai import OllamaService
 from app.services.stores import VectorStore, GraphStore
-from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT
+from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
 from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
@@ -18,6 +18,7 @@ from app.services.modules import module_registry
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
+AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS

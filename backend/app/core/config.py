@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     qdrant_local_path: str = "./data/qdrant"
     kuzu_path: str = "./data/graph"
     data_dir: str = "./data"
-    scan_extensions: str = ".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff,.heic,.mp4,.mov,.mkv,.avi,.webm,.m4v,.3gp,.mts,.m2ts"
+    scan_extensions: str = ".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff,.heic,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.raf,.pef,.srw,.mp4,.mov,.mkv,.avi,.webm,.m4v,.3gp,.mts,.m2ts,.mp3,.wav,.flac,.ogg,.opus,.m4a,.aac,.wma,.aiff"
     vision_model: str = "llava:7b"
     text_model: str = "qwen2.5:7b"
     embedding_model: str = "nomic-embed-text"

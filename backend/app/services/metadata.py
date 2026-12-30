@@ -10,8 +10,10 @@ try:
 except Exception:
     pass
 
-IMAGE_EXT = {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}
+RAW_EXT = {'.cr2','.cr3','.nef','.arw','.dng','.orf','.rw2','.raf','.pef','.srw'}
+IMAGE_EXT = {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'} | RAW_EXT
 VIDEO_EXT = {'.mp4','.mov','.mkv','.avi','.webm','.m4v','.3gp','.mts','.m2ts'}
+AUDIO_EXT = {'.mp3','.wav','.flac','.ogg','.opus','.m4a','.aac','.wma','.aiff'}
 
 def _parse_date(value):
     if not value:
@@ -25,6 +27,28 @@ def _parse_date(value):
 
 def extract_image_metadata(path: str):
     result = {'taken_at': None, 'date_source': 'unknown', 'width': 0, 'height': 0, 'gps_lat': None, 'gps_lon': None}
+    if Path(path).suffix.lower() in RAW_EXT:
+        try:
+            import rawpy
+            with rawpy.imread(path) as raw:
+                result['width'] = int(raw.sizes.width)
+                result['height'] = int(raw.sizes.height)
+                try:
+                    from io import BytesIO
+                    from PIL import Image
+                    thumb = raw.extract_thumb()
+                    if thumb.format == rawpy.ThumbFormat.JPEG:
+                        with Image.open(BytesIO(thumb.data)) as preview:
+                            exif = preview.getexif()
+                            raw_date = exif.get(36867) or exif.get(306)
+                            if raw_date:
+                                result['taken_at'] = _parse_date(raw_date)
+                                result['date_source'] = 'raw_embedded_exif'
+                except Exception:
+                    pass
+            return result
+        except Exception:
+            pass
     try:
         from PIL import Image, ExifTags
         with Image.open(path) as im:
@@ -70,8 +94,11 @@ def extract_video_metadata(path: str):
     except Exception: pass
     return result
 
-def extract_metadata(path: str):
+def extract_metadata(path: str, media_id: int | None = None):
     ext = Path(path).suffix.lower()
     if ext in IMAGE_EXT: return extract_image_metadata(path)
     if ext in VIDEO_EXT: return extract_video_metadata(path)
+    if ext in AUDIO_EXT:
+        from app.services.audio_analysis import extract_audio_metadata
+        return extract_audio_metadata(path, media_id=media_id)
     return {'taken_at': None, 'date_source': 'unknown', 'duration': 0.0, 'width': 0, 'height': 0}
