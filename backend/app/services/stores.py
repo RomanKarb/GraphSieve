@@ -304,6 +304,8 @@ class GraphStore:
         """Upsert one AI batch using three Cypher queries instead of per-file queries."""
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         clean=[]
+        def safe_text(value, limit):
+            return str(value or "").replace("\\r"," ").replace("\\n"," ").replace("\\t"," ")[:limit]
         for item in items or []:
             media_id=self._esc(item.get("media_id"))
             cluster_id=self._esc(item.get("cluster_id"))
@@ -312,9 +314,9 @@ class GraphStore:
             clean.append({
                 "media_id":media_id,
                 "cluster_id":cluster_id,
-                "path":self._esc(item.get("path")),
-                "name":self._esc(item.get("name")),
-                "description":self._esc(str(item.get("description") or "")[:500]),
+                "path":self._esc(safe_text(item.get("path"), 4096)),
+                "name":self._esc(safe_text(item.get("name"), 512)),
+                "description":self._esc(safe_text(item.get("description"), 500)),
             })
         if not clean:
             return 0
