@@ -227,6 +227,37 @@ class GraphStore:
         )
         self.conn.execute("MATCH (n:AICluster) DELETE n")
 
+    def clear_ai_clusters_for_catalogs(self, catalog_paths):
+        """Rebuild only selected catalogs; preserve graph branches of disabled catalogs."""
+        if not self.conn: raise RuntimeError("Kuzu is not connected")
+        paths=[self._esc(value) for value in (catalog_paths or []) if str(value or "").strip()]
+        if not paths:
+            return 0
+        path_list="["+",".join("'" + value + "'" for value in paths)+"]"
+        result=self.conn.execute(
+            f"MATCH (g:AICluster) WHERE g.catalog_path IN {path_list} RETURN g.id"
+        )
+        ids=[]
+        while result.has_next():
+            row=result.get_next()
+            if row and row[0] is not None:
+                ids.append(str(row[0]))
+        for start_index in range(0,len(ids),400):
+            batch=ids[start_index:start_index+400]
+            id_list="["+",".join("'" + self._esc(value) + "'" for value in batch)+"]"
+            self.conn.execute(
+                f"MATCH (g:AICluster)-[r:CONTAINS_CLUSTER]->(child:AICluster) "
+                f"WHERE g.id IN {id_list} OR child.id IN {id_list} DELETE r"
+            )
+            self.conn.execute(
+                f"MATCH (g:AICluster)-[r:CONTAINS_MEDIA]->(m:Media) "
+                f"WHERE g.id IN {id_list} DELETE r"
+            )
+            self.conn.execute(
+                f"MATCH (g:AICluster) WHERE g.id IN {id_list} DELETE g"
+            )
+        return len(ids)
+
     def upsert_ai_cluster(self, cluster_id, name, summary="", level=1, parent_id="", catalog_path=""):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
         cid=self._esc(cluster_id); title=self._esc(name); about=self._esc(summary)
