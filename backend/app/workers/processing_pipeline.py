@@ -1122,7 +1122,7 @@ class ProcessingPipelineMixin:
                 self.ai.trace("-> Vision вернула результат в pipeline", media_id=file_id, file_name=name)
                 await self._pause_checkpoint()
                 if not ocr:
-                    ocr=str(result.get('visible_text') or '')
+                    ocr=ensure_str(result.get("visible_text"), max_length=12000)
             else:
                 result={"description":media.description or "", "objects":ensure_list_of_str(media.objects, max_items=12, max_length=120),
                         "tags":ensure_list_of_str(media.tags, max_items=24, max_length=100), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
@@ -1483,8 +1483,18 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        semantic_note = str(result.get('semantic_note') or '').strip()
-        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        result = normalize_llm_payload(
+            result,
+            file_name=name,
+            folder_name=Path(path).parent.name,
+            date_text=ensure_str(meta.get("date") or meta.get("taken_at") or ""),
+            default_media_type="аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото",
+        )
+        description = ensure_str(result.get("description"), fallback_media_description(name, Path(path).parent.name), 8000)
+        semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
+        result["objects"] = ensure_list_of_str(result.get("objects"), max_items=12, max_length=120)
+        result["tags"] = ensure_list_of_str(result.get("tags"), max_items=24, max_length=100)
+        all_text='\\n'.join(x for x in [description, semantic_note, ensure_str(ocr), ensure_str(transcript), audio_context_text, context, ' '.join(result["tags"])] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
@@ -1568,7 +1578,7 @@ class ProcessingPipelineMixin:
                         "lon":context_media.gps_lon if context_media else None,
                     }
                     transcript_segments=parse_transcript_segments(file_id,transcript)
-                    ai_media_type=str(result.get("media_type") or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"))
+                    ai_media_type=ensure_str(result.get("media_type") or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                     folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
                     people_names=[item["name"] for item in rich_people]
                     group_names=[item["name"] for item in rich_groups]
@@ -1674,7 +1684,7 @@ class ProcessingPipelineMixin:
                     "lon":context_media.gps_lon if context_media else None,
                 }
                 transcript_segments=parse_transcript_segments(file_id,transcript)
-                ai_media_type=str(result.get("media_type") or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"))
+                ai_media_type=ensure_str(result.get("media_type") or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                 folder={"path":str(Path(path).parent),"name":Path(path).parent.name}
 
         with SessionLocal() as stage_db:
@@ -1686,7 +1696,7 @@ class ProcessingPipelineMixin:
                     f"Kuzu GraphStore недоступен: {getattr(self.graph, 'error', '') or 'соединение не установлено'}"
                 )
             with self.graph.transaction():
-                self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=result.get('objects') or [],taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
+                self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=ensure_list_of_str(result.get("objects"), max_items=12, max_length=120),taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
                 for group_id,group_name in group_links:
                     self.graph.add_group_link(str(file_id),str(group_id),group_name)
                 self.graph.add_multimodal_context(
