@@ -421,7 +421,7 @@ def _preload_ocr_cuda_libraries() -> None:
 
 
 def _ocr_cuda_decision() -> tuple[bool, bool]:
-    """Return (use_cuda, strict_gpu). Balanced/auto fall back to CPU; GPU mode never does."""
+    """Return (use_cuda, strict_gpu). GPU/Balanced require CUDA; Auto may fall back to CPU."""
     mode = str(getattr(settings, "compute_device_mode", "auto") or "auto").strip().lower()
     if mode == "cpu":
         return False, False
