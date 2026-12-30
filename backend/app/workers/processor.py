@@ -256,14 +256,15 @@ class Processor(ProcessingPipelineMixin):
                     await asyncio.sleep(1.0)
                     continue
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
-                stage_log_signature = (active_catalog_id, stage_target)
-                if stage_log_signature != self._last_logged_catalog_stage:
-                    logger.info(
-                        "Каталог %s: начат этап %s/7",
-                        active_catalog_id if active_catalog_id is not None else "без выбранного каталога",
-                        stage_target,
-                    )
-                    self._last_logged_catalog_stage = stage_log_signature
+                if stage_barrier:
+                    stage_log_signature = (active_catalog_id, stage_target)
+                    if stage_log_signature != self._last_logged_catalog_stage:
+                        logger.info(
+                            "Каталог %s: начат этап %s/7",
+                            active_catalog_id if active_catalog_id is not None else "без выбранного каталога",
+                            stage_target,
+                        )
+                        self._last_logged_catalog_stage = stage_log_signature
 
                 loop_now = asyncio.get_running_loop().time()
                 # Validate Ollama only after the catalog has completed local stages 1-3.
