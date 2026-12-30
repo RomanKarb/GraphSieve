@@ -2520,47 +2520,75 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         ai_rows=db.query(Job.status,func.count(Job.id)).join(MediaFile,Job.file_id==MediaFile.id).filter(scope_filter).group_by(Job.status).all()
         hash_counts={str(status):int(count) for status,count in hash_rows}
         ai_counts={str(status):int(count) for status,count in ai_rows}
-        ai_is_current=int(ai_catalog_id or 0)==catalog.id
-        hash_is_current=int(hash_catalog_id or 0)==catalog.id
-        is_current=ai_is_current or hash_is_current
         is_selected=int(active_catalog_id or 0)==catalog.id
+        ai_stage_name=str(ai_current.get('stage') or '')
+        hash_stage_name=str(hash_current.get('stage') or '')
+        ai_is_current=(
+            int(ai_catalog_id or 0)==catalog.id
+            and bool(ai_current.get('job_id'))
+            and processor.running
+            and not processor.paused
+            and ai_stage_name not in {
+                'stage_blocked','stage_retry_wait','stage_barrier_wait',
+                'waiting_for_resources','waiting_for_ollama','waiting_for_hashes',
+            }
+        )
+        hash_is_current=(
+            int(hash_catalog_id or 0)==catalog.id
+            and bool(hash_current.get('path') or hash_current.get('file_id'))
+            and hash_worker.running
+            and not hash_worker.paused
+        )
+        is_current=ai_is_current or hash_is_current
+        paused=bool(is_selected and (processor.paused or hash_worker.paused))
         current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
         current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
+
+        stage_jobs=db.query(Job,MediaFile).join(MediaFile,Job.file_id==MediaFile.id).filter(
+            scope_filter,
+            Job.status.in_(("queued","error","processing"))
+        ).all()
+        stage_candidates=[
+            (_resume_stage_for_job(db,stage_job,stage_media),stage_job,stage_media)
+            for stage_job,stage_media in stage_jobs
+        ]
+        blocked=[]
+        blocked_name=''
+        blocked_error=''
+        if stage_candidates:
+            stage_index=min(item[0] for item in stage_candidates)
+            blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status=="error"]
+            if blocked:
+                blocked_name=blocked[0][2].name
+                blocked_error=str(blocked[0][1].error or "Ошибка этапа")[:1200]
+                stage_label=f"Этап {stage_index}/7 заблокирован ошибкой"
+            else:
+                stage_label=f"Этап {stage_index}/7: ожидает обработки"
+        else:
+            stage_index=1 if hash_counts.get('pending',0)>0 else 7
+            stage_label='Подготовка файлов · хеширование' if stage_index==1 else 'Очередь завершена'
+
         if is_current:
             stage_index=int(current_item.get('stage_index') or (1 if hash_is_current else 2))
             stage_label=current_item.get('stage_label') or ('Хеширование' if hash_is_current else 'Ожидание AI-анализа')
-        else:
-            stage_jobs=db.query(Job,MediaFile).join(MediaFile,Job.file_id==MediaFile.id).filter(
-                scope_filter,
-                Job.status.in_(("queued","error","processing"))
-            ).all()
-            stage_candidates=[
-                (_resume_stage_for_job(db,stage_job,stage_media),stage_job,stage_media)
-                for stage_job,stage_media in stage_jobs
-            ]
-            if stage_candidates:
-                stage_index=min(item[0] for item in stage_candidates)
-                blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status=="error"]
-                stage_title=_PROCESSING_STAGES[stage_index-1][1]
-                stage_label=(
-                    f"Этап {stage_index}/7 заблокирован: {len(blocked)} файл(ов) с ошибкой"
-                    if blocked else f"Этап {stage_index}/7: обработка всех файлов каталога"
-                )
-            else:
-                stage_index=1 if hash_counts.get('pending',0)>0 else 7
-                stage_label='Хеширование' if stage_index==1 else 'Очередь завершена'
-        # The lower list is strictly for waiting catalogs. Active files are
-        # represented once, in the AI TASK CONTROLLER above.
-        has_queue=bool(hash_counts.get('pending',0) or ai_counts.get('queued',0))
-        paused=bool(is_selected and (processor.paused or hash_worker.paused))
-        if is_current:
-            state='processing'
-        elif paused:
+
+        has_errors=bool(ai_counts.get('error',0) or hash_counts.get('failed',0))
+        has_queue=bool(
+            hash_counts.get('pending',0)
+            or ai_counts.get('queued',0)
+            or ai_counts.get('error',0)
+            or hash_counts.get('failed',0)
+        )
+        # The lower catalog list is a queue, not a second representation of the
+        # active file. A paused or blocked catalog belongs there; a running one does not.
+        if paused:
             state='paused'
+        elif has_errors:
+            state='error'
+        elif is_current:
+            state='processing'
         elif has_queue:
             state='queued' if not is_selected else 'waiting'
-        elif ai_counts.get('error',0) or hash_counts.get('failed',0):
-            state='error'
         else:
             state='idle'
         output.append({
@@ -2570,7 +2598,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'hash_cancelled':hash_counts.get('cancelled',0),'ai_queued':ai_counts.get('queued',0),
             'ai_processing':ai_counts.get('processing',0),'ai_completed':ai_counts.get('completed',0),
             'ai_error':ai_counts.get('error',0),'ai_cancelled':ai_counts.get('cancelled',0),
-            'has_queue':has_queue,'state':state,'is_current':is_current,'is_ai_current':ai_is_current,
+            'has_queue':has_queue,'has_errors':has_errors,'is_blocked':bool(blocked),
+            'blocked_file':blocked_name,'blocked_error':blocked_error,
+            'state':state,'is_current':is_current,'is_ai_current':ai_is_current,
             'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
             'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
             'current_path':current_item.get('path') or '',
