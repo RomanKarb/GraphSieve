@@ -506,6 +506,8 @@ class OllamaService:
                             output_chunks=stream_state["output_chunks"],
                         )
                         break
+            if not stream_state["done"] and not stream_state["json_closed_early"]:
+                raise RuntimeError(f"Ollama {url} закрыла stream без done=true.")
             return "".join(response_parts)
 
         async def consume_openai(client, url: str, request_payload: dict):
@@ -548,6 +550,8 @@ class OllamaService:
                             elapsed_seconds=round(time.monotonic() - request_started_at, 3),
                         )
                         break
+            if not stream_state["done"]:
+                raise RuntimeError(f"Ollama {url} закрыла OpenAI stream без [DONE] или finish_reason.")
             return "".join(response_parts)
 
         await publish("started", model=selected_model)
@@ -570,9 +574,11 @@ class OllamaService:
                         "prompt": prompt,
                         "think": thinking,
                         "stream": True,
-                        "keep_alive": self.keep_alive,
+                        "keep_alive": -1,
                         "options": generation_options,
                     }
+                    if response_format is not None:
+                        payload["format"] = response_format
                     if system_prompt:
                         payload["system"] = system_prompt
                     if images:
@@ -582,7 +588,8 @@ class OllamaService:
                     empty_responses: list[str] = []
                     try:
                         result = await consume_native(
-                            client, f"{self.base}/api/generate", payload, "generate"
+                            client, f"{self.base}/api/generate", payload, "generate",
+                            stop_on_json=response_format == "json",
                         )
                         if result.strip():
                             self.api_compatibility = "native-generate-stream"
@@ -614,12 +621,15 @@ class OllamaService:
                         ) + [{"role": "user", "content": prompt, "images": images or []}],
                         "think": thinking,
                         "stream": True,
-                        "keep_alive": self.keep_alive,
+                        "keep_alive": -1,
                         "options": generation_options,
                     }
+                    if response_format is not None:
+                        chat_payload["format"] = response_format
                     try:
                         result = await consume_native(
-                            client, f"{self.base}/api/chat", chat_payload, "chat"
+                            client, f"{self.base}/api/chat", chat_payload, "chat",
+                            stop_on_json=response_format == "json",
                         )
                         if result.strip():
                             self.api_compatibility = "native-chat-stream-fallback"
@@ -661,7 +671,15 @@ class OllamaService:
                         "stream": True,
                         "temperature": generation_options["temperature"],
                         "max_tokens": generation_options["num_predict"],
+                        "stop": generation_options["stop"],
                     }
+                    if response_format == "json":
+                        openai_payload["response_format"] = {"type": "json_object"}
+                    elif isinstance(response_format, dict):
+                        openai_payload["response_format"] = {
+                            "type": "json_schema",
+                            "json_schema": {"name": "graphsieve_response", "schema": response_format},
+                        }
                     try:
                         result = await consume_openai(
                             client, f"{self.base}/v1/chat/completions", openai_payload
@@ -685,12 +703,25 @@ class OllamaService:
                     succeeded = True
                     return result
         except Exception as exc:
+            logger.exception(
+                "Ollama inference failed: model=%s media_id=%s file=%s",
+                selected_model, media_id, file_name,
+            )
             await publish("failed", error=str(exc)[:500], elapsed_seconds=max(0.0, time.time() - started_at))
             raise
         finally:
             elapsed = max(0.0, time.time() - started_at)
             if succeeded:
                 await publish("completed", elapsed_seconds=elapsed, tail="".join(token_tail))
+                self.trace(
+                    "-> Ollama stream завершён; передаю ответ парсеру",
+                    media_id=media_id,
+                    file_name=file_name,
+                    elapsed_seconds=round(elapsed, 3),
+                    tokens=stream_state["eval_count"] or stream_state["output_chunks"],
+                    done=stream_state["done"],
+                    json_closed_early=stream_state["json_closed_early"],
+                )
             token_tail.clear()
     async def describe_image(self,path:str,context:str='',media_id:int|None=None,file_name:str|None=None,is_final:bool=True):
         """Describe the original or developed RAW using a bounded in-memory JPEG."""
