@@ -106,15 +106,68 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service.chat.await_args.kwargs['think'])
         self.assertEqual(service.chat.await_args.kwargs['options']['num_predict'], 512)
 
+    async def test_empty_chat_response_uses_forced_no_think_generate_fallback(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(side_effect=[
+            "",
+            '{"description":"Обычная городская улица.","scene":"улица","tags":["город"]}',
+        ])
+        service.chat = AsyncMock(return_value="")
+        with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
+            result = await service.describe_image("sample.jpg")
+        self.assertEqual(result["description"], "Обычная городская улица.")
+        service.chat.assert_awaited_once()
+        self.assertEqual(service.generate.await_count, 2)
+        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
+
     async def test_two_empty_vision_responses_keep_stage_failed(self):
         service = object.__new__(OllamaService)
-        service.generate = AsyncMock(return_value="   ")
+        service.generate = AsyncMock(side_effect=["   ", "   "])
         service.chat = AsyncMock(return_value="")
         with patch("app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"):
             with self.assertRaisesRegex(RuntimeError, "после 2 попыток"):
                 await service.describe_image("sample.jpg")
-        service.generate.assert_awaited_once()
+        self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_awaited_once()
+        self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
+
+
+class OllamaChatFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_native_chat_falls_back_with_openai_image_url_parts(self):
+        service = object.__new__(OllamaService)
+        service.base = "http://127.0.0.1:11434"
+        service.keep_alive = "5m"
+
+        native_response = Mock()
+        native_response.raise_for_status = Mock()
+        native_response.json = Mock(return_value={"message": {"content": ""}})
+        compatible_response = Mock()
+        compatible_response.raise_for_status = Mock()
+        compatible_response.json = Mock(return_value={
+            "choices": [{"message": {"content": '{"description":"Тестовый снимок"}'}}]
+        })
+
+        client = Mock()
+        client.post = AsyncMock(side_effect=[native_response, compatible_response])
+        client_context = AsyncMock()
+        client_context.__aenter__.return_value = client
+        client_context.__aexit__.return_value = False
+
+        with patch("app.services.ai.httpx.AsyncClient", return_value=client_context):
+            result = await service.chat(
+                [{"role": "user", "content": "Опиши изображение", "images": ["Ym91bmRlZC1qcGVn"]}],
+                model="qwen3-vl:2b",
+                think=False,
+            )
+
+        self.assertIn("Тестовый снимок", result)
+        openai_payload = client.post.await_args_list[1].kwargs["json"]
+        image_part = openai_payload["messages"][0]["content"][1]
+        self.assertEqual(image_part["type"], "image_url")
+        self.assertEqual(
+            image_part["image_url"]["url"],
+            "data:image/jpeg;base64,Ym91bmRlZC1qcGVn",
+        )
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):
