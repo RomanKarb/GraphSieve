@@ -489,6 +489,16 @@ def update_database_performance_settings(payload:dict, actor:User=Depends(requir
 
 @router.post('/system/database-performance/optimize', dependencies=[Depends(require_admin)])
 def optimize_database_performance(actor:User=Depends(require_admin)):
+    if processor.running:
+        raise HTTPException(409, "Перед обслуживанием баз данных приостанови обработку медиа.")
+    try:
+        from app.services.graph_intelligence import graph_intelligence
+        if graph_intelligence.status().get("active"):
+            raise HTTPException(409, "Дождись завершения построения AI-графа перед обслуживанием баз данных.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     try:
         result = optimize_database_storage()
         return result
