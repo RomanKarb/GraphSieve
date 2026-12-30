@@ -232,12 +232,29 @@ class ProcessingPipelineMixin:
             records_by_job.setdefault(int(record.job_id), {})[int(record.stage_index)] = record
         stages = {int(job.id): self._stage_index_for_job(job, records_by_job) for job in jobs}
         target = min(stages.values())
+        queued = [job for job in jobs if stages[int(job.id)] == target and job.status == "queued"]
+        processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
+        blocked = [job for job in jobs if stages[int(job.id)] == target and job.status == "error"]
+        blocked_context = {}
+        if blocked:
+            failed_job = blocked[0]
+            failed_media = db.get(MediaFile, failed_job.file_id)
+            failed_record = records_by_job.get(int(failed_job.id), {}).get(target)
+            blocked_context = {
+                "blocked_job_id": int(failed_job.id),
+                "blocked_file_id": int(failed_job.file_id),
+                "blocked_name": failed_media.name if failed_media else Path(failed_job.error or "Файл").name,
+                "blocked_path": failed_media.path if failed_media else "",
+                "blocked_error": str(failed_job.error or (failed_record.message if failed_record else "Неизвестная ошибка этапа"))[:4000],
+                "blocked_stage_key": failed_record.stage_key if failed_record else failed_job.stage,
+            }
         return {
             "stage_index": target,
-            "queued_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "queued"],
-            "processing_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "processing"],
-            "blocked_ids": [int(job.id) for job in jobs if stages[int(job.id)] == target and job.status == "error"],
+            "queued_ids": [int(job.id) for job in queued],
+            "processing_ids": [int(job.id) for job in processing],
+            "blocked_ids": [int(job.id) for job in blocked],
             "stage_by_job": stages,
+            **blocked_context,
         }
 
     def _finish_stage_slice(self, file_id, job_id, stage_index):
@@ -1243,5 +1260,6 @@ class ProcessingPipelineMixin:
             text,language=await asyncio.to_thread(run)
             return f"[language: {language}]\n{text}" if text else ''
         except Exception as exc:
-            logger.exception('Ошибка транскрибации %s: %s',path,exc)
+            # The worker boundary logs the full exception once together with
+            # job/file/stage/retry context. Do not duplicate the traceback here.
             raise RuntimeError(f'Ошибка {engine} для файла {Path(path).name}: {exc}') from exc

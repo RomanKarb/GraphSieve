@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from pathlib import Path
 import os
+import sys
+import logging
 import asyncio
 import time
 import json
@@ -24,6 +26,21 @@ from app.workers.visual_worker import visual_worker
 from app.workers.nude_worker import nude_worker
 from app.services.realtime import hub
 from app.services.modules import module_registry
+
+# Uvicorn redirects the backend process stderr to .runtime/service/backend.log.
+# Give application modules their own explicit handler so worker/API exceptions are
+# never silently lost when the root/uvicorn logger configuration changes.
+_app_logger = logging.getLogger("app")
+_app_logger.setLevel(logging.INFO)
+_app_logger.propagate = False
+if not any(getattr(handler, "_graphsieve_backend_handler", False) for handler in _app_logger.handlers):
+    _backend_handler = logging.StreamHandler(sys.stderr)
+    _backend_handler._graphsieve_backend_handler = True
+    _backend_handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    _app_logger.addHandler(_backend_handler)
 
 DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)

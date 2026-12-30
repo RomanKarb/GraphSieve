@@ -51,9 +51,30 @@ def detect_faces_detailed(path: str) -> tuple[list[dict], str, str]:
         return [], "skipped", "Обнаружение лиц отключено в настройках."
     try:
         import cv2
-        image = cv2.imread(str(path))
+        import numpy as np
+
+        # cv2.imread() is unreliable for non-ASCII Windows paths. Decode bytes
+        # explicitly first; this also makes paths on mounted/network volumes safer.
+        image = None
+        decode_error = ""
+        try:
+            encoded = np.fromfile(str(path), dtype=np.uint8)
+            if encoded.size:
+                image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        except Exception as exc:
+            decode_error = str(exc)
+
+        # Some formats have a Pillow decoder even when this OpenCV build does not.
         if image is None:
-            return [], "error", "OpenCV не смог прочитать изображение."
+            try:
+                from PIL import Image
+                import numpy as np
+                with Image.open(path) as source:
+                    rgb = np.asarray(source.convert("RGB"))
+                image = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            except Exception as exc:
+                detail = f"OpenCV: {decode_error or 'не удалось декодировать файл'}; Pillow: {exc}"
+                return [], "error", f"Не удалось декодировать изображение для обнаружения лиц ({Path(path).name}): {detail}"
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         cascade_path = str(Path(cv2.data.haarcascades) / 'haarcascade_frontalface_default.xml')
         detector = cv2.CascadeClassifier(cascade_path)
