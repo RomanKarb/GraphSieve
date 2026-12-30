@@ -4014,16 +4014,15 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
                 must_conditions.append(FieldCondition(
                     key="catalog",match=MatchAny(any=[catalog.name for catalog in matched_catalogs])
                 ))
-            if matched_locations:
-                matched_regions=set(db.scalars(
-                    select(MediaFile.location_region).where(MediaFile.location_region.in_(matched_locations))
-                ).all())
-                if matched_regions:
-                    must_conditions.append(FieldCondition(
-                        key="location_region",match=MatchAny(any=sorted(matched_regions))
-                    ))
-        if must_conditions:
-            vector_filter=Filter(must=must_conditions)
+        location_conditions=[]
+        if search_mode != "wide" and matched_locations:
+            location_values=matched_locations[:100]
+            location_conditions=[
+                FieldCondition(key=field,match=MatchAny(any=location_values))
+                for field in ("country","location_region","city","location_label")
+            ]
+        if must_conditions or location_conditions:
+            vector_filter=Filter(must=must_conditions,should=location_conditions or None)
     except Exception:
         # Keep semantic search available if an optional Qdrant filter cannot be built
         # (for example, when a library is connected to an older remote server).
