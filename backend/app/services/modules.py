@@ -1,9 +1,59 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Local module discovery and safe project-environment management."""
 from __future__ import annotations
-import importlib.util, json, os, shutil, subprocess, sys, urllib.request, zipfile, tempfile, hashlib, threading
+import importlib.util, json, os, shutil, subprocess, sys, urllib.request, zipfile, tempfile, hashlib, threading, logging
+from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
 from app.core.config import settings, resolve_data_path
+
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_ollama_base_url(value: str | None) -> str:
+ """Normalize an Ollama server URL to its origin/prefix, never an API endpoint."""
+ raw = str(value or getattr(settings, 'ollama_url', 'http://127.0.0.1:11434')).strip()
+ if not raw:
+  raw = 'http://127.0.0.1:11434'
+ parsed = urlsplit(raw)
+ if parsed.scheme.casefold() not in {'http', 'https'} or not parsed.netloc:
+  raise ValueError('URL Ollama должен содержать http(s)://, хост и необязательный порт.')
+ if parsed.username or parsed.password:
+  raise ValueError('Не указывай логин и пароль в URL локальной Ollama.')
+ path = parsed.path.rstrip('/')
+ for suffix in ('/api', '/v1'):
+  if path.casefold().endswith(suffix):
+   path = path[:-len(suffix)].rstrip('/')
+   break
+ return urlunsplit((parsed.scheme.casefold(), parsed.netloc, path, '', '')).rstrip('/')
+
+
+def check_ollama_connection(base_url: str, timeout: float = 6.0) -> tuple[bool, str]:
+ """Check the daemon API without a fragile one-second timeout or a doubled /api path."""
+ try:
+  base = normalize_ollama_base_url(base_url)
+ except Exception as exc:
+  return False, str(exc)
+ errors = []
+ for endpoint in ('/api/version', '/api/tags'):
+  request = urllib.request.Request(
+   base + endpoint,
+   headers={'Accept': 'application/json', 'User-Agent': 'GraphSieve'},
+  )
+  try:
+   with urllib.request.urlopen(request, timeout=timeout) as response:
+    if int(getattr(response, 'status', 200) or 200) == 200:
+     return True, ''
+    errors.append(f'{endpoint}: HTTP {response.status}')
+  except urllib.error.HTTPError as exc:
+   errors.append(f'{endpoint}: HTTP {exc.code}')
+   if endpoint == '/api/version' and exc.code in (404, 405, 500, 502, 503):
+    continue
+   break
+  except Exception as exc:
+   errors.append(f'{endpoint}: {type(exc).__name__}: {exc}')
+   break
+ return False, '; '.join(errors)[:800] or 'Ollama не ответила на health-check.'
 
 MODULES = {
  'ollama': {'title':'Ollama','kind':'service','binary':'ollama','imports':[],'url':'http://127.0.0.1:11434','install':'Install Ollama via winget or https://ollama.com/download','external_id':'Ollama.Ollama'},
@@ -292,14 +342,23 @@ class ModuleRegistry:
   for key,meta in MODULES.items():
    ok,path,source=self._check(key,meta,deep=deep)
    connected=False
+   connection_error=''
    if key=='ollama':
+    configured_url=self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))
     try:
-     req=urllib.request.Request(self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434')).rstrip('/')+'/api/tags')
-     with urllib.request.urlopen(req,timeout=1.0) as response: connected=response.status==200
-     if connected: ok=True;source='HTTP service';path=self.state.get('ollama_url',getattr(settings,'ollama_url','http://127.0.0.1:11434'))
-    except Exception: pass
+     configured_url=normalize_ollama_base_url(configured_url)
+     connected,connection_error=check_ollama_connection(configured_url,timeout=6.0)
+    except Exception as exc:
+     connection_error=str(exc)
+    if connected:
+     ok=True;source='HTTP service';path=configured_url
+    elif connection_error:
+     logger.warning('Ollama health-check failed at %s: %s',configured_url,connection_error)
    disabled=key in self.state.get('disabled',[])
-   items.append({'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))})
+   item={'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))}
+   if key=='ollama':
+    item['connection_error']=connection_error
+   items.append(item)
   hw=self.hardware(deep=deep)
   try:
    import ctranslate2
@@ -354,8 +413,7 @@ class ModuleRegistry:
     if key in disabled:disabled.remove(key)
    elif key not in disabled:disabled.append(key)
   if 'url' in payload and key=='ollama':
-   url=str(payload['url']).strip().rstrip('/')
-   if not url.startswith(('http://','https://')):raise ValueError('URL должен начинаться с http:// или https://')
+   url=normalize_ollama_base_url(payload['url'])
    self.state['ollama_url']=url
   if 'audio_engine' in payload:
    allowed={'faster_whisper','whisperx','whisper_cpp','vosk','sherpa_onnx'}
