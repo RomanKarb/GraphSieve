@@ -156,6 +156,13 @@ export const api = {
   buildPerceptualHashes: () => request<any>('/queue/hash/build-perceptual', { method: 'POST' }),
   processingCapabilities: () => request<any>('/processing/capabilities'),
   processingStageSummary: (catalog_id?: number) => request<any>(`/processing/stage-summary${catalog_id ? `?catalog_id=${catalog_id}` : ''}`),
+  processingStageJobs: (offset=0,limit=100,status?:string,catalog_id?:number,stage_index?:number) => {
+    const params=new URLSearchParams({offset:String(offset),limit:String(limit)});
+    if(status)params.set('status_filter',status);
+    if(catalog_id)params.set('catalog_id',String(catalog_id));
+    if(stage_index)params.set('stage_index',String(stage_index));
+    return request<any>(`/processing/stage-jobs?${params.toString()}`);
+  },
   restartFromStage: (catalog_id: number, stage_index: number) => request<any>(`/processing/catalogs/${catalog_id}/restart-from-stage`, { method: 'POST', body: JSON.stringify({ stage_index }) }),
   processingCatalogs: () => request<any>('/processing/catalogs'),
   restartCurrentAnalysis: (job_id: number) => request<any>('/processing/restart-current', { method: 'POST', body: JSON.stringify({ job_id }) }),

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {Activity,HardDrive,Pause,Play,RefreshCw,Square,X,FolderOpen,CheckCircle2,AlertCircle,Cpu,Shield} from 'lucide-react';
 import {api} from '../lib/api';
 
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty,Stat}:any){
@@ -22,16 +22,19 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const [catalogCurrent,setCatalogCurrent]=useState<any>(null);
  const [controllerPaused,setControllerPaused]=useState(!!status.paused);
  const [errorOpen,setErrorOpen]=useState(false);
- const [errorKind,setErrorKind]=useState<'ai'|'hash'>('ai');
+ const [errorKind,setErrorKind]=useState<'ai'|'hash'|'stage'>('ai');
  const [errorTitle,setErrorTitle]=useState('Ошибки AI-анализа');
  const [errorStatus,setErrorStatus]=useState('error');
  const [errorCatalogId,setErrorCatalogId]=useState<number|null>(null);
+ const [errorStageIndex,setErrorStageIndex]=useState<number|null>(null);
  const [errorItems,setErrorItems]=useState<any[]>([]);
  const [errorTotal,setErrorTotal]=useState(0);
  const [errorLoading,setErrorLoading]=useState(false);
  const [errorMore,setErrorMore]=useState(false);
  const [stageSummaryOpen,setStageSummaryOpen]=useState(false);
  const [stageSummary,setStageSummary]=useState<any>(null);
+ const [liveStageSummary,setLiveStageSummary]=useState<any>(null);
+ const stageSummaryRequest=useRef(0);
  const [stageCatalogId,setStageCatalogId]=useState<number|null>(null);
  const [selectedStage,setSelectedStage]=useState(1);
  const [stageSummaryLoading,setStageSummaryLoading]=useState(false);
@@ -72,6 +75,21 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    setCatalogs(catalogData.items||[]);
    setCatalogCurrent(catalogData.current||null);
    if(typeof catalogData.paused==='boolean')setControllerPaused(catalogData.paused);
+   const liveCatalogId=Number(
+    catalogData.current?.catalog_id||catalogData.current_catalog_id||catalogData.active_catalog_id||
+    catalogData.current_catalog?.id||catalogData.items?.find((item:any)=>item.is_current||item.is_selected)?.id||0
+   );
+   const summaryRequestId=++stageSummaryRequest.current;
+   if(liveCatalogId){
+    try{
+     const progress=await api.processingStageSummary(liveCatalogId);
+     if(summaryRequestId===stageSummaryRequest.current)setLiveStageSummary({catalogId:liveCatalogId,data:progress});
+    }catch{
+     if(summaryRequestId===stageSummaryRequest.current)setLiveStageSummary(null);
+    }
+   }else if(summaryRequestId===stageSummaryRequest.current){
+    setLiveStageSummary(null);
+   }
   }catch{}
  };
  const loadMore=async()=>{
@@ -107,6 +125,19 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
  };
+ const openStageQueueDetails=async(statusFilter:string,title:string)=>{
+  const catalogId=Number(activeCatalog?.id||0)||null;
+  const stageIndex=Number(currentStageIndex||activeCatalog?.stage_index||0);
+  if(!catalogId||stageIndex<1||stageIndex>8){notify('Не удалось определить текущий этап и каталог.');return}
+  setErrorKind('stage');setErrorTitle(title);setErrorStatus(statusFilter);setErrorCatalogId(catalogId);setErrorStageIndex(stageIndex);
+  setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
+  try{
+   const page=await api.processingStageJobs(0,200,statusFilter,catalogId,stageIndex);
+   setErrorItems(page.items||[]);
+   setErrorTotal(Number(page.total||0));
+   setErrorMore(!!page.has_more);
+  }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
+ };
  const openHashDetails=async(statusFilter:string,title:string)=>{
   const catalogId=Number(activeCatalog?.id||0)||null;
   setErrorKind('hash');setErrorTitle(title);setErrorStatus(statusFilter);setErrorCatalogId(catalogId);
@@ -128,7 +159,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   try{
    const page=errorKind==='ai'
     ?await api.jobs(errorItems.length,200,errorStatus,errorCatalogId||undefined)
-    :await api.hashJobs(errorItems.length,200,errorStatus,errorCatalogId||undefined);
+    :errorKind==='stage'
+     ?await api.processingStageJobs(errorItems.length,200,errorStatus,errorCatalogId||undefined,errorStageIndex||undefined)
+     :await api.hashJobs(errorItems.length,200,errorStatus,errorCatalogId||undefined);
    setErrorItems(v=>[...v,...(page.items||[])]);
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
@@ -137,7 +170,11 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   try{
    const result=await api.retryJob(id);
    notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/8`);
-   if(errorOpen)await openErrors('ai');
+   if(errorOpen){
+    if(errorKind==='stage')await openStageQueueDetails('failed',errorTitle);
+    else if(errorKind==='hash')await openErrors('hash');
+    else await openErrors('ai');
+   }
    await load();
   }catch(e:any){notify(e.message)}
  };
@@ -207,6 +244,10 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
+ const liveStage=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
+  ?(liveStageSummary.data?.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
+  :null;
+ const liveStageName=current.stage_label||liveStage?.label||statusLabel(current.stage);
  const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
@@ -301,12 +342,18 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
     </div>
    </div>
    {stageIsAi&&activeCatalog?
-    <div className="stats-grid compact-stats">
-     <Stat label="Ожидают AI" value={activeCatalog.ai_queued??0} sub="В очереди текущего каталога · нажми для списка" icon={HardDrive} onClick={()=>openQueueDetails('queued','AI-задачи в очереди')}/>
-     <Stat label="В работе AI" value={activeCatalog.ai_processing??0} sub="Активные AI-задачи · нажми для списка" icon={Cpu} color="orange" onClick={()=>openQueueDetails('processing','AI-задачи в работе')}/>
-     <Stat label="Завершено AI" value={activeCatalog.ai_completed??0} sub={`Из ${activeCatalog.total??0} файлов каталога · нажми для списка`} icon={CheckCircle2} color="green" onClick={()=>openQueueDetails('completed','Завершённые AI-задачи')}/>
-     <Stat label="Ошибки AI" value={activeCatalog.ai_error??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('ai')}/>
-    </div>:
+    <>
+     <div className="processing-stage-meta" style={{marginTop:2,marginBottom:10}}>
+      <span>Статистика текущего этапа: <b>{liveStageName}</b></span>
+      <span>Обработано: <b>{liveStage?.processed??'—'} / {liveStage?.total??activeCatalog.total??'—'}</b> · осталось: <b>{liveStage?.remaining??'—'}</b></span>
+     </div>
+     <div className="stats-grid compact-stats">
+      <Stat label="Ожидают этапа" value={liveStage?.queued??'—'} sub={liveStage? `Этап ${liveStage.index}/8 · нажми для списка`:'Загружаю актуальные счётчики этапа…'} icon={HardDrive} onClick={()=>openStageQueueDetails('pending','Ожидают текущий этап')}/>
+      <Stat label="В работе на этапе" value={liveStage?.processing??'—'} sub={liveStage? `Выполняется: ${liveStageName}`:'Ожидаю данные сводки этапов'} icon={Cpu} color="orange" onClick={()=>openStageQueueDetails('processing','Задачи в работе на текущем этапе')}/>
+      <Stat label="Успешно на этапе" value={liveStage?.processed??'—'} sub={liveStage? `Из ${liveStage.total} файлов · включая пропущенные`:'Ожидаю данные сводки этапов'} icon={CheckCircle2} color="green" onClick={()=>openStageQueueDetails('completed','Успешно завершённые задачи этапа')}/>
+      <Stat label="Ошибки этапа" value={liveStage?.errors??'—'} sub={liveStage? 'Ошибки именно текущего этапа · нажми для деталей':'Ожидаю данные сводки этапов'} icon={AlertCircle} color="violet" onClick={()=>openStageQueueDetails('failed','Ошибки текущего этапа')}/>
+     </div>
+    </>:
     <div className="stats-grid compact-stats">
      <Stat label="Ожидают хеширования" value={activeCatalog?.hash_pending??hashCounts.pending??0} sub="В очереди выбранного каталога · нажми для списка" icon={HardDrive} onClick={()=>openHashDetails('pending','Ожидают хеширования')}/>
      <Stat label="Хешируются" value={activeCatalog?.hash_processing??hashCounts.processing??0} sub="XXH3 + SHA-256 · нажми для списка" icon={Shield} color="orange" onClick={()=>openHashDetails('processing','Хешируются сейчас')}/>
@@ -314,8 +361,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      <Stat label="Ошибки хеширования" value={activeCatalog?.hash_failed??hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
     </div>}
    {stageIsAi&&<div className="processing-stage-meta">
-    <span>Текущий этап: <b>{current.stage_label||statusLabel(current.stage)}</b></span>
-    <span><b>{currentStageIndex||1}/{currentStageTotal}</b></span>
+    <span>Текущий этап: <b>{liveStageName}</b> · <b>{currentStageIndex||1}/{currentStageTotal}</b></span>
+    <span>Обработано на этапе: <b>{liveStage?.processed??'—'}/{liveStage?.total??activeCatalog?.total??'—'}</b> · осталось: <b>{liveStage?.remaining??'—'}</b></span>
    </div>}
    {stageIsBlocked&&<div className="hint-box warning" style={{marginTop:10,alignItems:'flex-start'}}>
     <AlertCircle size={16}/>
@@ -507,9 +554,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="processing-error-title" onClick={(e:any)=>e.stopPropagation()}>
     <header className="processing-error-header">
      <div>
-      <div className="eyebrow">{errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
+      <div className="eyebrow">{errorKind==='stage'?'PIPELINE STAGE DETAILS':errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
       <h2 id="processing-error-title">{errorTitle}</h2>
-      <p>Всего записей: {errorTotal}. Список соответствует выбранному каталогу и текущему статусу очереди.</p>
+      <p>{errorKind==='stage'?`Этап ${errorStageIndex}/8 · ${liveStageName}. `:''}Всего записей: {errorTotal}. Список соответствует выбранному каталогу и статусу этапа.</p>
      </div>
      <button className="subtle-btn processing-error-close" onClick={()=>setErrorOpen(false)} aria-label="Закрыть окно ошибок"><X size={16}/></button>
     </header>
@@ -522,7 +569,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
         {item.path&&<small className="processing-error-path">{item.path}</small>}
         {(item.error||errorStatus==='error'||errorStatus==='failed')&&<pre>{item.error||'Worker не сохранил подробное сообщение ошибки.'}</pre>}
         <div className="processing-error-footer"><small>Этап: {statusLabel(item.stage||'hashing')} · попыток: {item.attempts??'—'} · ID задачи: {item.id}</small>
-         {errorKind==='ai'&&errorStatus==='error'&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
+         {(errorKind==='ai'&&errorStatus==='error'||errorKind==='stage'&&errorStatus==='failed'&&errorStageIndex!==8)&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
         </div>
        </article>)}
       </div>}

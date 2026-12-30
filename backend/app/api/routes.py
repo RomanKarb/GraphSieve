@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, or_, and_
+from sqlalchemy import select, func, or_, and_, case, cast, Integer
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
@@ -2615,6 +2615,171 @@ def processing_stage_summary(
         "stages": stage_output,
         "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
+    }
+
+
+
+@router.get('/processing/stage-jobs')
+def processing_stage_jobs(
+    catalog_id: int = Query(..., ge=1),
+    stage_index: int = Query(..., ge=1, le=8),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    status_filter: str | None = None,
+    request: Request = None,
+    actor: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Return a paginated list using the same per-stage status rules as stage-summary."""
+    allowed_statuses = {"pending", "processing", "completed", "skipped", "failed", "unverified"}
+    if status_filter is not None and status_filter not in allowed_statuses:
+        raise HTTPException(400, "Недопустимый статус этапа.")
+
+    catalog = db.get(Catalog, catalog_id)
+    if not catalog:
+        raise HTTPException(404, "Каталог не найден.")
+    if actor.role != "owner" and _has_adult_marker(catalog.path, catalog.name):
+        raise HTTPException(403, "Нет доступа к этому каталогу.")
+    scope_filter = catalog_path_filter(db, catalog_id)
+
+    if stage_index == 8:
+        media_filters = (
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+            MediaFile.media_type.in_(("image", "video")),
+            scope_filter,
+        )
+        detected_files = (
+            select(FaceRegion.file_id.label("file_id"))
+            .where(FaceRegion.status == "detected")
+            .distinct()
+            .subquery()
+        )
+        error_files = (
+            select(FaceRegion.file_id.label("file_id"))
+            .where(FaceRegion.status == "error")
+            .distinct()
+            .subquery()
+        )
+        stage_status = case(
+            (FaceScanJob.status == "processing", "processing"),
+            (or_(FaceScanJob.status == "error", error_files.c.file_id.is_not(None)), "failed"),
+            (
+                and_(
+                    FaceScanJob.status == "completed",
+                    detected_files.c.file_id.is_(None),
+                    error_files.c.file_id.is_(None),
+                ),
+                "completed",
+            ),
+            else_="pending",
+        ).label("stage_status")
+        query = (
+            select(MediaFile, FaceScanJob, stage_status)
+            .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
+            .outerjoin(detected_files, detected_files.c.file_id == MediaFile.id)
+            .outerjoin(error_files, error_files.c.file_id == MediaFile.id)
+            .where(*media_filters)
+        )
+        if status_filter == "completed":
+            query = query.where(stage_status.in_(("completed", "skipped")))
+        elif status_filter:
+            query = query.where(stage_status == status_filter)
+        total = int(db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0)
+        rows = db.execute(
+            query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
+        ).all()
+        items = []
+        for media, scan, resolved_status in rows:
+            access_state = media_adult_state(db, media, actor, _current_session(request))
+            if access_state == "forbidden":
+                continue
+            items.append({
+                "id": int(scan.id) if scan else -int(media.id),
+                "file_id": int(media.id),
+                "file": "Контент 18+" if access_state == "locked" else media.name,
+                "path": "" if access_state == "locked" else media.path,
+                "status": str(resolved_status),
+                "stage": "faces",
+                "error": "" if access_state == "locked" else str(scan.error or "") if scan else "",
+                "attempts": int(scan.attempts or 0) if scan else 0,
+                "retryable": False,
+            })
+    else:
+        latest_jobs = (
+            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        known_record_statuses = ("completed", "skipped", "processing", "pending", "failed", "unverified")
+        resume_index = cast(func.substr(Job.stage, 8), Integer)
+        stage_status = case(
+            (ProcessingStageRecord.status.in_(known_record_statuses), ProcessingStageRecord.status),
+            (
+                and_(
+                    Job.status == "queued",
+                    Job.stage.like("resume:%"),
+                    stage_index < resume_index,
+                ),
+                "unverified",
+            ),
+            (
+                and_(
+                    Job.status.in_(("completed", "processing", "error")),
+                    ProcessingStageRecord.id.is_(None),
+                ),
+                "unverified",
+            ),
+            else_="pending",
+        ).label("stage_status")
+        query = (
+            select(MediaFile, Job, ProcessingStageRecord, stage_status)
+            .outerjoin(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
+            .outerjoin(Job, Job.id == latest_jobs.c.job_id)
+            .outerjoin(
+                ProcessingStageRecord,
+                and_(
+                    ProcessingStageRecord.job_id == Job.id,
+                    ProcessingStageRecord.stage_index == stage_index,
+                ),
+            )
+            .where(MediaFile.is_missing.is_(False), scope_filter)
+        )
+        if status_filter == "completed":
+            query = query.where(stage_status.in_(("completed", "skipped")))
+        elif status_filter:
+            query = query.where(stage_status == status_filter)
+        total = int(db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0)
+        rows = db.execute(
+            query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
+        ).all()
+        items = []
+        stage_label = _PROCESSING_STAGES[stage_index - 1][1]
+        for media, job, record, resolved_status in rows:
+            access_state = media_adult_state(db, media, actor, _current_session(request))
+            if access_state == "forbidden":
+                continue
+            items.append({
+                "id": int(job.id) if job else -int(media.id),
+                "file_id": int(media.id),
+                "file": "Контент 18+" if access_state == "locked" else media.name,
+                "path": "" if access_state == "locked" else media.path,
+                "status": str(resolved_status),
+                "stage": record.stage_key if record and record.stage_key else stage_label,
+                "error": "" if access_state == "locked" else str((record.message if record else "") or (job.error if job else "")),
+                "attempts": int(record.attempts or 0) if record else int(job.attempts or 0) if job else 0,
+                "retryable": bool(job and resolved_status == "failed"),
+            })
+
+    return {
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(items) < total,
+        "status_filter": status_filter,
+        "catalog_id": catalog_id,
+        "stage_index": stage_index,
     }
 
 
