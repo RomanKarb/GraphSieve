@@ -219,8 +219,12 @@ class GraphStore:
 
     def clear_ai_clusters(self):
         if not self.conn: raise RuntimeError("Kuzu is not connected")
-        for relation in ("CONTAINS_CLUSTER", "CONTAINS_MEDIA"):
-            self.conn.execute(f"MATCH (a:AICluster)-[r:{relation}]->(b) DELETE r")
+        self.conn.execute(
+            "MATCH (a:AICluster)-[r:CONTAINS_CLUSTER]->(b:AICluster) DELETE r"
+        )
+        self.conn.execute(
+            "MATCH (a:AICluster)-[r:CONTAINS_MEDIA]->(m:Media) DELETE r"
+        )
         self.conn.execute("MATCH (n:AICluster) DELETE n")
 
     def upsert_ai_cluster(self, cluster_id, name, summary="", level=1, parent_id="", catalog_path=""):
