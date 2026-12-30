@@ -30,6 +30,7 @@ class MediaFile(Base):
         Index("ix_media_type_nsfw_created", "media_type", "is_nsfw", "created_at"),
         Index("ix_media_status_created", "status", "created_at"),
         Index("ix_media_nsfw_created", "is_nsfw", "created_at"),
+        Index("ix_media_path_status", "path", "status"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     path: Mapped[str] = mapped_column(String(4096), index=True)
