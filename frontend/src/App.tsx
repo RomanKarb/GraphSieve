@@ -29,6 +29,7 @@ function AppShell(){
   const [toast,setToast]=useState('');
   const [sharedViewer,setSharedViewer]=useState<any>(null);
   const [dialog,setDialog]=useState<DialogRequest|null>(null);const [dialogValue,setDialogValue]=useState('');const [updateNotice,setUpdateNotice]=useState<any>(null);
+  const [rollbackOffer,setRollbackOffer]=useState<any>(null);
   const [updateFlow,setUpdateFlow]=useState<any>({status:'idle',version:'',message:''});
   const updateFlowRef=useRef<any>(updateFlow);updateFlowRef.current=updateFlow;
   const updateDisconnectedRef=useRef(false);
@@ -92,16 +93,46 @@ function AppShell(){
   const showUpdateFailure=(lastUpdate:any)=>{
     const activeAttempt=updateFlowRef.current.attemptId;
     if(activeAttempt&&lastUpdate?.attempt_id&&activeAttempt!==lastUpdate.attempt_id)return;
-    const next={status:'failed',version:lastUpdate?.version||updateFlowRef.current.version||'',message:lastUpdate?.message||'Обновление не завершилось. Предыдущая версия восстановлена.',attemptId:lastUpdate?.attempt_id||activeAttempt||''};
+    const next={
+      status:'failed',
+      version:lastUpdate?.version||lastUpdate?.attempted_version||updateFlowRef.current.version||'unknown',
+      installedVersion:lastUpdate?.installed_version||'unknown',
+      previousVersion:lastUpdate?.previous_version||'unknown',
+      attemptedVersion:lastUpdate?.attempted_version||lastUpdate?.version||'unknown',
+      serverVersion:lastUpdate?.server_version||'unknown',
+      message:lastUpdate?.message||'Обновление не завершилось. Проверь журнал установки.',
+      errorLog:Array.isArray(lastUpdate?.error_log)?lastUpdate.error_log:[],
+      attemptId:lastUpdate?.attempt_id||activeAttempt||'',
+      rollbackBackup:lastUpdate?.rollback_backup||'',
+    };
     setUpdateFlow(next);updateFlowRef.current=next;
+  };
+  const showUpdateRestored=(lastUpdate:any)=>{
+    const next={
+      status:'recovered',
+      version:lastUpdate?.installed_version||lastUpdate?.version||'unknown',
+      message:lastUpdate?.message||'Предыдущая рабочая версия восстановлена.',
+      attemptId:lastUpdate?.attempt_id||'',
+    };
+    setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+    if(updateReloadTimerRef.current!==undefined)window.clearTimeout(updateReloadTimerRef.current);
+    updateReloadTimerRef.current=window.setTimeout(()=>{
+      const target=new URL(window.location.href);
+      target.searchParams.set('gs-restored',String(Date.now()));
+      window.location.replace(target.toString());
+    },2500);
   };
   useEffect(()=>{
     const handler=(event:any)=>{
       const value=event.detail||null;
       if(value?.type==='update.installing'){
         if(!user||!['owner','admin'].includes(user.role))return;
-        const next={status:'installing',version:value.version||'',message:'Установка обновления. Проверяю запуск служб…',attemptId:value.attempt_id||''};
+        const next={status:'installing',version:value.version||'',message:value.source==='rollback'?'Восстанавливаю выбранную рабочую версию…':'Установка обновления. Проверяю запуск служб…',attemptId:value.attempt_id||''};
         setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+        return;
+      }
+      if(value?.type==='update.server_rollback_detected'){
+        if(user&&['owner','admin'].includes(user.role)&&value.offer)setRollbackOffer(value.offer);
         return;
       }
       setUpdateNotice(value);
@@ -161,18 +192,21 @@ function AppShell(){
     let alive=true;
     api.updateSettings().then((value:any)=>{
       if(!alive)return;
+      if(value.rollback_offer)setRollbackOffer(value.rollback_offer);
       if(value.available_update){
         window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}));
       }
       const last=value.last_update;
-      const completedAt=last?.completed_at?Date.parse(last.completed_at):0;
-      if(last?.status==='installing'){
+      if(last?.status==='installing'||last?.status==='rolling_back'){
         const next={status:'installing',version:last.version||'',message:last.message||'Установка обновления. Ожидаю проверки служб…',attemptId:last.attempt_id||''};
         setUpdateFlow(next);updateFlowRef.current=next;
-      }else if(last?.status==='completed'&&completedAt>0&&Date.now()-completedAt<180000&&String(value.current_version)===String(last.version)){
-        showUpdateCompleted(last);
-      }else if(last?.status==='rolled_back'||last?.status==='failed'){
-        if(completedAt===0||Date.now()-completedAt<180000)showUpdateFailure(last);
+      }else if(last?.status==='completed'&&String(value.current_version)===String(last.installed_version||last.version)){
+        const completedAt=last?.completed_at?Date.parse(last.completed_at):0;
+        if(completedAt===0||Date.now()-completedAt<180000)showUpdateCompleted(last);
+      }else if(last?.status==='restored'){
+        showUpdateRestored(last);
+      }else if((last?.status==='rolled_back'||last?.status==='failed')&&!last?.diagnostics_acknowledged_at){
+        showUpdateFailure(last);
       }
     }).catch(()=>{});
     return()=>{alive=false};
@@ -190,8 +224,11 @@ function AppShell(){
         if(result?.attempt_id&&expectedAttempt&&result.attempt_id!==expectedAttempt){
           // A result from a different update attempt must not dismiss this overlay.
         }else if(result?.status==='completed'){
-          if(String(value.current_version)===String(result.version))showUpdateCompleted(result);
-          else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но номер установленной версии не совпадает. Обновление не считается успешным.'});
+          if(String(value.current_version)===String(result.installed_version||result.version))showUpdateCompleted(result);
+          else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но установленная версия не совпадает с версией релиза.'});
+          return;
+        }else if(result?.status==='restored'){
+          showUpdateRestored(result);
           return;
         }else if(result?.status==='rolled_back'||result?.status==='failed'){
           showUpdateFailure(result);
@@ -203,6 +240,31 @@ function AppShell(){
     void poll();
     return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer)};
   },[user?.id,user?.role,updateFlow.status,updateFlow.attemptId]);
+  const dismissRollbackOffer=async()=>{
+    const offer=rollbackOffer;
+    if(!offer)return;
+    try{
+      await api.dismissServerRollback(String(offer.server_version||''));
+      setRollbackOffer(null);
+      notify('Предложение восстановления закрыто. Текущая версия не изменена.');
+    }catch(error:any){
+      notify(error.message||'Не удалось сохранить решение.');
+    }
+  };
+  const applyServerRollback=async()=>{
+    const offer=rollbackOffer;
+    if(!offer||!user||!['owner','admin'].includes(user.role))return;
+    const next={status:'installing',version:offer.restore_version||'',message:'Останавливаю службы и восстанавливаю сохранённую рабочую версию…',attemptId:''};
+    setRollbackOffer(null);setUpdateFlow(next);updateFlowRef.current=next;
+    try{
+      const result=await api.applyServerRollback(String(offer.restore_version||''));
+      const accepted={...next,version:result.restore_version||next.version,attemptId:result.attempt_id||'',message:result.message||'Откат принят. Проверяю запуск восстановленной версии…'};
+      setUpdateFlow(accepted);updateFlowRef.current=accepted;
+    }catch(error:any){
+      const failed={status:'failed',version:offer.restore_version||'',installedVersion:offer.installed_version||'unknown',previousVersion:offer.restore_version||'unknown',attemptedVersion:offer.attempted_version||'unknown',serverVersion:offer.server_version||'unknown',message:error.message||'Не удалось запустить безопасный откат.',errorLog:[]};
+      setUpdateFlow(failed);updateFlowRef.current=failed;
+    }
+  };
   const startUpdate=async(manifest:any=null)=>{
     if(!user||!['owner','admin'].includes(user.role))return;
     const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
@@ -336,7 +398,13 @@ function AppShell(){
   if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
   if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
   if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
-  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onReturn={()=>{setUpdateFlow({status:'idle',version:'',message:''});updateFlowRef.current={status:'idle',version:'',message:''};}}/>;
+  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onReturn={async()=>{
+    if(updateFlow.status==='failed'){
+      try{await api.dismissUpdateDiagnostics(updateFlow.attemptId||'')}catch{}
+    }
+    const idle={status:'idle',version:'',message:'',attemptId:''};
+    setUpdateFlow(idle);updateFlowRef.current=idle;
+  }}/>;
   const logout=async()=>{try{await api.authLogout()}finally{clearPhotoImageCache();setUser(null);setData(null);setPage('overview')}};
 
   return <div className="app-shell">
@@ -389,6 +457,7 @@ function AppShell(){
         </AnimatePresence>
       </div>
     </main>{quickSetup&&<QuickSetupWizard onClose={()=>setQuickSetup(false)} notify={notify}/>}
+    {rollbackOffer&&<ServerRollbackPrompt offer={rollbackOffer} onDismiss={dismissRollbackOffer} onRestore={applyServerRollback}/> }
     {initNotice&&<div className="notification-card initialization-notice" role="status" aria-live="polite"><div className="notification-icon"><Activity size={18}/></div><div className="notification-copy"><b>{initNotice.state==='complete'?'Система готова':initNotice.title||'Инициализация системы'}</b><p>{initNotice.detail||'Запуск локальных служб…'}</p><small>{initNotice.state==='complete'?'Инициализация завершена':({starting:'Старт',configuration:'Конфигурация',configuration_warning:'Предупреждение',recovery:'Восстановление очередей',workers:'Обработчики',services:'Фоновые службы'} as any)[initNotice.phase]||'Подготовка системы'} · {initNotice.progress??0}%</small><div style={{height:4,marginTop:8,borderRadius:99,overflow:'hidden',background:'rgba(148,163,184,.2)'}}><div style={{height:'100%',width:(initNotice.progress??0)+'%',borderRadius:99,background:'var(--accent, #e87932)',transition:'width .35s ease'}}/></div></div><button className="notification-close" onClick={()=>setInitNotice(null)} aria-label="Закрыть">×</button></div>}
     {updateNotice&&<div className="notification-card"><div className="notification-icon"><RefreshCw size={17}/></div><div className="notification-copy"><b>{updateNotice.type==='update.available'?'Доступно обновление':updateNotice.type==='update.auto_scheduled'?'Обновление запланировано':'Установка обновления'}</b><p>{updateNotice.type==='update.available'?('Версия '+updateNotice.version+' доступна. '+(updateNotice.release_notes||'')):updateNotice.type==='update.auto_scheduled'?('Версия '+updateNotice.version+'. '+(updateNotice.release_notes||'Список изменений не указан.')+' GraphSieve перезапустится через 5 минут.'):((updateNotice.version||'')+' · '+(updateNotice.release_notes||'Служба перезапускается после установки.'))}</p></div><button className="notification-close" onClick={()=>setUpdateNotice(null)} aria-label="Закрыть">×</button>{updateNotice.type==='update.available'&&<button className="primary-btn notification-action" onClick={startUpdate}>Обновить</button>}</div>}
     {sharedViewer?.selected&&<PhotoViewer items={sharedViewer.items} selected={sharedViewer.selected} onClose={()=>setSharedViewer(null)} onSelect={(item:any)=>setSharedViewer({items:[item],selected:item})} onHide={canManageSharedMedia?async(file:any)=>{try{await api.setMediaHidden(file.id,true);setSharedViewer(null);notify('Медиа перемещено в скрытый альбом')}catch(e:any){notify(e.message)}}:undefined} onFavorite={canManageSharedMedia?async(file:any)=>{try{const next=!file.is_favorite;await api.setMediaFavorite(file.id,next);setSharedViewer((current:any)=>current?{...current,items:current.items.map((item:any)=>item.id===file.id?{...item,is_favorite:next}:item),selected:{...current.selected,is_favorite:next}}:current)}catch(e:any){notify(e.message)}}:undefined} canManage={canManageSharedMedia} formatBytes={formatBytes}/>}
@@ -398,22 +467,73 @@ function AppShell(){
 }
 
 
+function ServerRollbackPrompt({offer,onDismiss,onRestore}:any){
+  const [busy,setBusy]=useState(false);
+  const restore=async()=>{
+    if(busy)return;
+    setBusy(true);
+    try{await onRestore()}finally{setBusy(false)}
+  };
+  return <div className="dialog-backdrop" role="presentation">
+    <section className="dialog-card" role="dialog" aria-modal="true" aria-labelledby="server-rollback-title" style={{width:'min(620px, calc(100vw - 32px))'}}>
+      <div className="dialog-mark"><RefreshCw size={18}/></div>
+      <h3 id="server-rollback-title">GitHub откатил версию GraphSieve</h3>
+      <p>На сервере снова опубликована версия <b>{offer.server_version}</b>, а на этом компьютере установлена <b>{offer.installed_version}</b>.</p>
+      <div className="hint-box">
+        <b>Предлагаем восстановить {offer.restore_version}</b>
+        <p>Это безопасный откат сохранённой рабочей копии. Он заменит только исходники GraphSieve, frontend/dist и Python-зависимости.</p>
+        <small>База данных, каталоги, настройки, учётные записи и оригиналы медиа останутся без изменений.</small>
+      </div>
+      <div className="dialog-actions">
+        <button type="button" className="subtle-btn" onClick={onDismiss} disabled={busy}>Оставить текущую версию</button>
+        <button type="button" className="primary-btn" onClick={restore} disabled={busy}>{busy?'Подготавливаю откат…':'Восстановить '+offer.restore_version}</button>
+      </div>
+    </section>
+  </div>;
+}
+
+
 function UpdateFlowScreen({flow,onReturn}:any){
-  const complete=flow.status==='complete';
+  const complete=flow.status==='complete'||flow.status==='recovered';
   const failed=flow.status==='failed';
+  const versionRows=[
+    ['Установлена сейчас',flow.installedVersion||'—'],
+    ['Предыдущая рабочая',flow.previousVersion||'—'],
+    ['Пытались установить',flow.attemptedVersion||flow.version||'—'],
+    ['Версия GitHub',flow.serverVersion||'—'],
+  ];
+  const remedies=[
+    'Предыдущие файлы GraphSieve были автоматически восстановлены, когда откат завершился успешно.',
+    'Не удаляй папку .runtime/updates: там хранится резервная копия последней рабочей версии.',
+    'Если службы не запустились, сохрани .runtime/service/service.log и backend.log для диагностики.',
+  ];
   return <div className="update-fullscreen" role="status" aria-live="polite">
-    <div className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`}>
+    <div className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`} style={{maxHeight:'min(92vh, 960px)',overflowY:'auto'}}>
       <div className="update-fullscreen-brand"><span className="brand-mark"><Sparkles size={20}/></span><b>Graph<span>Sieve</span></b></div>
       <div className="update-fullscreen-icon">
         {complete?<CheckCircle2 size={38}/>:failed?<AlertCircle size={38}/>:<RefreshCw size={38} className="update-fullscreen-spinner"/>}
       </div>
-      <h1>{complete?'Система обновлена':failed?'Не удалось завершить обновление':'Устанавливается обновление'}</h1>
-      <p>{complete?`Версия ${flow.version||'GraphSieve'} успешно установлена. Приложение снова работает.`:failed?(flow.message||'Предыдущая версия приложения восстановлена.'): 'Пожалуйста, не закрывай окно. GraphSieve обновит файлы, перезапустит службы и дождётся повторного подключения WebSocket.'}</p>
-      {flow.version&&<span className="update-fullscreen-version">Версия {flow.version}</span>}
+      <h1>{flow.status==='recovered'?'Рабочая версия восстановлена':complete?'Система обновлена':failed?'Ошибка установки обновления':'Устанавливается обновление'}</h1>
+      <p>{complete?(flow.message||'Версия '+(flow.version||'GraphSieve')+' готова к работе.'):failed?(flow.message||'Обновление не завершилось. Проверь журнал и варианты восстановления ниже.'): (flow.message||'GraphSieve устанавливает обновление, перезапускает службы и проверяет запуск.')}</p>
+      {flow.version&&<span className="update-fullscreen-version">Целевая версия: {flow.version}</span>}
+      {failed&&<>
+        <div style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) minmax(0,1fr)',gap:8,textAlign:'left',marginTop:16}}>
+          {versionRows.map(([label,value])=><div key={label} style={{padding:10,border:'1px solid var(--border, rgba(148,163,184,.2))',borderRadius:10,minWidth:0}}>
+            <small style={{display:'block',opacity:.68}}>{label}</small><b style={{overflowWrap:'anywhere'}}>{value}</b>
+          </div>)}
+        </div>
+        <div style={{textAlign:'left',marginTop:16}}>
+          <b>Журнал ошибки</b>
+          <pre style={{maxHeight:240,overflow:'auto',whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:11,lineHeight:1.45,padding:12,borderRadius:10,background:'rgba(0,0,0,.24)',border:'1px solid var(--border, rgba(148,163,184,.2))'}}>{Array.isArray(flow.errorLog)&&flow.errorLog.length?flow.errorLog.join('\n'):'Подробный фрагмент журнала не сохранён. Полные журналы: .runtime/service/service.log и .runtime/service/backend.log.'}</pre>
+          <b>Что можно сделать</b>
+          <ul style={{textAlign:'left',paddingLeft:20,lineHeight:1.6}}>{remedies.map(item=><li key={item}>{item}</li>)}</ul>
+          {flow.rollbackBackup&&<p><b>Резервная копия:</b> <code>{flow.rollbackBackup}</code></p>}
+        </div>
+      </>}
       {complete&&<small className="update-fullscreen-countdown">Страница обновится через 3 секунды…</small>}
       {failed&&<button className="primary-btn" onClick={onReturn}>Вернуться в приложение</button>}
       {flow.status==='installing'&&<div className="update-fullscreen-progress"><i/></div>}
-      <small className="update-fullscreen-foot">{complete?'Установка и проверка запуска завершены':failed?'Проверь журнал .runtime\\service\\service.log':'Ожидание остановки старых служб и восстановления соединения…'}</small>
+      <small className="update-fullscreen-foot">{complete?'Состояние и версия сохранены. Резервная копия остаётся доступной.':failed?'Диагностика останется доступной до подтверждения.':'Ожидание остановки старых служб и проверки восстановленной версии…'}</small>
     </div>
   </div>;
 }
