@@ -410,7 +410,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
   :null;
  const futureStageAverages=Array.from({length:Math.max(0,8-currentStageIndex)},(_,offset)=>stageAverage(currentStageIndex+offset+1));
- const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value:any)=>value!==null)
+ const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value): value is number => value!==null)
   ?Math.max(0,activeStageAverage-stageElapsed)+futureStageAverages.reduce((sum:number,value:number)=>sum+value,0)
   :null;
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
