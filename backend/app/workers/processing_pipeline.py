@@ -2688,9 +2688,24 @@ class ProcessingPipelineMixin:
                 if catalog_id is not None and catalog is None:
                     return {"status": "missing_catalog", "groups": 0, "files": 0}
                 catalog_label = ensure_str(catalog.name if catalog else "Вся библиотека", "Вся библиотека", 255)
+                latest_grouping_jobs = (
+                    select(
+                        Job.file_id.label("file_id"),
+                        func.max(Job.id).label("job_id"),
+                    )
+                    .group_by(Job.file_id)
+                    .subquery()
+                )
                 completed_stage6_file_ids = (
                     select(ProcessingStageRecord.file_id)
                     .join(Job, ProcessingStageRecord.job_id == Job.id)
+                    .join(
+                        latest_grouping_jobs,
+                        and_(
+                            latest_grouping_jobs.c.job_id == Job.id,
+                            latest_grouping_jobs.c.file_id == Job.file_id,
+                        ),
+                    )
                     .where(
                         ProcessingStageRecord.stage_index == 6,
                         ProcessingStageRecord.status.in_(("completed", "skipped")),
@@ -3115,9 +3130,24 @@ class ProcessingPipelineMixin:
         scope_key = archive_grouping_scope_key(catalog_id)
         scope_marker = f"ai-archive:{scope_key}:"
         with SessionLocal() as db:
+            latest_grouping_jobs = (
+                select(
+                    Job.file_id.label("file_id"),
+                    func.max(Job.id).label("job_id"),
+                )
+                .group_by(Job.file_id)
+                .subquery()
+            )
             completed_stage6_file_ids = (
                 select(ProcessingStageRecord.file_id)
                 .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .join(
+                    latest_grouping_jobs,
+                    and_(
+                        latest_grouping_jobs.c.job_id == Job.id,
+                        latest_grouping_jobs.c.file_id == Job.file_id,
+                    ),
+                )
                 .where(
                     ProcessingStageRecord.stage_index == 6,
                     ProcessingStageRecord.status.in_(("completed", "skipped")),
