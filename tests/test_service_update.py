@@ -363,6 +363,10 @@ class UpdateStartupBudgetTests(unittest.TestCase):
         timeout = inspect.signature(update_handoff.wait_for_ready).parameters["timeout"].default
         self.assertEqual(timeout, 210.0)
 
+    def test_api_health_probe_tolerates_brief_local_scheduling_delays(self):
+        timeout = inspect.signature(update_handoff._loopback_http_ok).parameters["timeout"].default
+        self.assertEqual(timeout, 3.0)
+
 
 class UpdateTimingAndRepairTests(unittest.TestCase):
     def test_elapsed_time_is_bounded_and_rounded(self):
