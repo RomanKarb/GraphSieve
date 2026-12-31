@@ -106,6 +106,9 @@ def project_manager_state(pid: int, root: Path | None = None) -> bool | None:
         return False
     try:
         import psutil
+    except ImportError:
+        return None
+    try:
         process = psutil.Process(pid)
         if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
             return False
