@@ -17,16 +17,20 @@ class ArchiveGroupingRevisionTests(unittest.TestCase):
         self.assertFalse(should_run)
         self.assertEqual(reason, "signature_unchanged")
 
-    def test_growth_requires_ten_files_and_fifteen_percent(self):
-        self.assertEqual(archive_grouping_growth_threshold(100), 15)
-        self.assertEqual(archive_grouping_growth_threshold(1000), 150)
-        self.assertEqual(archive_grouping_growth_threshold(20), 10)
+    def test_growth_requires_ten_files_or_fifteen_percent(self):
+        self.assertEqual(archive_grouping_growth_threshold(100), 10)
+        self.assertEqual(archive_grouping_growth_threshold(1000), 10)
+        self.assertEqual(archive_grouping_growth_threshold(20), 3)
 
-        should_run, reason = should_regenerate_archive_groups("new", 110, "old", 100)
+        should_run, reason = should_regenerate_archive_groups("new", 109, "old", 100)
         self.assertFalse(should_run)
         self.assertEqual(reason, "growth_below_threshold")
 
-        should_run, reason = should_regenerate_archive_groups("new", 115, "old", 100)
+        should_run, reason = should_regenerate_archive_groups("new", 110, "old", 100)
+        self.assertTrue(should_run)
+        self.assertEqual(reason, "archive_growth")
+
+        should_run, reason = should_regenerate_archive_groups("new", 23, "old", 20)
         self.assertTrue(should_run)
         self.assertEqual(reason, "archive_growth")
 
