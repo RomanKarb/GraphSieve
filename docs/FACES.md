@@ -4,9 +4,9 @@ GraphSieve processes face images locally. Original media, aligned crops and biom
 
 ## Early detection — YuNet only
 
-YuNet (`FaceDetectorYN`, OpenCV Zoo `face_detection_yunet_2023mar.onnx`) is the only face model used by early detection. It records the bounding box, confidence score and all five landmarks (eyes, nose tip, mouth corners). No identity embedding, Person profile or clustering is produced during detection.
+YuNet (`FaceDetectorYN`, OpenCV Zoo `face_detection_yunet_2023mar.onnx`) is the only face model used by early detection. It records the bounding box, confidence score and all five landmarks (eyes, nose tip, mouth corners). The detector candidate floor is `score >= 0.50` and `16×16` pixels; the old `0.78 / 48×48` rejection at detection time is intentionally removed so distant faces and difficult profiles can reach AdaFace. No identity embedding, Person profile or clustering is produced during detection.
 
-Every accepted face is transformed using **all five** absolute YuNet landmarks with `cv2.estimateAffinePartial2D` into the canonical ArcFace/AdaFace 112×112 frame:
+The detector version is `yunet-2023mar-softfaces-v2`. Every accepted face is transformed using **all five** absolute YuNet landmarks with `cv2.estimateAffinePartial2D` into the canonical ArcFace/AdaFace 112×112 frame:
 
 ```python
 [
@@ -49,6 +49,18 @@ tensor = ((tensor / 255.0) - 0.5) / 0.5
 ```
 
 The model runs in `eval()` and `torch.inference_mode()`. For each aligned crop, the original and a horizontal flip are passed through the model; the two 512D features are summed and L2-normalized. Default batch sizes are 32 on CUDA and 8 on CPU. When CUDA memory is insufficient, the batch is retried at progressively smaller sizes before falling back to CPU FP32.
+
+### Two-stage people clustering — Core Clusters → Soft Assignment
+
+Stage 8 no longer runs HDBSCAN over every face embedding.
+
+**8.1 — Core Clusters.** Only faces with `score >= 0.75`, source bounding box at least `48×48` pixels and no strong-profile landmark signal may seed a person cluster. A conservative yaw proxy checks normalized horizontal displacement of the nose from the midpoint between the eyes; strong profile observations are held for the second pass. HDBSCAN runs only on these core embeddings. Its candidate clusters are post-checked with a complete-link cosine guard: every pair inside a final core must have cosine similarity `>= 0.52`, so a transitive similarity chain cannot pull unrelated people into one group. An unavailable HDBSCAN installation falls back to average-linkage clustering or a deterministic complete-link grouping.
+
+For each resulting person, GraphSieve creates a frozen 512D centroid from the arithmetic mean of that person's eligible core embeddings, followed by L2 normalization. Existing user-confirmed/renamed profiles remain protected anchors.
+
+**8.2 — Soft Assignment.** Every non-core observation (small face, confidence below `0.75`, or strong profile) is compared independently with the frozen core centroids. It is attached only when the best cosine similarity is `>= 0.44` and exceeds the second-best centroid by at least `0.06`. Soft observations are never clustered against each other and never participate in the core centroid used during the current run. If no unambiguous core match exists, the observation receives its own one-observation profile in «Одиночные лица (прохожие)». Later singleton reconciliation and VLM pair arbitration also use core-only centroids, preventing soft observations from indirectly pulling two people together.
+
+Because earlier detector versions discarded sub-48px / sub-0.78 detections before saving them, newly discoverable distant faces require a face rescan after this update (`POST /api/faces/rescan`); they cannot be reconstructed from old aligned crops.
 
 ### Checkpoint-versioned vector cache
 
