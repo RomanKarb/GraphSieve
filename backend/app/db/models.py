@@ -456,6 +456,9 @@ class AnalyticsSettings(Base):
     hardware_profile: Mapped[str] = mapped_column(Text, default="{}")
     hardware_key: Mapped[str] = mapped_column(String(64), default="local")
     hardware_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Samples from the stage journal before this point are excluded from ETA.
+    # Durable stage statuses/timestamps remain intact for processing history.
+    performance_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
