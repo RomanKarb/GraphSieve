@@ -212,12 +212,18 @@ class FaceWorker:
                     MediaFile.media_type.in_(("image", "video")),
                 )
             ).all()
+            existing_jobs = {
+                int(job.file_id): job
+                for job in db.scalars(
+                    select(FaceScanJob).where(FaceScanJob.file_id.in_([media.id for media in media_rows]))
+                ).all()
+            }
             for media in media_rows:
-                job = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
+                job = existing_jobs.get(int(media.id))
                 if job is None:
                     db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
                     queued += 1
-                elif job.status in {"cancelled"}:
+                elif job.status == "cancelled":
                     job.status = "pending"
                     job.attempts = 0
                     job.error = ""
