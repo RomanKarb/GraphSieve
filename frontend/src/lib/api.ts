@@ -93,6 +93,7 @@ export const api = {
   analyticsSettings: () => request<any>('/system/analytics/settings'),
   saveAnalyticsSettings: (payload:any) => request<any>('/system/analytics/settings', { method:'POST', body:JSON.stringify(payload) }),
   analyticsSummary: () => request<any>('/system/analytics/summary'),
+  resetAnalytics: () => request<any>('/system/analytics/reset', { method:'POST' }),
   saveDatabasePerformance: (payload:any) => request<any>('/system/database-performance', { method: 'POST', body: JSON.stringify(payload) }),
   optimizeDatabases: () => request<any>('/system/database-performance/optimize', { method: 'POST' }),
   graphResyncStatus: () => request<any>('/system/database-performance/graph-resync'),
