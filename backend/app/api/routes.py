@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -26,6 +26,7 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
+from app.services.analytics import get_analytics_settings, save_analytics_settings, analytics_summary
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
@@ -550,6 +551,27 @@ def start_database_graph_resync(background_tasks:BackgroundTasks, actor:User=Dep
     background_tasks.add_task(rebuild_graph_background)
     return {"started": True, "message": "Пересинхронизация Kùzu с SQLite запущена.", "status": graph_resync_status()}
 
+
+
+
+@router.get('/system/analytics/settings', dependencies=[Depends(require_admin)])
+def system_analytics_settings():
+    """Read local opt-in analytics controls and the coarse hardware profile."""
+    return get_analytics_settings(refresh_hardware=True)
+
+
+@router.post('/system/analytics/settings', dependencies=[Depends(require_admin)])
+async def save_system_analytics_settings(request: Request):
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Ожидается объект настроек аналитики.")
+    return save_analytics_settings(payload)
+
+
+@router.get('/system/analytics/summary', dependencies=[Depends(require_admin)])
+def system_analytics_summary():
+    """Return size/duration-bucket aggregates; individual file activity is not stored."""
+    return analytics_summary()
 
 @router.get('/system/service')
 def system_service():
