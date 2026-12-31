@@ -1030,8 +1030,9 @@ def _update_handoff_process_alive() -> bool:
         # Fail closed: without process inspection, do not misclassify a live update.
         return True
 
-    target = os.path.normcase(str((PROJECT_ROOT / "scripts" / "update_handoff.py").resolve())).replace("\\", "/").casefold()
-    root = os.path.normcase(str(PROJECT_ROOT.resolve())).replace("\\", "/").casefold()
+    project_root = _project_root()
+    target = os.path.normcase(str((project_root / "scripts" / "update_handoff.py").resolve())).replace("\\", "/").casefold()
+    root = os.path.normcase(str(project_root.resolve())).replace("\\", "/").casefold()
     try:
         for process in psutil.process_iter(["cmdline"]):
             try:
@@ -1101,7 +1102,7 @@ def _reconcile_orphaned_update_progress(progress: dict | None, installed_version
         snapshot = handoff.get("snapshot") if isinstance(handoff.get("snapshot"), dict) else {}
         previous_version = str(snapshot.get("previous_version") or "")
         candidate_backup = Path(str(snapshot.get("backup_dir") or "")).resolve()
-        updates_root = (PROJECT_ROOT / ".runtime" / "updates").resolve()
+        updates_root = (_project_root() / ".runtime" / "updates").resolve()
         if candidate_backup.is_dir() and updates_root in candidate_backup.parents:
             backup_dir = str(candidate_backup)
     except (OSError, ValueError, TypeError):
