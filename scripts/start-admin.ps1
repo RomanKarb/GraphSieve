@@ -149,12 +149,32 @@ if (-not $managedPython) { Stop-WithMessage "Python 3.12 не найден вн�
 Write-Host "Python 3.12: $managedPython" -ForegroundColor Green
 
 # Recover an interrupted update/rollback before npm build or normal service startup.
-# A live handoff coordinator owns the transaction; never repair files while it runs.
+# A live manager or handoff coordinator owns the transaction; never repair files while it runs.
 $handoffScript = Join-Path $ProjectRoot 'scripts\update_handoff.py'
+$managerPidFileForRecovery = Join-Path $serviceDir 'manager.pid'
+$startupManagerAlive = $false
+if (Test-Path -LiteralPath $managerPidFileForRecovery) {
+    try {
+        $startupManagerPid = [int](Get-Content -LiteralPath $managerPidFileForRecovery -Raw)
+        $startupManagerProcess = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $startupManagerPid) -ErrorAction Stop
+        $startupManagerCommand = [string]$startupManagerProcess.CommandLine
+        if (-not [string]::IsNullOrWhiteSpace($startupManagerCommand) -and
+            $startupManagerCommand.IndexOf((Join-Path $ProjectRoot 'service.py'), [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $startupManagerCommand -match '(?i)\bserve\b') {
+            $startupManagerAlive = $true
+        }
+    }
+    catch { $startupManagerAlive = $false }
+}
 $pendingHandoffs = @(
     (Join-Path $serviceDir 'update-handoff.json'),
-    (Join-Path $serviceDir 'rollback-handoff.json')
+    (Join-Path $serviceDir 'rollback-handoff.json'),
+    (Join-Path $serviceDir 'update-transaction.json')
 ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+if ($pendingHandoffs.Count -gt 0 -and $startupManagerAlive) {
+    Write-Host 'GraphSieve уже выполняет обновление или откат. Не запускаю параллельное восстановление.' -ForegroundColor Yellow
+    exit 0
+}
 if ($pendingHandoffs.Count -gt 0) {
     Write-Host 'Обнаружена незавершённая операция обновления. Проверяю передачу управления…' -ForegroundColor Yellow
     $handoffDeadline = (Get-Date).AddSeconds(120)
@@ -174,14 +194,16 @@ if ($pendingHandoffs.Count -gt 0) {
         Start-Sleep -Seconds 2
         $pendingHandoffs = @(
             (Join-Path $serviceDir 'update-handoff.json'),
-            (Join-Path $serviceDir 'rollback-handoff.json')
+            (Join-Path $serviceDir 'rollback-handoff.json'),
+            (Join-Path $serviceDir 'update-transaction.json')
         ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
         if ($pendingHandoffs.Count -eq 0) { break }
     } while ($true)
 
     $pendingHandoffs = @(
         (Join-Path $serviceDir 'update-handoff.json'),
-        (Join-Path $serviceDir 'rollback-handoff.json')
+        (Join-Path $serviceDir 'rollback-handoff.json'),
+        (Join-Path $serviceDir 'update-transaction.json')
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
     if ($pendingHandoffs.Count -gt 0) {
         Write-Host 'Передача прервалась. Автоматически восстанавливаю сохранённую рабочую версию…' -ForegroundColor Yellow
@@ -189,7 +211,7 @@ if ($pendingHandoffs.Count -gt 0) {
         if ($LASTEXITCODE -ne 0) {
             Stop-WithMessage 'Не удалось автоматически восстановить прерванное обновление. Резервная копия сохранена; смотри .runtime\service\service.log. Не удаляй .runtime.'
         }
-        Write-Host 'Предыдущая рабочая версия восстановлена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
+        Write-Host 'Проверка восстановления завершена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
     }
 }
 
