@@ -168,14 +168,9 @@ def promote_last_good_snapshot(
         write_json_atomic(stable / "snapshot.json", final_snapshot)
         write_json_atomic(stable / "recovery.json", recovery)
 
-        if previous_stable.exists():
-            shutil.rmtree(previous_stable, ignore_errors=True)
-        if source != stable and source.exists():
-            shutil.rmtree(source, ignore_errors=True)
-        for old_attempt in updates_root.glob("rollback-*"):
-            if old_attempt.is_dir() and old_attempt.resolve() != stable.resolve():
-                shutil.rmtree(old_attempt, ignore_errors=True)
-
+        # Keep both the source snapshot and previous durable backup until all
+        # metadata is committed. A failed state write must not consume the only
+        # rollback copy before the updater has a chance to restore the project.
         state_path = service_dir / "update-state.json"
         current_state = read_json(state_path, {})
         if not isinstance(current_state, dict):
@@ -196,16 +191,48 @@ def promote_last_good_snapshot(
             "rollback_offer": None,
         })
         if status == "completed":
-            # A new successful release starts a new server-rollback decision cycle.
             current_state["dismissed_server_rollback_version"] = ""
         write_json_atomic(state_path, current_state)
+
+        # The new backup and its metadata are durable now. Only at this point may
+        # the previous backup and temporary pre-update snapshot be removed.
+        if previous_stable.exists():
+            shutil.rmtree(previous_stable, ignore_errors=True)
+        for older_previous in updates_root.glob(f".{BACKUP_NAME}-previous-*"):
+            if older_previous.is_dir():
+                shutil.rmtree(older_previous, ignore_errors=True)
+        if source != stable and source.exists():
+            shutil.rmtree(source, ignore_errors=True)
+        for old_attempt in updates_root.glob("rollback-*"):
+            if old_attempt.is_dir() and old_attempt.resolve() != stable.resolve():
+                shutil.rmtree(old_attempt, ignore_errors=True)
+
         append_log(log, f"last-known-good snapshot committed: previous={previous_version}; installed={installed_version}; status={status}")
         return {"backup_dir": str(stable), "recovery": recovery, "snapshot": final_snapshot}
     except Exception:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
-        if previous_stable.exists() and not stable.exists():
-            previous_stable.replace(stable)
+        # If the new stable directory was already installed but metadata could
+        # not be committed, restore the previous stable directory first.
+        if previous_stable.exists():
+            if stable.exists():
+                failed_new = updates_root / f".{BACKUP_NAME}-failed-{time.time_ns()}"
+                try:
+                    stable.replace(failed_new)
+                    previous_stable.replace(stable)
+                    shutil.rmtree(failed_new, ignore_errors=True)
+                except OSError:
+                    # Preserve both directories for load_last_good_snapshot recovery.
+                    pass
+            elif not stable.exists():
+                previous_stable.replace(stable)
+        elif source != stable and source.exists() and stable.exists():
+            failed_new = updates_root / f".{BACKUP_NAME}-failed-{time.time_ns()}"
+            try:
+                stable.replace(failed_new)
+                shutil.rmtree(failed_new, ignore_errors=True)
+            except OSError:
+                pass
         raise
 
 
