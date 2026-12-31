@@ -460,6 +460,20 @@ class AnalyticsSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class SystemUpdateAnalytics(Base):
+    """Local timing for successfully installed system versions; no device identity."""
+    __tablename__ = "system_update_analytics"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", name="uq_system_update_attempt"),
+        Index("ix_system_update_completed", "completed_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    attempt_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    version: Mapped[str] = mapped_column(String(64), nullable=False)
+    duration_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    completed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class ProcessingAnalyticsBucket(Base):
     """Aggregated timings only; deliberately no per-file IDs, paths, names or hashes."""
     __tablename__ = "processing_analytics_buckets"

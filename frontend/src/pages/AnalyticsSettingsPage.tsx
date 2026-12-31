@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, BarChart3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
+import { Activity, BarChart3, Clock3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 
 type AnalyticsPrefs = {
@@ -106,6 +106,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
   };
 
   const buckets = useMemo(() => Array.isArray(summary?.buckets) ? summary.buckets : [], [summary]);
+  const updateInstalls = useMemo(() => Array.isArray(summary?.update_installs) ? summary.update_installs : [], [summary]);
   const hardware = prefs.hardware || summary.hardware || {};
   const operationCount = buckets.length;
 
@@ -190,6 +191,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
           <div><small>Измерений в агрегатах</small><b>{Number(summary.sample_count || 0).toLocaleString('ru-RU')}</b></div>
           <div><small>Групп статистики</small><b>{Number(summary.bucket_count || operationCount).toLocaleString('ru-RU')}</b></div>
           <div><small>Типов операций</small><b>{new Set(buckets.map((item: any) => item.operation)).size}</b></div>
+          <div><small>Успешных обновлений</small><b>{Number(summary.update_install_count || updateInstalls.length).toLocaleString('ru-RU')}</b></div>
         </div>
         {prefs.enabled && prefs.collect_hardware && Object.keys(hardware || {}).length > 0 && (
           <div className="analytics-hardware">
@@ -203,6 +205,31 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
               <span>ОС <b>{[hardware.os_family, hardware.os_release].filter(Boolean).join(' ') || '—'}</b></span>
             </div>
             <small>Профиль используется только для локального разделения статистики. Отправки на сервер нет.</small>
+          </div>
+        )}
+
+        {prefs.enabled && prefs.collect_performance && (
+          <div className="analytics-update-history">
+            <div className="analytics-section-title"><Activity size={16} /><b>История успешных обновлений</b></div>
+            <p className="muted">Время измеряется от остановки старых backend/Node-процессов до запуска новой версии и успешных HTTP-проверок API и frontend. В историю попадают только подтверждённые обновления.</p>
+            {updateInstalls.length ? (
+              <div className="analytics-table-wrap">
+                <table className="analytics-table">
+                  <thead><tr><th>Версия</th><th>Длительность</th><th>Успешно запущена</th></tr></thead>
+                  <tbody>
+                    {updateInstalls.map((item: any, index: number) => (
+                      <tr key={String(item.version) + String(item.completed_at) + index}>
+                        <td><b>{item.version || '—'}</b></td>
+                        <td>{secondsLabel(item.duration_seconds)}</td>
+                        <td>{item.completed_at ? new Date(item.completed_at).toLocaleString('ru-RU') : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="analytics-empty"><Clock3 size={20} /><b>Пока нет измерений обновлений</b><span>После следующего успешного обновления здесь появятся его версия и длительность.</span></div>
+            )}
           </div>
         )}
 
@@ -230,7 +257,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
           </div>
         )}
       </section>
-      <div className="hint-box"><LockKeyhole size={16} /><span>Аналитика остаётся в локальной SQLite. В таблицы статистики попадают только накопительные суммы и счётчики по группам размера/длительности; имя, путь, содержимое, ID и хеш файла туда не записываются.</span></div>
+      <div className="hint-box"><LockKeyhole size={16} /><span>Аналитика остаётся в локальной SQLite. Сохраняются агрегаты обработки и версия/длительность подтверждённых обновлений; имя, путь, содержимое, ID и хеши файлов не записываются. Отправка на сервер отключена.</span></div>
     </div>
   );
 }

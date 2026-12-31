@@ -16,7 +16,7 @@ from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
-from app.api.routes import router, _service_dir, _write_update_result, _UPDATE_APPLY_LOCK
+from app.api.routes import router, _service_dir, _write_update_result, _UPDATE_APPLY_LOCK, _broadcast_update_installing
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.api.mcp_routes import router as mcp_router
 from app.mcp_server import mcp as mcp_instance, sse_app as mcp_sse_app, streamable_http_app as mcp_streamable_http_app
@@ -284,7 +284,7 @@ def migrate_existing_database():
             conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
 
 migrate_existing_database()
-app = FastAPI(title='GraphSieve API', version='0.13.7', docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title='GraphSieve API', version='0.14.26', docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -436,13 +436,7 @@ async def _update_monitor():
                                         "started_at": time.time(),
                                         "message": "Автоматическое обновление принято к установке.",
                                     })
-                                    await hub.publish({
-                                        "type": "update.installing",
-                                        "version": latest,
-                                        "release_notes": str(manifest.get("release_notes") or ""),
-                                        "attempt_id": attempt_id,
-                                        "retain_key": "system.update.lifecycle",
-                                    })
+                                    await _broadcast_update_installing(latest, manifest, attempt_id, "automatic")
                                     manifest_path = service_dir / "update.json"
                                     temporary_manifest = service_dir / "update.json.tmp"
                                     temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")

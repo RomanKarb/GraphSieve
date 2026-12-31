@@ -16,7 +16,7 @@ from sqlalchemy import select, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db.database import SessionLocal
-from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket, SystemUpdateAnalytics
 
 
 def file_size_bucket(size_bytes: int | float | None) -> str:
@@ -544,6 +544,47 @@ def record_operation(
         # Analytics must never interrupt the file-processing pipeline.
         return
 
+
+def record_update_installation(
+    version: str,
+    attempt_id: str,
+    duration_seconds: int | float,
+) -> bool:
+    """Store one successful update duration only when local performance analytics is enabled."""
+    try:
+        version_key = str(version or "").strip()[:64]
+        attempt_key = str(attempt_id or "").strip()[:128]
+        elapsed = float(duration_seconds)
+        if (not version_key or not attempt_key or not math.isfinite(elapsed)
+                or elapsed <= 0 or elapsed > 7 * 24 * 60 * 60):
+            return False
+
+        with SessionLocal() as db:
+            settings_row = _get_or_create_settings(db)
+            _enable_untouched_legacy_default(settings_row)
+            if not settings_row.enabled or not settings_row.collect_performance:
+                db.commit()
+                return False
+
+            existing = db.scalar(
+                select(SystemUpdateAnalytics.id).where(
+                    SystemUpdateAnalytics.attempt_id == attempt_key
+                )
+            )
+            if existing is None:
+                db.add(SystemUpdateAnalytics(
+                    attempt_id=attempt_key,
+                    version=version_key,
+                    duration_seconds=round(elapsed, 3),
+                    completed_at=datetime.utcnow(),
+                ))
+            db.commit()
+        return True
+    except Exception:
+        # Optional analytics must never turn a healthy update into a failed update.
+        return False
+
+
 def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
         settings_row = _get_or_create_settings(db)
@@ -561,6 +602,23 @@ def analytics_summary() -> dict[str, Any]:
             ProcessingAnalyticsBucket.size_bucket,
             ProcessingAnalyticsBucket.duration_bucket,
         )).all()
+        update_installs = []
+        update_install_count = 0
+        if settings_row.enabled and settings_row.collect_performance:
+            update_install_count = int(db.scalar(
+                select(func.count(SystemUpdateAnalytics.id))
+            ) or 0)
+            update_rows = db.scalars(
+                select(SystemUpdateAnalytics)
+                .order_by(SystemUpdateAnalytics.completed_at.desc())
+                .limit(25)
+            ).all()
+            update_installs = [{
+                "version": row.version,
+                "duration_seconds": round(float(row.duration_seconds or 0), 3),
+                "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+            } for row in update_rows]
+
         buckets = [{
             "operation": row.operation,
             "media_type": row.media_type,
@@ -580,5 +638,7 @@ def analytics_summary() -> dict[str, Any]:
             "sample_count": sum(item["sample_count"] for item in buckets),
             "bucket_count": len(buckets),
             "buckets": buckets,
+            "update_install_count": update_install_count,
+            "update_installs": update_installs,
             "hardware": json.loads(settings_row.hardware_profile or "{}") if settings_row.enabled and settings_row.collect_hardware else {},
         }

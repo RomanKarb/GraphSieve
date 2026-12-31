@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.db.database import Base
+from app.db.models import AnalyticsSettings, SystemUpdateAnalytics
+from app.services import analytics as analytics_service
 
 from app.services.analytics import (
     _enable_untouched_legacy_default,
@@ -189,3 +198,56 @@ def test_math_eta_fallback_returns_a_safe_value_for_malformed_media_metadata():
     prediction = fallback_operation_seconds("stage_8", "image", "not-a-size", "unknown")
     assert prediction["average_seconds"] > 0
     assert prediction["precision"] == "heuristic"
+
+
+def _isolated_analytics_session():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def test_successful_update_analytics_is_versioned_and_idempotent():
+    engine, session_factory = _isolated_analytics_session()
+    try:
+        with session_factory() as db:
+            db.add(AnalyticsSettings(
+                id=1, enabled=True, collect_performance=True, collect_hardware=False,
+                hardware_profile="{}", hardware_key="local",
+            ))
+            db.commit()
+
+        with patch.object(analytics_service, "SessionLocal", session_factory):
+            assert analytics_service.record_update_installation("0.14.26", "attempt-1", 42.375)
+            assert analytics_service.record_update_installation("0.14.26", "attempt-1", 42.375)
+
+        with session_factory() as db:
+            rows = db.scalars(select(SystemUpdateAnalytics)).all()
+            assert len(rows) == 1
+            assert rows[0].version == "0.14.26"
+            assert rows[0].attempt_id == "attempt-1"
+            assert rows[0].duration_seconds == 42.375
+    finally:
+        engine.dispose()
+
+
+def test_successful_update_analytics_respects_performance_opt_out():
+    engine, session_factory = _isolated_analytics_session()
+    try:
+        with session_factory() as db:
+            db.add(AnalyticsSettings(
+                id=1, enabled=True, collect_performance=False, collect_hardware=False,
+                hardware_profile="{}", hardware_key="local",
+            ))
+            db.commit()
+
+        with patch.object(analytics_service, "SessionLocal", session_factory):
+            assert not analytics_service.record_update_installation("0.14.26", "attempt-disabled", 8.0)
+
+        with session_factory() as db:
+            assert db.scalars(select(SystemUpdateAnalytics)).all() == []
+    finally:
+        engine.dispose()

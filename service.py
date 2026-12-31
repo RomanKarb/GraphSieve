@@ -365,7 +365,7 @@ def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_s
 
 
 
-def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = "") -> int:
+def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = "", update_started_at: float | None = None) -> int:
     """Start a tiny independent coordinator that relaunches the freshly updated supervisor."""
     script = ROOT / "scripts" / "update_handoff.py"
     if not script.is_file():
@@ -376,6 +376,7 @@ def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = ""
     write_json(handoff_file, {
         "version": version,
         "attempt_id": attempt_id,
+        "update_started_at": update_started_at,
         "snapshot": snapshot,
         "old_manager_pid": os.getpid(),
         "created_at": utc_now(),
@@ -469,6 +470,8 @@ def apply_project_update(manifest: dict, log) -> dict:
                     snapshot["created"].append(rel)
                 shutil.copy2(src, dst)
 
+        # Keep rollback metadata on disk before dependency installation can fail.
+        write_json(backup_dir / "snapshot.json", snapshot)
         python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if python.is_file():
             requirements = ROOT / "backend" / "requirements.txt"
@@ -486,6 +489,7 @@ def apply_project_update(manifest: dict, log) -> dict:
                 snapshot["python_freeze_file"] = str(freeze_file)
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
+                write_json(backup_dir / "snapshot.json", snapshot)
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
                 _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                             cwd=ROOT / "backend", log=log, timeout=1800)
@@ -494,6 +498,7 @@ def apply_project_update(manifest: dict, log) -> dict:
             raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
         log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
         snapshot["frontend_dependencies_touched"] = True
+        write_json(backup_dir / "snapshot.json", snapshot)
         _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                     cwd=FRONTEND, log=log, timeout=1800)
         log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
@@ -568,6 +573,7 @@ def serve() -> int:
     update_snapshot: dict | None = None
     update_version: str | None = None
     update_attempt_id: str = ""
+    update_started_at: float | None = None
     try:
         # Ollama is an independently managed local service. GraphSieve only connects to it.
 
@@ -619,6 +625,7 @@ def serve() -> int:
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
+                        update_started_at = None
                         write_json(state_file, {"running": False, "update_error": startup_error,
                                                 "updated_at": utc_now(), "recovered_previous_version": True})
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] update rolled back; starting previous version\n")
@@ -641,7 +648,7 @@ def serve() -> int:
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
                     try:
-                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log, update_attempt_id)
+                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log, update_attempt_id, update_started_at)
                     except Exception as handoff_error:
                         manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\n")
                         manager_log.flush()
@@ -655,6 +662,7 @@ def serve() -> int:
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
+                        update_started_at = None
                         write_json(state_file, {"running": False, "error": f"Не удалось перезапустить обновлённый диспетчер: {handoff_error}", "updated_at": utc_now(), "recovered_previous_version": True})
                         continue
                     write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
@@ -692,6 +700,7 @@ def serve() -> int:
                                 update_attempt_id = str(update_result.get("attempt_id") or "")
                             except Exception:
                                 update_attempt_id = ""
+                        update_started_at = None
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
@@ -716,6 +725,9 @@ def serve() -> int:
                     time.sleep(1.8)  # Let the API response reach the browser and pending DB commits settle.
                 stop_child(children.get("frontend"), "frontend", manager_log)
                 stop_child(children.get("backend"), "backend", manager_log)
+                if should_restart and update_file.exists():
+                    # Start timing after both previous application processes have stopped.
+                    update_started_at = time.time()
                 if failure:
                     if recovery_enabled():
                         now = time.time()
@@ -798,6 +810,7 @@ def serve() -> int:
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
+                        update_started_at = None
                         write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
                         manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\n")
                         manager_log.flush()
