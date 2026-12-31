@@ -374,7 +374,7 @@ async def startup():
         try:
             queued_visual = visual_worker.enqueue_all()
             if queued_visual:
-                logger.info(
+                _app_logger.info(
                     "Queued %s missing or stale SigLIP visual embeddings at startup",
                     queued_visual,
                 )
