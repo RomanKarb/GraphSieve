@@ -94,7 +94,8 @@ class UpdateInstallingBroadcastTests(unittest.TestCase):
                 "app.services.realtime.hub.publish", new_callable=AsyncMock
             ) as publish:
                 asyncio.run(routes._broadcast_update_installing(
-                    "0.14.26", manifest, f"attempt-{source}", source
+                    "0.14.26", manifest, f"attempt-{source}", source,
+                    update_status_ws={"port": 51804, "token": "x" * 36, "path": "/ws"},
                 ))
                 publish.assert_awaited_once()
                 event = publish.await_args.args[0]
@@ -103,7 +104,10 @@ class UpdateInstallingBroadcastTests(unittest.TestCase):
                 self.assertEqual(event["attempt_id"], f"attempt-{source}")
                 self.assertEqual(event["source"], source)
                 self.assertEqual(event["release_notes"], "Release notes")
-                self.assertEqual(event["retain_key"], "system.update.lifecycle")
+                self.assertEqual(event["update_status_ws"]["port"], 51804)
+                self.assertEqual(event["update_status_ws"]["token"], "x" * 36)
+                self.assertEqual(event["update_status_ws"]["path"], "/ws")
+                self.assertNotIn("retain_key", event)
 
 
 class ApplyUpdateGuardTests(unittest.TestCase):
