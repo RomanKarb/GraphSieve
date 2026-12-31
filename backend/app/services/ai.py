@@ -819,14 +819,14 @@ class OllamaService:
                     if item.get("error"):
                         raise RuntimeError(ensure_str(item["error"], "Ollama stream returned an error", 2000))
                     if mode == "generate":
-                        await on_fragment(ensure_str(item.get("thinking")), True)
-                        await on_fragment(ensure_str(item.get("response")), False)
+                        await on_fragment(item.get("thinking"), True)
+                        await on_fragment(item.get("response"), False)
                     else:
                         message = item.get("message") or {}
                         if not isinstance(message, dict):
                             message = {"content": message}
-                        await on_fragment(ensure_str(message.get("thinking")), True)
-                        await on_fragment(ensure_str(message.get("content")), False)
+                        await on_fragment(message.get("thinking"), True)
+                        await on_fragment(message.get("content"), False)
 
                     if ensure_bool(item.get("done"), False):
                         stream_state["done"] = True
@@ -898,8 +898,8 @@ class OllamaService:
                     except (TypeError, ValueError, IndexError):
                         logger.warning("Ollama OpenAI stream returned malformed SSE data: %r", data[:500])
                         continue
-                    await on_fragment(ensure_str(delta.get("reasoning_content") or delta.get("thinking")), True)
-                    await on_fragment(ensure_str(delta.get("content")), False)
+                    await on_fragment(delta.get("reasoning_content") or delta.get("thinking"), True)
+                    await on_fragment(delta.get("content"), False)
                     if choice.get("finish_reason") is not None:
                         stream_state["done"] = True
                         stream_state["done_reason"] = ensure_str(choice.get("finish_reason"))
