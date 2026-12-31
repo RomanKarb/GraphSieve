@@ -173,7 +173,7 @@ def _discover_failed_rollback_backup(root: Path, service_dir: Path, log) -> Path
         except OSError:
             continue
         for line in reversed(lines):
-            match = re.search(r"backup retained at (.+?): [A-Za-z_][A-Za-z0-9_.]*\\(", line)
+            match = re.search(r"backup retained at (.+?): [A-Za-z_][A-Za-z0-9_.]*\(", line)
             if not match:
                 continue
             candidate = Path(match.group(1).strip().strip('"')).resolve()
