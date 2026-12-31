@@ -599,6 +599,7 @@ def wait_for_ready(
     timeout: float = 120.0,
     stable_seconds: float = 8.0,
     progress_callback=None,
+    log=None,
 ) -> bool:
     """Wait for a healthy stack, not for the exact PID originally returned by Popen.
 
@@ -619,13 +620,11 @@ def wait_for_ready(
             if ready_since is None or stable_pid != candidate_pid:
                 ready_since = time.monotonic()
                 stable_pid = candidate_pid
-                log_detail = (
-                    f"stack health detected manager_pid={candidate_pid}; "
-                    f"original_popen_pid={proc.pid}; requiring {stable_seconds:.0f}s stability"
-                )
-                if candidate_pid != proc.pid:
-                    # This is expected when watchdog replaced the first manager.
-                    pass
+                if candidate_pid != proc.pid and log is not None:
+                    log_line(
+                        log,
+                        f"watchdog restarted manager: candidate_pid={candidate_pid}, original_popen_pid={proc.pid}; validating the live successor",
+                    )
             elif time.monotonic() - ready_since >= max(0.0, stable_seconds):
                 if progress_callback:
                     try:
@@ -646,14 +645,12 @@ def wait_for_ready(
             last_progress = now
         time.sleep(0.65)
 
-    log_line(
-        _handoff_log_handle,
-        "readiness timeout: " + str(last_snapshot.get("detail") or "manager state unavailable"),
-    ) if _handoff_log_handle is not None else None
+    if log is not None:
+        log_line(
+            log,
+            "readiness timeout: " + str(last_snapshot.get("detail") or "manager state unavailable"),
+        )
     return False
-
-
-_handoff_log_handle = None
 
 
 def kill_tree(proc: subprocess.Popen, log) -> None:
