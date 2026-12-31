@@ -109,6 +109,12 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_siglip.py" -v
 
+      - name: Run hybrid uploaded-file search tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_file_similarity.py" -v
+
       - name: Run hybrid photo similarity scoring tests (offline)
         env:
           PYTHONPATH: backend
