@@ -2357,195 +2357,194 @@ class ProcessingPipelineMixin:
 
             stream_media_id = f"archive-groups:{scope_key}"
             stream_file_name = f"AI-группировка архива · {catalog_label}"
-            try:
-                raw = await self.ai.generate(
-                    prompt,
-                    thinking_role="grouping",
-                    thinking_override=False,
-                    keep_alive=-1,
-                    options={
-                        "temperature": 0.2,
-                        "num_ctx": 8192,
-                        "num_predict": 1200,
-                        "repeat_penalty": 1.2,
-                        "repeat_last_n": 128,
-                    },
-                    response_format="json",
-                    stream_context={
-                        "media_id": stream_media_id,
-                        "file_name": stream_file_name,
-                        "is_final": True,
-                    },
-                )
-                data = self.ai.parse_json(raw, strict=True)
-                suggestions = data.get("groups") if isinstance(data, dict) else None
-                if not isinstance(suggestions, list):
-                    raise ValueError("LLM вернула JSON без массива groups.")
+            raw = await self.ai.generate(
+                prompt,
+                thinking_role="grouping",
+                thinking_override=False,
+                keep_alive=-1,
+                options={
+                    "temperature": 0.2,
+                    "num_ctx": 8192,
+                    "num_predict": 1200,
+                    "repeat_penalty": 1.2,
+                    "repeat_last_n": 128,
+                },
+                response_format="json",
+                stream_context={
+                    "media_id": stream_media_id,
+                    "file_name": stream_file_name,
+                    "is_final": True,
+                },
+            )
+            data = self.ai.parse_json(raw, strict=True)
+            suggestions = data.get("groups") if isinstance(data, dict) else None
+            if not isinstance(suggestions, list):
+                raise ValueError("LLM вернула JSON без массива groups.")
 
-                archive_terms = set(text_term_counts)
-                plans = []
-                for item in suggestions[:statistics["target_groups"]]:
-                    if not isinstance(item, dict):
-                        continue
-                    group_name = ensure_str(item.get("name"), max_length=120)
-                    group_description = ensure_str(item.get("description"), max_length=1200)
-                    if not group_name or not group_description:
-                        continue
-                    if any(marker in (group_name + " " + group_description).casefold() for marker in adult_markers):
-                        continue
+            archive_terms = set(text_term_counts)
+            plans = []
+            for item in suggestions[:statistics["target_groups"]]:
+                if not isinstance(item, dict):
+                    continue
+                group_name = ensure_str(item.get("name"), max_length=120)
+                group_description = ensure_str(item.get("description"), max_length=1200)
+                if not group_name or not group_description:
+                    continue
+                if any(marker in (group_name + " " + group_description).casefold() for marker in adult_markers):
+                    continue
 
-                    keywords = ensure_list_of_str(item.get("keywords"), max_items=12, max_length=80)
-                    normalized_keywords = []
-                    seen_keywords = set()
-                    for keyword in keywords:
-                        value = normalize_group_text(keyword)
-                        if len(value) < 3 or value in seen_keywords:
-                            continue
-                        seen_keywords.add(value)
-                        normalized_keywords.append(value)
-                    if len(normalized_keywords) < 2:
+                keywords = ensure_list_of_str(item.get("keywords"), max_items=12, max_length=80)
+                normalized_keywords = []
+                seen_keywords = set()
+                for keyword in keywords:
+                    value = normalize_group_text(keyword)
+                    if len(value) < 3 or value in seen_keywords:
                         continue
+                    seen_keywords.add(value)
+                    normalized_keywords.append(value)
+                if len(normalized_keywords) < 2:
+                    continue
 
-                    # A model-suggested keyword is relevant only when all its
-                    # meaningful tokens occur somewhere in the actual archive.
-                    relevant_keywords = [
-                        keyword for keyword in normalized_keywords
-                        if (tokens := extract_grouping_terms(keyword))
-                        and all(token in archive_terms for token in tokens)
-                    ]
-                    if len(relevant_keywords) < 2:
+                # A model-suggested keyword is relevant only when all its
+                # meaningful tokens occur somewhere in the actual archive.
+                relevant_keywords = [
+                    keyword for keyword in normalized_keywords
+                    if (tokens := extract_grouping_terms(keyword))
+                    and all(token in archive_terms for token in tokens)
+                ]
+                if len(relevant_keywords) < 2:
+                    continue
+
+                threshold = ensure_float(item.get("threshold"), 0.38, minimum=0.25, maximum=0.75)
+                matches = []
+                for media in evidence:
+                    if any(marker in media["text"] for marker in adult_markers):
                         continue
+                    score, supported, _hits = score_group_evidence(
+                        relevant_keywords,
+                        media["text"],
+                        media["semantic_note"],
+                        media["tags_text"],
+                    )
+                    if supported and score >= threshold:
+                        matches.append(media["id"])
 
-                    threshold = ensure_float(item.get("threshold"), 0.38, minimum=0.25, maximum=0.75)
-                    matches = []
-                    for media in evidence:
-                        if any(marker in media["text"] for marker in adult_markers):
-                            continue
-                        score, supported, _hits = score_group_evidence(
-                            relevant_keywords,
-                            media["text"],
-                            media["semantic_note"],
-                            media["tags_text"],
+                if len(matches) >= minimum_group_size:
+                    plans.append({
+                        "name": group_name,
+                        "description": group_description,
+                        "keywords": normalized_keywords,
+                        "threshold": threshold,
+                        "matches": matches,
+                    })
+
+            created = []
+            old_group_ids = []
+            with SessionLocal() as db:
+                state = db.get(ArchiveGroupingState, scope_key)
+                if plans:
+                    legacy_scope_filter = []
+                    if scope_key == "all":
+                        # Replace legacy global groups without deleting any
+                        # catalog-specific groups generated by this version.
+                        legacy_scope_filter = [
+                            Group.auto_created_from == "ai",
+                            (
+                                Group.auto_created_from.like("ai-archive:%")
+                                & ~Group.auto_created_from.like("ai-archive:catalog:%")
+                                & ~Group.auto_created_from.like("ai-archive:all:%")
+                            ),
+                        ]
+                    scope_conditions = [Group.auto_created_from.like(f"{scope_marker}%"), *legacy_scope_filter]
+                    existing_archive_groups = db.scalars(
+                        select(Group).where(
+                            Group.kind == "semantic",
+                            Group.is_auto_generated.is_(True),
+                            or_(*scope_conditions),
                         )
-                        if supported and score >= threshold:
-                            matches.append(media["id"])
+                    ).all()
+                    old_group_ids = [int(group.id) for group in existing_archive_groups]
+                    for old_group in existing_archive_groups:
+                        db.query(GroupFile).filter(
+                            GroupFile.group_id == old_group.id
+                        ).delete(synchronize_session=False)
+                        db.delete(old_group)
+                    db.flush()
 
-                    if len(matches) >= minimum_group_size:
-                        plans.append({
-                            "name": group_name,
-                            "description": group_description,
-                            "keywords": normalized_keywords,
-                            "threshold": threshold,
-                            "matches": matches,
+                    for plan in plans:
+                        group = Group(
+                            name=plan["name"],
+                            description=plan["description"],
+                            kind="semantic",
+                            rules=" ".join(plan["keywords"]),
+                            auto_enabled=bool(settings.auto_fill_groups),
+                            threshold=plan["threshold"],
+                            is_auto_generated=True,
+                            auto_created_from=f"{scope_marker}{signature}",
+                        )
+                        db.add(group)
+                        db.flush()
+                        if settings.auto_fill_groups:
+                            for matched_id in plan["matches"]:
+                                db.add(GroupFile(
+                                    group_id=group.id,
+                                    file_id=matched_id,
+                                    source="archive-ai",
+                                ))
+                        created.append({
+                            "id": int(group.id),
+                            "name": plan["name"],
+                            "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
+                            "file_ids": plan["matches"],
                         })
 
-                created = []
-                old_group_ids = []
-                with SessionLocal() as db:
-                    state = db.get(ArchiveGroupingState, scope_key)
-                    if plans:
-                        legacy_scope_filter = []
-                        if scope_key == "all":
-                            # Replace legacy global groups without deleting any
-                            # catalog-specific groups generated by this version.
-                            legacy_scope_filter = [
-                                Group.auto_created_from == "ai",
-                                (
-                                    Group.auto_created_from.like("ai-archive:%")
-                                    & ~Group.auto_created_from.like("ai-archive:catalog:%")
-                                    & ~Group.auto_created_from.like("ai-archive:all:%")
-                                ),
-                            ]
-                        scope_conditions = [Group.auto_created_from.like(f"{scope_marker}%"), *legacy_scope_filter]
-                        existing_archive_groups = db.scalars(
-                            select(Group).where(
-                                Group.kind == "semantic",
-                                Group.is_auto_generated.is_(True),
-                                or_(*scope_conditions),
-                            )
-                        ).all()
-                        old_group_ids = [int(group.id) for group in existing_archive_groups]
-                        for old_group in existing_archive_groups:
-                            db.query(GroupFile).filter(
-                                GroupFile.group_id == old_group.id
-                            ).delete(synchronize_session=False)
-                            db.delete(old_group)
-                        db.flush()
+                if state:
+                    state.status = "completed" if created else "empty"
+                    state.error = "" if created else (
+                        "Модель ответила корректно, но ни одна группа не прошла проверку доказательств "
+                        f"и минимум {minimum_group_size} файлов. Предыдущие рабочие группы сохранены."
+                    )
+                    state.last_success_at = datetime.utcnow()
+                    db.commit()
 
-                        for plan in plans:
-                            group = Group(
-                                name=plan["name"],
-                                description=plan["description"],
-                                kind="semantic",
-                                rules=" ".join(plan["keywords"]),
-                                auto_enabled=bool(settings.auto_fill_groups),
-                                threshold=plan["threshold"],
-                                is_auto_generated=True,
-                                auto_created_from=f"{scope_marker}{signature}",
-                            )
-                            db.add(group)
-                            db.flush()
-                            if settings.auto_fill_groups:
-                                for matched_id in plan["matches"]:
-                                    db.add(GroupFile(
-                                        group_id=group.id,
-                                        file_id=matched_id,
-                                        source="archive-ai",
-                                    ))
-                            created.append({
-                                "id": int(group.id),
-                                "name": plan["name"],
-                                "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
-                                "file_ids": plan["matches"],
-                            })
-
-                    if state:
-                        state.status = "completed" if created else "empty"
-                        state.error = "" if created else (
-                            "Модель ответила корректно, но ни одна группа не прошла проверку доказательств "
-                            f"и минимум {minimum_group_size} файлов. Предыдущие рабочие группы сохранены."
-                        )
-                        state.last_success_at = datetime.utcnow()
-                        db.commit()
-
-                # Keep the separate graph store consistent with replaced/generated links.
-                for old_group_id in old_group_ids:
+            # Keep the separate graph store consistent with replaced/generated links.
+            for old_group_id in old_group_ids:
+                try:
+                    self.graph.delete_group_links(str(old_group_id))
+                except Exception:
+                    logger.warning("Could not remove graph links for old archive group %s", old_group_id, exc_info=True)
+            for group in created:
+                for matched_id in group["file_ids"]:
                     try:
-                        self.graph.delete_group_links(str(old_group_id))
+                        self.graph.add_group_link(str(matched_id), str(group["id"]), group["name"])
                     except Exception:
-                        logger.warning("Could not remove graph links for old archive group %s", old_group_id, exc_info=True)
-                for group in created:
-                    for matched_id in group["file_ids"]:
-                        try:
-                            self.graph.add_group_link(str(matched_id), str(group["id"]), group["name"])
-                        except Exception:
-                            logger.debug(
-                                "Could not add graph link for archive group=%s media=%s",
-                                group["id"], matched_id, exc_info=True,
-                            )
+                        logger.debug(
+                            "Could not add graph link for archive group=%s media=%s",
+                            group["id"], matched_id, exc_info=True,
+                        )
 
-                group_details = [
-                    {"name": group["name"], "files": group["files"]}
-                    for group in created
-                ]
-                self.ai.trace(
-                    "-> Архивные смысловые группы созданы одной пакетной генерацией",
-                    media_id=stream_media_id,
-                    file_name=stream_file_name,
-                    catalog_id=catalog_id,
-                    archive_files=total,
-                    groups=len(created),
-                    groups_detail=group_details,
-                    signature=signature,
-                    forced=bool(force),
-                )
-                return {
-                    "status": "completed" if created else "empty",
-                    "groups": len(created),
-                    "files": total,
-                    "signature": signature,
-                    "details": group_details,
-                }
+            group_details = [
+                {"name": group["name"], "files": group["files"]}
+                for group in created
+            ]
+            self.ai.trace(
+                "-> Архивные смысловые группы созданы одной пакетной генерацией",
+                media_id=stream_media_id,
+                file_name=stream_file_name,
+                catalog_id=catalog_id,
+                archive_files=total,
+                groups=len(created),
+                groups_detail=group_details,
+                signature=signature,
+                forced=bool(force),
+            )
+            return {
+                "status": "completed" if created else "empty",
+                "groups": len(created),
+                "files": total,
+                "signature": signature,
+                "details": group_details,
+            }
 
         except asyncio.CancelledError:
             with SessionLocal() as db:
