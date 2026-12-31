@@ -89,6 +89,8 @@ class MediaFile(Base):
     progress: Mapped[int] = mapped_column(Integer, default=0)
     description: Mapped[str] = mapped_column(Text, default="")
     analysis_quality: Mapped[str] = mapped_column(String(24), default="complete")
+    ai_raw_response: Mapped[str] = mapped_column(Text, default="")
+    analysis_error: Mapped[str] = mapped_column(Text, default="")
     transcript: Mapped[str] = mapped_column(Text, default="")
     ocr_text: Mapped[str] = mapped_column(Text, default="")
     tags: Mapped[str] = mapped_column(Text, default="[]")
