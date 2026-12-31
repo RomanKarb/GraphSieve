@@ -702,7 +702,6 @@ class ProcessingPipelineMixin:
                     except Exception:
                         logger.exception("Could not release Whisper model after media_id=%s", file_id)
                 whisper_result_label = (
-                whisper_result_label = (
                     "Whisper завершён — речь распознана"
                     if transcript else
                     "Whisper завершён — речь не обнаружена"
@@ -1679,19 +1678,28 @@ class ProcessingPipelineMixin:
                         detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
                     )
                     if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц в видео не выполнено: {face_message}")
+                        logger.warning(
+                            "Face detection skipped for one video frame: media_id=%s timestamp=%s reason=%s",
+                            file_id, stamp, face_message, exc_info=True,
+                        )
+                        continue
                     video_faces.extend(detected)
                 with SessionLocal() as face_db:
                     persist_face_detections(face_db, file_id, video_faces)
                     face_db.commit()
 
             # Generate the same 512px WebP gallery poster used by still images.
-            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
-            with SessionLocal() as preview_db:
-                preview_media=preview_db.get(MediaFile,file_id)
-                if preview_media:
-                    preview_media.thumbnail=thumb
-                    preview_db.commit()
+            try:
+                thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
+            except Exception:
+                logger.exception("Video thumbnail generation failed; preserving extracted frames: media_id=%s", file_id)
+                thumb = ""
+            if thumb:
+                with SessionLocal() as preview_db:
+                    preview_media=preview_db.get(MediaFile,file_id)
+                    if preview_media:
+                        preview_media.thumbnail=thumb
+                        preview_db.commit()
 
             # OCR comes before Vision. On a stage-4 retry, reuse the durable OCR
             # evidence instead of paying to recognize every video frame again.
@@ -1747,7 +1755,9 @@ class ProcessingPipelineMixin:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
                 if ocr_failures:
-                    logger.warning("OCR completed with per-frame skips; successful evidence retained: media_id=%s failures=%s", file_id, ocr_failures[:5])
+                    logger.warning(
+                        "OCR completed with per-frame skips; successful evidence retained: media_id=%s failures=%s",
+                        file_id, ocr_failures[:5],
                     )
 
             if not run_vision:
