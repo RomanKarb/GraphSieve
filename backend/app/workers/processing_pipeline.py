@@ -119,7 +119,7 @@ _STAGE_PROGRESS = {
     "grouping": (5, "Правила и тематические группы"),
     "embedding": (6, "Embeddings и семантический индекс"),
     "graph": (7, "Граф связей"),
-    "completed": (7, "Завершено"),
+    "completed": (8, "Завершено"),
 }
 
 class ProcessingPipelineMixin:
@@ -490,7 +490,7 @@ class ProcessingPipelineMixin:
                     "failed_files": exhausted,
                     "failure_ratio": failure_ratio,
                     "stage_label": (
-                        f"Массовый сбой этапа {failed_stage}/7: {len(failed_jobs)} из {total_files} файлов "
+                        f"Массовый сбой этапа {failed_stage}/8: {len(failed_jobs)} из {total_files} файлов "
                         f"({failure_ratio:.0%}). ИИ-восстановление отключено, чтобы не перегружать неработающий сервис."
                     ),
                 }
@@ -525,7 +525,7 @@ class ProcessingPipelineMixin:
                     "failed_files": pending_recovery,
                     "total_files": total_files,
                     "failure_ratio": failure_ratio,
-                    "stage_label": f"ИИ-восстановление ошибок · этап {failed_stage}/7 · {len(pending_recovery)} файл(ов)",
+                    "stage_label": f"ИИ-восстановление ошибок · этап {failed_stage}/8 · {len(pending_recovery)} файл(ов)",
                 }
             if recovery_running:
                 return {
@@ -537,7 +537,7 @@ class ProcessingPipelineMixin:
                     "stage_by_job": stages,
                     "failed_files": recovery_running,
                     "total_files": total_files,
-                    "stage_label": f"Ожидание восстановления файлов на этапе {failed_stage}/7",
+                    "stage_label": f"Ожидание восстановления файлов на этапе {failed_stage}/8",
                 }
 
             if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
