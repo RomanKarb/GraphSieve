@@ -155,8 +155,8 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                     name="photo.mp4",
                     extension=".mp4",
                     media_type="video",
-                    size="invalid-size",
-                    duration="invalid-duration",
+                    size=2 * 1024 * 1024,
+                    duration=12.5,
                     status="processing",
                     stage="metadata",
                     is_missing=False,
@@ -164,6 +164,13 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                 )
                 db.add(media)
                 db.flush()
+                # SQLite's numeric affinity can contain TEXT when updated outside
+                # SQLAlchemy (for example after a partial import or manual repair).
+                db.execute(
+                    text("UPDATE media_files SET size=:size, duration=:duration WHERE id=:id"),
+                    {"size": "invalid-size", "duration": "invalid-duration", "id": media.id},
+                )
+                db.expire(media, ["size", "duration"])
                 job = Job(
                     file_id=media.id,
                     status="processing",
@@ -264,10 +271,13 @@ class ProcessingStageSummaryFallbackTests(unittest.TestCase):
                 db.add(Job(file_id=media.id, status="queued", stage="queued", error=""))
                 db.commit()
 
-                with patch.object(
-                    routes,
-                    "_processing_stage_summary_impl",
-                    side_effect=ValueError("simulated corrupted ETA sample"),
+                with (
+                    patch.object(routes.face_worker, "status", return_value={"current": {}, "running": False}),
+                    patch.object(
+                        routes,
+                        "_processing_stage_summary_impl",
+                        side_effect=ValueError("simulated corrupted ETA sample"),
+                    ),
                 ):
                     result = routes.processing_stage_summary(
                         catalog_id=catalog.id,
