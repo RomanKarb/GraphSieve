@@ -2182,10 +2182,13 @@ class ProcessingPipelineMixin:
                         theme_counts[clean_description[:180]] += 1
 
                     term_source = " ".join((
+                        folder,
+                        str(name or ""),
                         clean_note,
                         clean_description,
                         ocr_excerpt,
                         transcript_excerpt,
+                        tags_text,
                     ))
                     for term in extract_grouping_terms(term_source):
                         text_term_counts[term] += 1
