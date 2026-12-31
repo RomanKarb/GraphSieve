@@ -2968,7 +2968,7 @@ class ProcessingPipelineMixin:
                             description=plan["description"],
                             kind="semantic",
                             rules=" ".join(plan["keywords"]),
-                            auto_enabled=bool(settings.auto_fill_groups),
+                            auto_enabled=True,
                             threshold=plan["threshold"],
                             is_auto_generated=True,
                             auto_created_from=f"{scope_marker}{signature}",
