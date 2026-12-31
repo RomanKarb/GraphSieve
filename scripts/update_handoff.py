@@ -371,29 +371,10 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         raise RuntimeError(f"Файлы восстановлены, но version.json не удалось прочитать: {exc}") from exc
 
     completed_at = datetime.now(timezone.utc).isoformat()
-    if handoff_file.is_file():
-        archived_handoff = service_dir / f"{handoff_file.stem}.recovered-{time.time_ns()}.json"
-        handoff_file.replace(archived_handoff)
-    else:
-        repair_record = service_dir / f"rollback-repair.recovered-{time.time_ns()}.json"
-        repair_record.write_text(json.dumps({
-            "backup_dir": str(backup_dir),
-            "attempted_version": attempted_version,
-            "installed_version": installed_version,
-            "attempt_id": attempt_id,
-            "completed_at": completed_at,
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    for name in (
-        "update.request", "update.json", "update.json.tmp", "update-transaction.json",
-        "rollback.request", "manager.pid", "watchdog.pid",
-    ):
-        (service_dir / name).unlink(missing_ok=True)
-
     snapshot_previous_version = str(snapshot.get("previous_version") or installed_version)
     snapshot_server_version = str(
         payload.get("server_version") or recovery.get("server_version") or snapshot.get("server_version") or ""
-    ) if handoff_file.is_file() else str(snapshot.get("server_version") or "")
+    )
     write_update_result(service_dir, {
         "status": "rolled_back",
         "version": attempted_version,
@@ -437,6 +418,25 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         "message": f"Восстановлена версия {installed_version}. Запусти GraphSieve заново.",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary_state.replace(state_path)
+
+    # Remove transaction markers only after files, state and diagnostics are durable.
+    if handoff_file.is_file():
+        archived_handoff = service_dir / f"{handoff_file.stem}.recovered-{time.time_ns()}.json"
+        handoff_file.replace(archived_handoff)
+    else:
+        repair_record = service_dir / f"rollback-repair.recovered-{time.time_ns()}.json"
+        repair_record.write_text(json.dumps({
+            "backup_dir": str(backup_dir),
+            "attempted_version": attempted_version,
+            "installed_version": installed_version,
+            "attempt_id": attempt_id,
+            "completed_at": completed_at,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    for name in (
+        "update.request", "update.json", "update.json.tmp", "update-transaction.json",
+        "rollback.request", "manager.pid", "watchdog.pid",
+    ):
+        (service_dir / name).unlink(missing_ok=True)
 
     log_line(log, f"manual repair completed: installed_version={installed_version}; rollback backup retained at {backup_dir}")
     return 0
