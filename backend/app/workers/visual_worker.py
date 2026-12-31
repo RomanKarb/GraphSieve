@@ -123,7 +123,12 @@ class VisualEmbeddingWorker:
             if not settings.enable_siglip:
                 self._wake.wait(2.0); self._wake.clear(); continue
             try:
+                from app.services.modules import module_registry
+                if not module_registry.is_enabled("siglip"):
+                    self._wake.wait(10.0); self._wake.clear(); continue
                 import torch, transformers  # noqa: F401
+                import sentencepiece  # noqa: F401
+                import google.protobuf  # noqa: F401
             except Exception:
                 self._wake.wait(10.0); self._wake.clear(); continue
             allowed,delay,resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
