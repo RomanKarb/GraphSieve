@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import shutil
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
-from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile
+from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
@@ -118,6 +119,7 @@ class FaceWorker:
         self.last_error = ""
         self._stop = False
         self._mutation_lock = threading.RLock()
+        self.ai = None
 
     def start(self, loop=None):
         if loop is not None:
@@ -175,13 +177,56 @@ class FaceWorker:
         models = face_models_status()
         pending_scan = scan_counts.get("pending", 0) + scan_counts.get("processing", 0)
         pending_vector = region_counts.get("detected", 0)
+        with SessionLocal() as db:
+            stage8_vector_pending = int(db.scalar(
+                select(func.count(FaceRegion.id))
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "detected",
+                    MediaFile.stage == "face_detection",
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            ) or 0)
+            stage8_unqueued = int(db.scalar(
+                select(func.count(MediaFile.id))
+                .where(
+                    MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                    ~MediaFile.id.in_(select(FaceScanJob.file_id)),
+                )
+            ) or 0)
+        stage8_active = bool(
+            self.current
+            or pending_scan
+            or stage8_vector_pending
+        )
+        stage8_failed = bool(scan_counts.get("error", 0) or region_counts.get("error", 0))
+        stage8_complete = bool(
+            scan_counts.get("completed", 0)
+            and not stage8_active
+            and not stage8_unqueued
+            and not stage8_failed
+        )
+        stage8_state = (
+            "processing" if stage8_active else
+            "completed" if stage8_complete else
+            "failed" if stage8_failed else
+            "pending"
+        )
         return {
             "running": self.running,
             "paused": self.paused,
             "current": self.current,
             "last_error": self.last_error,
             "stage": "8",
-            "stage_label": "Векторизация и группировка лиц (SFace)",
+            "stage_label": "Полный ИИ-анализ и группировка лиц · YuNet + SFace + Vision",
+            "stage8_state": stage8_state,
+            "stage8_active": stage8_active,
+            "stage8_unqueued": stage8_unqueued,
+            "stage8_vector_pending": stage8_vector_pending,
             "scan": scan_counts,
             "regions": region_counts,
             "pending_scan": pending_scan,
