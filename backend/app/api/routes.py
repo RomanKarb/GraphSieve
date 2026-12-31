@@ -1296,7 +1296,7 @@ def get_update_settings():
 def check_updates_now():
     try:
         import urllib.request
-        url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+        url = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
         with urllib.request.urlopen(request, timeout=20) as response:
             manifest = json.loads(response.read().decode("utf-8"))
@@ -1480,7 +1480,7 @@ async def apply_available_update():
     async with _UPDATE_APPLY_LOCK:
         try:
             import urllib.request
-            url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+            url = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
             request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
             with urllib.request.urlopen(request, timeout=15) as response:
                 manifest = json.loads(response.read().decode("utf-8"))
