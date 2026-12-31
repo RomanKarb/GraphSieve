@@ -56,9 +56,9 @@ def archive_grouping_catalog_scopes(db, catalog_id: int | None) -> list[int | No
 
 
 def archive_grouping_growth_threshold(previous_count: int) -> int:
-    """Require both a meaningful absolute and relative increase before auto-regeneration."""
+    """Regenerate when either the absolute or relative archive-growth threshold is reached."""
     previous = max(0, int(previous_count or 0))
-    return max(10, math.ceil(previous * 0.15))
+    return max(1, min(10, math.ceil(previous * 0.15)))
 
 
 def should_regenerate_archive_groups(
