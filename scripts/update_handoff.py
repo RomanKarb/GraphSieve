@@ -371,6 +371,28 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     except Exception as exc:
         raise RuntimeError(f"Файлы восстановлены, но version.json не удалось прочитать: {exc}") from exc
 
+    # If boot recovery finished an interrupted installation, turn its
+    # temporary pre-update snapshot into the durable last-known-good backup
+    # before clearing the transaction marker. A server-rollback snapshot is
+    # already the durable backup and must not be rotated into itself.
+    snapshot_has_changes = bool(
+        snapshot.get("backed_up") or snapshot.get("created") or snapshot.get("dist_backed_up")
+        or snapshot.get("python_dependencies_touched") or snapshot.get("frontend_dependencies_touched")
+    )
+    if not is_server_rollback and backup_dir.name.startswith("rollback-") and snapshot_has_changes:
+        committed = promote_last_good_snapshot(
+            snapshot, root, service_dir,
+            previous_version=str(snapshot.get("previous_version") or installed_version),
+            installed_version=installed_version,
+            attempted_version=attempted_version,
+            server_version=str(snapshot.get("server_version") or payload.get("server_version") or attempted_version),
+            attempt_id=attempt_id,
+            status="rolled_back",
+            log=log,
+        )
+        snapshot = committed["snapshot"]
+        backup_dir = Path(committed["backup_dir"]).resolve()
+
     completed_at = datetime.now(timezone.utc).isoformat()
     snapshot_previous_version = str(snapshot.get("previous_version") or installed_version)
     snapshot_server_version = str(
