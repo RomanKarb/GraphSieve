@@ -139,3 +139,7 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
  .processing-queue-line{gap:8px 11px}
 }
 @media(max-width:430px){.processing-live-grid{grid-template-columns:1fr 1fr}.processing-live-grid>div{padding:9px}.processing-live-grid b{font-size:14px}}
+
+.processing-hash-compact{display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:11px;background:var(--surface-2)}
+.processing-hash-compact .hash-backfill-row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.processing-hash-compact .hash-backfill-row>div{display:flex;flex-direction:column;min-width:0}
