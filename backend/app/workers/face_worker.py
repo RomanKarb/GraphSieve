@@ -194,6 +194,129 @@ class FaceWorker:
             },
         }
 
+    def enqueue_file_ids(self, db, file_ids) -> int:
+        """Queue stage-8 face analysis for completed stage-7 files without resetting prior success."""
+        if not settings.enable_face_detection:
+            return 0
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return 0
+        queued = 0
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            media_rows = db.scalars(
+                select(MediaFile).where(
+                    MediaFile.id.in_(batch),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                    MediaFile.media_type.in_(("image", "video")),
+                )
+            ).all()
+            batch_media_ids = [int(media.id) for media in media_rows]
+            existing_jobs = {
+                int(job.file_id): job
+                for job in db.scalars(
+                    select(FaceScanJob).where(FaceScanJob.file_id.in_(batch_media_ids))
+                ).all()
+            }
+            unvectorized_ids = set(db.scalars(
+                select(FaceRegion.file_id).where(
+                    FaceRegion.file_id.in_(batch_media_ids),
+                    FaceRegion.status == "detected",
+                ).distinct()
+            ).all())
+            for media in media_rows:
+                job = existing_jobs.get(int(media.id))
+                if job is None:
+                    db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
+                    queued += 1
+                    needs_stage8 = True
+                elif job.status == "cancelled":
+                    job.status = "pending"
+                    job.attempts = 0
+                    job.error = ""
+                    job.updated_at = datetime.utcnow()
+                    queued += 1
+                    needs_stage8 = True
+                else:
+                    needs_stage8 = job.status in {"pending", "processing"} or int(media.id) in unvectorized_ids
+                if needs_stage8:
+                    media.status = "processing"
+                    media.stage = "face_detection"
+                    media.progress = max(88, int(media.progress or 0))
+        db.commit()
+        if queued:
+            self.wake()
+        return queued
+
+    def progress_for_file_ids(self, file_ids) -> dict:
+        """Return stage-8 readiness, including the SFace vectorization backlog."""
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
+        scan_states = {}
+        scan_errors = {}
+        detected_file_ids = set()
+        error_file_ids = set()
+        error_details = {}
+        detected_regions = 0
+        with SessionLocal() as db:
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                for file_id, status, error in db.execute(
+                    select(FaceScanJob.file_id, FaceScanJob.status, FaceScanJob.error).where(FaceScanJob.file_id.in_(batch))
+                ).all():
+                    scan_states[int(file_id)] = str(status or "")
+                    if status == "error":
+                        scan_errors[int(file_id)] = str(error or "Ошибка обнаружения лиц.")[:2000]
+                detected_file_ids.update(int(value) for value in db.scalars(
+                    select(FaceRegion.file_id).where(
+                        FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
+                    ).distinct()
+                ).all())
+                region_error_rows = db.execute(
+                    select(FaceRegion.file_id, FaceRegion.error).where(
+                        FaceRegion.file_id.in_(batch), FaceRegion.status == "error"
+                    )
+                ).all()
+                for region_file_id, region_error in region_error_rows:
+                    region_file_id = int(region_file_id)
+                    error_file_ids.add(region_file_id)
+                    error_details.setdefault(
+                        region_file_id,
+                        str(region_error or "Ошибка построения вектора лица.")[:2000],
+                    )
+                detected_regions += int(db.scalar(
+                    select(func.count(FaceRegion.id)).where(
+                        FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
+                    )
+                ) or 0)
+
+        processing_ids = {file_id for file_id, state in scan_states.items() if state == "processing"}
+        scan_error_ids = {file_id for file_id, state in scan_states.items() if state == "error"}
+        scan_pending_ids = {file_id for file_id, state in scan_states.items() if state == "pending"}
+        scan_completed_ids = {file_id for file_id, state in scan_states.items() if state == "completed"}
+        missing_ids = set(ids) - set(scan_states)
+        errors_ids = scan_error_ids | error_file_ids
+        for file_id, error in scan_errors.items():
+            error_details.setdefault(file_id, error)
+        pending_ids = (
+            missing_ids
+            | scan_pending_ids
+            | (detected_file_ids - processing_ids - errors_ids)
+        ) - errors_ids
+        completed_ids = scan_completed_ids - detected_file_ids - errors_ids
+        return {
+            "total": len(ids),
+            "completed": len(completed_ids),
+            "pending": len(pending_ids),
+            "processing": len(processing_ids),
+            "errors": len(errors_ids),
+            "detected": detected_regions,
+            "error_file_ids": sorted(errors_ids),
+            "error_details": error_details,
+        }
+
     def enqueue_all(self, db) -> int:
         media_rows = db.scalars(
             select(MediaFile).where(
@@ -298,8 +421,16 @@ class FaceWorker:
             job = db.get(FaceScanJob, job_id)
             if not job:
                 return
-            job.status = "error" if error else "completed"
-            job.error = str(error or "")[:2000]
+            if error and int(job.attempts or 0) < 3:
+                # A transient decoder / ONNX / filesystem failure gets two
+                # bounded retries before being isolated to this one media file.
+                job.status = "pending"
+                job.error = (
+                    f"Повтор {int(job.attempts or 0)}/3 после ошибки: {str(error)}"
+                )[:2000]
+            else:
+                job.status = "error" if error else "completed"
+                job.error = str(error or "")[:2000]
             job.updated_at = datetime.utcnow()
             db.commit()
 

@@ -8,6 +8,37 @@ from app.workers.processor import Processor
 from app.workers.processing_pipeline import (
     _STAGE_PROGRESS, _metadata_json, _is_partial_analysis_recovery_candidate,
 )
+from app.services.ai import _stream_fragment_text, normalize_llm_payload
+from app.services.media_preview import image_profile_limits
+
+
+class StreamAndVisionNormalizationTests(unittest.TestCase):
+    def test_stream_fragment_keeps_leading_trailing_and_space_only_tokens(self):
+        self.assertEqual(_stream_fragment_text(" "), " ")
+        self.assertEqual(_stream_fragment_text(" interior "), " interior ")
+        self.assertEqual(_stream_fragment_text("with white walls"), "with white walls")
+        self.assertEqual(_stream_fragment_text(None), "")
+        self.assertEqual(_stream_fragment_text("a" + chr(0) + "b"), "ab")
+
+    def test_nested_vision_description_and_arrays_are_normalized_to_flat_fields(self):
+        normalized = normalize_llm_payload({
+            "description": {"text": "Человек стоит на платформе."},
+            "tags": {"items": [{"name": "поезд"}, "железная дорога"]},
+            "objects": {"objects": ["поезд", {"name": "платформа"}]},
+        })
+        self.assertIsInstance(normalized["description"], str)
+        self.assertEqual(normalized["description"], "Человек стоит на платформе.")
+        self.assertIsInstance(normalized["tags"], list)
+        self.assertTrue(all(isinstance(value, str) for value in normalized["tags"]))
+        self.assertIsInstance(normalized["objects"], list)
+        self.assertTrue(all(isinstance(value, str) for value in normalized["objects"]))
+
+    def test_vision_image_profile_is_bounded_to_896_pixels_and_quality_85(self):
+        max_side, max_pixels, quality = image_profile_limits("vision")
+        self.assertIn(max_side, (896, 1024))
+        self.assertLessEqual(max_side, 1024)
+        self.assertLessEqual(max_pixels, 1024 * 1024)
+        self.assertEqual(quality, 85)
 
 
 class SourceMetadataSerializationTests(unittest.TestCase):

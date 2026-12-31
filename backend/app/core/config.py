@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     scan_extensions: str = ".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff,.heic,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.raf,.pef,.srw,.mp4,.mov,.mkv,.avi,.webm,.m4v,.3gp,.mts,.m2ts,.mp3,.wav,.flac,.ogg,.opus,.m4a,.aac,.wma,.aiff"
     vision_model: str = "llava:7b"
     # Bounded source render for Vision, SigLIP and local NSFW scoring.
-    vision_image_size: int = 1024
+    vision_image_size: int = 896
     text_model: str = "qwen2.5:7b"
     # Empty keeps backward compatibility by using text_model for chat/self-healing.
     chat_model: str = ""

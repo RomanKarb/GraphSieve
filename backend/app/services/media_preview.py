@@ -13,7 +13,7 @@ from app.core.config import settings, resolve_data_path
 RAW_EXT = {
     ".cr2", ".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw",
 }
-AI_IMAGE_SIZES = (768, 1024, 1280)
+AI_IMAGE_SIZES = (896, 1024)
 # OCR is explicitly tiered. Every image first uses the small screening raster;
 # only probable documents are decoded into the balanced/maximum profiles.
 OCR_FAST_MAX_SIDE = 1280
@@ -35,10 +35,10 @@ def _resampling():
 
 def _vision_max_side() -> int:
     try:
-        selected = int(getattr(settings, "vision_image_size", 1024))
+        selected = int(getattr(settings, "vision_image_size", 896))
     except (TypeError, ValueError):
-        selected = 1024
-    return selected if selected in AI_IMAGE_SIZES else 1024
+        selected = 896
+    return selected if selected in AI_IMAGE_SIZES else 896
 
 
 def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
@@ -53,7 +53,7 @@ def image_profile_limits(profile: str = "vision") -> tuple[int, int, int]:
         return FACE_MAX_SIDE, FACE_MAX_PIXELS, 92
     if profile in {"vision", "siglip", "nudenet"}:
         side = _vision_max_side()
-        return side, side * side, 90
+        return side, side * side, 85
     if profile == "lightbox":
         return FACE_MAX_SIDE, FACE_MAX_PIXELS, 92
     if profile in {"thumbnail", "gallery"}:

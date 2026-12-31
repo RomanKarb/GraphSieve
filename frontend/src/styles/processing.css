@@ -89,5 +89,5 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
 .ollama-output-modal header b{font-size:13px}
 .ollama-output-modal header small{font-size:10px;color:var(--muted)}
 .ollama-output-modal header button{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
-.ollama-output-modal pre{margin:0;padding:17px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);font:11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
+.ollama-output-modal pre{margin:0;padding:17px;overflow:auto;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;color:var(--text);font:11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace}
 @media(max-width:650px){.ollama-live-heading{display:block}.ollama-live-stats{justify-content:flex-start;margin-top:8px}.ollama-output-backdrop{padding:9px}.ollama-output-modal{max-height:90vh}}

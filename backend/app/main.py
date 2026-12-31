@@ -352,13 +352,28 @@ async def startup():
         db.execute(text("UPDATE media_files SET status='queued', stage='queued', progress=0 WHERE status='processing'"))
         db.execute(text("UPDATE catalogs SET scan_status='interrupted', scan_error='Сканирование было прервано перезапуском приложения' WHERE scan_status='scanning'"))
         has_jobs = db.scalar(select(models.Job.id).where(models.Job.status == 'queued').limit(1))
+        # A previous process may have crashed after stage 7 committed but before
+        # the separate stage-8 queue and final archive grouping were dispatched.
+        has_completed_stage7 = db.scalar(
+            select(models.Job.id)
+            .join(models.MediaFile, models.MediaFile.id == models.Job.file_id)
+            .where(
+                models.Job.status == "completed",
+                models.MediaFile.status.in_(("completed", "processing", "error")),
+                models.MediaFile.analysis_fingerprint != "",
+                models.MediaFile.is_missing.is_(False),
+                models.MediaFile.is_hidden.is_(False),
+                models.MediaFile.media_type.in_(("image", "video")),
+            )
+            .limit(1)
+        )
         db.commit()
     await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
     visual_worker.start()
     nude_worker.start()
     face_worker.start(asyncio.get_running_loop())
-    if has_jobs:
+    if has_jobs or has_completed_stage7:
         processor.start()
     await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
     # A process restart may interrupt a large dependency download. The install

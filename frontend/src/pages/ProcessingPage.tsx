@@ -13,7 +13,7 @@ function formatEta(seconds:number){
  return `${hours} ч ${rest} мин`;
 }
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Пакетная генерация тематических групп',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Пакетная генерация тематических групп',stage_8_wait:'Этап 8/8 · распознавание лиц',stage_8_blocked:'Ошибка этапа 8/8',catalog_completed:'Обработка каталога завершена',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty,Stat}:any){
@@ -347,7 +347,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
  );
- const stageIsBlocked=current.stage==='stage_blocked';
+ const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked';
  const stageIsFailureContinue=current.stage==='stage_error_continue';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
  const stageIsQueueWait=current.stage==='stage_queue_wait';
@@ -382,7 +382,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
      : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
  const stageBadge=paused?'На паузе':stageIsBlocked?'Очередь заблокирована':stageIsFailureContinue?'Ошибка файла · очередь продолжается':stageIsRetryWait?'Ожидание повтора':stageIsQueueWait?'Ожидание следующего файла':stageIsBarrierWait?'Синхронизация этапа':stageIsCatalogCompleted?'Каталог обработан':stageIsOllama?'Ollama: проблема подключения':stageIsAi?'AI Worker активен':stageIsHash?'Hash Worker активен':'Ожидание';
- const stageBadgeClass=stageIsBlocked||stageIsFailureContinue?'error':paused||stageIsRetryWait||stageIsQueueWait||stageIsBarrierWait?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
+ const stageBadgeClass=stageIsBlocked||stageIsFailureContinue?'error':paused||stageIsRetryWait||stageIsQueueWait||stageIsBarrierWait||current.stage==='stage_8_wait'?'queued':(stageIsAi||stageIsHash)?'completed':'queued';
 
  const refreshStageSummary=async(catalogId:number)=>{
   setStageSummaryLoading(true);

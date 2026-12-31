@@ -33,6 +33,20 @@ def _strip_thinking_blocks(raw: str) -> str:
 
 
 
+def _stream_fragment_text(value) -> str:
+    """Preserve exact token whitespace; unlike ensure_str this must not normalize spaces."""
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        elif not isinstance(value, str):
+            value = str(value)
+        return value.replace("\x00", "")
+    except Exception:
+        return ""
+
+
 def ensure_str(value, default="", max_length=None) -> str:
     """Convert arbitrary LLM values to a bounded, readable string without raising."""
     try:
@@ -674,19 +688,22 @@ class OllamaService:
             "grouping": "grouping_thinking",
         }
         requested_thinking = (
-            bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
-            if thinking_override is None else bool(thinking_override)
+            False
+            if thinking_role in {"vision", "grouping", "summarization"}
+            else (
+                bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
+                if thinking_override is None else bool(thinking_override)
+            )
         )
         generation_options = dict(options) if isinstance(options, dict) else {}
         generation_options["temperature"] = 0.2
+        # Keep the KV cache within 4K context on every standard inference workload.
+        generation_options["num_ctx"] = 4096
         if thinking_role == "vision":
-            generation_options["num_ctx"] = 8192
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
-        else:
-            generation_options["num_ctx"] = int(ensure_float(
-                generation_options.get("num_ctx"), 2048, minimum=1024, maximum=8192
-            ))
+        if thinking_role in {"vision", "grouping", "summarization"}:
+            keep_alive = -1
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
@@ -756,8 +773,9 @@ class OllamaService:
 
         async def on_fragment(fragment: str, is_thinking: bool = False):
             nonlocal first_token_at
-            fragment = ensure_str(fragment)
-            if not fragment:
+            # Do not route stream tokens through ensure_str: a single space is meaningful.
+            fragment = _stream_fragment_text(fragment)
+            if fragment == "":
                 return
             if first_token_at is None:
                 first_token_at = time.monotonic()
@@ -811,14 +829,14 @@ class OllamaService:
                     if item.get("error"):
                         raise RuntimeError(ensure_str(item["error"], "Ollama stream returned an error", 2000))
                     if mode == "generate":
-                        await on_fragment(ensure_str(item.get("thinking")), True)
-                        await on_fragment(ensure_str(item.get("response")), False)
+                        await on_fragment(item.get("thinking"), True)
+                        await on_fragment(item.get("response"), False)
                     else:
                         message = item.get("message") or {}
                         if not isinstance(message, dict):
                             message = {"content": message}
-                        await on_fragment(ensure_str(message.get("thinking")), True)
-                        await on_fragment(ensure_str(message.get("content")), False)
+                        await on_fragment(message.get("thinking"), True)
+                        await on_fragment(message.get("content"), False)
 
                     if ensure_bool(item.get("done"), False):
                         stream_state["done"] = True
@@ -890,8 +908,8 @@ class OllamaService:
                     except (TypeError, ValueError, IndexError):
                         logger.warning("Ollama OpenAI stream returned malformed SSE data: %r", data[:500])
                         continue
-                    await on_fragment(ensure_str(delta.get("reasoning_content") or delta.get("thinking")), True)
-                    await on_fragment(ensure_str(delta.get("content")), False)
+                    await on_fragment(delta.get("reasoning_content") or delta.get("thinking"), True)
+                    await on_fragment(delta.get("content"), False)
                     if choice.get("finish_reason") is not None:
                         stream_state["done"] = True
                         stream_state["done_reason"] = ensure_str(choice.get("finish_reason"))
@@ -933,8 +951,14 @@ class OllamaService:
                         thinking_supported = await self._model_supports_thinking(client, selected_model)
                         thinking = requested_thinking and thinking_supported
                     if thinking_role == "vision":
-                        default_tokens = 2200 if thinking else 1200
-                        max_tokens = 2200 if thinking else 1200
+                        default_tokens = 780
+                        max_tokens = 800
+                    elif thinking_role == "grouping":
+                        default_tokens = 760
+                        max_tokens = 800
+                    elif thinking_role == "summarization":
+                        default_tokens = 700
+                        max_tokens = 800
                     else:
                         default_tokens = 512
                         max_tokens = 4096
@@ -952,11 +976,28 @@ class OllamaService:
                         think_mode=thinking,
                         num_predict=generation_options["num_predict"],
                     )
-                    if thinking_role == "vision" and thinking:
+                    if thinking_role == "vision":
                         system_prompt = (
-                            "Внутри блока <think> думай максимально сжато "
-                            "(не более 2–3 коротких предложений), не повторяйся "
-                            "и сразу выводи финальный JSON."
+                            "/no_think\n"
+                            "Отвечай СТРОГО на русском языке. Английские слова запрещены, "
+                            "кроме исходного текста вывесок и экранов в поле visible_text. "
+                            "Поле description — только плоская строка из 3–4 естественных "
+                            "предложений на русском языке, не объект и не массив. Поля tags "
+                            "и objects — только плоские массивы русских строк. visible_text "
+                            "сохраняй дословно на языке оригинала. Верни один валидный JSON-объект."
+                        )
+                    elif thinking_role == "grouping":
+                        system_prompt = (
+                            "/no_think\n"
+                            "Пиши названия, описания и ключевые слова групп строго на русском языке. "
+                            "Верни только валидный JSON без пояснений."
+                        )
+                    elif thinking_role == "summarization":
+                        system_prompt = (
+                            "/no_think\\n"
+                            "Составляй итоговую сводку строго на русском языке. "
+                            "Не добавляй сведения, которых нет во входных материалах. "
+                            "Верни только формат ответа, который запрошен в задании."
                         )
                     elif not thinking:
                         system_prompt = "/no_think"
@@ -1167,8 +1208,9 @@ class OllamaService:
             encoded = base64.b64encode(image_bytes).decode("ascii")
             del image_bytes
 
-            vision_thinking = bool(getattr(settings, "vision_thinking", False))
-            first_attempt_tokens = 2200 if vision_thinking else 1200
+            # Vision is deliberately non-thinking on bounded VRAM systems.
+            vision_thinking = False
+            first_attempt_tokens = 780
             self.trace(
                 "-> Прочитан Think Mode из актуальных runtime settings",
                 media_id=media_id,
@@ -1179,14 +1221,15 @@ class OllamaService:
             )
 
             base_prompt = (
-                "Проанализируй изображение для личного архива. Отвечай по-русски строго одним JSON-объектом. "
-                "Поля: description (живое содержательное описание в 3–5 предложениях: действие, передний и задний план, "
-                "обстановка, освещение/время суток/погода только если различимы, настроение, заметные детали одежды, техники "
-                "или интерьера и контекст происходящего), objects (массив из 3–8 коротких названий объектов без координат, "
-                "bbox_2d, position и числовых массивов), tags (6–12 точных поисковых тегов), scene (краткая тема сцены), "
+                "Проанализируй изображение для личного архива. Отвечай СТРОГО на русском языке одним JSON-объектом. "
+                "Использование английских слов запрещено, кроме дословного оригинального текста вывесок и экранов в visible_text. "
+                "description — строго плоская строка из 3–4 живых предложений на русском языке, НЕ объект и НЕ массив. "
+                "objects — плоский массив русских строк (3–8 коротких названий объектов, без координат, bbox_2d, position "
+                "и числовых массивов). tags — плоский массив русских строк (6–12 точных поисковых тегов). "
+                "Не вкладывай словари или массивы в description, tags или objects. scene — краткая тема сцены, "
                 "semantic_note (одна короткая фраза о месте, событии или теме для смысловой группировки архива), "
                 "media_type (один тип: скриншот, документ, портрет, пейзаж, мем, игровой скриншот, фото, видео), "
-                "visible_text (только уверенно читаемый текст), adult_content (true только при явной наготе/сексуальном "
+                "visible_text (только уверенно читаемый текст в оригинальной письменности, без перевода), adult_content (true только при явной наготе/сексуальном "
                 "контенте для взрослых; купальники, обычная одежда, медицинские/художественные изображения сами по себе "
                 "не считаются 18+), adult_confidence (число 0..1), adult_reason (коротко по-русски). "
                 "Не начинай описание с канцелярских фраз «На изображении представлено/видно». Не повторяй один объект "
@@ -1197,15 +1240,16 @@ class OllamaService:
             )
             compact_retry_instruction = (
                 "Предыдущая генерация оборвалась или вернула невалидный JSON. Сожми ответ без потери главного: "
-                "ровно 2 коротких предложения в description, не более 4 объектов (только названия, никаких координат "
-                "или position/bbox), 3–5 тегов и одна короткая semantic_note. Видимый текст оставь только если он "
+                "ровно 2 коротких предложения в description, не более 4 объектов (только русские названия, никаких координат "
+                "или position/bbox), 3–5 русских тегов и одна короткая semantic_note. description оставь плоской строкой, "
+                "objects/tags — плоскими массивами русских строк. Видимый текст оставь только если он "
                 "действительно читается. Не дублируй объекты. Верни только полный валидный JSON с закрывающей скобкой.\\n\\n"
             )
 
             for attempt in range(2):
                 is_retry = attempt == 1
                 prompt = (compact_retry_instruction + base_prompt) if is_retry else base_prompt
-                num_predict = (1200 if is_retry else first_attempt_tokens) if (not vision_thinking or is_retry) else first_attempt_tokens
+                num_predict = 700 if is_retry else first_attempt_tokens
                 attempt_context = {
                     "media_id": media_id,
                     "file_name": file_label,
@@ -1219,7 +1263,7 @@ class OllamaService:
                     media_id=media_id,
                     file_name=file_label,
                     attempt=f"{attempt + 1}/2",
-                    think_mode=False if is_retry else vision_thinking,
+                    think_mode=False,
                     num_predict=num_predict,
                     remaining_seconds=round(remaining_seconds(), 2),
                 )
@@ -1230,14 +1274,14 @@ class OllamaService:
                         [encoded],
                         options={
                             "temperature": 0.2,
-                            "num_ctx": 8192,
+                            "num_ctx": 4096,
                             "num_predict": num_predict,
                             "repeat_penalty": 1.25,
                             "repeat_last_n": 128,
                         },
                         thinking_role="vision",
                         stream_context=attempt_context,
-                        thinking_override=False if is_retry else None,
+                        thinking_override=False,
                         response_format="json",
                     ))
                     last_done_reason = attempt_context.get("done_reason")
@@ -1462,8 +1506,10 @@ class OllamaService:
         try:
             raw = await self.generate(
                 prompt, settings.vision_model, [encoded],
-                options={'temperature': 0.2, 'num_ctx': 8192, 'num_predict': 1200, 'repeat_penalty': 1.25, 'repeat_last_n': 128},
+                options={'temperature': 0.2, 'num_ctx': 4096, 'num_predict': 700, 'repeat_penalty': 1.25, 'repeat_last_n': 128},
                 thinking_role='vision',
+                thinking_override=False,
+                keep_alive=-1,
                 response_format="json",
             )
             data = self.parse_json(raw, strict=True)
@@ -1654,8 +1700,8 @@ class OllamaService:
         self.base = self.refresh_base()
         selected_model = ensure_str(model or getattr(settings, "chat_model", "") or settings.text_model)
         supplied_options = options if isinstance(options, dict) else {}
-        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **supplied_options}
-        chat_options["num_ctx"] = 2048
+        chat_options = {"temperature": 0.2, "num_ctx": 4096, "num_predict": 512, **supplied_options}
+        chat_options["num_ctx"] = 4096
         default_tokens = 1200 if think is True else 400 if think is False else 512
         max_tokens = 1500 if think is True else 400 if think is False else 512
         chat_options["num_predict"] = max(
