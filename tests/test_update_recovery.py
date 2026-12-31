@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from update_recovery import (
@@ -135,7 +136,7 @@ class LastKnownGoodTests(unittest.TestCase):
                     raise PermissionError("simulated state file lock")
                 return real_write(path, payload)
 
-            with unittest.mock.patch("update_recovery.write_json_atomic", side_effect=fail_only_state_file):
+            with mock.patch("update_recovery.write_json_atomic", side_effect=fail_only_state_file):
                 with self.assertRaises(PermissionError):
                     promote_last_good_snapshot(
                         second, root, service,
