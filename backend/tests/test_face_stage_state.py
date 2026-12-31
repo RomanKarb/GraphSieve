@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
 
-from app.services.face_stage import is_face_media_type, resolve_face_stage_status
+from app.services.face_stage import (
+    is_face_media_type,
+    resolve_face_stage_status,
+    should_requeue_face_scan,
+)
 
 
 class FaceStageMediaScopeTests(unittest.TestCase):
@@ -12,6 +16,16 @@ class FaceStageMediaScopeTests(unittest.TestCase):
         for media_type in ("audio", "music", "document", "", None, "unknown"):
             with self.subTest(media_type=media_type):
                 self.assertFalse(is_face_media_type(media_type))
+
+
+class FaceStageRetryPolicyTests(unittest.TestCase):
+    def test_only_cancelled_scan_jobs_are_automatically_requeued(self):
+        self.assertTrue(should_requeue_face_scan("cancelled", "pending"))
+        self.assertTrue(should_requeue_face_scan("cancelled", None))
+        self.assertFalse(should_requeue_face_scan("error", "failed"))
+        self.assertFalse(should_requeue_face_scan("error", "pending"))
+        self.assertFalse(should_requeue_face_scan("completed", "failed"))
+        self.assertFalse(should_requeue_face_scan("processing", "failed"))
 
 
 class FaceStageStatusTests(unittest.TestCase):
