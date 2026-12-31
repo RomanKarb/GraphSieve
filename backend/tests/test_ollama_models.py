@@ -768,7 +768,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 
-class LLMNormalizationAndRecoveryTests(unittest.TestCase):
+class LLMNormalizationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_description_dict_and_list_are_unwrapped_not_repr(self):
         self.assertEqual(ensure_str({"text": "  Окно ", "bbox": [1, 2]}), "Окно")
         self.assertEqual(ensure_str(["Красная машина", {"content": "во дворе"}]), "Красная машина во дворе")
@@ -843,7 +843,7 @@ class LLMNormalizationAndRecoveryTests(unittest.TestCase):
                 fallback_description="Файл street.jpg из Trips.",
             )
         kwargs = service.generate.await_args.kwargs
-        self.assertEqual(service.generate.await_args.args[1], "qwen2.5:7b-repair")
+        self.assertEqual(kwargs["model"], "qwen2.5:7b-repair")
         self.assertFalse(kwargs["thinking_override"])
         self.assertEqual(kwargs["options"]["num_ctx"], 8192)
         self.assertTrue(result["_recovered_by_chat"])
