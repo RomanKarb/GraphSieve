@@ -113,7 +113,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
   const configJson=useMemo(()=>{
     if(!info)return '';
     const server=transport==='sse'
-      ? {url:info.sse_url,transport:'sse'}
+      ? {url:info.sse_url}
       : {
           command:info.python_executable,
           args:['-m','app.mcp_server'],
@@ -136,7 +136,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       '',
       'Сначала проверь существующую конфигурацию MCP-клиента. Добавь сервер с именем "graphsieve", не удаляя остальные серверы.',
       'Вариант SSE для mcp.json:',
-      JSON.stringify({mcpServers:{graphsieve:{url:info.sse_url,transport:'sse'}}},null,2),
+      JSON.stringify({mcpServers:{graphsieve:{url:info.sse_url}}},null,2),
       '',
       'Вариант локального stdio для mcp.json:',
       JSON.stringify({mcpServers:{graphsieve:{command:info.python_executable,args:['-m','app.mcp_server'],env:{PYTHONPATH:info.backend_root}}}},null,2),
