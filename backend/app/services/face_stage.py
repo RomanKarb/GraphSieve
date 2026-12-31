@@ -37,3 +37,11 @@ def should_requeue_face_scan(scan_status: object, stage_status: object = None) -
     if scan_state == "error" or stage_state == "failed":
         return False
     return scan_state == "cancelled"
+
+
+def face_observation_key(file_id: int, frame_time: float | None) -> tuple[int, int | None]:
+    """Stable identity for a unique still image or sampled video frame."""
+    return (
+        int(file_id),
+        None if frame_time is None else int(round(float(frame_time) * 1000)),
+    )
