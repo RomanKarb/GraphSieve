@@ -1626,9 +1626,15 @@ def rebuild_visual_index(actor:User=Depends(require_admin)):
         raise HTTPException(409,'Сначала включи SigLIP в настройках.')
     from app.workers.visual_worker import visual_worker
     try:
-        import torch, transformers  # noqa: F401
+        import torch, transformers, sentencepiece  # noqa: F401
+        import google.protobuf  # noqa: F401
     except Exception:
-        raise HTTPException(409,'Не установлены PyTorch и Transformers. Установи backend/requirements-advanced.txt и подходящую CUDA-сборку PyTorch.')
+        raise HTTPException(
+            409,
+            'Для SigLIP нужны PyTorch, Transformers, SentencePiece и Protobuf. '
+            'Установи модуль «SigLIP» в разделе «Модули» или выполни '
+            'python -m pip install -r backend/requirements.txt; затем перезапусти GraphSieve.',
+        )
     try: count=visual_worker.enqueue_all()
     except Exception as exc: raise HTTPException(503,f'Не удалось поставить визуальный индекс в очередь: {exc}')
     return {'queued':count,'message':f'В очередь визуальных эмбеддингов добавлено: {count}'}
@@ -1641,10 +1647,20 @@ def processing_capabilities(actor:User=Depends(require_user)):
     try: resources=scheduler.snapshot().__dict__
     except Exception as exc: resources={'error':str(exc)}
     optional={}
-    for module in ('scenedetect','imagehash','nudenet','transformers','torch'):
+    optional_imports = {
+        'scenedetect': 'scenedetect',
+        'imagehash': 'imagehash',
+        'nudenet': 'nudenet',
+        'transformers': 'transformers',
+        'torch': 'torch',
+        'sentencepiece': 'sentencepiece',
+        'protobuf': 'google.protobuf',
+    }
+    for label, module in optional_imports.items():
         try:
-            __import__(module); optional[module]=True
-        except Exception: optional[module]=False
+            __import__(module); optional[label]=True
+        except Exception:
+            optional[label]=False
     return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
             'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
                         'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
