@@ -238,7 +238,11 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     """Manually restore a preserved pre-update snapshot after an interrupted rollback."""
     root = root.resolve()
     service_dir = service_dir.resolve()
-    handoff_file = service_dir / "update-handoff.json"
+    handoff_candidates = [
+        service_dir / "update-handoff.json",
+        service_dir / "rollback-handoff.json",
+    ]
+    handoff_file = next((candidate for candidate in handoff_candidates if candidate.is_file()), handoff_candidates[0])
 
     # Never overwrite files while the supervisor or its watchdog is still running.
 
@@ -322,19 +326,49 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
             "completed_at": completed_at,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    for name in ("update.request", "update.json", "update.json.tmp", "manager.pid", "watchdog.pid"):
+    for name in (
+        "update.request", "update.json", "update.json.tmp",
+        "rollback.request", "manager.pid", "watchdog.pid",
+    ):
         (service_dir / name).unlink(missing_ok=True)
 
+    snapshot_previous_version = str(snapshot.get("previous_version") or installed_version)
+    snapshot_server_version = str(snapshot.get("server_version") or "")
     write_update_result(service_dir, {
         "status": "rolled_back",
         "version": attempted_version,
         "installed_version": installed_version,
+        "previous_version": snapshot_previous_version,
+        "attempted_version": attempted_version,
+        "server_version": snapshot_server_version,
         "attempt_id": attempt_id,
-        "message": f"Предыдущая версия {installed_version} восстановлена вручную из резервного снимка.",
+        "rollback_completed": True,
+        "message": f"После прерванного обновления восстановлена рабочая версия {installed_version}. База данных, каталоги и оригиналы медиа не изменялись.",
         "completed_at": completed_at,
     }, log)
+    update_state_path = service_dir / "update-state.json"
+    update_state = read_update_result = None
+    try:
+        update_state = json.loads(update_state_path.read_text(encoding="utf-8"))
+        if not isinstance(update_state, dict):
+            update_state = {}
+    except (OSError, ValueError):
+        update_state = {}
+    update_state.update({
+        "installed_version": installed_version,
+        "previous_version": snapshot_previous_version,
+        "attempted_version": attempted_version,
+        "server_version": snapshot_server_version,
+        "last_checked_server_version": snapshot_server_version,
+        "last_update_status": "rolled_back",
+        "rollback_pending": False,
+        "rollback_offer": None,
+        "last_attempt_id": attempt_id,
+        "last_repair_at": completed_at,
+    })
+    write_json_atomic(update_state_path, update_state)
     state_path = service_dir / "state.json"
-    temporary_state = state_path.with_suffix(".json.tmp")
+    temporary_state = state_path.with_name(state_path.name + f".{time.time_ns()}.tmp")
     temporary_state.write_text(json.dumps({
         "running": False,
         "recovered_previous_version": True,
