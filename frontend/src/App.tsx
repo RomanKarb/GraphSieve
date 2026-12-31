@@ -35,6 +35,9 @@ function AppShell(){
   const updateDisconnectedRef=useRef(false);
   const updateVerificationRef=useRef(false);
   const updateReloadTimerRef=useRef<number|undefined>(undefined);
+  const updateAttemptStorageKey='graphsieve:update-active-attempt';
+  const rememberUpdateAttempt=(attemptId:string)=>{try{if(attemptId)window.sessionStorage.setItem(updateAttemptStorageKey,attemptId)}catch{}};
+  const isCurrentTabUpdate=(value:any)=>{try{const active=window.sessionStorage.getItem(updateAttemptStorageKey);return !!active&&(active==='pending'||!value?.attempt_id||active===String(value.attempt_id))}catch{return false}};
   const [mobile,setMobile]=useState(false);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
   const [query,setQuery]=useState('');
@@ -69,17 +72,19 @@ function AppShell(){
   const finishDialog=(value:any)=>{dialog?.resolve(value);setDialog(null);setDialogValue('')};
   useEffect(()=>{const handler=(event:any)=>{setDialog(event.detail);setDialogValue('')};window.addEventListener('rosh:dialog-request',handler);return()=>window.removeEventListener('rosh:dialog-request',handler)},[]);
   const showUpdateCompleted=(lastUpdate:any)=>{
-    if(!lastUpdate||lastUpdate.status!=='completed')return;
+    if(!lastUpdate||lastUpdate.status!=='completed'||!isCurrentTabUpdate(lastUpdate))return;
     const activeAttempt=updateFlowRef.current.attemptId;
     if(activeAttempt&&lastUpdate.attempt_id&&activeAttempt!==lastUpdate.attempt_id)return;
     const key='graphsieve:update-complete:'+String(lastUpdate.attempt_id||lastUpdate.version||'unknown')+':'+String(lastUpdate.completed_at||'');
     try{
       if(window.sessionStorage.getItem(key)==='shown'){
+        if(updateFlowRef.current.status==='complete'&&updateFlowRef.current.attemptId===String(lastUpdate.attempt_id||''))return;
         const idle={status:'idle',version:'',message:'',attemptId:''};
         setUpdateFlow(idle);updateFlowRef.current=idle;
         return;
       }
       window.sessionStorage.setItem(key,'shown');
+      window.sessionStorage.removeItem(updateAttemptStorageKey);
     }catch{}
     const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.',attemptId:lastUpdate.attempt_id||activeAttempt||''};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
@@ -109,6 +114,7 @@ function AppShell(){
     setUpdateFlow(next);updateFlowRef.current=next;
   };
   const showUpdateRestored=(lastUpdate:any)=>{
+    if(!isCurrentTabUpdate(lastUpdate))return;
     const key='graphsieve:update-restored:'+String(lastUpdate?.attempt_id||lastUpdate?.version||'unknown')+':'+String(lastUpdate?.completed_at||'');
     try{
       if(window.sessionStorage.getItem(key)==='shown'){
@@ -117,6 +123,7 @@ function AppShell(){
         return;
       }
       window.sessionStorage.setItem(key,'shown');
+      window.sessionStorage.removeItem(updateAttemptStorageKey);
     }catch{}
     const next={
       status:'recovered',
@@ -138,6 +145,7 @@ function AppShell(){
       if(value?.type==='update.installing'){
         if(!user)return;
         const eventAttempt=String(value.attempt_id||'');
+        rememberUpdateAttempt(eventAttempt||'pending');
         const next={
           status:'installing',
           version:value.version||'',
@@ -230,6 +238,7 @@ function AppShell(){
       const last=value.last_update;
       const progress=value.update_progress;
       if(progress&&['installing','rolling_back'].includes(String(progress.status||''))){
+        rememberUpdateAttempt(String(progress.attempt_id||'pending'));
         const next={
           status:'installing',
           version:progress.version||last?.version||'',
@@ -258,6 +267,7 @@ function AppShell(){
       const progress=value?.update_progress;
       const status=String(progress?.status||'');
       if(progress&&['installing','rolling_back'].includes(status)){
+        rememberUpdateAttempt(String(progress.attempt_id||'pending'));
         const current=updateFlowRef.current;
         if(current.attemptId&&current.attemptId!=='pending'&&current.attemptId!==String(progress.attempt_id||''))return;
         const next={
@@ -290,11 +300,13 @@ function AppShell(){
   const applyServerRollback=async()=>{
     const offer=rollbackOffer;
     if(!offer||!user||!['owner','admin'].includes(user.role))return;
+    rememberUpdateAttempt('pending');
     const next={status:'installing',version:offer.restore_version||'',message:'Останавливаю службы и восстанавливаю сохранённую рабочую версию…',attemptId:'pending'};
     setRollbackOffer(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
       const result=await api.applyServerRollback(String(offer.restore_version||''));
       const accepted={...next,version:result.restore_version||next.version,attemptId:result.attempt_id||'',message:result.message||'Откат принят. Проверяю запуск восстановленной версии…'};
+      rememberUpdateAttempt(accepted.attemptId||'pending');
       setUpdateFlow(accepted);updateFlowRef.current=accepted;
     }catch(error:any){
       const failed={status:'failed',version:offer.restore_version||'',installedVersion:offer.installed_version||'unknown',previousVersion:offer.restore_version||'unknown',attemptedVersion:offer.attempted_version||'unknown',serverVersion:offer.server_version||'unknown',message:error.message||'Не удалось запустить безопасный откат.',errorLog:[]};
@@ -304,6 +316,7 @@ function AppShell(){
   const startUpdate=async(manifest:any=null)=>{
     if(!user||!['owner','admin'].includes(user.role))return;
     const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
+    rememberUpdateAttempt('pending');
     const next={status:'installing',version,message:'Готовлю обновление и отдельный канал прогресса…',attemptId:'pending',progress:null,statusWs:null};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
@@ -317,7 +330,9 @@ function AppShell(){
         statusWs:result.update_status_ws||null,
       };
       setUpdateFlow(accepted);updateFlowRef.current=accepted;
+      rememberUpdateAttempt(accepted.attemptId||'pending');
     }catch(e:any){
+      try{window.sessionStorage.removeItem(updateAttemptStorageKey)}catch{}
       const failed={status:'failed',version,message:e.message||'Не удалось запустить обновление.',attemptId:''};
       setUpdateFlow(failed);updateFlowRef.current=failed;
     }
@@ -482,6 +497,7 @@ function AppShell(){
     if(updateFlow.status==='failed'&&updateFlow.attemptId&&['owner','admin'].includes(user.role)){
       try{await api.dismissUpdateDiagnostics(updateFlow.attemptId)}catch{}
     }
+    try{window.sessionStorage.removeItem(updateAttemptStorageKey)}catch{}
     const idle={status:'idle',version:'',message:'',attemptId:''};
     setUpdateFlow(idle);updateFlowRef.current=idle;
   };
@@ -579,6 +595,11 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
   const [socketConnected,setSocketConnected]=useState(false);
   const [clockNow,setClockNow]=useState(Date.now());
   const socketConfig=flow.statusWs||null;
+  useEffect(()=>{
+    const previousOverflow=document.body.style.overflow;
+    document.body.style.overflow='hidden';
+    return()=>{document.body.style.overflow=previousOverflow};
+  },[]);
   useEffect(()=>setProgress(flow.progress||null),[flow.progress]);
   useEffect(()=>{
     if(flow.status!=='installing'||!socketConfig?.port||!socketConfig?.token){
@@ -678,8 +699,6 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
       ?Math.max(0,Math.min(100,Number(progress.progress_percent)))
       :null
   );
-  const progressUpdatedAt=progress?.updated_at?Date.parse(progress.updated_at):0;
-  const progressAgeSeconds=progressUpdatedAt>0?Math.max(0,(clockNow-progressUpdatedAt)/1000):null;
   const startedAt=progress?.started_at?Date.parse(progress.started_at):0;
   const elapsedSeconds=startedAt>0?Math.max(0,Math.floor((clockNow-startedAt)/1000)):null;
   const elapsedLabel=elapsedSeconds==null?'':elapsedSeconds<60
@@ -697,22 +716,31 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     'Сохрани .runtime/service/service.log и backend.log. Если службы не запускаются, восстановление нужно продолжить из резервной копии.',
   ];
   return <div
-    role="status"
-    aria-live="polite"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Состояние обновления GraphSieve"
+    tabIndex={-1}
+    onKeyDown={(event:any)=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation()}}}
     style={{
       position:'fixed',
-      top:14,
-      right:14,
+      inset:0,
       zIndex:12000,
-      width:'min(440px, calc(100vw - 28px))',
-      pointerEvents:'none',
+      display:'grid',
+      placeItems:'center',
+      padding:16,
+      background:'rgba(3,6,12,.76)',
+      backdropFilter:'blur(9px)',
+      WebkitBackdropFilter:'blur(9px)',
+      pointerEvents:'auto',
+      overscrollBehavior:'contain',
     }}
   >
     <section
       className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`}
       style={{
         pointerEvents:'auto',
-        maxHeight:'min(72vh, 640px)',
+        width:'min(640px, calc(100vw - 32px))',
+        maxHeight:'min(88vh, 760px)',
         overflowY:'auto',
         padding:16,
         borderRadius:18,
@@ -749,10 +777,9 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
         <p style={{fontSize:12,margin:'9px 0 0',opacity:.88}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
         <div style={{display:'flex',justifyContent:'space-between',gap:8,flexWrap:'wrap',marginTop:8}}>
           <small style={{opacity:.72}}>{elapsedLabel}</small>
-          <small style={{color:socketConnected?'#22c55e':'#f59e0b'}}>{socketConnected?'Общий WebSocket подключён':'Подключаю канал обновления…'}</small>
+          <small style={{color:socketConnected?'#22c55e':'#f59e0b'}}>{socketConnected?'Канал обновлений подключён':'Канал обновлений переподключается…'}</small>
         </div>
         {progressDetail&&<small style={{display:'block',marginTop:7,opacity:.7,overflowWrap:'anywhere'}}>{progressDetail}</small>}
-        {progressAgeSeconds!=null&&progressAgeSeconds>15&&<small style={{display:'block',marginTop:7,color:'#f59e0b'}}>Нет новых сообщений {Math.floor(progressAgeSeconds)} с. Проверяю heartbeat updater’а.</small>}
       </>}
       {failed&&<>
         <p style={{fontSize:13,margin:'12px 0 4px'}}>{flow.message||'Обновление не завершилось.'}</p>
