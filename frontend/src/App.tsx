@@ -684,6 +684,29 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
   },[flow.status,flow.attemptId,socketConfig?.port,socketConfig?.token,socketConfig?.path]);
   useEffect(()=>{
     if(flow.status!=='installing')return;
+    let disposed=false;
+    let timer:number|undefined;
+    const poll=async()=>{
+      try{
+        const value=await api.updateProgress();
+        const latest=value?.update_progress;
+        const latestAttempt=String(latest?.attempt_id||'');
+        if(latest&&(!flow.attemptId||flow.attemptId==='pending'||latestAttempt===flow.attemptId)){
+          setProgress(latest);
+          onProgress?.(latest);
+        }
+      }catch{}
+      if(!disposed)timer=window.setTimeout(poll,socketConnected?6000:1400);
+    };
+    void poll();
+    return()=>{
+      disposed=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+    };
+  },[flow.status,flow.attemptId,socketConnected]);
+
+  useEffect(()=>{
+    if(flow.status!=='installing')return;
     const timer=window.setInterval(()=>setClockNow(Date.now()),1000);
     return()=>window.clearInterval(timer);
   },[flow.status]);
