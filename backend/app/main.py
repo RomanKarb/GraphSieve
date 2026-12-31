@@ -113,14 +113,14 @@ def migrate_existing_database():
             'message': "TEXT DEFAULT ''", 'attempts': 'INTEGER DEFAULT 0',
             'recovery_status': "VARCHAR(24) DEFAULT 'pending'", 'recovery_message': "TEXT DEFAULT ''",
             'started_at': 'DATETIME', 'completed_at': 'DATETIME',
-            'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+            'updated_at': 'DATETIME',
         },
         'analytics_settings': {
             'enabled': 'BOOLEAN DEFAULT 1', 'collect_performance': 'BOOLEAN DEFAULT 1',
             'collect_hardware': 'BOOLEAN DEFAULT 1', 'upload_enabled': 'BOOLEAN DEFAULT 0',
             'hardware_profile': "TEXT DEFAULT '{}'", 'hardware_key': "VARCHAR(64) DEFAULT 'local'",
             'hardware_updated_at': 'DATETIME',
-            'created_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+            'created_at': 'DATETIME',
             'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
         },
         'processing_analytics_buckets': {
@@ -147,6 +147,23 @@ def migrate_existing_database():
             for name, declaration in columns.items():
                 if name not in existing:
                     conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}'))
+        # SQLite does not allow non-constant defaults such as CURRENT_TIMESTAMP
+        # in ALTER TABLE ADD COLUMN. Backfill additive timestamp columns explicitly.
+        timestamp_backfills = {
+            'processing_stage_records': ('updated_at',),
+            'analytics_settings': ('created_at', 'updated_at'),
+            'processing_analytics_buckets': ('updated_at',),
+            'face_scan_jobs': ('created_at', 'updated_at'),
+        }
+        for table, columns in timestamp_backfills.items():
+            if table not in inspect(conn).get_table_names():
+                continue
+            available = {column['name'] for column in inspect(conn).get_columns(table)}
+            for column in columns:
+                if column in available:
+                    conn.execute(text(
+                        f'UPDATE {table} SET {column}=CURRENT_TIMESTAMP WHERE {column} IS NULL'
+                    ))
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
         # through triggers; a new index is populated once from the existing archive.
         try:
