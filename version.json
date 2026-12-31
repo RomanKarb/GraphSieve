@@ -1,9 +1,9 @@
 {
-  "version": "0.15.50",
+  "version": "0.15.51",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-31T17:55:45.263Z",
-  "release_notes": "Исправлена синхронизация живого обновления между устройствами. Событие update.installing теперь передаёт всем авторизованным клиентам общий защищённый WebSocket updater; после F5 клиент восстанавливает подключение через authenticated progress endpoint. Основной источник прогресса — WebSocket, REST используется только при переподключении. Обновление показывает компактную панель и не размонтирует сайт/навигацию. Автообновление использует тот же live-канал. Исправлен handoff: перед запуском новой версии останавливаются все оставшиеся watchdog/manager процессы этой установки; health-check проверяет PID, свежий heartbeat, API и frontend и журналирует флаги состояния. Стабильность проверяется непрерывно.",
+  "published_at": "2027-01-01T00:00:00Z",
+  "release_notes": "Исправлено зависание обновления на 98%: увеличено безопасное окно запуска API/frontend с живым прогрессом; окно установки блокирует интерфейс; убраны повторные перезагрузки при открытии страницы.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
