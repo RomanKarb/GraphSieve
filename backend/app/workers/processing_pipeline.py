@@ -2099,10 +2099,15 @@ class ProcessingPipelineMixin:
                     parent_root = os.path.normcase(os.path.abspath(str(selected_root.path or ""))) if selected_root else ""
                     for child in db.scalars(select(Catalog).where(
                         Catalog.enabled.is_(True),
-                        Catalog.parent_catalog_id == int(catalog_id),
+                        Catalog.id != int(catalog_id),
                     )).all():
                         child_root = os.path.normcase(os.path.abspath(str(child.path or "")))
                         if not child_root or child_root == parent_root:
+                            continue
+                        try:
+                            if os.path.commonpath((child_root, parent_root)) != parent_root:
+                                continue
+                        except (OSError, ValueError):
                             continue
                         query = query.where(MediaFile.path != child_root)
                         for separator in {os.sep, "/", "\\\\"}:
