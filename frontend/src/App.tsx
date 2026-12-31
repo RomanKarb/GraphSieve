@@ -44,6 +44,52 @@ function AppShell(){
   const waitForServiceRestart=async()=>{let wentOffline=false;for(let i=0;i<360;i++){await new Promise(r=>window.setTimeout(r,500));try{const state=await api.service();if(wentOffline&&state?.running!==false){window.location.reload();return}}catch{wentOffline=true}}notify('Служба не вернулась после обновления. Проверь .runtime\\service\\service.log')};
   useEffect(()=>{const handler=(event:any)=>{const value=event.detail||null;setUpdateNotice(value)};window.addEventListener('rosh:update-event',handler);return()=>window.removeEventListener('rosh:update-event',handler)},[]);
   useEffect(()=>{let timer:number|undefined;const handler=(event:any)=>{const value=event.detail||null;if(value.state==='complete'&&value.updated_at&&Date.now()/1000-value.updated_at>12){setInitNotice(null);return}setInitNotice(value);window.clearTimeout(timer);if(value.state==='complete')timer=window.setTimeout(()=>setInitNotice(null),8000)};window.addEventListener('rosh:system-initialization',handler);return()=>{window.clearTimeout(timer);window.removeEventListener('rosh:system-initialization',handler)}},[]);
+  useEffect(()=>{
+    if(!user)return;
+    const lastSent=new Map<string,number>();
+    const describe=(value:any):string=>{
+      if(value instanceof Error)return value.stack||value.message;
+      if(typeof value==='string')return value;
+      try{const json=JSON.stringify(value);return json===undefined?String(value):json}catch{return String(value)}
+    };
+    const report=(level:'warning'|'error'|'critical'|'crash',event:string,message:string,stack='')=>{
+      const text=String(message||'Browser diagnostic without a message').slice(0,7000);
+      const key=level+':'+text.slice(0,240);
+      const now=Date.now();
+      if(now-(lastSent.get(key)||0)<5000)return;
+      if(lastSent.size>250)lastSent.clear();
+      lastSent.set(key,now);
+      void api.reportFrontendLog({level,event,message:text,stack:String(stack||'').slice(0,10000)}).catch(()=>{});
+    };
+    const onWindowError=(event:ErrorEvent)=>{
+      report('error','window.error',event.message||'Uncaught browser error',event.error instanceof Error?event.error.stack||'':'');
+    };
+    const onUnhandledRejection=(event:PromiseRejectionEvent)=>{
+      const reason=event.reason;
+      report('error','unhandledrejection',describe(reason),reason instanceof Error?reason.stack||'':'');
+    };
+    const originalWarn=console.warn.bind(console);
+    const originalError=console.error.bind(console);
+    const wrappedWarn=(...args:any[])=>{
+      originalWarn(...args);
+      report('warning','console.warn',args.map(describe).join(' '));
+    };
+    const wrappedError=(...args:any[])=>{
+      originalError(...args);
+      const first=args.find(value=>value instanceof Error);
+      report('error','console.error',args.map(describe).join(' '),first instanceof Error?first.stack||'':'');
+    };
+    window.addEventListener('error',onWindowError);
+    window.addEventListener('unhandledrejection',onUnhandledRejection);
+    console.warn=wrappedWarn;
+    console.error=wrappedError;
+    return()=>{
+      window.removeEventListener('error',onWindowError);
+      window.removeEventListener('unhandledrejection',onUnhandledRejection);
+      if(console.warn===wrappedWarn)console.warn=originalWarn;
+      if(console.error===wrappedError)console.error=originalError;
+    };
+  },[user?.id]);
   useEffect(()=>{if(!user)return;api.updateSettings().then((value:any)=>{if(value.available_update){window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}))}}).catch(()=>{})},[user]);
   const startUpdate=async()=>{try{const result=await api.applyUpdate();setUpdateNotice({type:'update.installing',version:result.version,release_notes:result.message});notify(result.message||'Обновление запущено');void waitForServiceRestart()}catch(e:any){notify(e.message||'Не удалось запустить обновление')}};
   useEffect(()=>{document.title=`${activePageTitle(page)} · GraphSieve`},[page]);
