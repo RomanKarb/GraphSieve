@@ -142,6 +142,13 @@ class ProcessingPipelineMixin:
         stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         label = stage_label or default_label
         job = db.get(Job, job_id)
+        previous = self.current or {}
+        same_file = int(previous.get("job_id") or 0) == int(job_id)
+        new_stage_entry = (
+            not same_file
+            or int(previous.get("stage_index") or 0) != stage_index
+            or not previous.get("stage_started_at")
+        )
         def finish_record(record):
             if record and record.status in {"pending", "processing"} and record.started_at:
                 elapsed = max(0.0, (now - record.started_at).total_seconds())
@@ -217,7 +224,7 @@ class ProcessingPipelineMixin:
                     record.attempts = max(1, int(record.attempts or 0))
                 record.status = record_status
                 record.message = label
-                if record_status != "processing" or record.started_at is None:
+                if record_status != "processing" or record.started_at is None or new_stage_entry:
                     record.started_at = now
                 record.completed_at = now if record_status in {"skipped", "failed"} else None
         media.stage = stage
@@ -227,27 +234,16 @@ class ProcessingPipelineMixin:
             job.updated_at = now
             job.heartbeat_at = now
             job.lease_until = now + timedelta(minutes=15)
-        previous = self.current or {}
-        same_file = int(previous.get("job_id") or 0) == int(job_id)
         stage_record = db.scalar(select(ProcessingStageRecord).where(
             ProcessingStageRecord.job_id == job_id,
             ProcessingStageRecord.stage_index == stage_index,
         )) if stage != "completed" else None
-        # Recover file start from the durable stage-1 journal after worker/API restarts.
-        # The in-memory current payload is only a cache and may be empty after a restart.
-        file_start_record = db.scalar(select(ProcessingStageRecord).where(
-            ProcessingStageRecord.job_id == job_id,
-            ProcessingStageRecord.stage_index == 1,
-        ))
-        durable_file_started_at = (
-            file_start_record.started_at.timestamp()
-            if file_start_record and file_start_record.started_at
-            else (job.created_at.timestamp() if job and job.created_at else now.timestamp())
-        )
+        # Timers describe this live worker run, not the age of a persisted Job
+        # or an old stage-1 record from a previous attempt.
         file_started_at = (
             previous.get("file_started_at")
             if same_file and previous.get("file_started_at")
-            else durable_file_started_at
+            else now.timestamp()
         )
         stage_started_at = (
             previous.get("stage_started_at")
