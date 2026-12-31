@@ -146,3 +146,14 @@ class PytorchCudaStackTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+
+def test_siglip_module_declares_and_installs_sentencepiece_and_protobuf():
+    meta = modules.MODULES['siglip']
+    assert 'sentencepiece' in meta['imports']
+    assert 'google.protobuf' in meta['imports']
+    assert 'sentencepiece>=0.2.0,<1' in meta['packages']
+    assert 'protobuf>=4.25.3,<7' in meta['packages']
+    assert 'sentencepiece>=0.2.0,<1' in modules.PIP_ALLOWLIST
+    assert 'protobuf>=4.25.3,<7' in modules.PIP_ALLOWLIST
