@@ -15,6 +15,8 @@ from app.services.ai import (
     VisionAnalysisError,
     _ollama_inference_slot,
     _OLLAMA_INFERENCE_LOCK,
+    ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
+    normalize_llm_payload,
 )
 from app.services.modules import normalize_ollama_base_url, check_ollama_connection
 
@@ -762,6 +764,65 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_complete_json_object('ordinary text'))
 
 
+
+
+class LLMNormalizationAndRecoveryTests(unittest.TestCase):
+    def test_description_dict_and_list_are_unwrapped_not_repr(self):
+        self.assertEqual(ensure_str({"text": "  Окно ", "bbox": [1, 2]}), "Окно")
+        self.assertEqual(ensure_str(["Красная машина", {"content": "во дворе"}]), "Красная машина во дворе")
+
+    def test_tags_and_objects_accept_csv_and_nested_object_arrays(self):
+        self.assertEqual(
+            ensure_list_of_str("кошка, собака; дерево"),
+            ["кошка", "собака", "дерево"],
+        )
+        self.assertEqual(
+            ensure_list_of_str([{"name": "кошка", "bbox": [0, 1]}, {"label": {"text": "машина"}}, None]),
+            ["кошка", "машина"],
+        )
+
+    def test_normalize_payload_handles_null_wrong_types_and_numeric_strings(self):
+        normalized = normalize_llm_payload({
+            "description": {"text": "Семья в парке"},
+            "tags": "люди, парк, деревья",
+            "objects": "люди, скамейка",
+            "adult_content": {"value": "false"},
+            "adult_confidence": {"score": "0,87"},
+            "semantic_note": ["летняя прогулка", "городской парк"],
+        })
+        self.assertEqual(normalized["description"], "Семья в парке")
+        self.assertEqual(normalized["tags"], ["люди", "парк", "деревья"])
+        self.assertEqual(normalized["objects"], ["люди", "скамейка"])
+        self.assertFalse(normalized["adult_content"])
+        self.assertAlmostEqual(normalized["adult_confidence"], 0.87)
+        self.assertEqual(normalized["semantic_note"], "летняя прогулка городской парк")
+
+    def test_invalid_boolean_and_float_values_fall_back_safely(self):
+        self.assertFalse(ensure_bool({"unexpected": "maybe"}))
+        self.assertEqual(ensure_float({"unexpected": object()}, 0.25), 0.25)
+        self.assertEqual(ensure_float("nan", 0.0, 0.0, 1.0), 0.0)
+        self.assertEqual(ensure_float("2.7", 0.0, 0.0, 1.0), 1.0)
+
+    def test_parser_extracts_markdown_wrapped_json_with_extra_text(self):
+        parsed = OllamaService.parse_json(
+            "ответ модели:\\n```json\\n{\"description\": {\"text\": \"Дом\"}, \"tags\": \"дом, улица\"}\\n```"
+        )
+        self.assertEqual(parsed["description"], "Дом")
+        self.assertEqual(parsed["tags"], ["дом", "улица"])
+        self.assertEqual(parsed["_parse_quality"], "complete")
+
+    def test_parser_repairs_truncated_json_tail_and_unescaped_quotes(self):
+        parsed = OllamaService.parse_json(
+            '{\"description\":\"Он сказал \"Привет\" и ушёл\",\"tags\":[\"диалог\",\"люди\"],'
+        )
+        self.assertIn("Привет", parsed["description"])
+        self.assertEqual(parsed["tags"], ["диалог", "люди"])
+        self.assertIn(parsed["_parse_quality"], {"repaired", "regex", "partial"})
+
+    def test_parser_degrades_plain_text_without_raising(self):
+        parsed = OllamaService.parse_json("Уличная фотография с автомобилем и людьми.")
+        self.assertIn("автомобилем", parsed["description"])
+        self.assertEqual(parsed["_parse_quality"], "partial")
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):
