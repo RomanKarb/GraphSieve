@@ -1156,6 +1156,12 @@ class Processor(ProcessingPipelineMixin):
                                     status="failed",
                                     message=error_text,
                                     attempts=3 if deterministic_worker_bug else 1,
+                                    recovery_status="failed" if deterministic_worker_bug else "pending",
+                                    recovery_message=(
+                                        "Автовосстановление отключено: обнаружена ошибка кода NameError. "
+                                        "Исправь worker и повтори только этот этап."
+                                        if deterministic_worker_bug else ""
+                                    ),
                                     started_at=datetime.utcnow(),
                                     completed_at=datetime.utcnow(),
                                 )
@@ -1166,6 +1172,11 @@ class Processor(ProcessingPipelineMixin):
                                 stage_record.message = error_text
                                 if deterministic_worker_bug:
                                     stage_record.attempts = max(3, int(stage_record.attempts or 0))
+                                    stage_record.recovery_status = "failed"
+                                    stage_record.recovery_message = (
+                                        "Автовосстановление отключено: обнаружена ошибка кода NameError. "
+                                        "Исправь worker и повтори только этот этап."
+                                    )
                                 stage_record.completed_at = datetime.utcnow()
                             db.commit()
                             retryable = stage_attempts < 3
