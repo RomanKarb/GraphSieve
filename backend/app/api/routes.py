@@ -918,8 +918,16 @@ def get_update_settings():
             available = candidate
     except Exception:
         pass
+    last_update = None
+    try:
+        candidate_result = json.loads((_service_dir() / "update-result.json").read_text(encoding="utf-8"))
+        if isinstance(candidate_result, dict) and candidate_result.get("status"):
+            last_update = candidate_result
+    except Exception:
+        pass
     return {"settings": preferences, "current_version": current.get("version", "unknown"),
             "current_release_notes": current.get("release_notes", ""),
+            "last_update": last_update,
             "available_update": available, "check_interval_hours": 1,
             "source": "github.com/RomanKarb/GraphSieve"}
 
