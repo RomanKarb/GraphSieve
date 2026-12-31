@@ -4674,7 +4674,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "current": face_current,
         "error_samples": [],
     })
-    stage_output.append(_archive_album_stage_projection(db, catalog_id, total))
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
 
     return {
         "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
