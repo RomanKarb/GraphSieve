@@ -17,6 +17,7 @@ from app.services.processing_scope import processing_scope, catalog_path_filter,
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import persist_face_detections
 from app.services.modules import module_registry
+from app.services.analytics import record_operation, record_operation_in_session
 from app.services.ai import (
     ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
     normalize_llm_payload, fallback_media_description, fallback_media_tags,
@@ -126,11 +127,34 @@ _STAGE_PROGRESS = {
 }
 
 class ProcessingPipelineMixin:
+    async def _record_analytics(self, operation, media_type, size_bytes, media_duration_seconds, started_at):
+        """Best-effort timing aggregation; must never fail or block the media pipeline."""
+        try:
+            elapsed = max(0.0, time.perf_counter() - float(started_at))
+            await asyncio.to_thread(
+                record_operation, operation, media_type, size_bytes, elapsed, media_duration_seconds
+            )
+        except Exception:
+            logger.debug("Could not record local analytics sample for %s", operation, exc_info=True)
+
     def _stage(self, db, job_id, media, stage, progress, stage_label=None):
         now = datetime.utcnow()
         stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         label = stage_label or default_label
         job = db.get(Job, job_id)
+        completed_stage_samples = []
+        def finish_record(record):
+            if record and record.status in {"pending", "processing"} and record.started_at:
+                elapsed = max(0.0, (now - record.started_at).total_seconds())
+                if elapsed > 0:
+                    record_operation_in_session(
+                        db, f"stage_{int(record.stage_index)}", media.media_type, media.size,
+                        elapsed, media.duration
+                    )
+            if record:
+                record.status = "completed"
+                record.completed_at = now
+                record.message = record.message or "Этап завершён"
         if stage == "completed":
             for index in range(1, 8):
                 record = db.scalar(select(ProcessingStageRecord).where(
@@ -145,9 +169,7 @@ class ProcessingPipelineMixin:
                                                    message="Ранее этап не журналировался; выполнение не подтверждено.")
                     db.add(record)
                 elif record.status not in {"skipped", "failed", "unverified"}:
-                    record.status = "completed"
-                    record.completed_at = now
-                    record.message = record.message or "Этап завершён"
+                    finish_record(record)
         else:
             for required_index in range(1, stage_index):
                 previous_record = db.scalar(select(ProcessingStageRecord).where(
@@ -165,8 +187,7 @@ class ProcessingPipelineMixin:
                 ProcessingStageRecord.stage_index < stage_index
             )).all():
                 if record.status in {"pending", "processing"}:
-                    record.status = "completed"
-                    record.completed_at = now
+                    finish_record(record)
             record = db.scalar(select(ProcessingStageRecord).where(
                 ProcessingStageRecord.job_id == job_id,
                 ProcessingStageRecord.stage_index == stage_index
@@ -197,7 +218,8 @@ class ProcessingPipelineMixin:
                     record.attempts = max(1, int(record.attempts or 0))
                 record.status = record_status
                 record.message = label
-                record.started_at = now
+                if record_status != "processing" or record.started_at is None:
+                    record.started_at = now
                 record.completed_at = now if record_status in {"skipped", "failed"} else None
         media.stage = stage
         media.progress = progress
@@ -206,10 +228,21 @@ class ProcessingPipelineMixin:
             job.updated_at = now
             job.heartbeat_at = now
             job.lease_until = now + timedelta(minutes=15)
-        db.commit()
         previous = self.current or {}
+        same_file = int(previous.get("job_id") or 0) == int(job_id)
+        stage_record = db.scalar(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id == job_id,
+            ProcessingStageRecord.stage_index == stage_index,
+        )) if stage != "completed" else None
+        file_started_at = previous.get("file_started_at") if same_file else now.timestamp()
+        stage_started_at = (
+            previous.get("stage_started_at")
+            if same_file and int(previous.get("stage_index") or 0) == stage_index
+            else (stage_record.started_at.timestamp() if stage_record and stage_record.started_at else now.timestamp())
+        )
+        db.commit()
         self.current = {
-            **previous,
+            **(previous if same_file else {}),
             "job_id": job_id,
             "file_id": media.id,
             "path": media.path,
@@ -219,6 +252,8 @@ class ProcessingPipelineMixin:
             "stage_index": stage_index,
             "stage_total": 8,
             "stage_label": label,
+            "file_started_at": file_started_at,
+            "stage_started_at": stage_started_at,
         }
 
     @staticmethod
@@ -1293,7 +1328,11 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         ocr_label="OCR — выполнение" if self._ocr_is_enabled() else "OCR отключён — пропуск"
                         self._stage(stage_db,job_id,stage_media,'ocr',28,stage_label=ocr_label)
-                ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,path)
+                ocr_started = time.perf_counter()
+                try:
+                    ocr, ocr_status, ocr_message, ocr_blocks = await asyncio.to_thread(extract_ocr_blocks_detailed,path)
+                finally:
+                    await self._record_analytics("ocr", media.media_type, media.size, meta.get("duration"), ocr_started)
                 if ocr_status == "skipped":
                     final_ocr_label = "OCR отключён — пропуск"
                 elif ocr_status in {"error", "unavailable"}:
@@ -1344,10 +1383,14 @@ class ProcessingPipelineMixin:
                     image_context += "\\nТекст, предварительно распознанный OCR: " + ensure_str(ocr, max_length=4800)
                 image_context = image_context[:6000]
                 self.ai.trace("-> Передаю изображение в Vision", media_id=file_id, file_name=name)
-                result = await self.ai.describe_image(
-                    path, context=image_context, media_id=file_id, file_name=name,
-                    is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
-                )
+                vision_started = time.perf_counter()
+                try:
+                    result = await self.ai.describe_image(
+                        path, context=image_context, media_id=file_id, file_name=name,
+                        is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
+                    )
+                finally:
+                    await self._record_analytics("ollama_vision", media.media_type, media.size, meta.get("duration"), vision_started)
                 self.ai.trace("-> Vision вернула результат в pipeline", media_id=file_id, file_name=name)
                 await self._pause_checkpoint()
                 if not ocr:
@@ -1396,6 +1439,7 @@ class ProcessingPipelineMixin:
                         )
                         self._stage(stage_db,job_id,stage_media,'transcription',24,
                                     stage_label=whisper_label)
+                whisper_started = time.perf_counter()
                 try:
                     transcript = await self._transcribe(path)
                 except asyncio.CancelledError:
@@ -1408,6 +1452,7 @@ class ProcessingPipelineMixin:
                     transcript = ""
                 finally:
                     await asyncio.to_thread(self._release_whisper_model)
+                    await self._record_analytics("whisper", media.media_type, media.size, meta.get("duration"), whisper_started)
                 whisper_result_label = (
                     "Whisper завершён — речь распознана"
                     if transcript else
@@ -1475,7 +1520,11 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         self._stage(stage_db,job_id,stage_media,'audio_analysis',16,
                                     stage_label="Акустический анализ центрального 30-секундного фрагмента")
-                audio_features = await asyncio.to_thread(analyze_audio, path, float(meta.get('duration') or 0))
+                audio_analysis_started = time.perf_counter()
+                try:
+                    audio_features = await asyncio.to_thread(analyze_audio, path, float(meta.get('duration') or 0))
+                finally:
+                    await self._record_analytics("audio_analysis", media.media_type, media.size, meta.get("duration"), audio_analysis_started)
                 with SessionLocal() as feature_db:
                     feature_media=feature_db.get(MediaFile,file_id)
                     if feature_media:
@@ -1508,6 +1557,7 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'transcription',28,stage_label=label)
                 transcript = ""
                 if audio_features.get('voice_present') and self._whisper_is_enabled():
+                    whisper_started = time.perf_counter()
                     try:
                         transcript = await self._transcribe(path)
                     except asyncio.CancelledError:
@@ -1517,6 +1567,7 @@ class ProcessingPipelineMixin:
                         transcript = ""
                     finally:
                         await asyncio.to_thread(self._release_whisper_model)
+                        await self._record_analytics("whisper", media.media_type, media.size, meta.get("duration"), whisper_started)
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -1566,15 +1617,19 @@ class ProcessingPipelineMixin:
                 )
                 summary = {}
                 try:
-                    raw_summary = await self.ai.generate(
-                        prompt,
-                        thinking_role="summarization",
-                        options={"temperature": 0.2, "num_ctx": 4096, "num_predict": 650},
-                        thinking_override=False,
-                        keep_alive=-1,
-                        response_format="json",
-                        stream_context={"media_id": file_id, "file_name": name, "is_final": True},
-                    )
+                    ollama_started = time.perf_counter()
+                    try:
+                        raw_summary = await self.ai.generate(
+                            prompt,
+                            thinking_role="summarization",
+                            options={"temperature": 0.2, "num_ctx": 4096, "num_predict": 650},
+                            thinking_override=False,
+                            keep_alive=-1,
+                            response_format="json",
+                            stream_context={"media_id": file_id, "file_name": name, "is_final": True},
+                        )
+                    finally:
+                        await self._record_analytics("ollama_summary", media.media_type, media.size, meta.get("duration"), ollama_started)
                     parsed = self.ai.parse_json(raw_summary, strict=True)
                     if isinstance(parsed, dict):
                         summary = parsed
