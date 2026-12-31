@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, func
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
+from app.workers.face_worker import face_worker
 class Processor(ProcessingPipelineMixin):
     def __init__(self):
         self.paused = False
@@ -44,6 +45,51 @@ class Processor(ProcessingPipelineMixin):
         self.cancelled_job_ids: set[int] = set()
         self._last_logged_catalog_stage: tuple[int | None, int] | None = None
         self._last_archive_grouping_gate: str | None = None
+
+    def _completed_stage7_media_ids(self, catalog_id=None) -> list[int]:
+        """Get only visible images/videos with durable successful stage-7 records."""
+        with SessionLocal() as db:
+            latest_jobs = (
+                select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            query = (
+                select(MediaFile.id)
+                .join(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
+                .join(Job, Job.id == latest_jobs.c.job_id)
+                .join(ProcessingStageRecord, ProcessingStageRecord.job_id == Job.id)
+                .where(
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                    MediaFile.media_type.in_(("image", "video")),
+                    Job.status == "completed",
+                    ProcessingStageRecord.stage_index == 7,
+                    ProcessingStageRecord.status.in_(("completed", "skipped")),
+                )
+            )
+            scope_filter = catalog_path_filter(db, catalog_id)
+            if scope_filter is not None:
+                query = query.where(scope_filter)
+            return [int(value) for value in db.scalars(query.order_by(MediaFile.id)).all()]
+
+    @staticmethod
+    def _mark_face_stage_completed(file_ids) -> int:
+        """Commit final 100% file status only after all stage-8 face vectors are ready."""
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        changed = 0
+        with SessionLocal() as db:
+            for offset in range(0, len(ids), 500):
+                rows = db.scalars(select(MediaFile).where(MediaFile.id.in_(ids[offset:offset + 500]))).all()
+                for media in rows:
+                    if media.status != "completed" or int(media.progress or 0) < 100:
+                        media.status = "completed"
+                        media.progress = 100
+                        media.stage = "completed"
+                        media.error = ""
+                        changed += 1
+            db.commit()
+        return changed
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -233,7 +279,7 @@ class Processor(ProcessingPipelineMixin):
                 self.current = {
                     "stage": "worker_recovery_wait",
                     "stage_index": 0,
-                    "stage_total": 7,
+                    "stage_total": 8,
                     "stage_label": "Восстановление очереди после непредвиденной ошибки воркера",
                     "error": str(worker_error)[:2000],
                 }
@@ -256,7 +302,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "self_healing",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 7,
+                        "stage_total": 8,
                         "progress": 0,
                         "stage_label": stage_barrier.get("stage_label") or "ИИ-восстановление ошибок",
                         "catalog_id": active_catalog_id,
@@ -277,7 +323,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "self_healing",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 7,
+                        "stage_total": 8,
                         "stage_label": stage_barrier.get("stage_label") or "Ожидание восстановления",
                         "catalog_id": active_catalog_id,
                         "failed_files": stage_barrier.get("failed_files") or [],
@@ -290,7 +336,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "stage_blocked",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 7,
+                        "stage_total": 8,
                         "progress": 0,
                         "stage_label": stage_barrier.get("stage_label") or "Этап заблокирован после трёх попыток",
                         "catalog_id": active_catalog_id,
@@ -330,9 +376,9 @@ class Processor(ProcessingPipelineMixin):
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
-                # Run one catalog-level grouping batch after every active file has completed
-                # its local-only stage 5 work and before any stage-6 embedding starts.
-                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
+                # Stages 1-7 are durable per-file work. Stage 8 is the separate
+                # YuNet/SFace queue and must drain before catalog-level AI grouping.
+                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 8
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -351,17 +397,84 @@ class Processor(ProcessingPipelineMixin):
                     if active_catalog_id is None else
                     archive_grouping_scope_key(active_catalog_id)
                 )
-                if stage_target != 6:
+
+                # Stage 8 starts only after the stage-1..7 catalog barrier has
+                # fully drained. Queue only files with a persisted successful graph record.
+                if stage_barrier is None and settings.enable_face_detection:
+                    stage8_pending = None
+                    stage8_blocked = None
+                    for grouping_scope in grouping_scopes:
+                        face_file_ids = self._completed_stage7_media_ids(grouping_scope)
+                        if not face_file_ids:
+                            continue
+                        with SessionLocal() as face_db:
+                            face_worker.enqueue_file_ids(face_db, face_file_ids)
+                        face_worker.wake()
+                        face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        if face_progress["pending"] or face_progress["processing"]:
+                            stage8_pending = {
+                                "catalog_id": grouping_scope,
+                                "total": face_progress["total"],
+                                "pending": face_progress["pending"],
+                                "processing": face_progress["processing"],
+                                "completed": face_progress["completed"],
+                                "detected": face_progress["detected"],
+                            }
+                            break
+                        if face_progress["errors"]:
+                            stage8_blocked = {
+                                "catalog_id": grouping_scope,
+                                "total": face_progress["total"],
+                                "errors": face_progress["errors"],
+                            }
+                            break
+                        self._mark_face_stage_completed(face_file_ids)
+
+                    if stage8_pending:
+                        self.current = {
+                            "stage": "stage_8_wait",
+                            "stage_index": 8,
+                            "stage_total": 8,
+                            "progress": round(
+                                stage8_pending["completed"] * 100 / max(1, stage8_pending["total"])
+                            ),
+                            "stage_label": "Этап 8/8 · YuNet/SFace: обнаружение и векторизация лиц",
+                            "catalog_id": stage8_pending["catalog_id"],
+                            "face_pending": stage8_pending["pending"],
+                            "face_processing": stage8_pending["processing"],
+                            "face_detected": stage8_pending["detected"],
+                        }
+                        await asyncio.sleep(1.0)
+                        continue
+
+                    if stage8_blocked:
+                        self.current = {
+                            "stage": "stage_8_blocked",
+                            "stage_index": 8,
+                            "stage_total": 8,
+                            "progress": 0,
+                            "stage_label": "Этап 8/8 остановлен: ошибки YuNet/SFace",
+                            "catalog_id": stage8_blocked["catalog_id"],
+                            "face_errors": stage8_blocked["errors"],
+                            "error": (
+                                f"Этап 8/8: {stage8_blocked['errors']} файлов/областей не прошли "
+                                "распознавание лиц. Исправь причину и повтори этап 8."
+                            ),
+                        }
+                        await asyncio.sleep(1.0)
+                        continue
+
+                # One catalog-level LLM request, only after graph + stage 8 + text embeddings.
+                run_grouping_batch = (
+                    stage_barrier is None
+                    and (
+                        force_grouping
+                        or (bool(settings.auto_create_groups) and self._last_archive_grouping_gate != gate_key)
+                    )
+                )
+                if stage_barrier is not None:
                     self._last_archive_grouping_gate = None
 
-                run_grouping_batch = (
-                    force_grouping and (stage_barrier is None or stage_target == 6)
-                ) or (
-                    stage_barrier is not None
-                    and stage_target == 6
-                    and bool(settings.auto_create_groups)
-                    and self._last_archive_grouping_gate != gate_key
-                )
                 if run_grouping_batch:
                     allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(
                         low_resource_mode=settings.low_resource_mode
@@ -369,11 +482,11 @@ class Processor(ProcessingPipelineMixin):
                     if not allowed and settings.pause_heavy_on_pressure:
                         self.current = {
                             "stage": "waiting_for_resources",
-                            "stage_index": 5,
+                            "stage_index": 8,
                             "stage_total": 8,
                             "progress": 0,
                             "resources": resource_state,
-                            "stage_label": "Ожидание ресурсов перед пакетной генерацией AI-групп",
+                            "stage_label": "Ожидание ресурсов перед финальной генерацией AI-групп",
                             "catalog_id": active_catalog_id,
                         }
                         await asyncio.sleep(wait_seconds)
@@ -397,10 +510,10 @@ class Processor(ProcessingPipelineMixin):
                             force_scope = bool(state and state.force_requested)
                         self.current = {
                             "stage": "archive_grouping_batch",
-                            "stage_index": 5,
+                            "stage_index": 8,
                             "stage_total": 8,
                             "progress": 0,
-                            "stage_label": f"Пакетная генерация групп · {grouping_label}",
+                            "stage_label": f"Финальная пакетная генерация групп · {grouping_label}",
                             "catalog_id": grouping_scope,
                         }
                         grouping_result = await self._create_ai_groups(
@@ -408,31 +521,42 @@ class Processor(ProcessingPipelineMixin):
                             catalog_id=grouping_scope,
                             force=force_scope,
                         )
+                        semantic_fill = {"matched": 0, "files": 0, "groups": 0}
+                        if grouping_result.get("status") not in {"failed", "missing_catalog", "disabled"}:
+                            try:
+                                semantic_fill = await self._apply_semantic_groups_catalog(grouping_scope)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception(
+                                    "Post-stage-8 cosine group assignment failed for catalog=%s",
+                                    grouping_scope,
+                                )
                         batch_results.append({
                             "catalog_id": grouping_scope,
                             "status": grouping_result.get("status"),
                             "groups": grouping_result.get("groups", 0),
+                            "cosine_matches": semantic_fill.get("matched", 0),
                         })
                         if grouping_result.get("status") == "failed":
                             logger.error(
-                                "Archive grouping batch failed for catalog=%s; per-file stage 5 continues locally: %s",
+                                "Final archive grouping failed for catalog=%s: %s",
                                 grouping_scope,
                                 grouping_result.get("error", ""),
                             )
 
                     self._last_archive_grouping_gate = gate_key
-                    logger.info("Catalog AI grouping batches completed: %s", batch_results)
-                    if stage_barrier:
-                        self.current = {
-                            "stage": "stage_queue_wait",
-                            "stage_index": stage_target,
-                            "stage_total": 8,
-                            "progress": 0,
-                            "stage_label": "Пакетная группировка завершена для каталогов; продолжаю файлы",
-                            "catalog_id": active_catalog_id,
-                        }
-                    else:
-                        self.current = None
+                    logger.info("Final catalog AI grouping completed: %s", batch_results)
+
+                if stage_barrier is None:
+                    self.current = {
+                        "stage": "catalog_completed",
+                        "stage_index": 8,
+                        "stage_total": 8,
+                        "progress": 100,
+                        "stage_label": "Обработка каталога завершена · 8/8",
+                        "catalog_id": active_catalog_id,
+                    }
 
                 # Terminal errors belong to individual files, not the catalog gate.
                 if stage_barrier and stage_barrier["processing_ids"] and not stage_barrier["queued_ids"]:
@@ -785,7 +909,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_error_continue",
                             "stage_index": stage_index,
-                            "stage_total": 7,
+                            "stage_total": 8,
                             "progress": 0,
                             "stage_label": (
                                 f"Этап {stage_index}/7: файл помечен ошибочным · продолжаю остальные файлы "
