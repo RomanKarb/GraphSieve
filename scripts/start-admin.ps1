@@ -148,6 +148,51 @@ if (-not $managedPython) {
 if (-not $managedPython) { Stop-WithMessage "Python 3.12 не найден внутри $pythonDir" }
 Write-Host "Python 3.12: $managedPython" -ForegroundColor Green
 
+# Recover an interrupted update/rollback before npm build or normal service startup.
+# A live handoff coordinator owns the transaction; never repair files while it runs.
+$handoffScript = Join-Path $ProjectRoot 'scripts\update_handoff.py'
+$pendingHandoffs = @(
+    (Join-Path $serviceDir 'update-handoff.json'),
+    (Join-Path $serviceDir 'rollback-handoff.json')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+if ($pendingHandoffs.Count -gt 0) {
+    Write-Host 'Обнаружена незавершённая операция обновления. Проверяю передачу управления…' -ForegroundColor Yellow
+    $handoffDeadline = (Get-Date).AddSeconds(120)
+    do {
+        $activeHandoffs = @(
+            Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.CommandLine -and
+                    $_.CommandLine.IndexOf($handoffScript, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+                    $_.CommandLine -match '(?i)--handoff-file'
+                }
+        )
+        if ($activeHandoffs.Count -eq 0) { break }
+        if ((Get-Date) -ge $handoffDeadline) {
+            Stop-WithMessage 'Процесс передачи обновления всё ещё работает. Не закрывай его принудительно; проверь .runtime\service\service.log и повтори запуск после завершения.'
+        }
+        Start-Sleep -Seconds 2
+        $pendingHandoffs = @(
+            (Join-Path $serviceDir 'update-handoff.json'),
+            (Join-Path $serviceDir 'rollback-handoff.json')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+        if ($pendingHandoffs.Count -eq 0) { break }
+    } while ($true)
+
+    $pendingHandoffs = @(
+        (Join-Path $serviceDir 'update-handoff.json'),
+        (Join-Path $serviceDir 'rollback-handoff.json')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    if ($pendingHandoffs.Count -gt 0) {
+        Write-Host 'Передача прервалась. Автоматически восстанавливаю сохранённую рабочую версию…' -ForegroundColor Yellow
+        & $venvPython $handoffScript --project-root $ProjectRoot --service-dir $serviceDir --repair-snapshot
+        if ($LASTEXITCODE -ne 0) {
+            Stop-WithMessage 'Не удалось автоматически восстановить прерванное обновление. Резервная копия сохранена; смотри .runtime\service\service.log. Не удаляй .runtime.'
+        }
+        Write-Host 'Предыдущая рабочая версия восстановлена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
+    }
+}
+
 # Recreate only if the existing venv is broken or points outside this project's managed Python runtime.
 $recreateVenv = $true
 if (Test-Path -LiteralPath $venvPython) {
