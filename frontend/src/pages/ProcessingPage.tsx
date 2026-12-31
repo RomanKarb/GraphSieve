@@ -446,6 +446,18 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
   ?Number(etaSummary.catalog_seconds)
   :null;
+ const catalogEtaMissingLabels=(Array.isArray(etaSummary?.catalog_eta_missing_stages)?etaSummary.catalog_eta_missing_stages:[]).map((value:string)=>{
+  const labels:Record<string,string>={
+   stage_1_to_7:'этапы 1–7',
+   stage_8:'распознавание лиц',
+   stage_9:'финальные ИИ-альбомы',
+   blocked_files:'файлы, заблокированные ошибками',
+  };
+  return labels[value]||value;
+ });
+ const currentFileEtaDescription=current.stage==='archive_grouping_batch'
+  ?'Это общий этап каталога, а не обработка отдельного файла'
+  :'Остаток персональных этапов этого файла';
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const currentFileLabel=String(
   current.name||
@@ -583,7 +595,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <span>
       {currentFileEtaOverrun?'Текущий этап дольше исторического среднего. ':''}
       {etaSummary?.current_file_complete
-       ?'Остаток персональных этапов этого файла'+(Number(etaSummary.current_file_precision_samples||0)>0?' · '+Number(etaSummary.current_file_precision_samples)+' этапов по реальным замерам':'')+(Number(etaSummary.current_file_mathematical_fallback_stages||0)>0?' · '+Number(etaSummary.current_file_mathematical_fallback_stages)+' по модели':'')
+       ?currentFileEtaDescription+(Number(etaSummary.current_file_precision_samples||0)>0?' · '+Number(etaSummary.current_file_precision_samples)+' этапов по реальным замерам':'')+(Number(etaSummary.current_file_mathematical_fallback_stages||0)>0?' · '+Number(etaSummary.current_file_mathematical_fallback_stages)+' по модели':'')
        :'Для текущего файла пока недостаточно данных'}
      </span>
     </div>
@@ -602,7 +614,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <span>
       {etaSummary?.catalog_eta_complete
        ?(etaSummary.source_label||'Последовательный прогноз: этапы 1–7 → лица → ИИ-альбомы')+(etaSummary.analytics_collection_enabled?' · сбор статистики включён':' · без сбора телеметрии')
-       :'Полный срок пока неизвестен'+(etaSummary?.catalog_partial_seconds!=null?' · известная часть не менее '+formatDuration(Number(etaSummary.catalog_partial_seconds)):'')+(Array.isArray(etaSummary?.catalog_eta_missing_stages)&&etaSummary.catalog_eta_missing_stages.length?' · нет измерений: '+etaSummary.catalog_eta_missing_stages.join(', '):'')
+       :'Полный срок пока неизвестен'+(etaSummary?.catalog_partial_seconds!=null?' · известная часть не менее '+formatDuration(Number(etaSummary.catalog_partial_seconds)):'')+(catalogEtaMissingLabels.length?' · нет данных: '+catalogEtaMissingLabels.join(', '):'')
       }
       {Number(etaSummary?.blocked_files||0)>0?' · '+Number(etaSummary.blocked_files)+' файлов с ошибками исключены из ETA':''}
      </span>
