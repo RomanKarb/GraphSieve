@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
 from app.services.analytics import (
+    _enable_untouched_legacy_default,
     estimate_operation_seconds,
     file_size_bucket,
     media_duration_bucket,
@@ -111,3 +115,26 @@ def test_eta_without_any_samples_is_unknown_not_zero():
         "sample_count": 0,
         "precision": "none",
     }
+
+
+
+def test_legacy_auto_created_off_default_is_upgraded_to_enabled():
+    created = datetime(2026, 1, 1, 12, 0, 0)
+    untouched = SimpleNamespace(
+        enabled=False,
+        created_at=created,
+        updated_at=created + timedelta(milliseconds=10),
+    )
+    _enable_untouched_legacy_default(untouched)
+    assert untouched.enabled is True
+
+
+def test_explicit_legacy_analytics_opt_out_is_preserved():
+    created = datetime(2026, 1, 1, 12, 0, 0)
+    opted_out = SimpleNamespace(
+        enabled=False,
+        created_at=created,
+        updated_at=created + timedelta(minutes=3),
+    )
+    _enable_untouched_legacy_default(opted_out)
+    assert opted_out.enabled is False
