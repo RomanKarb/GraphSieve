@@ -516,15 +516,19 @@ class Processor(ProcessingPipelineMixin):
                         await asyncio.sleep(1.0)
                         continue
 
-                # One catalog-level LLM request, only after graph + stage 8 + text embeddings.
+                # Vector-cluster AI group generation runs here, after stage 6 and before stage 7.
+                # Stage 6 has completed for the whole catalog when the phase barrier
+                # moves to stage 7. Create/assign AI groups here, before any stage-7
+                # file writes the final group/person/event links into Kùzu.
                 run_grouping_batch = (
-                    stage_barrier is None
+                    stage_barrier is not None
+                    and stage_target == 7
                     and (
                         force_grouping
                         or (bool(settings.auto_create_groups) and self._last_archive_grouping_gate != gate_key)
                     )
                 )
-                if stage_barrier is not None:
+                if stage_barrier is not None and stage_target < 7:
                     self._last_archive_grouping_gate = None
 
                 if run_grouping_batch:
@@ -562,14 +566,13 @@ class Processor(ProcessingPipelineMixin):
                             force_scope = bool(state and state.force_requested)
                         self.current = {
                             "stage": "archive_grouping_batch",
-                            "stage_index": 8,
+                            "stage_index": 7,
                             "stage_total": 8,
                             "progress": 0,
-                            "stage_label": f"Финальная пакетная генерация групп · {grouping_label}",
+                            "stage_label": f"ИИ-группировка по эмбеддингам перед графом · {grouping_label}",
                             "catalog_id": grouping_scope,
                         }
-                        grouping_result = await self._create_ai_groups(
-                            file_name=f"AI-группировка · {grouping_label}",
+                        grouping_result = await self._create_ai_groups_from_vectors(
                             catalog_id=grouping_scope,
                             force=force_scope,
                         )
@@ -598,7 +601,7 @@ class Processor(ProcessingPipelineMixin):
                             )
 
                     self._last_archive_grouping_gate = gate_key
-                    logger.info("Final catalog AI grouping completed: %s", batch_results)
+                    logger.info("Pre-graph vector-cluster AI grouping completed: %s", batch_results)
 
                 if stage_barrier is None:
                     self.current = {
