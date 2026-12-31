@@ -331,10 +331,10 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  useEffect(()=>{
   if(!currentFileKey)return;
   if(ollamaCurrentFileKeyRef.current&&ollamaCurrentFileKeyRef.current!==currentFileKey){
+   // Keep the full-output dialog open across file changes.
+   // Only the user closing it (X or backdrop click) may dismiss it.
    setOllamaTail('');
    setOllamaFullOutput('');
-   setOllamaFullOpen(false);
-   ollamaFullOpenRef.current=false;
   }
   ollamaCurrentFileKeyRef.current=currentFileKey;
  },[currentFileKey]);
