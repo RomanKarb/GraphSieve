@@ -670,3 +670,9 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .analytics-table tbody tr:last-child td{border-bottom:0}
 .analytics-table td b{font-variant-numeric:tabular-nums}
 @media(max-width:760px){.analytics-intro{align-items:flex-start;flex-wrap:wrap}.analytics-intro>.badge{margin-left:56px}.analytics-subsettings{padding-left:10px}.analytics-toggle-row{align-items:flex-start}.analytics-toggle-row .switch-control{margin-top:5px}.analytics-metrics{grid-template-columns:1fr 1fr}.analytics-hardware-grid{grid-template-columns:1fr}}
+
+.update-release-card{flex:1 1 100%;min-width:0;margin-top:14px;padding:14px 16px;border:1px solid var(--rm-border,#344057);border-radius:12px;background:var(--rm-panel,#111827)}
+.update-release-heading{display:flex;align-items:center;gap:8px;color:var(--rm-text,#eef1f7);font-size:12px}
+.update-release-heading svg{color:var(--rm-accent,#e87932);flex:none}
+.update-release-card p{margin:8px 0 0;color:var(--rm-muted,#929db0);font-size:11px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.update-release-card .badge{display:inline-flex;margin-top:10px}
