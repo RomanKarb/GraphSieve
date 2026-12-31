@@ -428,6 +428,7 @@ async def startup():
         db.commit()
     await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
+    _app_logger.info("[SYSTEM_EVENT] Hash worker start requested.")
     if settings.enable_siglip and module_registry.is_enabled('siglip'):
         try:
             queued_visual = visual_worker.enqueue_all()
@@ -444,8 +445,19 @@ async def startup():
     visual_worker.start()
     nude_worker.start()
     face_worker.start(asyncio.get_running_loop())
+    _app_logger.info(
+        "[SYSTEM_EVENT] Auxiliary workers started: visual=%s nude=%s face=%s face_enabled=%s.",
+        bool(settings.enable_siglip and module_registry.is_enabled("siglip")),
+        bool(settings.enable_nudenet),
+        True,
+        bool(settings.enable_face_detection),
+    )
     if has_jobs or has_completed_stage7:
         processor.start()
+        _app_logger.info(
+            "[SYSTEM_EVENT] AI processor start requested: queued_jobs=%s completed_stage7_backlog=%s.",
+            bool(has_jobs), bool(has_completed_stage7),
+        )
     await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
     # A process restart may interrupt a large dependency download. The install
     # journal is persisted outside the process; restart any job left in 'running'.
@@ -456,6 +468,7 @@ async def startup():
     asyncio.create_task(asyncio.to_thread(module_registry.resume_interrupted_install,publish_install_recovery))
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
+    _app_logger.info("[SYSTEM_EVENT] Background services started: watcher=%s backups=%s.", bool(settings.monitor_folders), True)
     update_monitor_task = asyncio.create_task(_update_monitor())
     print(f'[GraphSieve] Data directory: {DATA_DIR}')
     print(f'[GraphSieve] Vector store: {processor.vectors.mode}')
