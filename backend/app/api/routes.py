@@ -3012,7 +3012,9 @@ def groups(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
             "description":"" if state=='locked' else g.description,"kind":g.kind,"rules":"" if state=='locked' else g.rules,
             "auto_enabled":g.auto_enabled,"threshold":g.threshold,"count":visible_count,
             "is_adult":bool(g.is_adult or any(token in (g.name + " " + g.description + " " + g.rules).casefold() for token in ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых"))),"adult_locked":state=='locked',"adult_access_mode":g.adult_access_mode,
-            "is_auto_generated":bool(g.is_auto_generated)})
+            "is_auto_generated":bool(g.is_auto_generated),
+            "is_album":bool(g.is_auto_generated and (g.auto_created_from or "").startswith(("ai-album:", "ai-archive:"))),
+            "is_user_modified":bool(g.is_user_modified),"is_pinned":bool(g.is_pinned)})
     return items
 
 
@@ -3098,6 +3100,10 @@ def update_group(group_id:int,payload:dict,background_tasks:BackgroundTasks,acto
     if not g: raise HTTPException(404,'Группа не найдена')
     for key in ('name','description','kind','rules','auto_enabled'):
         if key in payload: setattr(g,key,payload[key])
+    if g.is_auto_generated and any(key in payload for key in ('name','description','kind','rules','threshold')):
+        g.is_user_modified = True
+    if 'is_pinned' in payload:
+        g.is_pinned = bool(payload.get('is_pinned'))
     if 'threshold' in payload: g.threshold=max(.1,min(1,float(payload['threshold'])))
     if 'is_adult' in payload or 'adult_access_mode' in payload or 'password' in payload:
         if actor.role!='owner': raise HTTPException(403,'Только владелец может изменять защиту группы 18+.')
