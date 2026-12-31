@@ -110,6 +110,63 @@ class UpdateInstallingBroadcastTests(unittest.TestCase):
                 self.assertNotIn("retain_key", event)
 
 
+class SharedUpdateProgressBootstrapTests(unittest.TestCase):
+    def test_authenticated_progress_bootstrap_returns_shared_socket_without_leaking_token_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            (root / "version.json").write_text(json.dumps({"version": "0.15.39"}), encoding="utf-8")
+            token = "shared-progress-token-" + ("x" * 24)
+            routes.write_update_progress(service, {
+                "attempt_id": "attempt-shared",
+                "status": "installing",
+                "version": "0.15.40",
+                "phase": "queued",
+                "phase_label": "Подготовка",
+                "progress_percent": 1,
+                "status_ws_port": 51804,
+                "status_ws_token": token,
+            })
+            with (
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "_project_root", return_value=root),
+            ):
+                result = routes.get_update_progress_for_authenticated_user()
+
+            self.assertEqual(result["update_progress"]["attempt_id"], "attempt-shared")
+            self.assertNotIn("status_ws_token", result["update_progress"])
+            self.assertEqual(result["update_status_ws"], {
+                "port": 51804,
+                "token": token,
+                "path": "/ws",
+            })
+            self.assertEqual(result["current_version"], "0.15.39")
+
+    def test_terminal_progress_does_not_expose_a_live_websocket_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            (root / "version.json").write_text(json.dumps({"version": "0.15.39"}), encoding="utf-8")
+            routes.write_update_progress(service, {
+                "attempt_id": "attempt-terminal",
+                "status": "failed",
+                "version": "0.15.40",
+                "phase": "failed",
+                "progress_percent": None,
+                "status_ws_port": 51804,
+                "status_ws_token": "x" * 36,
+            })
+            with (
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "_project_root", return_value=root),
+            ):
+                result = routes.get_update_progress_for_authenticated_user()
+            self.assertIsNone(result["update_status_ws"])
+            self.assertNotIn("status_ws_token", result["update_progress"])
+
+
 class ApplyUpdateGuardTests(unittest.TestCase):
     def _apply(self, tmp, manifest):
         root = Path(tmp) / "project"
