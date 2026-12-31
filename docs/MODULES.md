@@ -44,3 +44,16 @@ Camera RAW decoding is provided by the optional rawpy / LibRaw module. The galle
 Audio metadata is read with Mutagen (a lightweight core dependency); FFprobe is the metadata fallback. The optional SoundFile package is used only when FFmpeg cannot decode a bounded sample. Acoustic features are calculated from a maximum 30-second central window, not by reading a complete long recording into RAM. webrtcvad-wheels provides an optional VAD accelerator; the audio pipeline retains a conservative signal-feature fallback if it is absent. Faster-Whisper is invoked only when that VAD/evidence pass indicates speech or vocals.
 
 rawpy, soundfile and webrtcvad are exposed in Settings → Modules and can be installed into the project virtual environment. They are intentionally optional so minimal CI and deployments without RAW/audio workloads do not need native codec wheels.
+
+
+## Face-recognition models
+
+Settings → Modules → AI models exposes the local face-model pair:
+- **YuNet / FaceDetectorYN** — lightweight early detection. It records bbox, confidence and five landmarks and creates aligned 112×112 crops; it does not create people profiles or embeddings.
+- **AdaFace IR-101 WebFace12M** — stage-8 backbone embeddings, 512D. The model file is the pinned Hugging Face `model.safetensors` artifact (~261 MB), SHA-256 verified before load. Only the iResNet backbone is instantiated; training classifier and optimizer tensors are not used.
+
+The AdaFace model card shows filename, published size, actual downloaded byte count, SHA-256, verification state, download progress and active inference backend. The explicit **Перепроверить SHA-256** action rereads the file and checks the pinned digest without loading PyTorch. The download action streams to a temporary file and never exposes a partially downloaded checkpoint as installed.
+
+The module manager installs the small `safetensors` reader separately from the shared PyTorch runtime. The existing `pytorch_cuda` manager performs the NVIDIA capability check and chooses a compatible CUDA wheel where available; otherwise it prepares the CPU build. Actual model inference status is reported as **PyTorch CUDA** or **PyTorch CPU** after the first successful load. YuNet does not import PyTorch.
+
+AdaFace preprocessing follows the selected HF checkpoint's RGB input contract. Persisted OpenCV BGR crops are converted to RGB once, normalized with `(x / 255 - 0.5) / 0.5`, and evaluated in inference mode with horizontal-flip TTA.

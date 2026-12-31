@@ -45,6 +45,16 @@ class FaceEngineUnitTests(unittest.TestCase):
         aligned = align_face_112(image, landmarks)
         self.assertEqual(aligned.shape, (112, 112, 3))
 
+    def test_five_point_alignment_fails_closed_when_affine_transform_is_missing(self):
+        image = np.zeros((160, 160, 3), dtype=np.uint8)
+        landmarks = [
+            45.0, 50.0, 75.0, 50.0, 60.0, 68.0,
+            48.0, 82.0, 72.0, 82.0,
+        ]
+        with patch("cv2.estimateAffinePartial2D", return_value=(None, None)):
+            with self.assertRaisesRegex(RuntimeError, "5-точечное"):
+                align_face_112(image, landmarks)
+
     def test_iou_matches_overlapping_boxes(self):
         existing = SimpleNamespace(x=10, y=10, width=100, height=100)
         same = {"x": 10, "y": 10, "width": 100, "height": 100}
@@ -65,6 +75,19 @@ class FaceEngineUnitTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "CI/offline"):
                         ensure_face_models()
 
+    def test_hf_checkpoint_keys_are_unwrapped_to_the_backbone_only(self):
+        from app.services.face_adaface import _normalize_checkpoint_keys
+
+        expected = {"input_layer.weight", "body.0.weight", "output_layer.3.weight"}
+        raw = {
+            "model.net.input_layer.weight": np.asarray([1], dtype=np.float32),
+            "model.net.body.0.weight": np.asarray([2], dtype=np.float32),
+            "model.net.output_layer.3.weight": np.asarray([3], dtype=np.float32),
+            "head.weight": np.asarray([4], dtype=np.float32),
+        }
+        mapped = _normalize_checkpoint_keys(raw, expected)
+        self.assertEqual(set(mapped), expected)
+
     def test_model_manifest_has_exact_opencv_zoo_checksums(self):
         self.assertEqual(MODEL_MANIFEST["yunet"]["size"], 232589)
         self.assertEqual(
@@ -73,11 +96,16 @@ class FaceEngineUnitTests(unittest.TestCase):
         )
         from app.services.face_adaface import ADA_MODEL
         self.assertEqual(ADA_MODEL["embedding_dim"], 512)
-        self.assertEqual(ADA_MODEL["size"], 1526801999)
+        self.assertEqual(ADA_MODEL["filename"], "adaface_ir101_webface12m.safetensors")
+        self.assertEqual(ADA_MODEL["size"], 260980552)
+        self.assertEqual(ADA_MODEL["size_label"], "261 MB")
+        self.assertEqual(ADA_MODEL["revision"], "027f6149a89100a21e599d38a5010c24968120be")
+        self.assertEqual(ADA_MODEL["input_color_space"], "RGB")
         self.assertEqual(
             ADA_MODEL["sha256"],
-            "0e7a3238d2a50f3fe3860782534928ac7cb2598977cf897f6869fd5ac2493fd0",
+            "2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56",
         )
+        self.assertEqual(ADA_MODEL["feature_version"], "adaface-ir101-webface12m-hf-027f6149")
 
 
 if __name__ == "__main__":

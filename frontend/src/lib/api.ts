@@ -249,6 +249,7 @@ export const api = {
   events: () => request<any[]>('/events'),
   faces: () => request<any>('/faces'),
   faceModels: () => request<any>('/faces/models'),
+  verifyFaceModels: () => request<any>('/faces/models/verify', { method: 'POST' }),
   downloadFaceModels: () => request<any>('/faces/models/download', { method: 'POST' }),
   faceWorkerStatus: () => request<any>('/faces/worker/status'),
   faceProfileRegions: (id:number,after=0,limit=48,view:'faces'|'media'='faces') => request<any>(`/faces/profiles/${id}/regions?${new URLSearchParams({after:String(after),limit:String(limit),view}).toString()}`),

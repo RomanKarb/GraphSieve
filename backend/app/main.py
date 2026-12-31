@@ -107,7 +107,7 @@ def migrate_existing_database():
             'location_city': "VARCHAR(160) DEFAULT ''", 'location_label': "VARCHAR(255) DEFAULT ''", 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
         'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
-        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
+        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'feature_model': "VARCHAR(100) DEFAULT ''", 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'face_profiles': {'is_single_passerby': 'BOOLEAN DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'processing_stage_records': {
@@ -171,13 +171,30 @@ def migrate_existing_database():
                     ))
         # Backfill file IDs on early stage journals without discarding history.
         ensure_processing_stage_file_ids(conn)
+        # The feature_version is part of the vector identity: never mix vectors
+        # produced by different AdaFace checkpoints in a global clustering run.
+        ada_feature_version = "adaface-ir101-webface12m-hf-027f6149"
+        conn.execute(text(
+            "UPDATE face_profiles SET centroid=NULL WHERE id IN ("
+            "SELECT DISTINCT profile_id FROM face_regions WHERE profile_id IS NOT NULL "
+            "AND (COALESCE(feature_model,'') != :feature_version OR feature IS NULL OR length(feature) != 2048))"
+        ), {"feature_version": ada_feature_version})
+        conn.execute(text(
+            "UPDATE face_regions SET "
+            "status=CASE WHEN (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '') "
+            "THEN 'detected' ELSE 'error' END, "
+            "feature=NULL, feature_dim=0, feature_model='', "
+            "error=CASE WHEN (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '') "
+            "THEN '' ELSE 'Нет выровненного кропа 112×112 для текущей AdaFace-модели. Повторите YuNet-детекцию.' END "
+            "WHERE status IN ('detected','clustered') "
+            "AND (COALESCE(feature_model,'') != :feature_version OR feature IS NULL OR length(feature) != 2048)"
+        ), {"feature_version": ada_feature_version})
+        # Keep user labels and confirmations. The worker re-embeds the same regions
+        # before recalculating their profile centroids; no profile is deleted.
         conn.execute(text(
             "UPDATE face_regions SET feature_dim=512 "
-            "WHERE feature IS NOT NULL AND length(feature)=2048 AND feature_dim != 512"
-        ))
-        # Migrate legacy 128D SFace data to the 512D AdaFace embedding pipeline.
-        # Keep profile_id/is_verified intact: user-confirmed assignments become anchors
-        # after the aligned crops have been re-vectorized.
+            "WHERE feature IS NOT NULL AND length(feature)=2048 AND COALESCE(feature_model,'')=:feature_version"
+        ), {"feature_version": ada_feature_version})
         conn.execute(text(
             "UPDATE face_regions SET is_single_passerby=is_single "
             "WHERE is_single_passerby=0 AND is_single=1"
@@ -185,12 +202,6 @@ def migrate_existing_database():
         conn.execute(text(
             "UPDATE face_profiles SET is_single_passerby=is_single "
             "WHERE is_single_passerby=0 AND is_single=1"
-        ))
-        conn.execute(text(
-            "UPDATE face_regions SET status='detected', feature=NULL, feature_dim=0, error='' "
-            "WHERE status IN ('detected','clustered') "
-            "AND (feature IS NULL OR length(feature) != 2048) "
-            "AND (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '')"
         ))
 
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
@@ -253,7 +264,7 @@ def migrate_existing_database():
                 "CREATE INDEX IF NOT EXISTS ix_face_regions_is_single ON face_regions(is_single)",
             ):
                 conn.execute(text(index_sql))
-            # Legacy Haar detections are never fed into SFace or shown in the new UI.
+            # Legacy Haar detections are never fed into AdaFace or shown in the new UI.
             conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
 
 migrate_existing_database()
@@ -463,7 +474,7 @@ async def startup():
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
         if 'face_scan_jobs' in inspect(db.connection()).get_table_names():
             db.execute(text("UPDATE face_scan_jobs SET status='pending', error='' WHERE status='processing'"))
-        # YuNet/SFace may have been interrupted after claiming stage 8. Reset only
+        # YuNet/AdaFace may have been interrupted after claiming stage 8. Reset only
         # active journal records; terminal completed/failed records remain durable.
         if 'processing_stage_records' in inspect(db.connection()).get_table_names():
             db.execute(text(

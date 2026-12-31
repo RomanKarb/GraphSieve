@@ -1464,7 +1464,7 @@ class FaceWorker:
 
     def _vectorize_and_cluster_locked(self, region_ids: list[int]):
         """Vectorize the current batch, then deterministically re-cluster the entire face archive."""
-        from app.services.face_adaface import extract_embeddings
+        from app.services.face_adaface import ADA_MODEL, extract_embeddings
 
         requested_ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
         if not requested_ids:
@@ -1474,14 +1474,16 @@ class FaceWorker:
         with SessionLocal() as db:
             rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(requested_ids))).all()
             snapshots = [
-                (int(row.id), row.aligned_crop, row.aligned_path, row.feature)
+                (int(row.id), row.aligned_crop, row.aligned_path, row.feature, str(row.feature_model or ""))
                 for row in rows
             ]
 
         pending_ids = []
         pending_crops = []
-        for region_id, crop_blob, aligned_path, stored_feature in snapshots:
-            cached = feature_from_blob(stored_feature)
+        for region_id, crop_blob, aligned_path, stored_feature, stored_model in snapshots:
+            # 512D dimensions alone are insufficient: vectors from distinct
+            # AdaFace checkpoints must never enter the same global cluster run.
+            cached = feature_from_blob(stored_feature) if stored_model == ADA_MODEL["feature_version"] else None
             if cached is not None:
                 vectors[region_id] = cached
                 continue
@@ -1535,6 +1537,7 @@ class FaceWorker:
                 if row:
                     row.feature = feature_to_blob(vector)
                     row.feature_dim = 512
+                    row.feature_model = ADA_MODEL["feature_version"]
                     row.error = ""
             for region_id, error in errors.items():
                 row = by_id.get(region_id)
@@ -1547,7 +1550,7 @@ class FaceWorker:
 
         with SessionLocal() as db:
             # Include every valid embedding from every completed/partial scan.
-            # Legacy 128D SFace blobs are rejected by feature_from_blob and lazily rebuilt.
+            # A vector from an older model revision is stale even when it is also 512D.
             all_rows = db.scalars(
                 select(FaceRegion).where(
                     FaceRegion.status.in_(("detected", "clustered")),
@@ -1557,6 +1560,21 @@ class FaceWorker:
             valid_rows = []
             valid_vectors = []
             for row in all_rows:
+                if str(row.feature_model or "") != ADA_MODEL["feature_version"]:
+                    row.feature = None
+                    row.feature_dim = 0
+                    row.feature_model = ""
+                    has_aligned_crop = bool(row.aligned_crop or row.aligned_path)
+                    if has_aligned_crop:
+                        row.status = "detected"
+                        row.error = ""
+                    else:
+                        # Old detections without a persisted aligned crop cannot
+                        # be passed to AdaFace. Surface them as actionable errors
+                        # instead of queueing a job that can never be vectorized.
+                        row.status = "error"
+                        row.error = "Нет выровненного кропа 112×112 для текущей AdaFace-модели. Повторите YuNet-детекцию."
+                    continue
                 vector = feature_from_blob(row.feature)
                 if vector is None:
                     if row.status == "clustered":

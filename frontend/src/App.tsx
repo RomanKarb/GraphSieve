@@ -1252,7 +1252,7 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     <div className="settings-card service-control">
       <div className="service-control-copy">
         <b>Уведомление о завершении анализа</b>
-        <p>Показывать системное уведомление Windows, когда все файлы выбранной библиотеки пройдут конвейер 1–8, включая отдельную очередь YuNet/SFace/Vision.</p>
+        <p>Показывать системное уведомление Windows, когда все файлы выбранной библиотеки пройдут конвейер 1–8, включая YuNet, AdaFace и локальную VLM-проверку.</p>
         <small>Если анализ завершился с ошибками, уведомление сообщит их количество. Повторные уведомления одного и того же запуска не отправляются.</small>
       </div>
       <div className="inline-actions">
@@ -1265,7 +1265,7 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     </div>
     {message&&<div className="hint-box"><CheckCircle2 size={17}/><span>{message}</span></div>}
     <div className="section-row"><div><h3>Параметры анализа</h3><p>OCR и обнаружение лиц запускаются во время AI-обработки.</p></div></div>
-    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')} {policy('enable_face_detection','Обнаружение и распознавание лиц','YuNet обнаруживает и выравнивает лица, SFace строит векторы и объединяет одного человека между фотографиями и видео. Загрузка доступна на странице «Лица (локально)» и в настройках модулей.')}</div>
+    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')} {policy('enable_face_detection','Обнаружение и распознавание лиц','YuNet обнаруживает лица и сохраняет 5 landmarks; AdaFace IR-101 WebFace12M строит 512D-векторы на этапе 8. Загрузка доступна на странице «Лица (локально)» и в настройках модулей.')}</div>
     <div className="settings-actions"><button className="primary-btn" onClick={save} disabled={busy}>{busy?'Сохраняю…':'Сохранить настройки'}</button><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить состояние</button></div>
     <div className="hint-box"><SlidersHorizontal size={17}/><span>Каталоги добавляются отдельно. Полный поиск использует список доступных дисков; мониторинг работает только для каталогов с включённым «Следить за новыми файлами».</span></div>
     </>}
@@ -1285,7 +1285,7 @@ function SystemLogsSettings(){
 function ModulesSettings({notify,currentUser}:any){
  const [data,setData]=useState<any>({modules:[],audio_engines:[],hardware:{}});const [busy,setBusy]=useState('');const [paths,setPaths]=useState<Record<string,string>>({});const [url,setUrl]=useState('http://127.0.0.1:11434');const [engine,setEngine]=useState('faster_whisper');const [installLogs,setInstallLogs]=useState<string[]>([]);const [modelCfg,setModelCfg]=useState<any>({whisper_model:'small'});
  const canManageModels=currentUser?.role==='owner'||currentUser?.role==='admin';
- const [faceModels,setFaceModels]=useState<any>(null);const [faceModelsBusy,setFaceModelsBusy]=useState(false);
+ const [faceModels,setFaceModels]=useState<any>(null);const [faceModelsBusy,setFaceModelsBusy]=useState(false);const [faceModelsVerifyBusy,setFaceModelsVerifyBusy]=useState(false);
  const [siglipStatus,setSiglipStatus]=useState<any>(null);const [siglipCheckBusy,setSiglipCheckBusy]=useState(false);const [visualRebuildBusy,setVisualRebuildBusy]=useState(false);const [siglipIndex,setSiglipIndex]=useState<any>(null);
  const catalog=[
   {id:'ollama',title:'Ollama',kind:'service',group:'AI runtime',hint:'Локальный сервер LLM и Vision-моделей.',external_install:true},
@@ -1310,7 +1310,13 @@ function ModulesSettings({notify,currentUser}:any){
  ];
  const load=async(deep=false)=>{setBusy(deep?'scan':'');try{const r=deep?await api.scanModules():await api.modules();setData(r);const siglipModule=(r.modules||[]).find((m:any)=>m.id==='siglip');setSiglipStatus({module:siglipModule||{},encoder:siglipModule?.siglip_status||{}});const savedLogs=Object.entries(r.installations||{}).flatMap(([id,state]:any)=>(state.logs||[]).map((line:string)=>`[${id}] ${line}`));if(savedLogs.length)setInstallLogs(savedLogs.slice(-250));setUrl(r.ollama_url||'http://127.0.0.1:11434');setEngine(r.audio_engine||'faster_whisper');setPaths(Object.fromEntries((r.modules||[]).map((m:any)=>[m.id,m.path||''])));if(!r.modules?.length)notify('Сервер вернул пустой список модулей. Проверь API и журнал сервера.')}catch(e:any){notify('Не удалось получить статусы модулей: '+e.message)}finally{setBusy('')}};
  useEffect(()=>{load(false);api.modelConfig().then(setModelCfg).catch(()=>{});const onEvent=(event:any)=>{const e=event.detail||{};if(e.type==='module.install.log')setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.line}`]);if(e.type==='module.install.progress')setData((v:any)=>({...v,installations:{...(v.installations||{}),[e.module_id]:e.installation}}));if(e.type==='module.install.done'){setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.ok?'Установка завершена':'Ошибка установки'}`]);if(e.ok)load()}};window.addEventListener('rosh:module-event',onEvent);return()=>window.removeEventListener('rosh:module-event',onEvent)},[]);
- useEffect(()=>{api.faceModels().then(setFaceModels).catch(()=>{})},[]);
+ useEffect(()=>{
+   let active=true;
+   const refreshFaceModelRuntime=()=>api.faceModels().then((value:any)=>{if(active)setFaceModels(value)}).catch(()=>{});
+   void refreshFaceModelRuntime();
+   const timer=window.setInterval(refreshFaceModelRuntime,3500);
+   return()=>{active=false;window.clearInterval(timer)};
+  },[]);
  useEffect(()=>{
   let active=true;
   const poll=()=>api.visualIndexStatus().then((value:any)=>{if(active)setSiglipIndex(value)}).catch(()=>{});
@@ -1346,11 +1352,22 @@ function ModulesSettings({notify,currentUser}:any){
   try{
    const result=await api.downloadFaceModels();
    setFaceModels(result.models||await api.faceModels());
-   notify('Модели YuNet и SFace загружены и проверены.');
+   notify('YuNet и AdaFace IR-101 WebFace12M загружены и проверены по SHA-256.');
   }catch(e:any){
    try{setFaceModels(await api.faceModels())}catch{}
-   notify(e.message||'Не удалось загрузить модели YuNet/SFace.');
+   notify(e.message||'Не удалось загрузить YuNet/AdaFace.');
   }finally{setFaceModelsBusy(false)}
+ };
+ const verifyFaceModels=async()=>{
+  if(!canManageModels)return;
+  setFaceModelsVerifyBusy(true);
+  try{
+   const result=await api.verifyFaceModels();
+   setFaceModels(result);
+   notify(result.ready?'YuNet и AdaFace: контрольные SHA-256 подтверждены.':'Проверка завершена. Отсутствующие или повреждённые веса отмечены в карточке.');
+  }catch(e:any){
+   notify(e.message||'Не удалось перепроверить SHA-256 моделей лиц.');
+  }finally{setFaceModelsVerifyBusy(false)}
  };
  const saveOllama=()=>update('ollama',{url});
  const saveAudio=async()=>{setBusy('audio');try{await update('vosk',{audio_engine:engine});await api.saveModelConfig({...modelCfg,whisper_model:modelCfg.whisper_model});notify('Аудиодвижок и модель сохранены')}finally{setBusy('')}};
@@ -1363,24 +1380,46 @@ function ModulesSettings({notify,currentUser}:any){
   <section className="module-category module-ai-models">
    <div className="module-category-head"><h3>AI-модели</h3><span>2 компонента</span></div>
    <div className="module-grid">
-    <article className="module-card panel module-runtime-card">
+    <article className="module-card panel module-runtime-card adaface-module-card">
      <div className="module-head">
-      <div><b>Модели распознавания лиц · YuNet + SFace</b><small>ONNX · обнаружение лиц и векторы внешности</small></div>
-      <span className={faceModels?.ready?'badge completed':faceModels?.download?.status==='downloading'?'badge processing':faceModels?.download?.error?'badge error':'badge'}>{faceModels?.ready?'Загружены и проверены':faceModels?.download?.status==='downloading'?'Загрузка':faceModels?.download?.error?'Ошибка':'Не загружены'}</span>
+      <div><b>Распознавание лиц · YuNet + AdaFace IR-101</b><small>YuNet FaceDetectorYN · PyTorch AdaFace WebFace12M · 512D</small></div>
+      <span className={faceModels?.ready?'badge completed':faceModels?.download?.status==='downloading'?'badge processing':faceModels?.download?.error?'badge error':'badge'}>{faceModels?.ready?'SHA-256 подтверждён':faceModels?.download?.status==='downloading'?'Загрузка':faceModels?.download?.error?'Ошибка':'Требуется установка'}</span>
      </div>
-     <p className="module-description">Общие локальные модели для распознавания людей на странице «Лица (локально)» и во время AI-обработки. После загрузки каждый файл проверяется по SHA-256.</p>
-     <div className="module-runtime-details">
-      {Object.entries(faceModels?.models||{}).map(([key,model]:any)=><div className="module-runtime-row" key={key}><span>{key==='yunet'?'YuNet · обнаружение лиц':'SFace · векторы внешности'}</span><b>{model.installed?'Проверена · SHA-256 OK':'Ожидает загрузки'}</b></div>)}
+     <p className="module-description">YuNet используется только для ранней детекции bbox, score и пяти landmarks. AdaFace запускается на этапе 8 для глубокой векторизации, глобальной кластеризации и сборки базы людей. Кропы для AdaFace строго выравниваются по пяти точкам в 112×112.</p>
+     <div className="face-model-file-list">
+      <div className="face-model-file">
+       <div className="face-model-file-head"><b>YuNet · FaceDetectorYN</b><span className={faceModels?.models?.yunet?.installed?'badge completed':'badge'}>{faceModels?.models?.yunet?.installed?'Проверен':'Не установлен'}</span></div>
+       <small>Ранние этапы · bbox, confidence score и 5 landmarks</small>
+       <div className="face-model-meta"><span>Файл</span><code>{faceModels?.models?.yunet?.filename||'face_detection_yunet_2023mar.onnx'}</code></div>
+       <div className="face-model-meta"><span>Размер</span><b>{Number(faceModels?.models?.yunet?.size||232589).toLocaleString('ru-RU')} байт</b></div>
+       <div className="face-model-meta"><span>SHA-256</span><code className="face-model-sha">{faceModels?.models?.yunet?.sha256||'8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'}</code></div>
+      </div>
+      <div className="face-model-file">
+       <div className="face-model-file-head"><b>AdaFace IR-101 · WebFace12M</b><span className={faceModels?.models?.adaface?.installed?'badge completed':'badge'}>{faceModels?.models?.adaface?.installed?'Проверен':'Не установлен'}</span></div>
+       <small>Этап 8 · 512D embeddings · global HDBSCAN · Ollama VLM arbitration</small>
+       <div className="face-model-meta"><span>Файл</span><code>{faceModels?.models?.adaface?.filename||'adaface_ir101_webface12m.safetensors'}</code></div>
+       <div className="face-model-meta"><span>Размер</span><b>{faceModels?.models?.adaface?.size_label||'261 MB'} · {Number(faceModels?.models?.adaface?.expected_size||faceModels?.models?.adaface?.size||260980552).toLocaleString('ru-RU')} байт{faceModels?.models?.adaface?.actual_size?' · скачано '+Number(faceModels.models.adaface.actual_size).toLocaleString('ru-RU')+' байт':''}</b></div>
+       <div className="face-model-meta"><span>SHA-256</span><code className="face-model-sha">{faceModels?.models?.adaface?.sha256||'2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56'}</code></div>
+       <div className="face-model-meta"><span>Вход</span><b>{faceModels?.models?.adaface?.input_color_space||'RGB'} · 112×112 · 5 landmarks</b></div>
+      </div>
+     </div>
+     <div className="face-model-runtime">
+      <span>Вычислительный backend</span>
+      <b>{faceModels?.active_backend?.label||'PyTorch CPU / CUDA · выбирается при первом запуске этапа 8'}</b>
+      {faceModels?.active_backend?.device_name&&<small>{faceModels.active_backend.device_name}</small>}
+      {faceModels?.active_backend?.error&&<small className="service-error">{faceModels.active_backend.error}</small>}
      </div>
      {faceModels?.download?.status==='downloading'&&<div className="module-runtime-progress-wrap">
-      <div className="module-runtime-progress-head"><span>{faceModels.download.current_model==='yunet'?'Скачивается YuNet':faceModels.download.current_model==='sface'?'Скачивается SFace':'Подготовка моделей'}</span><b>{faceModels.download.progress||0}%</b></div>
+      <div className="module-runtime-progress-head"><span>{faceModels.download.current_model==='yunet'?'Скачивается YuNet':faceModels.download.current_model==='AdaFace IR-101 WebFace12M'?'Скачивается AdaFace safetensors':'Загрузка face-моделей'}</span><b>{faceModels.download.progress||0}%</b></div>
       <div className="module-runtime-progress"><span style={{width:(Math.max(0,Math.min(100,Number(faceModels.download.progress)||0)))+'%'}}/></div>
+      <small>{Number(faceModels.download.downloaded_bytes||0).toLocaleString('ru-RU')} / {Number(faceModels.download.total_bytes||0).toLocaleString('ru-RU')} байт</small>
      </div>}
      {faceModels?.download?.error&&<small className="service-error">{faceModels.download.error}</small>}
      <div className="module-actions">
-      <button className="primary-btn" onClick={downloadFaceModels} disabled={!canManageModels||faceModelsBusy||!!faceModels?.ready||faceModels?.download?.status==='downloading'}>{faceModelsBusy?'Загрузка моделей…':faceModels?.download?.status==='downloading'?'Загрузка · '+(faceModels.download.progress||0)+'%':faceModels?.ready?'Модели установлены':'Загрузить YuNet + SFace'}</button>
+      <button className="primary-btn" onClick={downloadFaceModels} disabled={!canManageModels||faceModelsBusy||faceModels?.download?.status==='downloading'}>{faceModelsBusy?'Загрузка моделей…':faceModels?.ready?'Загрузить повторно / проверить':'Загрузить YuNet + AdaFace · 261 MB'}</button>
+      <button className="subtle-btn" onClick={verifyFaceModels} disabled={!canManageModels||faceModelsVerifyBusy||faceModelsBusy}>{faceModelsVerifyBusy?'Проверяю SHA-256…':'Перепроверить SHA-256'}</button>
      </div>
-     <small className="module-hint">{canManageModels?'Размер: около 39 МБ · модели сохраняются локально.':'Для загрузки моделей нужны права администратора.'}</small>
+     <small className="module-hint">{canManageModels?'Скачивается только backbone safetensors (~261 MB); тренировочная голова и optimizer state не создаются и не используются. PyTorch backend выбирается через менеджер модулей GraphSieve.':'Для загрузки и проверки моделей нужны права администратора.'}</small>
     </article>
     <article className="module-card panel module-runtime-card">
      <div className="module-head">

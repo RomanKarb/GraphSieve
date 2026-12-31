@@ -73,10 +73,12 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def face_models_status() -> dict:
+def face_models_status(force_verify: bool = False) -> dict:
     paths = model_paths()
     models = {}
-    ready = True
+    detector_ready = True
+    if force_verify:
+        _verification_cache.clear()
     for key, manifest in MODEL_MANIFEST.items():
         path = paths[key]
         valid = False
@@ -86,7 +88,7 @@ def face_models_status() -> dict:
                 stat = path.stat()
                 signature = (int(stat.st_size), int(stat.st_mtime_ns))
                 cached = _verification_cache.get(key)
-                if cached and cached[0] == signature:
+                if cached and cached[0] == signature and not force_verify:
                     valid = cached[1]
                 else:
                     valid = _file_sha256(path) == manifest["sha256"]
@@ -97,22 +99,30 @@ def face_models_status() -> dict:
             _verification_cache.pop(key, None)
         models[key] = {
             "filename": manifest["filename"],
+            "purpose": "Ранние этапы · bbox, score и 5 landmarks",
             "installed": valid,
+            "verified": valid,
             "size": manifest["size"],
             "actual_size": actual_size,
+            "sha256": manifest["sha256"],
         }
-        ready = ready and valid
-    detector_ready = bool(ready)
-    from app.services.face_adaface import model_status as adaface_model_status
-    adaface = adaface_model_status()
+        detector_ready = detector_ready and valid
+
+    from app.services.face_adaface import model_status as adaface_model_status, runtime_status
+    adaface = adaface_model_status(force_verify=force_verify)
     models["adaface"] = {
         "filename": adaface["filename"],
+        "purpose": "Этап 8 · 512D-векторизация, глобальная кластеризация и база людей",
         "installed": bool(adaface["installed"]),
-        "size": int(adaface["size"]),
-        "actual_size": int(adaface["actual_size"]),
+        "verified": bool(adaface["verified"]),
+        "size": adaface.get("size"),
+        "size_label": adaface.get("size_label"),
+        "actual_size": int(adaface.get("actual_size") or 0),
         "sha256": adaface["sha256"],
         "architecture": adaface["architecture"],
         "embedding_dim": 512,
+        "input_color_space": adaface.get("input_color_space"),
+        "revision": adaface.get("revision"),
     }
     snapshot = dict(_model_progress)
     if adaface.get("status") == "downloading":
@@ -122,12 +132,15 @@ def face_models_status() -> dict:
             "phase": "downloading_adaface",
         }
     elif detector_ready and snapshot["status"] != "downloading":
-        snapshot.update({"status": "ready" if adaface["installed"] else adaface.get("status", "missing"),
-                         "progress": 100 if adaface["installed"] else 0,
-                         "phase": "ready" if adaface["installed"] else "adaface_missing",
-                         "error": adaface.get("error", "")})
+        snapshot.update({
+            "status": "ready" if adaface["installed"] else adaface.get("status", "missing"),
+            "progress": 100 if adaface["installed"] else 0,
+            "phase": "ready" if adaface["installed"] else "adaface_missing",
+            "error": adaface.get("error", ""),
+        })
     elif snapshot["status"] == "ready" and not detector_ready:
         snapshot.update({"status": "missing", "progress": 0, "phase": "not_started"})
+    active_backend = runtime_status()
     return {
         "ready": detector_ready and bool(adaface["installed"]),
         "detector_ready": detector_ready,
@@ -135,6 +148,7 @@ def face_models_status() -> dict:
         "models": models,
         "download": snapshot,
         "recognition": adaface,
+        "active_backend": active_backend,
     }
 
 
@@ -221,12 +235,19 @@ def ensure_face_models(
     on_progress: Callable[[dict], None] | None = None,
     allow_download: bool | None = None,
 ) -> dict[str, Path]:
-    """Explicit model-install action: install YuNet and the stage-8 AdaFace checkpoint."""
+    """Install YuNet and the verified stage-8 AdaFace safetensors model."""
     paths = model_paths()
     ensure_yunet_model(on_progress, allow_download)
-    from app.services.face_adaface import ensure_model
+    from app.services.modules import module_registry
+    from app.services.face_adaface import ensure_model, model_path
+    # The managed module installs only the small safetensors reader; ensure_model
+    # streams and SHA-verifies the pinned 261 MB model file.
+    module_registry.install(
+        "adaface_ir101",
+        log=(lambda line: on_progress({"status":"installing","phase":line,"progress":0,"error":""})) if on_progress else None,
+    )
     ensure_model(on_progress, allow_download)
-    return {**paths, "adaface": resolve_data_path(settings.data_dir) / "models" / "faces" / "adaface_ir101_webface12m.ckpt"}
+    return {**paths, "adaface": model_path()}
 
 
 def decode_image(path: str | Path):
@@ -273,11 +294,13 @@ def align_face_112(image, landmarks):
     points = np.asarray(landmarks, dtype=np.float32).reshape(5, 2)
     if not np.isfinite(points).all():
         raise ValueError("YuNet вернул некорректные landmarks.")
+    if points.shape != (5, 2) or not np.isfinite(points).all():
+        raise ValueError("YuNet должен предоставить ровно 5 корректных landmarks.")
     transform, _inliers = cv2.estimateAffinePartial2D(
         points, _ARCFACE_TEMPLATE_112, method=cv2.LMEDS
     )
-    if transform is None:
-        transform = cv2.getAffineTransform(points[[0, 1, 2]], _ARCFACE_TEMPLATE_112[[0, 1, 2]])
+    if transform is None or transform.shape != (2, 3) or not np.isfinite(transform).all():
+        raise RuntimeError("Строгое 5-точечное affine-выравнивание лица не удалось.")
     aligned = cv2.warpAffine(
         image, transform, (112, 112), flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
@@ -482,10 +505,11 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
             region.aligned_crop = new_aligned_crop
             region.detector_version = detection["detector_version"]
             if crop_changed:
-                # Geometry/alignment changed: rebuild the 512D vector, but keep
-                # profile ownership and is_verified as a user anchor.
+                # Geometry/alignment changed: rebuild the current checkpoint's
+                # 512D vector, but keep profile ownership and is_verified anchors.
                 region.feature = None
                 region.feature_dim = 0
+                region.feature_model = ""
                 region.status = "detected"
             elif not region.profile_id:
                 region.status = "detected"
