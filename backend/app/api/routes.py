@@ -3356,11 +3356,26 @@ def _reset_face_stage_for_media(db: Session, media: MediaFile, job_id: int) -> N
             FaceRegion.status == "error",
         ),
     )).all()
+    affected_profile_ids = {
+        int(region.profile_id) for region in automatic_regions if region.profile_id
+    }
     for region in automatic_regions:
         region.profile_id = None
         region.status = "detected"
         region.is_single = True
         region.error = ""
+    for profile_id in affected_profile_ids:
+        profile = db.get(FaceProfile, profile_id)
+        if profile is None or profile.manual_name:
+            continue
+        remaining = db.scalar(select(FaceRegion.id).where(
+            FaceRegion.profile_id == profile_id,
+            FaceRegion.status == "clustered",
+        ).limit(1))
+        if remaining is None:
+            db.delete(profile)
+        else:
+            recompute_profile_centroid(db, profile)
 
     stage_record = db.scalar(select(ProcessingStageRecord).where(
         ProcessingStageRecord.job_id == job_id,
