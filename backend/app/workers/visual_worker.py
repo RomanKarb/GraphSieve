@@ -28,22 +28,59 @@ class VisualEmbeddingWorker:
     def wake(self): self._wake.set()
 
     def enqueue_all(self):
+        """Queue missing/stale image and video vectors in bounded DB batches."""
+        queued = 0
         with SessionLocal() as db:
-            rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done')).all()
-            count=0
-            for media in rows:
-                model_fingerprint=hashlib.sha256(f"{media.content_fingerprint}|{settings.siglip_model}".encode()).hexdigest()
-                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id==media.id))
-                if job and job.status=='done' and job.model_fingerprint==model_fingerprint: continue
-                if job:
-                    job.status='pending'; job.error=''; job.retry_after=None; job.attempts=0; job.model_fingerprint=model_fingerprint
-                else: db.add(VisualEmbeddingJob(file_id=media.id,status='pending',model_fingerprint=model_fingerprint))
-                media.visual_embedding_status='pending'; count+=1
-            db.commit()
-        self.wake(); return count
+            last_id = 0
+            while True:
+                rows = db.scalars(
+                    select(MediaFile)
+                    .where(
+                        MediaFile.id > last_id,
+                        MediaFile.media_type.in_(("image", "video")),
+                        MediaFile.is_missing.is_(False),
+                        MediaFile.hash_status == "done",
+                    )
+                    .order_by(MediaFile.id)
+                    .limit(500)
+                ).all()
+                if not rows:
+                    break
+                file_ids = [int(media.id) for media in rows]
+                jobs = db.scalars(
+                    select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id.in_(file_ids))
+                ).all()
+                jobs_by_file = {int(job.file_id): job for job in jobs}
+                for media in rows:
+                    fingerprint = hashlib.sha256(
+                        f"{media.content_fingerprint}|{settings.siglip_model}".encode()
+                    ).hexdigest()
+                    job = jobs_by_file.get(int(media.id))
+                    if job and job.model_fingerprint == fingerprint:
+                        if job.status in ("done", "pending", "processing"):
+                            continue
+                        # Failed jobs are eligible for a deliberate bulk rebuild.
+                    if job:
+                        job.status = "pending"
+                        job.error = ""
+                        job.retry_after = None
+                        job.attempts = 0
+                        job.model_fingerprint = fingerprint
+                    else:
+                        db.add(VisualEmbeddingJob(
+                            file_id=media.id,
+                            status="pending",
+                            model_fingerprint=fingerprint,
+                        ))
+                    media.visual_embedding_status = "pending"
+                    queued += 1
+                db.commit()
+                last_id = int(rows[-1].id)
+        self.wake()
+        return queued
 
     def enqueue_file(self, file_id: int) -> bool:
-        """Queue one newly vectorized image/video without creating duplicate jobs."""
+        """Queue one new/stale image or video, without duplicating live work."""
         if not settings.enable_siglip:
             return False
         with SessionLocal() as db:
@@ -56,8 +93,9 @@ class VisualEmbeddingWorker:
             job = db.scalar(
                 select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id == media.id)
             )
-            if job and job.status == "done" and job.model_fingerprint == fingerprint:
-                return False
+            if job and job.model_fingerprint == fingerprint:
+                if job.status in ("done", "pending", "processing"):
+                    return False
             if job:
                 job.status = "pending"
                 job.error = ""
