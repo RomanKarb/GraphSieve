@@ -602,14 +602,14 @@ def serve() -> int:
                 while True:
                     if stop_file.exists():
                         watchdog_stop_file.write_text("intentional shutdown", encoding="ascii")
-                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] stop [SYSTEM_EVENT] request received\n")
+                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] stop request received\n")
                         state["stopping"] = True
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
                         break
                     if restart_file.exists() or update_file.exists():
                         should_update = update_file.exists()
-                        manager_log.write(f"[{utc_now()}] {'update' if should_update else 'restart'} request received\n")
+                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
                         state["updating"] = should_update
