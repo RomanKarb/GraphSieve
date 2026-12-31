@@ -167,7 +167,7 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
         self.assertIn('"num_ctx": 8192', batch)
         self.assertIn('"num_predict": 1500', batch)
         self.assertIn("macro_cluster_vectors", batch)
-        self.assertIn("BELONGS_TO_ALBUM", batch)
+        self.assertIn("sync_album_links_batch", batch)
         self.assertIn("batch_size = 500", batch)
         self.assertIn("thinking_override=False", batch)
         self.assertIn("keep_alive=-1", batch)
