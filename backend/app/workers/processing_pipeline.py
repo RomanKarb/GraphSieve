@@ -1649,6 +1649,8 @@ class ProcessingPipelineMixin:
         thumb=""
         ocr_context=ensure_str(existing_ocr, max_length=20000)
         raw_summary=""
+        raw_vision_frames=[]
+        frame_analysis_errors=[]
         descriptions=[]
         try:
             await self._pause_checkpoint()
@@ -1865,6 +1867,12 @@ class ProcessingPipelineMixin:
                     "-> Vision вернула результат кадра",
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
+                raw_frame_response = ensure_str((description or {}).get("_raw_response"), max_length=6000)
+                if raw_frame_response:
+                    raw_vision_frames.append(f"[{int(stamp)}s] {raw_frame_response}")
+                frame_error = ensure_str((description or {}).get("_analysis_error"), max_length=1000)
+                if frame_error:
+                    frame_analysis_errors.append(f"[{int(stamp)}s] {frame_error}")
                 visual_text=ensure_str((description or {}).get("description"), max_length=4000)
                 if visual_text:
                     descriptions.append(f"[{int(stamp)}s] {visual_text}")
@@ -1972,8 +1980,15 @@ class ProcessingPipelineMixin:
                     "tags": ensure_list_of_str([Path(path).stem, Path(path).parent.name]),
                     "_parse_quality": "partial",
                 })
-            summary["_raw_response"] = ensure_str(raw_summary, max_length=20000)
-            summary["_analysis_error"] = "" if ensure_str(summary.get("description")) else "Итоговая сводка видео восстановлена по частичным кадрам/метаданным."
+            combined_raw = "\\n\\n".join([*raw_vision_frames, ensure_str(raw_summary)]).strip()
+            summary["_raw_response"] = ensure_str(combined_raw, max_length=20000)
+            summary_error = ensure_str(summary.get("_analysis_error"), max_length=2000)
+            if frame_analysis_errors:
+                summary_error = "Ошибки частичного анализа кадров: " + " | ".join(frame_analysis_errors[:5])
+                summary["_parse_quality"] = "partial"
+            if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} and not summary_error:
+                summary_error = "Итоговая сводка видео восстановлена из частичных данных."
+            summary["_analysis_error"] = summary_error
             summary["transcript"] = ensure_str(transcript, max_length=20000)
             summary["thumbnail"] = ensure_str(thumb, max_length=4096)
             summary["ocr_text"] = ensure_str(ocr_context, max_length=20000)
@@ -1993,8 +2008,14 @@ class ProcessingPipelineMixin:
                 raw_summary,
                 ensure_str(exc, max_length=2000),
             )
-            fallback["_raw_response"] = ensure_str(raw_summary, max_length=20000)
-            fallback["_analysis_error"] = ensure_str(exc, max_length=2000)
+            combined_raw = "\\n\\n".join([*raw_vision_frames, ensure_str(raw_summary)]).strip()
+            fallback["_raw_response"] = ensure_str(combined_raw, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(
+                ensure_str(exc, max_length=1500) + (
+                    " | " + " | ".join(frame_analysis_errors[:5]) if frame_analysis_errors else ""
+                ),
+                max_length=3000,
+            )
             fallback["transcript"] = ensure_str(transcript, max_length=20000)
             fallback["thumbnail"] = ensure_str(thumb, max_length=4096)
             fallback["ocr_text"] = ensure_str(ocr_context, max_length=20000)
