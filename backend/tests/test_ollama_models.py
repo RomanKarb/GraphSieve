@@ -15,6 +15,9 @@ from app.services.ai import (
     VisionAnalysisError,
     _ollama_inference_slot,
     _OLLAMA_INFERENCE_LOCK,
+    ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
+    normalize_llm_payload,
+    safe_json_loads,
 )
 from app.services.modules import normalize_ollama_base_url, check_ollama_connection
 
@@ -403,20 +406,22 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Предыдущая генерация оборвалась", service.generate.await_args_list[1].args[0])
         self.assertFalse(service.generate.await_args_list[1].kwargs["thinking_override"])
 
-    async def test_two_invalid_vision_responses_mark_only_this_file_failed(self):
+    async def test_two_invalid_vision_responses_return_partial_result_without_raising(self):
         service = object.__new__(OllamaService)
         service.generate = AsyncMock(side_effect=["   ", "   "])
         service.chat = AsyncMock()
         with patch.object(settings, "vision_thinking", False), patch(
             "app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"
         ):
-            with self.assertRaisesRegex(VisionAnalysisError, "после одной повторной попытки"):
-                await service.describe_image("sample.jpg")
+            result = await service.describe_image("sample.jpg")
 
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
         self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1200)
+        self.assertEqual(result["_parse_quality"], "partial")
+        self.assertIn("sample", result["description"])
+        self.assertTrue(result["_analysis_error"])
 
 
 
@@ -762,6 +767,121 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_complete_json_object('ordinary text'))
 
 
+
+
+class LLMNormalizationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_description_dict_and_list_are_unwrapped_not_repr(self):
+        self.assertEqual(ensure_str({"text": "  Окно ", "bbox": [1, 2]}), "Окно")
+        self.assertEqual(ensure_str(["Красная машина", {"content": "во дворе"}]), "Красная машина во дворе")
+
+    def test_tags_and_objects_accept_csv_and_nested_object_arrays(self):
+        self.assertEqual(
+            ensure_list_of_str("кошка, собака; дерево"),
+            ["кошка", "собака", "дерево"],
+        )
+        self.assertEqual(
+            ensure_list_of_str([{"name": "кошка", "bbox": [0, 1]}, {"label": {"text": "машина"}}, None]),
+            ["кошка", "машина"],
+        )
+
+    def test_normalize_payload_handles_null_wrong_types_and_numeric_strings(self):
+        normalized = normalize_llm_payload({
+            "description": {"text": "Семья в парке"},
+            "tags": "люди, парк, деревья",
+            "objects": "люди, скамейка",
+            "adult_content": {"value": "false"},
+            "adult_confidence": {"score": "0,87"},
+            "semantic_note": ["летняя прогулка", "городской парк"],
+        })
+        self.assertEqual(normalized["description"], "Семья в парке")
+        self.assertEqual(normalized["tags"], ["люди", "парк", "деревья"])
+        self.assertEqual(normalized["objects"], ["люди", "скамейка"])
+        self.assertFalse(normalized["adult_content"])
+        self.assertAlmostEqual(normalized["adult_confidence"], 0.87)
+        self.assertEqual(normalized["semantic_note"], "летняя прогулка городской парк")
+
+    def test_unknown_nested_llm_fields_are_recursively_sanitized(self):
+        normalized = normalize_llm_payload({
+            "extra": {
+                "label": {"text": " вложенный текст "},
+                "is_enabled": "нет",
+                "confidence": "1.4",
+                "bad_numeric": float("nan"),
+            },
+            "groups": [{
+                "name": {"text": "Городские прогулки"},
+                "description": {"content": "Фотографии улиц и парков"},
+                "keywords": "улица, парк, вечер",
+                "threshold": "0.42",
+            }],
+        })
+        self.assertEqual(normalized["extra"]["label"], "вложенный текст")
+        self.assertFalse(normalized["extra"]["is_enabled"])
+        self.assertEqual(normalized["extra"]["confidence"], 1.0)
+        self.assertEqual(normalized["extra"]["bad_numeric"], 0.0)
+        self.assertEqual(normalized["groups"][0]["name"], "Городские прогулки")
+        self.assertEqual(normalized["groups"][0]["keywords"], ["улица", "парк", "вечер"])
+        self.assertEqual(normalized["groups"][0]["threshold"], 0.42)
+
+    def test_invalid_boolean_and_float_values_fall_back_safely(self):
+        self.assertFalse(ensure_bool({"unexpected": "maybe"}))
+        self.assertEqual(ensure_float({"unexpected": object()}, 0.25), 0.25)
+        self.assertEqual(ensure_float("nan", 0.0, 0.0, 1.0), 0.0)
+        self.assertEqual(ensure_float("2.7", 0.0, 0.0, 1.0), 1.0)
+
+    def test_corrupt_persisted_tag_json_is_preserved_for_list_sanitization(self):
+        raw = safe_json_loads("улица, вечер; автомобили", [])
+        self.assertEqual(ensure_list_of_str(raw), ["улица", "вечер", "автомобили"])
+        self.assertEqual(safe_json_loads("{broken audio json", {}), {})
+
+    def test_parser_extracts_markdown_wrapped_json_with_extra_text(self):
+        parsed = OllamaService.parse_json(
+            "ответ модели:\n```json\n{\"description\": {\"text\": \"Дом\"}, \"tags\": \"дом, улица\"}\n```"
+        )
+        self.assertEqual(parsed["description"], "Дом")
+        self.assertEqual(parsed["tags"], ["дом", "улица"])
+        self.assertEqual(parsed["_parse_quality"], "complete")
+
+    def test_parser_repairs_truncated_json_tail_and_unescaped_quotes(self):
+        parsed = OllamaService.parse_json(
+            '{\"description\":\"Он сказал \"Привет\" и ушёл\",\"tags\":[\"диалог\",\"люди\"],'
+        )
+        self.assertIn("Привет", parsed["description"])
+        self.assertEqual(parsed["tags"], ["диалог", "люди"])
+        self.assertIn(parsed["_parse_quality"], {"repaired", "regex", "partial"})
+
+    async def test_chat_recovery_uses_selected_chat_model_without_thinking(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(return_value=(
+            '{"description":"Вечерняя улица с автомобилями.",'
+            '"tags":["улица","вечер","автомобили"],"objects":["автомобиль"],'
+            '"adult_content":false,"adult_confidence":0}'
+        ))
+        with patch.object(settings, "chat_model", "qwen2.5:7b-repair"):
+            result = await service.repair_media_with_chat(
+                metadata={
+                    "file_id": 7,
+                    "file_name": "street.jpg",
+                    "path": "/archive/Trips/street.jpg",
+                    "folder": "Trips",
+                    "ocr_text": "STOP",
+                    "transcript": "",
+                },
+                raw_response='{"description":',
+                error="broken JSON",
+                fallback_description="Файл street.jpg из Trips.",
+            )
+        kwargs = service.generate.await_args.kwargs
+        self.assertEqual(kwargs["model"], "qwen2.5:7b-repair")
+        self.assertFalse(kwargs["thinking_override"])
+        self.assertEqual(kwargs["options"]["num_ctx"], 8192)
+        self.assertTrue(result["_recovered_by_chat"])
+        self.assertEqual(result["description"], "Вечерняя улица с автомобилями.")
+
+    def test_parser_degrades_plain_text_without_raising(self):
+        parsed = OllamaService.parse_json("Уличная фотография с автомобилем и людьми.")
+        self.assertIn("автомобилем", parsed["description"])
+        self.assertEqual(parsed["_parse_quality"], "partial")
 
 
 class OllamaNetworkMessageTests(unittest.TestCase):
