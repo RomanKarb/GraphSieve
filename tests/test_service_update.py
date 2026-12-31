@@ -559,6 +559,7 @@ class WatchdogAwareHandoffReadinessTests(unittest.TestCase):
             (service_dir / "manager.pid").write_text("5678", encoding="ascii")
 
             with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                 mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=True), \
                  mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True) as probe:
                 snapshot = update_handoff.manager_health_snapshot(state_file)
 
