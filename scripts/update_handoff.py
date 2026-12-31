@@ -582,7 +582,8 @@ def restore_last_good_handoff(
         "last_rollback_attempt_id": str(recovery.get("attempt_id") or ""),
     })
     write_json_atomic(state_path, update_state)
-    for name in ("rollback.request", "rollback-handoff.json", "manager.pid", "watchdog.pid"):
+    # The restored supervisor owns manager.pid now; never delete its live PID marker.
+    for name in ("rollback.request", "rollback-handoff.json"):
         try:
             (service_dir / name).unlink(missing_ok=True)
         except OSError:
