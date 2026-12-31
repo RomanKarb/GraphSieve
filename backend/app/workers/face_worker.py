@@ -1024,6 +1024,7 @@ class FaceWorker:
                 .where(
                     FaceRegion.status == "detected",
                     MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
