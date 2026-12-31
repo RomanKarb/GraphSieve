@@ -15,6 +15,7 @@ from sqlalchemy import inspect, text, select
 from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
+from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.api.routes import router, _service_dir
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.api.mcp_routes import router as mcp_router
@@ -167,24 +168,8 @@ def migrate_existing_database():
                     conn.execute(text(
                         f'UPDATE {table} SET {column}=CURRENT_TIMESTAMP WHERE {column} IS NULL'
                     ))
-        # Older processing-stage journals did not always have file_id. Rebuild
-        # that relationship from the durable Job row without dropping any stage
-        # history; the summary and stage-8 queries use it for per-file counters.
-        if (
-            'processing_stage_records' in inspect(conn).get_table_names()
-            and 'jobs' in inspect(conn).get_table_names()
-        ):
-            stage_columns = {
-                column['name']
-                for column in inspect(conn).get_columns('processing_stage_records')
-            }
-            if 'file_id' in stage_columns:
-                conn.execute(text(
-                    "UPDATE processing_stage_records "
-                    "SET file_id=(SELECT jobs.file_id FROM jobs "
-                    "WHERE jobs.id=processing_stage_records.job_id) "
-                    "WHERE file_id IS NULL"
-                ))
+        # Backfill file IDs on early stage journals without discarding history.
+        ensure_processing_stage_file_ids(conn)
 
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
         # through triggers; a new index is populated once from the existing archive.
