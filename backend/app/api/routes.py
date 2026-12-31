@@ -2021,7 +2021,7 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
     siglip_scores={}
     if settings.enable_siglip:
         try:
-            stored=self_vectors=processor.vectors.retrieve_visual_vectors([source.id],batch_size=1)
+            stored=processor.vectors.retrieve_visual_vectors([source.id],batch_size=1)
             source_vector=getattr(stored[0],'vector',None) if stored else None
             if isinstance(source_vector,dict):
                 source_vector=next(iter(source_vector.values()),None)
