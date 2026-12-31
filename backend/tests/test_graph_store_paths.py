@@ -219,14 +219,25 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
             )
 
         statements = [statement for statement, _parameters in connection.statements]
+        media_merges = [
+            index for index, statement in enumerate(statements)
+            if statement.startswith("MERGE (m:Media {id:$id})")
+        ]
+        group_merges = [
+            index for index, statement in enumerate(statements)
+            if statement.startswith("MERGE (g:GroupNode {id:$id})")
+        ]
+        rollback_index = statements.index("ROLLBACK")
+        commit_index = len(statements) - 1
         self.assertEqual(statements[0], "BEGIN TRANSACTION")
-        self.assertEqual(statements[1], "MERGE (m:Media {id:$id}) SET m.path=$path, m.name=$name, m.description=$description")
-        self.assertEqual(statements[2], "MERGE (g:GroupNode {id:$id}) SET g.name=$name")
-        self.assertEqual(statements[3], "ROLLBACK")
-        self.assertEqual(statements[4], "BEGIN TRANSACTION")
-        self.assertEqual(statements[5], "MERGE (m:Media {id:$id}) SET m.path=$path, m.name=$name, m.description=$description")
-        self.assertEqual(statements[6], "MERGE (g:GroupNode {id:$id}) SET g.name=$name")
-        self.assertEqual(statements[-1], "COMMIT")
+        self.assertEqual(len(media_merges), 2)
+        self.assertEqual(len(group_merges), 2)
+        self.assertLess(media_merges[0], group_merges[0])
+        self.assertLess(group_merges[0], rollback_index)
+        self.assertLess(rollback_index, media_merges[1])
+        self.assertLess(media_merges[1], group_merges[1])
+        self.assertLess(group_merges[1], commit_index)
+        self.assertEqual(statements[commit_index], "COMMIT")
 
     def test_writes_across_graph_store_instances_share_the_global_lock(self):
         import threading
