@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_, and_, func
+from sqlalchemy import select, or_, and_, func, case
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
