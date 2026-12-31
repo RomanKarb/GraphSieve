@@ -2982,13 +2982,35 @@ def processing_stage_summary(
         })
     # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
     # including files that have not yet been added to FaceScanJob.
+    latest_stage_jobs = (
+        select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+        .group_by(Job.file_id)
+        .subquery()
+    )
     completed_stage7_file_ids = (
-        select(ProcessingStageRecord.file_id)
-        .join(Job, ProcessingStageRecord.job_id == Job.id)
+        select(MediaFile.id)
+        .join(latest_stage_jobs, latest_stage_jobs.c.file_id == MediaFile.id)
+        .join(Job, Job.id == latest_stage_jobs.c.job_id)
+        .outerjoin(
+            ProcessingStageRecord,
+            and_(
+                ProcessingStageRecord.job_id == Job.id,
+                ProcessingStageRecord.stage_index == 7,
+            ),
+        )
         .where(
             Job.status == "completed",
-            ProcessingStageRecord.stage_index == 7,
-            ProcessingStageRecord.status.in_(("completed", "skipped")),
+            MediaFile.media_type.in_(("image", "video")),
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+            or_(
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+                and_(
+                    ProcessingStageRecord.id.is_(None),
+                    MediaFile.status == "completed",
+                    MediaFile.analysis_fingerprint != "",
+                ),
+            ),
         )
     )
     face_media_filters = (
