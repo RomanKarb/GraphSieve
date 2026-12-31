@@ -13,6 +13,7 @@ import {Processing} from './pages/ProcessingPage';
 import {Models} from './pages/ModelsPage';
 import {Graph} from './pages/GraphPage';
 import {FacesPage} from './pages/FacesPage';
+import {MCPSettingsPage} from './pages/MCPSettingsPage';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
 function askConfirm(message:string):Promise<boolean>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'confirm',message,resolve}})));}
 function askInput(message:string):Promise<string|null>{return new Promise(resolve=>window.dispatchEvent(new CustomEvent('rosh:dialog-request',{detail:{kind:'input',message,resolve}})));}
@@ -709,10 +710,10 @@ function DatabasePerformanceSettings({notify}:any){
 function SettingsPage({notify,currentUser}:any){
   const settingsLocation=useLocation();const settingsNavigate=useNavigate();
   const settingsPath=settingsLocation.pathname;
-  const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'>(settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
+  const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'|'mcp'>(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
   const [settingsSubTab,setSettingsSubTab]=useState<'processing'|'privacy'|'server'|'databases'>(settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing');
   const goSettings=(path:string)=>settingsNavigate(path);
-  useEffect(()=>{setSettingsTab(settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
+  useEffect(()=>{setSettingsTab(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
   const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'0.13.6'});const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const [updateCheck,setUpdateCheck]=useState<any>(null);
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
@@ -760,10 +761,12 @@ function SettingsPage({notify,currentUser}:any){
       <button role="tab" aria-selected={settingsTab==='appearance'} className={settingsTab==='appearance'?'active':''} onClick={()=>goSettings('/settings/appearance')}><Eye size={15}/> Внешний вид и бэкапы</button>
       <button role="tab" aria-selected={settingsTab==='modules'} className={settingsTab==='modules'?'active':''} onClick={()=>goSettings('/settings/plugins')}><Database size={15}/> Плагины и модули</button>
       <button role="tab" aria-selected={settingsTab==='logs'} className={settingsTab==='logs'?'active':''} onClick={()=>goSettings('/settings/logs')}><Activity size={15}/> Журнал событий</button>
+      <button role="tab" aria-selected={settingsTab==='mcp'} className={settingsTab==='mcp'?'active':''} onClick={()=>goSettings('/settings/mcp')}><Shield size={15}/> MCP</button>
     </div>
     {settingsTab==='appearance'&&<AppearanceBackupSettings notify={notify}/>}
     {settingsTab==='modules'&&<ModulesSettings notify={notify} currentUser={currentUser}/>}
     {settingsTab==='logs'&&<SystemLogsSettings/>}
+    {settingsTab==='mcp'&&<MCPSettingsPage notify={notify}/>}
     {settingsTab==='general'&&<>
     <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='databases'?'active':''} onClick={()=>goSettings('/settings/general/databases')}>Базы данных и поиск</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
     {settingsSubTab==='databases'&&(currentUser?.role==='owner'||currentUser?.role==='admin')&&<DatabasePerformanceSettings notify={notify}/>}
