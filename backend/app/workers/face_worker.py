@@ -963,7 +963,7 @@ class FaceWorker:
             media_type = media.media_type
             duration = float(media.duration or 0)
 
-        if media_type not in {"image", "video"}:
+        if not is_face_media_type(media_type):
             raise RuntimeError(f"Этап 8 поддерживает только изображения и видео; получен тип: {media_type!r}.")
         detections = []
         if media_type == "image":
