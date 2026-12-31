@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Regression coverage for processing dashboard queries on additive/legacy SQLite schemas."""
+import unittest
+
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
 
@@ -52,78 +54,78 @@ def _legacy_stage_summary_database():
     return engine
 
 
-def test_processing_stage_summary_reads_core_columns_without_all_optional_model_columns():
-    engine = _legacy_stage_summary_database()
-    try:
-        latest_jobs = (
+class ProcessingStageSummaryLegacyDatabaseTests(unittest.TestCase):
+    def _latest_jobs(self):
+        return (
             select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
             .group_by(Job.file_id)
             .subquery()
         )
-        with Session(engine) as db:
-            rows = db.execute(processing_stage_rows_query(latest_jobs)).all()
 
-        assert len(rows) == 2
-        by_name = {media.name: job for media, job in rows}
-        assert by_name["one.mp4"].status == "processing"
-        assert by_name["one.mp4"].stage == "visual_analysis"
-        assert by_name["two.jpg"].status == "queued"
-    finally:
-        engine.dispose()
+    def test_summary_reads_core_columns_without_all_optional_model_columns(self):
+        engine = _legacy_stage_summary_database()
+        try:
+            with Session(engine) as db:
+                rows = db.execute(processing_stage_rows_query(self._latest_jobs())).all()
+
+            self.assertEqual(len(rows), 2)
+            by_name = {media.name: job for media, job in rows}
+            self.assertEqual(by_name["one.mp4"].status, "processing")
+            self.assertEqual(by_name["one.mp4"].stage, "visual_analysis")
+            self.assertEqual(by_name["two.jpg"].status, "queued")
+        finally:
+            engine.dispose()
+
+    def test_summary_projection_keeps_catalog_scope_filter(self):
+        engine = _legacy_stage_summary_database()
+        try:
+            scope = MediaFile.path.startswith("C:/TEST/one", autoescape=True)
+            with Session(engine) as db:
+                rows = db.execute(processing_stage_rows_query(self._latest_jobs(), scope)).all()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][0].name, "one.mp4")
+        finally:
+            engine.dispose()
+
+    def test_legacy_stage_journal_file_ids_are_added_and_backfilled_from_jobs(self):
+        engine = create_engine("sqlite:///:memory:", future=True)
+        try:
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    CREATE TABLE jobs (
+                        id INTEGER PRIMARY KEY,
+                        file_id INTEGER NOT NULL
+                    )
+                """))
+                connection.execute(text("""
+                    CREATE TABLE processing_stage_records (
+                        id INTEGER PRIMARY KEY,
+                        job_id INTEGER NOT NULL,
+                        stage_index INTEGER NOT NULL,
+                        status VARCHAR(24) DEFAULT 'pending',
+                        message TEXT DEFAULT ''
+                    )
+                """))
+                connection.execute(text("INSERT INTO jobs (id, file_id) VALUES (21, 101), (22, 202)"))
+                connection.execute(text("""
+                    INSERT INTO processing_stage_records (id, job_id, stage_index, status, message)
+                    VALUES (1, 21, 1, 'completed', 'metadata saved'),
+                           (2, 22, 4, 'failed', 'vision failed')
+                """))
+                changed = ensure_processing_stage_file_ids(connection)
+                rows = connection.execute(text(
+                    "SELECT job_id, file_id, stage_index, status, message "
+                    "FROM processing_stage_records ORDER BY id"
+                )).all()
+
+            self.assertEqual(changed, 2)
+            self.assertEqual(rows, [
+                (21, 101, 1, "completed", "metadata saved"),
+                (22, 202, 4, "failed", "vision failed"),
+            ])
+        finally:
+            engine.dispose()
 
 
-def test_processing_stage_summary_projection_keeps_catalog_scope_filter():
-    engine = _legacy_stage_summary_database()
-    try:
-        latest_jobs = (
-            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
-            .group_by(Job.file_id)
-            .subquery()
-        )
-        scope = MediaFile.path.startswith("C:/TEST/one", autoescape=True)
-        with Session(engine) as db:
-            rows = db.execute(processing_stage_rows_query(latest_jobs, scope)).all()
-        assert len(rows) == 1
-        assert rows[0][0].name == "one.mp4"
-    finally:
-        engine.dispose()
-
-
-def test_legacy_stage_journal_file_ids_are_added_and_backfilled_from_jobs():
-    engine = create_engine("sqlite:///:memory:", future=True)
-    try:
-        with engine.begin() as connection:
-            connection.execute(text("""
-                CREATE TABLE jobs (
-                    id INTEGER PRIMARY KEY,
-                    file_id INTEGER NOT NULL
-                )
-            """))
-            connection.execute(text("""
-                CREATE TABLE processing_stage_records (
-                    id INTEGER PRIMARY KEY,
-                    job_id INTEGER NOT NULL,
-                    stage_index INTEGER NOT NULL,
-                    status VARCHAR(24) DEFAULT 'pending',
-                    message TEXT DEFAULT ''
-                )
-            """))
-            connection.execute(text("INSERT INTO jobs (id, file_id) VALUES (21, 101), (22, 202)"))
-            connection.execute(text("""
-                INSERT INTO processing_stage_records (id, job_id, stage_index, status, message)
-                VALUES (1, 21, 1, 'completed', 'metadata saved'),
-                       (2, 22, 4, 'failed', 'vision failed')
-            """))
-            changed = ensure_processing_stage_file_ids(connection)
-            rows = connection.execute(text(
-                "SELECT job_id, file_id, stage_index, status, message "
-                "FROM processing_stage_records ORDER BY id"
-            )).all()
-
-        assert changed == 2
-        assert rows == [
-            (21, 101, 1, "completed", "metadata saved"),
-            (22, 202, 4, "failed", "vision failed"),
-        ]
-    finally:
-        engine.dispose()
+if __name__ == "__main__":
+    unittest.main()
