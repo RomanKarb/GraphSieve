@@ -13,7 +13,6 @@ from app.api import routes
 from app.db.database import Base
 from app.db.models import Catalog, Job, MediaFile, ProcessingStageRecord
 
-from app.db.models import Job, MediaFile
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.services.processing_stage_summary import processing_stage_rows_query
 
@@ -135,10 +134,6 @@ class ProcessingStageSummaryLegacyDatabaseTests(unittest.TestCase):
             engine.dispose()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ProcessingStageSummaryEndpointTests(unittest.TestCase):
     def test_complete_endpoint_returns_all_eight_stages_and_eta(self):
         engine = create_engine(
@@ -229,3 +224,7 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
         finally:
             Base.metadata.drop_all(engine)
             engine.dispose()
+
+
+if __name__ == "__main__":
+    unittest.main()
