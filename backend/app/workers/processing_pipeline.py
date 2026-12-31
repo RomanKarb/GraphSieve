@@ -2277,10 +2277,12 @@ class ProcessingPipelineMixin:
                         ProcessingStageRecord.status.in_(("completed", "skipped")),
                     )
                 )
+                # Load only compact per-file metadata here. OCR, Whisper and Vision
+                # text can be megabytes per catalog and is fetched later in bounded
+                # 500-file batches only for each cluster dossier.
                 query = select(
                     MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.media_type,
-                    MediaFile.description, MediaFile.semantic_note, MediaFile.tags,
-                    MediaFile.ocr_text, MediaFile.transcript, MediaFile.content_fingerprint,
+                    MediaFile.content_fingerprint, MediaFile.analysis_fingerprint,
                     MediaFile.taken_at, MediaFile.location_city, MediaFile.gps_lat, MediaFile.gps_lon,
                 ).where(
                     MediaFile.is_missing.is_(False),
@@ -2327,10 +2329,11 @@ class ProcessingPipelineMixin:
                 for row in rows:
                     payload = [
                         int(row.id), str(row.content_fingerprint or ""),
-                        str(row.description or "")[:300], str(row.semantic_note or "")[:200],
-                        str(row.ocr_text or "")[:250], str(row.transcript or "")[:250],
+                        str(row.analysis_fingerprint or ""),
                         row.taken_at.isoformat() if row.taken_at else "",
                         str(row.location_city or ""),
+                        round(float(row.gps_lat), 5) if row.gps_lat is not None else None,
+                        round(float(row.gps_lon), 5) if row.gps_lon is not None else None,
                     ]
                     signature_hasher.update(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
                     signature_hasher.update(b"\n")
