@@ -218,7 +218,7 @@ class HashWorker:
             fast,sha=self._hash(path,progress_callback=heartbeat,checkpoint=self._pause_checkpoint,stop_event=self._stop)
             phash=None
             self._pause_checkpoint()
-            if settings.enable_perceptual_hash and Path(path).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}:
+            if settings.enable_perceptual_hash and Path(path).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic','.cr2','.cr3','.nef','.arw','.dng','.orf','.rw2','.raf','.pef','.srw'}:
                 from app.services.advanced_media import perceptual_hash
                 phash=perceptual_hash(path)
                 self._pause_checkpoint()
