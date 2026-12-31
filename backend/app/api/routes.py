@@ -4834,10 +4834,15 @@ def _processing_stage_summary_impl(
         )
         if eta_core_complete else None
     )
-    eta_catalog_complete = eta_core_complete and eta_face_complete and eta_album_complete
+    eta_catalog_complete = (
+        eta_core_complete
+        and eta_face_complete
+        and eta_album_complete
+        and not eta_blocked_file_ids
+    )
     eta_catalog_value = eta_total_known_value if eta_catalog_complete else None
     eta_total_work_value = eta_catalog_value
-    eta_available = bool(eta_enabled and eta_core_complete and eta_face_complete and eta_album_complete)
+    eta_available = bool(eta_enabled and eta_catalog_complete)
     eta_coverage_denominator = eta_required + len(eta_blocked_file_ids)
     eta_coverage = (
         round(eta_measured_files * 100 / eta_coverage_denominator)
@@ -4863,8 +4868,10 @@ def _processing_stage_summary_impl(
             current_media, current_job = current_pair
             current_file_eta_id = int(current_media.id)
             estimate_total = 0.0
-            estimate_complete = True
+            estimate_complete = int(current_media.id) not in eta_blocked_file_ids
             for estimate_stage in range(current_pipeline_stage, 8):
+                if not estimate_complete:
+                    break
                 stage_record = record_map.get((int(current_job.id), estimate_stage))
                 if stage_record and stage_record.status in {"completed", "skipped"}:
                     continue
@@ -5018,6 +5025,7 @@ def _processing_stage_summary_impl(
                 (["stage_1_to_7"] if not eta_core_complete else [])
                 + (["stage_8"] if not eta_face_complete else [])
                 + (["stage_9"] if not eta_album_complete else [])
+                + (["blocked_files"] if eta_blocked_file_ids else [])
             ),
             "core_pipeline_seconds": eta_core_value if eta_enabled else None,
             "face_worker_seconds": eta_face_value if eta_enabled else None,
