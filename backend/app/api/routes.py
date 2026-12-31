@@ -4246,6 +4246,8 @@ def _processing_stage_summary_impl(
         stage_eta_estimated = 0
         stage_eta_measured_files = 0
         stage_eta_missing = 0
+        stage_eta_overrun = False
+        stage_blocked_files = counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
         for eta_media_row, eta_job, eta_record, eta_status in eta_media:
@@ -4271,9 +4273,12 @@ def _processing_stage_summary_impl(
                             elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
                     except (TypeError, ValueError, OverflowError):
                         elapsed = 0.0
-                # If a live operation already exceeded its prior estimate, keep a
-                # small positive tail instead of displaying a false zero-minute ETA.
-                seconds = max(seconds, elapsed * 1.15) - elapsed
+                # Remaining time must move down with elapsed time. When the observed
+                # run exceeds its historical mean, report the overrun separately;
+                # never invent a growing 15% tail.
+                if elapsed >= seconds:
+                    stage_eta_overrun = True
+                seconds = max(0.0, seconds - elapsed)
             stage_eta_seconds += max(0.0, seconds)
             prediction_samples = int(prediction.get("sample_count") or 0)
             stage_eta_samples += prediction_samples
@@ -4287,6 +4292,15 @@ def _processing_stage_summary_impl(
         if stage_eta_missing:
             eta_core_complete = False
         eta_core_seconds += stage_eta_seconds
+        processed = counts["completed"] + counts["skipped"]
+        estimated_processed = min(total, processed + inferred_completed)
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
+        coverage_denominator = len(eta_media) + stage_blocked_files
+        stage_eta_coverage = (
+            round(stage_eta_measured_files * 100 / coverage_denominator)
+            if coverage_denominator else 100
+        )
+        stage_eta_complete = stage_eta_missing == 0 and stage_blocked_files == 0
         eta_stage_values[index] = {
             "seconds": round(stage_eta_seconds, 1),
             "sample_count": stage_eta_samples,
@@ -4294,12 +4308,11 @@ def _processing_stage_summary_impl(
             "measured_files": stage_eta_measured_files,
             "mathematical_fallback_files": max(0, stage_eta_estimated - stage_eta_measured_files),
             "missing_files": stage_eta_missing,
-            "coverage_percent": round(stage_eta_measured_files * 100 / len(eta_media)) if eta_media else 100,
-            "complete": stage_eta_missing == 0,
+            "blocked_files": stage_blocked_files,
+            "coverage_percent": stage_eta_coverage,
+            "overrun": stage_eta_overrun,
+            "complete": stage_eta_complete,
         }
-        processed = counts["completed"] + counts["skipped"]
-        estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
@@ -4308,12 +4321,18 @@ def _processing_stage_summary_impl(
             "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(estimated_processed * 100 / total) if total else 100,
-            "eta_seconds": round(stage_eta_seconds, 1) if stage_eta_estimated else (0.0 if not eta_media else None),
+            "eta_seconds": (
+                round(stage_eta_seconds, 1)
+                if stage_eta_complete and stage_eta_estimated
+                else (0.0 if stage_eta_complete and remaining == 0 else None)
+            ),
             "eta_sample_count": stage_eta_samples,
             "eta_estimated_files": stage_eta_estimated,
             "eta_missing_files": stage_eta_missing,
+            "eta_blocked_files": stage_blocked_files,
+            "eta_overrun": stage_eta_overrun,
             "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
-            "eta_complete": stage_eta_missing == 0,
+            "eta_complete": stage_eta_complete,
         })
         # Face stage is supplemental and must not break the main pipeline summary.
     face_disabled = not bool(settings.enable_face_detection)
@@ -4640,7 +4659,7 @@ def _processing_stage_summary_impl(
         prediction = predict_stage_seconds(face_media, 8)
         seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
-            seconds = max(seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed
+            seconds = max(0.0, seconds - active_face_stage_elapsed)
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(prediction.get("sample_count") or 0)
         eta_face_samples += prediction_samples
@@ -4658,27 +4677,126 @@ def _processing_stage_summary_impl(
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
         pass
-    eta_stage_values[8] = {
+    eta_face_coverage = (
+        round(eta_face_measured_files * 100 / (len(eta_face_media) + face_errors))
+        if (len(eta_face_media) + face_errors) else 100
+    )
+    eta_face_values = {
         "seconds": round(eta_face_seconds, 1),
         "sample_count": eta_face_samples,
         "estimated_files": eta_face_estimated,
         "measured_files": eta_face_measured_files,
         "mathematical_fallback_files": max(0, eta_face_estimated - eta_face_measured_files),
         "missing_files": eta_face_missing,
-        "coverage_percent": round(eta_face_measured_files * 100 / len(eta_face_media)) if eta_face_media else 100,
+        "blocked_files": face_errors,
+        "coverage_percent": eta_face_coverage,
         "complete": eta_face_complete,
     }
+    eta_stage_values[8] = eta_face_values
+
+    # Stage 9 is a catalog-wide barrier after stages 1–7 AND the Face Worker.
+    # Measure real archive-grouping runs separately; if we have never measured
+    # this catalog-size bucket, show a partial lower bound instead of inventing
+    # a one-minute completion time.
+    upstream_has_work = any(
+        int(item.get("remaining") or 0) > 0
+        for item in stage_output
+        if int(item.get("index") or 0) <= 7
+    ) or face_remaining > 0
+    album_eta_seconds = 0.0
+    album_eta_samples = 0
+    album_eta_estimated = 0
+    album_eta_measured = 0
+    album_eta_missing = 0
+    album_eta_overrun = False
+    album_eta_scopes = []
+    album_scopes = archive_grouping_catalog_scopes(db, catalog_id)
+    for album_scope in album_scopes:
+        album_state = db.get(ArchiveGroupingState, archive_grouping_scope_key(album_scope))
+        album_status = str(album_state.status or "pending") if album_state else "pending"
+        album_force = bool(album_state and album_state.force_requested)
+        if not settings.auto_create_groups and not album_force:
+            album_eta_scopes.append({"catalog_id": album_scope, "status": "disabled", "seconds": 0.0})
+            continue
+        if album_status == "disabled" and not album_force:
+            album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
+            continue
+        if (not upstream_has_work and album_status in {"completed", "empty", "cached"}):
+            album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
+            continue
+
+        album_file_count = max(
+            1,
+            int(album_state.last_media_count or 0) if album_state else 0,
+            total,
+        )
+        prediction = estimate_operation_seconds(
+            eta_buckets,
+            "stage_9",
+            "catalog",
+            album_file_count * 1024,
+        )
+        average_seconds = prediction.get("average_seconds")
+        if average_seconds is None or not math.isfinite(float(average_seconds)) or float(average_seconds) <= 0:
+            album_eta_missing += 1
+            album_eta_scopes.append({
+                "catalog_id": album_scope,
+                "status": album_status,
+                "seconds": None,
+                "reason": "Нет сохранённого измерения этого этапа для каталога сопоставимого размера.",
+            })
+            continue
+
+        seconds = max(0.1, float(average_seconds))
+        album_active = album_status in {"processing", "writing"} and (
+            str(pipeline_current.get("stage") or "") == "archive_grouping_batch"
+            and (
+                album_scope is None
+                or int(pipeline_current.get("catalog_id") or 0) == int(album_scope)
+            )
+        )
+        if album_active:
+            try:
+                album_elapsed = max(
+                    0.0,
+                    eta_now.timestamp() - float(pipeline_current.get("stage_started_at") or eta_now.timestamp()),
+                )
+            except (TypeError, ValueError, OverflowError):
+                album_elapsed = 0.0
+            if album_elapsed >= seconds:
+                album_eta_overrun = True
+            seconds = max(0.0, seconds - album_elapsed)
+
+        sample_count = max(0, int(prediction.get("sample_count") or 0))
+        album_eta_seconds += seconds
+        album_eta_samples += sample_count
+        album_eta_estimated += 1
+        if sample_count:
+            album_eta_measured += 1
+        album_eta_scopes.append({
+            "catalog_id": album_scope,
+            "status": album_status,
+            "seconds": round(seconds, 1),
+            "sample_count": sample_count,
+            "active": album_active,
+        })
+
+    eta_album_complete = album_eta_missing == 0
     eta_core_value = round(eta_core_seconds, 1) if eta_core_complete else None
     eta_face_value = round(eta_face_seconds, 1) if eta_face_complete else None
-    eta_total_work_value = (
-        round(eta_core_seconds + eta_face_seconds, 1)
+    eta_album_value = round(album_eta_seconds, 1) if eta_album_complete else None
+    eta_total_known_value = (
+        round(eta_core_seconds + eta_face_seconds + album_eta_seconds, 1)
         if eta_core_complete and eta_face_complete else None
     )
-    eta_catalog_value = (
-        round(max(eta_core_seconds, eta_face_seconds), 1)
-        if eta_core_complete and eta_face_complete else None
+    eta_catalog_complete = eta_core_complete and eta_face_complete and eta_album_complete
+    eta_catalog_value = eta_total_known_value if eta_catalog_complete else None
+    eta_total_work_value = eta_catalog_value
+    eta_coverage_denominator = eta_required + len(eta_blocked_file_ids) + len(eta_face_media)
+    eta_coverage = (
+        round(eta_measured_files * 100 / eta_coverage_denominator)
+        if eta_coverage_denominator else 100
     )
-    eta_coverage = round(eta_measured_files * 100 / eta_required) if eta_required else 100
 
     # Predict the currently running file through all remaining stages using
     # that file's own media/size/duration bucket rather than a catalog-wide mean.
@@ -4725,7 +4843,7 @@ def _processing_stage_summary_impl(
                                 elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
-                    seconds = max(seconds, elapsed * 1.15) - elapsed
+                    seconds = max(0.0, seconds - elapsed)
                 estimate_total += max(0.0, seconds)
 
             if (
@@ -4750,10 +4868,7 @@ def _processing_stage_summary_impl(
             prediction = predict_stage_seconds(active_media, 8)
             current_file_eta_id = int(active_media.id)
             estimated_face_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
-            current_file_eta_seconds = round(
-                max(0.0, max(estimated_face_seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed),
-                1,
-            )
+            current_file_eta_seconds = round(max(0.0, estimated_face_seconds - active_face_stage_elapsed), 1)
             current_file_eta_complete = True
 
     if fallback_eta_count:
@@ -4798,7 +4913,19 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
-    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
+    album_stage_row = _archive_album_stage_projection(db, catalog_id, total, actor)
+    album_stage_row.update({
+        "eta_seconds": eta_album_value,
+        "eta_sample_count": album_eta_samples,
+        "eta_estimated_catalogs": album_eta_estimated,
+        "eta_measured_catalogs": album_eta_measured,
+        "eta_missing_catalogs": album_eta_missing,
+        "eta_coverage_percent": round(album_eta_measured * 100 / album_eta_estimated) if album_eta_estimated else (100 if album_eta_complete else 0),
+        "eta_complete": eta_album_complete,
+        "eta_overrun": album_eta_overrun,
+        "eta_scope_details": album_eta_scopes[:20],
+    })
+    stage_output.append(album_stage_row)
     current = processor.current or {}
     return {
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
@@ -4814,11 +4941,23 @@ def _processing_stage_summary_impl(
             "stage_journal_sample_count": journal_sample_count,
             "mathematical_fallback": fallback_eta_count > 0,
             "mathematical_fallback_files": fallback_eta_count,
-            "blocked_files": len(eta_blocked_file_ids),
+            "blocked_files": len(eta_blocked_file_ids) + face_errors,
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
+            "catalog_partial_seconds": eta_total_known_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
+            "catalog_eta_complete": bool(eta_enabled and eta_catalog_complete),
+            "catalog_eta_missing_stages": (
+                (["stage_1_to_7"] if not eta_core_complete else [])
+                + (["stage_8"] if not eta_face_complete else [])
+                + (["stage_9"] if not eta_album_complete else [])
+            ),
             "core_pipeline_seconds": eta_core_value if eta_enabled else None,
             "face_worker_seconds": eta_face_value if eta_enabled else None,
+            "album_builder_seconds": eta_album_value if eta_enabled else None,
+            "album_builder_sample_count": album_eta_samples,
+            "album_builder_missing_catalogs": album_eta_missing,
+            "album_builder_measured_catalogs": album_eta_measured,
+            "album_builder_overrun": album_eta_overrun,
             "coverage_percent": eta_coverage if eta_enabled else 0,
             "estimated_files": eta_predicted if eta_enabled else 0,
             "measured_files": eta_measured_files if eta_enabled else 0,
@@ -4828,7 +4967,10 @@ def _processing_stage_summary_impl(
             "current_file_id": current_file_eta_id,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
-            "model": "max(stage_1_to_7_worker, stage_8_face_worker, stage_9_album_builder)",
+            "current_file_precision_samples": current_file_precision_samples if eta_enabled else 0,
+            "current_file_mathematical_fallback_stages": current_file_fallback_stages if eta_enabled else 0,
+            "current_file_overrun": current_file_overrun,
+            "model": "sequential(stage_1_to_7 + stage_8_face_worker + stage_9_album_builder)",
         },
         "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
