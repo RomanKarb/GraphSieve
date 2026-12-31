@@ -231,7 +231,9 @@ function AppShell(){
         if(!active)return;
         const result=value?.last_update;
         const expectedAttempt=updateFlowRef.current.attemptId;
-        if(result?.attempt_id&&expectedAttempt&&result.attempt_id!==expectedAttempt){
+        if(expectedAttempt==='pending'){
+          // Wait until the API returns the new attempt ID; never consume an older result.
+        }else if(result?.attempt_id&&expectedAttempt&&result.attempt_id!==expectedAttempt){
           // A result from a different update attempt must not dismiss this overlay.
         }else if(result?.status==='completed'){
           if(String(value.current_version)===String(result.installed_version||result.version))showUpdateCompleted(result);
@@ -264,7 +266,7 @@ function AppShell(){
   const applyServerRollback=async()=>{
     const offer=rollbackOffer;
     if(!offer||!user||!['owner','admin'].includes(user.role))return;
-    const next={status:'installing',version:offer.restore_version||'',message:'Останавливаю службы и восстанавливаю сохранённую рабочую версию…',attemptId:''};
+    const next={status:'installing',version:offer.restore_version||'',message:'Останавливаю службы и восстанавливаю сохранённую рабочую версию…',attemptId:'pending'};
     setRollbackOffer(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
       const result=await api.applyServerRollback(String(offer.restore_version||''));
@@ -278,7 +280,7 @@ function AppShell(){
   const startUpdate=async(manifest:any=null)=>{
     if(!user||!['owner','admin'].includes(user.role))return;
     const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
-    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…',attemptId:''};
+    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…',attemptId:'pending'};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
       const result=await api.applyUpdate();
