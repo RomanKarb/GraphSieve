@@ -72,8 +72,10 @@ def wait_for_exit(pid: int, timeout: float = 90.0) -> bool:
 
 def start_manager(root: Path, service_dir: Path, log):
     python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
-        python = python.with_name("python.exe")
+    if os.name == "nt" and python.name.lower() != "pythonw.exe":
+        windowless = python.with_name("pythonw.exe")
+        if windowless.is_file():
+            python = windowless
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(root)
     env["ROSH_SERVICE_DIR"] = str(service_dir)
@@ -173,6 +175,17 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
             raise FileNotFoundError("npm or frontend/package.json is missing during rollback")
         run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"], root / "frontend", log)
     log_line(log, "previous application files and dependency manifests restored")
+
+
+def write_update_result(service_dir: Path, payload: dict, log) -> None:
+    result_path = service_dir / "update-result.json"
+    try:
+        temporary = result_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(result_path)
+        log_line(log, f"update result persisted: status={payload.get('status')} version={payload.get('version')}")
+    except Exception as exc:
+        log_line(log, f"could not persist update result marker: {exc!r}")
 
 
 def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
@@ -283,6 +296,12 @@ def main() -> int:
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 handoff_file.unlink(missing_ok=True)
                 log_line(log, f"updated supervisor is healthy pid={proc.pid}; rollback snapshot committed")
+                write_update_result(service_dir, {
+                    "status": "completed",
+                    "version": version,
+                    "message": "Система GraphSieve успешно обновлена.",
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }, log)
                 show_notification(root, service_dir, version, log)
                 return 0
 
@@ -296,6 +315,12 @@ def main() -> int:
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 handoff_file.unlink(missing_ok=True)
                 log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; rollback snapshot committed")
+                write_update_result(service_dir, {
+                    "status": "rolled_back",
+                    "version": version,
+                    "message": "Новую версию не удалось запустить. Восстановлена предыдущая версия GraphSieve.",
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }, log)
                 return 2
             kill_tree(restored, log)
             log_line(log, "CRITICAL: previous supervisor did not become healthy; rollback snapshot retained for manual recovery")
