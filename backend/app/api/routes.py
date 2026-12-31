@@ -751,15 +751,15 @@ def ingest_frontend_log(payload: dict):
     event_type = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(payload.get("event") or "browser").strip())[:48]
     raw_message = str(payload.get("message") or "Пустое сообщение frontend")[:9000]
     raw_stack = str(payload.get("stack") or "")[:12000]
-    message = raw_message + (("\\n" + raw_stack) if raw_stack else "")
+    message = raw_message + ("\n" + raw_stack if raw_stack else "")
     # Never persist common credential-like values or URL query parameters from browser errors.
     message = re.sub(
-        r"(?i)(authorization|access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key)\\s*[:=]\\s*[^\\s,;]+",
-        r"\\1=[REDACTED]",
+        r"(?i)(authorization|access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
         message,
     )
-    message = re.sub(r"(https?://[^\\s?]+)\\?[^\\s]+", r"\\1?[REDACTED]", message)
-    line = f"{datetime.utcnow().isoformat(timespec='seconds')}Z {level.upper()} frontend.browser.{event_type}: {message}\\n"
+    message = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", message)
+    line = f"{datetime.utcnow().isoformat(timespec='seconds')}Z {level.upper()} frontend.browser.{event_type}: {message}\n"
     try:
         log_path = _service_dir() / "frontend.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
