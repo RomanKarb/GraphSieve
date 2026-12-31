@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from datetime import datetime
 from types import SimpleNamespace
+import ast
+import inspect
 import json
+import textwrap
 import unittest
 
-from app.workers.processor import Processor
+from app.workers.processor import Processor, _is_deterministic_worker_bug
 from app.workers.processing_pipeline import (
+    ProcessingPipelineMixin,
     _STAGE_PROGRESS, _metadata_json, _is_partial_analysis_recovery_candidate,
 )
 from app.services.ai import _stream_fragment_text, normalize_llm_payload
@@ -175,6 +179,29 @@ class ProcessingEtaFallbackTests(unittest.TestCase):
         estimate = fallback_operation_seconds("stage_8", "image", "bad-size", "bad-duration")
         self.assertGreater(estimate["average_seconds"], 0)
         self.assertEqual(estimate["precision"], "heuristic")
+
+
+class VideoAnalysisResumeRegressionTests(unittest.TestCase):
+    def test_video_analytics_receives_explicit_media_metadata(self):
+        parameters = inspect.signature(ProcessingPipelineMixin._analyze_video).parameters
+        self.assertIn("media_type", parameters)
+        self.assertIn("size_bytes", parameters)
+        self.assertIn("duration", parameters)
+
+    def test_video_helper_does_not_reference_process_local_media_or_meta(self):
+        source = textwrap.dedent(inspect.getsource(ProcessingPipelineMixin._analyze_video))
+        tree = ast.parse(source)
+        loaded_names = {
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+        self.assertNotIn("media", loaded_names)
+        self.assertNotIn("meta", loaded_names)
+
+    def test_deterministic_name_errors_are_not_retried_three_times(self):
+        self.assertTrue(_is_deterministic_worker_bug(NameError("name 'media' is not defined")))
+        self.assertTrue(_is_deterministic_worker_bug(UnboundLocalError("local variable referenced before assignment")))
+        self.assertFalse(_is_deterministic_worker_bug(ValueError("bad media payload")))
 
 
 if __name__ == "__main__":
