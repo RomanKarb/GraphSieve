@@ -185,6 +185,22 @@ class SigLIPEncoder:
                 raise RuntimeError("SigLIP отключён в Настройки → Модули.")
             if self._model is not None and self._loaded_name == settings.siglip_model:
                 return
+            if self._model is not None:
+                old_model = self._model
+                self._model = None
+                self._processor = None
+                self._device = None
+                self._dtype = None
+                self._loaded_name = ""
+                del old_model
+                gc.collect()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
             tokenizer_missing = _missing_tokenizer_dependencies()
             if tokenizer_missing:
@@ -314,6 +330,26 @@ class SigLIPEncoder:
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 raise
+
+    def unload(self) -> None:
+        """Release model memory immediately when the module is disabled."""
+        with self._lock:
+            model = self._model
+            self._model = None
+            self._processor = None
+            self._device = None
+            self._dtype = None
+            self._loaded_name = ""
+            self._last_error = ""
+            del model
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def diagnose(self) -> dict[str, Any]:
         """Run a real Russian text + image inference and return actionable diagnostics."""
