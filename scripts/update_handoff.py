@@ -347,7 +347,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         "completed_at": completed_at,
     }, log)
     update_state_path = service_dir / "update-state.json"
-    update_state = read_update_result = None
+    update_state = None
     try:
         update_state = json.loads(update_state_path.read_text(encoding="utf-8"))
         if not isinstance(update_state, dict):
