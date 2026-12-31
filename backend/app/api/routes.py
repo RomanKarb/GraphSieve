@@ -3677,6 +3677,7 @@ def processing_stage_summary(
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
         for media, job in rows:
             status = "pending"
+            inferred_legacy_status = False
             record = record_map.get((int(job.id), index)) if job else None
             if record:
                 status = record.status if record.status in counts else "pending"
@@ -3694,6 +3695,7 @@ def processing_stage_summary(
                     if index < active_index:
                         status = "unverified"
                         inferred_completed += 1
+                        inferred_legacy_status = True
                     elif index == active_index:
                         status = "processing"
                     else:
@@ -3705,6 +3707,7 @@ def processing_stage_summary(
                 # its old installation did not persist stage-level records.
                 status = "unverified"
                 inferred_completed += 1
+                inferred_legacy_status = True
             elif job and job.status == "error":
                 # Do not guess which stage failed when the old worker overwrote
                 # Job.stage with the generic "error" value.
@@ -3713,7 +3716,8 @@ def processing_stage_summary(
             if status in {"pending", "processing"}:
                 eta_media.append((media, job, record, status))
             elif status in {"failed", "unverified"}:
-                eta_blocked_file_ids.add(int(media.id))
+                if not inferred_legacy_status:
+                    eta_blocked_file_ids.add(int(media.id))
             if status == "failed" and len(error_samples) < 3:
                 error_samples.append({
                     "file": media.name,
@@ -3770,7 +3774,7 @@ def processing_stage_summary(
         }
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
