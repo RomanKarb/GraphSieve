@@ -73,3 +73,7 @@ A good PR includes:
 3. How it was tested (commands, environment, results).
 4. Screenshots for visible UI changes, using synthetic data only.
 5. Any migrations, config changes, or known limitations.
+
+## Version
+
+Don't change verison.json
