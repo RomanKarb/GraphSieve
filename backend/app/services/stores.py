@@ -303,7 +303,7 @@ class VectorStore:
                 ))
         return points
 
-    def search(self, vector: list[float], limit=40, query_filter=None):
+    def search(self, vector: list[float], limit=40, query_filter=None, include_legacy=True):
         if not self.client or not vector:
             return []
         name = self.collection_name
@@ -317,7 +317,7 @@ class VectorStore:
                 limit=limit,
                 query_filter=query_filter,
             ).points
-            if query_filter is None:
+            if query_filter is None or not include_legacy:
                 return filtered
             # Existing archives can contain points written before the new
             # payload aliases were introduced. Union the original unfiltered
