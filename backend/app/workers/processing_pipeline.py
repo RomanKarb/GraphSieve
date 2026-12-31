@@ -2778,32 +2778,60 @@ class ProcessingPipelineMixin:
 
             ordered_ids = sorted(vectors_by_id)
             matrix = np.stack([vectors_by_id[item] for item in ordered_ids]).astype(np.float32, copy=False)
-            # Spherical K-Means: target ~12 files/group. A hard ceiling protects
-            # very large archives from generating thousands of sequential LLM calls.
-            cluster_count = min(512, max(1, int(math.ceil(len(ordered_ids) / 12))))
-            rng = np.random.default_rng(42)
-            seeds = rng.choice(len(ordered_ids), size=cluster_count, replace=False)
-            centroids = matrix[seeds].copy()
-            labels = np.zeros(len(ordered_ids), dtype=np.int32)
-            for _iteration in range(5):
-                labels = np.argmax(matrix @ centroids.T, axis=1)
-                sums = np.zeros_like(centroids)
-                counts = np.bincount(labels, minlength=cluster_count).astype(np.float32)
-                np.add.at(sums, labels, matrix)
-                nonempty = counts > 0
-                centroids[nonempty] = sums[nonempty] / counts[nonempty, None]
-                norms = np.linalg.norm(centroids, axis=1)
-                valid = norms > 1e-12
-                centroids[valid] /= norms[valid, None]
-                if not np.all(valid):
-                    empty = np.flatnonzero(~valid)
-                    centroids[empty] = matrix[rng.choice(len(matrix), size=len(empty), replace=False)]
+            def spherical_kmeans(values, count, seed, iterations=4):
+                """Bounded-memory cosine K-Means; assignments are chunked for 100k+ media."""
+                count = max(1, min(int(count), len(values)))
+                local_rng = np.random.default_rng(seed)
+                centers = values[local_rng.choice(len(values), size=count, replace=False)].copy()
+                assigned = np.zeros(len(values), dtype=np.int32)
+                for _ in range(max(1, int(iterations))):
+                    for chunk_start in range(0, len(values), 512):
+                        chunk_end = min(len(values), chunk_start + 512)
+                        assigned[chunk_start:chunk_end] = np.argmax(
+                            values[chunk_start:chunk_end] @ centers.T,
+                            axis=1,
+                        )
+                    sums = np.zeros_like(centers)
+                    counts = np.bincount(assigned, minlength=count).astype(np.float32)
+                    np.add.at(sums, assigned, values)
+                    nonempty = counts > 0
+                    centers[nonempty] = sums[nonempty] / counts[nonempty, None]
+                    norms = np.linalg.norm(centers, axis=1)
+                    valid = norms > 1e-12
+                    centers[valid] /= norms[valid, None]
+                    if not np.all(valid):
+                        empty = np.flatnonzero(~valid)
+                        centers[empty] = values[
+                            local_rng.choice(len(values), size=len(empty), replace=False)
+                        ]
+                return assigned
 
+            # Hierarchical spherical K-Means. First cap the coarse pass to ~180
+            # files per bucket, then split each bucket into final clusters of ~12.
+            # This keeps assignment memory bounded and avoids an N x (N/12) matrix
+            # on 100k+ archives while still producing the requested small clusters.
+            coarse_count = min(512, max(1, int(math.ceil(len(ordered_ids) / 180))))
+            coarse_labels = spherical_kmeans(matrix, coarse_count, 42, iterations=4)
             cluster_members = []
-            for cluster_index in range(cluster_count):
-                members = np.flatnonzero(labels == cluster_index)
-                if len(members) >= 8:
-                    cluster_members.append(members)
+            for coarse_index in range(coarse_count):
+                coarse_members = np.flatnonzero(coarse_labels == coarse_index)
+                if len(coarse_members) < 8:
+                    continue
+                local_count = max(1, int(math.ceil(len(coarse_members) / 12)))
+                if local_count == 1:
+                    cluster_members.append(coarse_members)
+                    continue
+                local_matrix = matrix[coarse_members]
+                local_labels = spherical_kmeans(
+                    local_matrix,
+                    local_count,
+                    1009 + coarse_index,
+                    iterations=3,
+                )
+                for local_index in range(local_count):
+                    local_members = coarse_members[np.flatnonzero(local_labels == local_index)]
+                    if len(local_members) >= 8:
+                        cluster_members.append(local_members)
             cluster_members.sort(key=lambda member_indices: (-len(member_indices), int(member_indices[0])))
 
             plans = []
