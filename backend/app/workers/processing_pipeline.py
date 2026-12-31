@@ -2422,7 +2422,10 @@ class ProcessingPipelineMixin:
             except Exception as qdrant_error:
                 raise RuntimeError(f"Не удалось проверить коллекцию Qdrant: {qdrant_error}") from qdrant_error
             row_by_id = {int(row.id): row for row in rows}
-            vectors_by_id = {}
+            position_by_id = {media_id: position for position, media_id in enumerate(file_ids)}
+            vector_present = np.zeros(len(file_ids), dtype=np.bool_)
+            matrix = None
+            vector_dimension = None
             vector_batch_count = (len(file_ids) + 499) // 500
             for batch_index, offset in enumerate(range(0, len(file_ids), 500), start=1):
                 batch_ids = file_ids[offset:offset + 500]
@@ -2430,12 +2433,15 @@ class ProcessingPipelineMixin:
                 for point in points:
                     try:
                         media_id = int(point.id)
+                        row_position = position_by_id.get(media_id)
                     except (TypeError, ValueError):
+                        continue
+                    if row_position is None:
                         continue
                     vector = getattr(point, "vector", None)
                     if isinstance(vector, dict):
                         vector = next(iter(vector.values()), None)
-                    if not isinstance(vector, (list, tuple)) or not vector or media_id not in row_by_id:
+                    if not isinstance(vector, (list, tuple)) or not vector:
                         continue
                     try:
                         values = np.asarray(vector, dtype=np.float32)
@@ -2444,35 +2450,47 @@ class ProcessingPipelineMixin:
                     if values.ndim != 1 or not np.all(np.isfinite(values)):
                         continue
                     norm = float(np.linalg.norm(values))
-                    if norm > 1e-12:
-                        vectors_by_id[media_id] = values / norm
+                    if norm <= 1e-12:
+                        continue
+                    if vector_dimension is None:
+                        vector_dimension = int(values.shape[0])
+                        matrix = np.empty(
+                            (len(file_ids), vector_dimension),
+                            dtype=np.float32,
+                        )
+                    elif int(values.shape[0]) != vector_dimension:
+                        raise RuntimeError(
+                            f"Несовместимая размерность embedding для файла {media_id}: "
+                            f"{values.shape[0]} вместо {vector_dimension}."
+                        )
+                    matrix[row_position] = values / norm
+                    vector_present[row_position] = True
                 # Do not keep full Qdrant point objects alive for the next chunk.
                 del points
                 if batch_index == 1 or batch_index % 10 == 0 or batch_index == vector_batch_count:
                     update_state(
                         progress=3 + int(17 * min(offset + len(batch_ids), len(file_ids)) / max(1, len(file_ids))),
                         total_vectors=len(file_ids),
-                        processed_vectors=min(offset + len(batch_ids), len(file_ids)),
+                        processed_vectors=int(vector_present.sum()),
                         error=(
                             f"Чтение эмбеддингов Qdrant: "
-                            f"{min(offset + len(batch_ids), len(file_ids)):,} / {len(file_ids):,}."
+                            f"{int(vector_present.sum()):,} / {len(file_ids):,}."
                         ),
                     )
 
-            missing_vector_count = len(file_ids) - len(vectors_by_id)
+            missing_vector_count = int((~vector_present).sum())
             if missing_vector_count:
                 raise RuntimeError(
                     f"В Qdrant отсутствуют векторы для {missing_vector_count} из {len(file_ids)} "
                     "файлов выбранного архива. Проверь stage 6 и повтори индексацию до генерации альбомов."
                 )
-            if len(vectors_by_id) < 15:
+            if matrix is None or len(file_ids) < 15:
                 raise RuntimeError(
                     f"Для генерации макро-альбомов нужно не менее 15 векторов; "
-                    f"в Qdrant подтверждено только {len(vectors_by_id)}."
+                    f"в Qdrant подтверждено {int(vector_present.sum())}."
                 )
 
-            ordered_ids = sorted(vectors_by_id)
-            matrix = np.stack([vectors_by_id[item] for item in ordered_ids]).astype(np.float32, copy=False)
+            ordered_ids = file_ids
             clustering = macro_cluster_vectors(matrix, max_clusters=45, tail_similarity=0.72, seed=42)
             clusters = clustering["clusters"]
             if not clusters:
