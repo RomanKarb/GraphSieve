@@ -271,6 +271,33 @@ class Processor(ProcessingPipelineMixin):
                     )
                     seen.add(signature)
                     self._self_heal_mass_warnings = seen
+                for item in failed_files:
+                    if not item.get("partial"):
+                        continue
+                    partial_job = db.get(Job, int(item.get("job_id") or 0))
+                    partial_media = db.get(MediaFile, int(item.get("file_id") or 0))
+                    partial_record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == int(item.get("job_id") or 0),
+                        ProcessingStageRecord.stage_index == stage_index,
+                    ))
+                    if partial_job and partial_media and partial_record:
+                        partial_record.status = "failed"
+                        partial_record.attempts = max(3, int(partial_record.attempts or 0))
+                        partial_record.repair_attempts = 1
+                        partial_record.message = (
+                            f"Массовый сбой: {failed_count}/{denominator} файлов ({failure_ratio * 100:.1f}%). "
+                            "Chat-восстановление отключено защитным порогом 50%."
+                        )
+                        partial_record.completed_at = datetime.utcnow()
+                        partial_job.status = "error"
+                        partial_job.stage = f"self_heal_mass_guard:{stage_index}"
+                        partial_job.error = partial_record.message
+                        partial_job.lease_until = None
+                        partial_job.retry_after = None
+                        partial_media.status = "error"
+                        partial_media.stage = partial_job.stage
+                        partial_media.error = partial_record.message
+                db.commit()
                 return {
                     "scheduled": False,
                     "mass_failure": True,
@@ -290,18 +317,19 @@ class Processor(ProcessingPipelineMixin):
                 select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id.in_(job_ids),
                     ProcessingStageRecord.stage_index == stage_index,
-                    ProcessingStageRecord.status == "failed",
+                    ProcessingStageRecord.status.in_(("failed", "completed", "skipped")),
                 )
             ).all() if job_ids else []
-            record_by_file = {int(record.file_id): record for record in records}
+            record_by_job = {int(record.job_id): record for record in records}
             candidates = []
             for item in failed_files:
                 file_id = int(item.get("file_id") or 0)
-                record = record_by_file.get(file_id)
+                job_id = int(item.get("job_id") or 0)
+                job = db.get(Job, job_id)
+                media = db.get(MediaFile, file_id)
+                record = record_by_job.get(job_id)
                 if record is None:
                     continue
-                job = db.scalar(select(Job).where(Job.id == int(item.get("job_id") or 0)))
-                media = db.get(MediaFile, file_id)
                 if int(record.repair_attempts or 0) >= 1:
                     if not strict_block and job and media:
                         record.status = "skipped"
@@ -333,6 +361,7 @@ class Processor(ProcessingPipelineMixin):
                     "file_id": file_id,
                     "job_id": int(job.id),
                     "record_id": int(record.id),
+                    "partial": bool(item.get("partial")),
                     "path": ensure_str(media.path, max_length=4096),
                     "file_name": ensure_str(media.name, max_length=512),
                     "folder": str(Path(media.path).parent.name),
@@ -349,7 +378,7 @@ class Processor(ProcessingPipelineMixin):
                     "objects": ensure_list_of_str(objects),
                     "scene": ensure_str(media.scene, max_length=255),
                     "raw_response": ensure_str(media.ai_raw_response, max_length=20000),
-                    "error": ensure_str(record.message or job.error, max_length=12000),
+                    "error": ensure_str(record.message or media.analysis_error or job.error, max_length=12000),
                 })
             db.commit()
 
@@ -490,6 +519,7 @@ class Processor(ProcessingPipelineMixin):
                 else:
                     # Strict blocking remains explicit and keeps the failed row visible.
                     record.status = "failed"
+                    record.attempts = max(3, int(record.attempts or 0))
                     record.message += "\nСтрогая блокировка включена: файл остаётся failed."
                     job.status = "error"
                     job.error = media.analysis_error
