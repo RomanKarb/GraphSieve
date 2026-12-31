@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading, math
 import httpx
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -4672,7 +4672,6 @@ def _processing_stage_summary_impl(
     eta_missing += eta_face_missing
     eta_face_complete = eta_face_missing == 0
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
-    eta_available = bool(eta_enabled and eta_missing == 0)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
@@ -4718,6 +4717,15 @@ def _processing_stage_summary_impl(
         if not settings.auto_create_groups and not album_force:
             album_eta_scopes.append({"catalog_id": album_scope, "status": "disabled", "seconds": 0.0})
             continue
+        if album_status == "failed":
+            album_eta_missing += 1
+            album_eta_scopes.append({
+                "catalog_id": album_scope,
+                "status": album_status,
+                "seconds": None,
+                "reason": "Финальный этап завершился ошибкой и требует повторного запуска.",
+            })
+            continue
         if album_status == "disabled" and not album_force:
             album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
             continue
@@ -4730,6 +4738,14 @@ def _processing_stage_summary_impl(
             int(album_state.last_media_count or 0) if album_state else 0,
             total,
         )
+        if album_file_count < 15:
+            album_eta_scopes.append({
+                "catalog_id": album_scope,
+                "status": album_status,
+                "seconds": 0.0,
+                "reason": "Для генерации макро-альбомов нужно минимум 15 файлов.",
+            })
+            continue
         prediction = estimate_operation_seconds(
             eta_buckets,
             "stage_9",
@@ -4792,7 +4808,8 @@ def _processing_stage_summary_impl(
     eta_catalog_complete = eta_core_complete and eta_face_complete and eta_album_complete
     eta_catalog_value = eta_total_known_value if eta_catalog_complete else None
     eta_total_work_value = eta_catalog_value
-    eta_coverage_denominator = eta_required + len(eta_blocked_file_ids) + len(eta_face_media)
+    eta_available = bool(eta_enabled and eta_missing == 0 and eta_face_complete and eta_album_complete)
+    eta_coverage_denominator = eta_required + len(eta_blocked_file_ids) + face_errors
     eta_coverage = (
         round(eta_measured_files * 100 / eta_coverage_denominator)
         if eta_coverage_denominator else 100
@@ -4803,6 +4820,9 @@ def _processing_stage_summary_impl(
     current_file_eta_seconds = None
     current_file_eta_id = None
     current_file_eta_complete = False
+    current_file_precision_samples = 0
+    current_file_fallback_stages = 0
+    current_file_overrun = False
     current_pipeline_job_id = int(pipeline_current.get("job_id") or 0)
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
@@ -4824,6 +4844,10 @@ def _processing_stage_summary_impl(
                     break
                 prediction = predict_stage_seconds(current_media, estimate_stage)
                 seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+                if int(prediction.get("sample_count") or 0) > 0:
+                    current_file_precision_samples += 1
+                else:
+                    current_file_fallback_stages += 1
                 if estimate_stage == current_pipeline_stage:
                     elapsed = 0.0
                     started_at = (
@@ -4843,6 +4867,8 @@ def _processing_stage_summary_impl(
                                 elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
+                    if elapsed >= seconds:
+                        current_file_overrun = True
                     seconds = max(0.0, seconds - elapsed)
                 estimate_total += max(0.0, seconds)
 
@@ -4854,6 +4880,10 @@ def _processing_stage_summary_impl(
                 and int(current_media.id) not in face_error_file_ids
             ):
                 face_prediction = predict_stage_seconds(current_media, 8)
+                if int(face_prediction.get("sample_count") or 0) > 0:
+                    current_file_precision_samples += 1
+                else:
+                    current_file_fallback_stages += 1
                 estimate_total += max(0.1, float(face_prediction.get("average_seconds") or 0.1))
             if estimate_complete:
                 current_file_eta_seconds = round(estimate_total, 1)
@@ -4868,6 +4898,12 @@ def _processing_stage_summary_impl(
             prediction = predict_stage_seconds(active_media, 8)
             current_file_eta_id = int(active_media.id)
             estimated_face_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+            if int(prediction.get("sample_count") or 0) > 0:
+                current_file_precision_samples += 1
+            else:
+                current_file_fallback_stages += 1
+            if active_face_stage_elapsed >= estimated_face_seconds:
+                current_file_overrun = True
             current_file_eta_seconds = round(max(0.0, estimated_face_seconds - active_face_stage_elapsed), 1)
             current_file_eta_complete = True
 
