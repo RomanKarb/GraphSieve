@@ -6763,6 +6763,12 @@ def faces_models_status(actor:User=Depends(require_user)):
     return face_models_status()
 
 
+@router.post('/faces/models/verify')
+def faces_models_verify(actor:User=Depends(require_admin)):
+    """Force an on-disk SHA-256 verification without downloading or initializing PyTorch."""
+    return face_models_status(force_verify=True)
+
+
 @router.post('/faces/models/download')
 async def faces_models_download(actor:User=Depends(require_admin)):
     from app.services.realtime import hub
