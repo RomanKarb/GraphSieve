@@ -1,9 +1,9 @@
 {
-  "version": "0.15.39",
+  "version": "0.15.40",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-31T17:28:13.108Z",
-  "release_notes": "Тестовый релиз для проверки встроенного обновления с GraphSieve 0.15.38. Код обновляющей системы не меняется относительно проверенной 0.15.38: Contents API запрашивается с уникальным cache-buster, содержимое base64 декодируется, ZIP-архив также загружается с cache-buster. Установка тестирует handoff, health-check, watchdog и завершение прогресса без вечного цикла.",
+  "published_at": "2026-12-31T17:55:45.263Z",
+  "release_notes": "Исправлена синхронизация живого обновления между устройствами. Событие update.installing теперь передаёт всем авторизованным клиентам общий защищённый WebSocket updater; после F5 клиент восстанавливает подключение через authenticated progress endpoint. Основной источник прогресса — WebSocket, REST используется только при переподключении. Обновление показывает компактную панель и не размонтирует сайт/навигацию. Автообновление использует тот же live-канал. Исправлен handoff: перед запуском новой версии останавливаются все оставшиеся watchdog/manager процессы этой установки; health-check проверяет PID, свежий heartbeat, API и frontend и журналирует флаги состояния. Стабильность проверяется непрерывно.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
