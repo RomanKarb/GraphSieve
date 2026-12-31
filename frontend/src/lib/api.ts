@@ -107,6 +107,7 @@ export const api = {
   network: () => request<any>('/system/network'),
   saveNetwork: (payload: any) => request<any>('/system/network', { method: 'POST', body: JSON.stringify(payload) }),
   restartService: () => request<any>('/system/restart', { method: 'POST' }),
+  updateProgress: () => request<any>('/system/updates/progress?_='+Date.now(), { cache: 'no-store' }),
   updateSettings: () => request<any>('/system/updates?_='+Date.now(), { cache: 'no-store' }),
   saveUpdateSettings: (payload:any) => request<any>('/system/updates', { method: 'POST', body: JSON.stringify(payload) }),
   applyUpdate: () => request<any>('/system/updates/apply', { method: 'POST' }),
