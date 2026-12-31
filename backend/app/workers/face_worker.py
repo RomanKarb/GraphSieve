@@ -1340,10 +1340,46 @@ class FaceWorker:
             ).all()
             job_id_by_media = {int(media_id): int(job_id) for media_id, job_id in latest_jobs}
             latest_job_ids = list(job_id_by_media.values())
+            if not latest_job_ids:
+                return []
+            latest_ai_jobs = {
+                int(job.id): job
+                for job in db.scalars(select(Job).where(Job.id.in_(latest_job_ids))).all()
+            }
+            stage7_records = {
+                int(record.job_id): record
+                for record in db.scalars(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id.in_(latest_job_ids),
+                    ProcessingStageRecord.stage_index == 7,
+                )).all()
+            }
+            media_by_id = {
+                int(media.id): media
+                for media in db.scalars(select(MediaFile).where(MediaFile.id.in_(media_ids))).all()
+            }
+            stage7_ready_ids = set()
+            for media_id, job_id in job_id_by_media.items():
+                ai_job = latest_ai_jobs.get(job_id)
+                stage7_record = stage7_records.get(job_id)
+                media = media_by_id.get(media_id)
+                if (
+                    ai_job is not None
+                    and ai_job.status == "completed"
+                    and (
+                        (stage7_record is not None and stage7_record.status in {"completed", "skipped"})
+                        or (stage7_record is None and media is not None and bool(media.analysis_fingerprint))
+                    )
+                ):
+                    stage7_ready_ids.add(media_id)
+            rows = [row for row in rows if int(row.file_id) in stage7_ready_ids]
+            if not rows:
+                return []
+            media_ids = sorted({int(row.file_id) for row in rows})
+            active_job_ids = {job_id_by_media[media_id] for media_id in media_ids}
             stage_records = db.scalars(select(ProcessingStageRecord).where(
-                ProcessingStageRecord.job_id.in_(latest_job_ids),
+                ProcessingStageRecord.job_id.in_(list(active_job_ids)),
                 ProcessingStageRecord.stage_index == 8,
-            )).all() if latest_job_ids else []
+            )).all()
             stage_by_job = {int(record.job_id): record for record in stage_records}
 
             # A terminally failed file is not eligible for background retries.
