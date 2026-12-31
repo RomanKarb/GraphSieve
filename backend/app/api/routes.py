@@ -262,93 +262,189 @@ def _read_service_state() -> dict:
     return state
 
 
-def _context_menu_roots() -> list[str]:
+def _context_menu_definitions(pythonw: str, sender: str) -> list[tuple[str, str, str]]:
+    """Build shell verbs with explicit argument names and correctly quoted paths."""
+    py = '"' + str(pythonw) + '"'
+    script = '"' + str(sender) + '"'
     return [
-        r'Software\Classes\Directory\shell\RoSHMemory',
-        r'Software\Classes\Directory\Background\shell\RoSHMemory',
-        r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory',
-        r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory',
+        (
+            r"Software\\Classes\\Directory\\shell\\GraphSieve",
+            f'{py} {script} --folder "%1"',
+            "Добавить папку в GraphSieve",
+        ),
+        (
+            r"Software\\Classes\\Directory\\Background\\shell\\GraphSieve",
+            f'{py} {script} --folder "%V"',
+            "Добавить текущую папку в GraphSieve",
+        ),
+        (
+            r"Software\\Classes\\*\\shell\\GraphSieve",
+            f'{py} {script} --path "%1"',
+            "Добавить в GraphSieve",
+        ),
     ]
+
+
+def _context_menu_roots() -> list[str]:
+    """Current GraphSieve keys plus the old RoSH Memory keys for clean upgrades."""
+    current = [
+        r"Software\\Classes\\Directory\\shell\\GraphSieve",
+        r"Software\\Classes\\Directory\\Background\\shell\\GraphSieve",
+        r"Software\\Classes\\*\\shell\\GraphSieve",
+    ]
+    legacy = [
+        r"Software\\Classes\\Directory\\shell\\RoSHMemory",
+        r"Software\\Classes\\Directory\\Background\\shell\\RoSHMemory",
+        r"Software\\Classes\\SystemFileAssociations\\image\\shell\\RoSHMemory",
+        r"Software\\Classes\\SystemFileAssociations\\video\\shell\\RoSHMemory",
+    ]
+    return current + legacy
+
+
+def _notify_shell_associations_changed() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+            # SHCNE_ASSOCCHANGED | SHCNF_IDLIST: force Explorer to reload shell verbs.
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+        except Exception:
+            logger.debug("Could not notify Explorer about updated context-menu verbs.", exc_info=True)
 
 
 def _context_menu_status() -> dict:
-    if os.name != 'nt':
-        return {'supported': False, 'installed': False, 'items': 0, 'message': 'Контекстное меню доступно только в Windows.'}
+    if os.name != "nt":
+        return {"supported": False, "installed": False, "items": 0, "message": "Контекстное меню доступно только в Windows."}
     try:
         import winreg
+        current_roots = _context_menu_roots()[:3]
         installed = 0
-        for root in _context_menu_roots():
+        commands = []
+        for root in current_roots:
             try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r'\command') as key:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r"\\command") as key:
                     command, _ = winreg.QueryValueEx(key, None)
                     if command:
                         installed += 1
+                        commands.append(command)
             except OSError:
                 pass
-        return {'supported': True, 'installed': installed > 0, 'items': installed, 'total': len(_context_menu_roots())}
+        return {
+            "supported": True,
+            "installed": installed == len(current_roots),
+            "items": installed,
+            "total": len(current_roots),
+            "legacy_keys_present": any(
+                winreg.OpenKey(winreg.HKEY_CURRENT_USER, root)
+                for root in _context_menu_roots()[3:]
+            ) if _context_menu_roots()[3:] else False,
+        }
     except Exception as exc:
-        return {'supported': True, 'installed': False, 'items': 0, 'error': str(exc)}
+        # Keep status endpoint resilient when an individual old registry key is absent.
+        try:
+            import winreg
+            legacy_present = False
+            for root in _context_menu_roots()[3:]:
+                try:
+                    winreg.OpenKey(winreg.HKEY_CURRENT_USER, root).Close()
+                    legacy_present = True
+                    break
+                except OSError:
+                    continue
+        except Exception:
+            legacy_present = False
+        return {"supported": True, "installed": False, "items": 0, "total": 3, "legacy_keys_present": legacy_present, "error": str(exc)}
+
+
+def _delete_registry_tree(winreg, root: str) -> None:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            root,
+            0,
+            winreg.KEY_READ | winreg.KEY_WRITE,
+        ) as key:
+            while True:
+                try:
+                    child = winreg.EnumKey(key, 0)
+                except OSError:
+                    break
+                _delete_registry_tree(winreg, root + r"\\" + child)
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
+    except OSError:
+        pass
 
 
 def _install_context_menu() -> dict:
-    if os.name != 'nt':
-        raise HTTPException(400, 'Контекстное меню можно установить только в Windows.')
-    import winreg, secrets
+    if os.name != "nt":
+        raise HTTPException(400, "Контекстное меню можно установить только в Windows.")
+    import secrets
+    import winreg
+
     project_root = _project_root()
-    pythonw = Path(sys.executable).with_name('pythonw.exe')
-    if not pythonw.exists(): pythonw = Path(sys.executable)
-    sender = project_root / 'desktop' / 'windows' / 'send_folder.py'
-    if not sender.is_file(): raise HTTPException(500, f'Не найден обработчик Проводника: {sender}')
-    service_dir = project_root / '.runtime' / 'service'
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.exists():
+        pythonw = Path(sys.executable)
+    sender = project_root / "desktop" / "windows" / "send_folder.py"
+    if not sender.is_file():
+        raise HTTPException(500, f"Не найден обработчик Проводника: {sender}")
+
+    service_dir = _service_dir()
     service_dir.mkdir(parents=True, exist_ok=True)
-    key_file = service_dir / 'context-menu.key'
+    key_file = service_dir / "context-menu.key"
     secret = secrets.token_urlsafe(48)
-    key_file.write_text(secret, encoding='ascii')
+    temp_key = key_file.with_suffix(".key.tmp")
+    temp_key.write_text(secret, encoding="ascii")
+    temp_key.replace(key_file)
     try:
         import subprocess
-        subprocess.run(['icacls', str(key_file), '/inheritance:r', '/grant:r', f'{os.environ.get("USERNAME", "%USERNAME%")}:(R)'], capture_output=True, timeout=10)
-    except Exception: pass
-    py = '"' + str(pythonw) + '"'; script = '"' + str(sender) + '"'
-    commands = [
-        (r'Software\Classes\Directory\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить папку в GraphSieve'),
-        (r'Software\Classes\Directory\Background\shell\RoSHMemory', f'{py} {script} "%V"', 'Добавить текущую папку в GraphSieve'),
-        (r'Software\Classes\SystemFileAssociations\image\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить фото в GraphSieve'),
-        (r'Software\Classes\SystemFileAssociations\video\shell\RoSHMemory', f'{py} {script} "%1"', 'Добавить видео в GraphSieve'),
-    ]
-    for root, command, label in commands:
+        subprocess.run(
+            [
+                "icacls", str(key_file), "/inheritance:r", "/grant:r",
+                f'{os.environ.get("USERNAME", "%USERNAME%")}:(R)',
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        logger.warning("Could not tighten context integration key ACL.", exc_info=True)
+
+    for root, command, label in _context_menu_definitions(str(pythonw), str(sender)):
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, None, 0, winreg.REG_SZ, label)
-            winreg.SetValueEx(key, 'Icon', 0, winreg.REG_SZ, 'shell32.dll,3')
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root + r'\command', 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, "shell32.dll,3")
+            # This verb deliberately handles one Explorer item per invocation.
+            # It avoids Explorer invoking a legacy command with an empty/partial
+            # selection; multiple items can be sent in separate invocations.
+            winreg.SetValueEx(key, "MultiSelectModel", 0, winreg.REG_SZ, "Single")
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            root + r"\\command",
+            0,
+            winreg.KEY_WRITE,
+        ) as key:
             winreg.SetValueEx(key, None, 0, winreg.REG_SZ, command)
+
+    # Remove stale duplicate RoSHMemory verbs so Windows cannot invoke the old
+    # handler after the new GraphSieve command has been installed.
+    for root in _context_menu_roots()[3:]:
+        _delete_registry_tree(winreg, root)
+    _notify_shell_associations_changed()
     return _context_menu_status()
 
+
 def _uninstall_context_menu() -> dict:
-    if os.name != 'nt':
+    if os.name != "nt":
         return _context_menu_status()
     import winreg
     for root in _context_menu_roots():
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root + r'\command')
-        except OSError:
-            pass
-        try:
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
-        except OSError:
-            # If a subkey remains, remove the complete app-owned key tree.
-            try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
-                    while True:
-                        child = winreg.EnumKey(key, 0)
-                        winreg.DeleteKey(key, child)
-            except OSError:
-                pass
-            try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
-            except OSError:
-                pass
-    try: (_project_root() / '.runtime' / 'service' / 'context-menu.key').unlink(missing_ok=True)
-    except OSError: pass
+        _delete_registry_tree(winreg, root)
+    try:
+        (_service_dir() / "context-menu.key").unlink(missing_ok=True)
+    except OSError:
+        pass
+    _notify_shell_associations_changed()
     return _context_menu_status()
 
 
