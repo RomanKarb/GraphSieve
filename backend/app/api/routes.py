@@ -4463,38 +4463,61 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         # (for example, when a library is connected to an older remote server).
         vector_filter=None
 
-    vector_scores={}
-    if search_mode != "strict":
-        try:
-            vector=await OllamaService().embed(core[:4000])
-            vector_limit=240 if search_mode == "wide" else 100
-            points=processor.vectors.search(vector,vector_limit,query_filter=vector_filter)
-            vector_scores={
-                int(point.id):float(getattr(point,'score',0) or 0)
-                for point in points
-                if str(point.id).isdigit() and float(getattr(point,'score',0) or 0) >= score_threshold
-            }
-        except Exception:
-            pass
+    async def _retrieve_text_vectors():
+        vector = await OllamaService().embed(core[:4000])
+        vector_limit = 240 if search_mode == "wide" else 100
+        points = await asyncio.to_thread(
+            processor.vectors.search,
+            vector,
+            vector_limit,
+            query_filter=vector_filter,
+        )
+        return {
+            int(point.id): float(getattr(point, "score", 0) or 0)
+            for point in points
+            if str(point.id).isdigit()
+            and float(getattr(point, "score", 0) or 0) >= score_threshold
+        }
 
-    # Cross-modal retrieval: the multilingual text tower searches the visual Qdrant
-    # collection in parallel with text embeddings and lexical candidates.
-    visual_scores={}
-    visual_error=""
-    visual_enabled=False
-    if settings.enable_siglip and search_mode != "strict":
-        try:
-            from app.services.siglip import siglip_encoder
-            visual_query_vector=await asyncio.to_thread(siglip_encoder.text_vector,core[:512])
-            visual_points=processor.vectors.search_visual(visual_query_vector,limit=240)
-            visual_scores={
-                int(point.id):float(getattr(point,'score',0) or 0)
-                for point in visual_points
-                if str(point.id).isdigit()
-            }
-            visual_enabled=True
-        except Exception as exc:
-            visual_error=f"{type(exc).__name__}: {exc}"
+    async def _retrieve_visual_vectors():
+        if not settings.enable_siglip:
+            return {}, "", False
+        from app.services.siglip import siglip_encoder
+        vector = await asyncio.to_thread(siglip_encoder.text_vector, core[:512])
+        points = await asyncio.to_thread(
+            processor.vectors.search_visual,
+            vector,
+            limit=240,
+            query_filter=vector_filter,
+        )
+        scores = {
+            int(point.id): float(getattr(point, "score", 0) or 0)
+            for point in points
+            if str(point.id).isdigit()
+        }
+        return scores, "", True
+
+    # Run both embedding towers concurrently. A failure in either optional
+    # index is isolated and does not suppress lexical or the other vector source.
+    vector_scores = {}
+    visual_scores = {}
+    visual_error = ""
+    visual_enabled = False
+    if search_mode != "strict":
+        text_result, visual_result = await asyncio.gather(
+            _retrieve_text_vectors(),
+            _retrieve_visual_vectors(),
+            return_exceptions=True,
+        )
+        if isinstance(text_result, BaseException):
+            logger.warning("Text semantic search failed for %r: %s", q, text_result)
+        else:
+            vector_scores = text_result
+        if isinstance(visual_result, BaseException):
+            visual_error = f"{type(visual_result).__name__}: {visual_result}"
+            logger.warning("SigLIP visual search failed for %r: %s", q, visual_error)
+        else:
+            visual_scores, visual_error, visual_enabled = visual_result
 
     # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and both vector spaces vote.
     score_map={}
