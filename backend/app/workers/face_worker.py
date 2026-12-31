@@ -20,7 +20,7 @@ from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
-from app.services.face_stage import is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
+from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
 from app.services.processing_scope import processing_scope, catalog_path_filter
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
@@ -87,7 +87,7 @@ def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
     centroid = (average / norm).astype(np.float32) if norm > 1e-12 else None
     profile.centroid = centroid.tobytes() if centroid is not None else None
     unique_frames = {
-        (int(region.file_id), -1 if region.frame_time is None else int(round(float(region.frame_time) * 1000)))
+        face_observation_key(region.file_id, region.frame_time)
         for region in regions
     }
     is_passerby = len(unique_frames) == 1
