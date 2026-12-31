@@ -244,6 +244,9 @@ class FaceWorker:
                 .where(
                     FaceRegion.status == "error",
                     MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
                 )
             ) or 0)
         models = face_models_status()
