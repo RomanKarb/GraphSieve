@@ -958,7 +958,9 @@ class FaceWorker:
                                     files=len(active_file_ids),
                                 )
                             try:
-                                await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
+                                changed_profile_ids = await asyncio.to_thread(
+                                    self._vectorize_and_cluster, region_ids
+                                )
                             except asyncio.CancelledError:
                                 raise
                             except Exception as exc:
@@ -997,10 +999,29 @@ class FaceWorker:
                                         "Vision-проверка лиц не завершилась; сохранены результаты SFace: "
                                         + str(exc)[:500]
                                     )
+                            # Reconsider the global singleton backlog against only
+                            # centroids touched by this batch. This lets a person seen
+                            # in earlier files join a profile created in a later batch.
+                            if changed_profile_ids:
+                                moved = await asyncio.to_thread(
+                                    self.recompute_and_reevaluate, changed_profile_ids
+                                )
+                                logger.info(
+                                    "[SYSTEM_EVENT] Stage 8 singleton reconciliation: profiles=%s moved=%s.",
+                                    len(changed_profile_ids), moved,
+                                )
                             logger.info(
                                 "[SYSTEM_EVENT] SFace batch completed: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
                             )
+                            if self.ai is not None:
+                                self.ai.trace(
+                                    "<- Этап 8: векторизация SFace завершена",
+                                    media_id=first_region.get("file_id"),
+                                    file_name=first_region.get("name"),
+                                    regions=len(region_ids),
+                                    files=len(active_file_ids),
+                                )
                             if not self.last_error.startswith("Vision-проверка"):
                                 self.last_error = ""
                         except asyncio.CancelledError:
@@ -1320,7 +1341,7 @@ class FaceWorker:
             ]
             if not candidates:
                 db.commit()
-                return
+                return []
 
             profiles = db.scalars(select(FaceProfile).order_by(FaceProfile.id)).all()
             profile_centroids = {}
@@ -1388,6 +1409,7 @@ class FaceWorker:
                 if profile:
                     recompute_profile_centroid(db, profile)
             db.commit()
+            return sorted(int(value) for value in changed_ids)
 
     async def _review_faces_with_vision(self, region_ids: list[int]) -> None:
         """Validate real-face crops and reconcile only borderline automatic profile pairs."""
@@ -1808,7 +1830,7 @@ class FaceWorker:
                     continue
                 best_score, threshold, best_id = scored[0]
                 margin = best_score - (scored[1][0] if len(scored) > 1 else -1.0)
-                if best_score >= threshold and margin >= 0.04:
+                if best_score >= threshold and margin >= 0.02:
                     region.profile_id = best_id
                     region.is_single = False
                     moved += 1
