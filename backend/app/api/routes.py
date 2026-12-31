@@ -3764,7 +3764,9 @@ def processing_stage_summary(
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
         "models_ready": bool(face_status.get("models", {}).get("ready")),
+        "model_download": face_status.get("models", {}).get("download", {}),
         "worker_running": bool(face_status.get("running")),
+        "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
     current = processor.current or {}
