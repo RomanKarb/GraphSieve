@@ -149,11 +149,15 @@ if __name__ == '__main__':
 
 
 
-def test_siglip_module_declares_and_installs_sentencepiece_and_protobuf():
-    meta = modules.MODULES['siglip']
-    assert 'sentencepiece' in meta['imports']
-    assert 'google.protobuf' in meta['imports']
-    assert 'sentencepiece>=0.2.0,<1' in meta['packages']
-    assert 'protobuf>=4.25.3,<7' in meta['packages']
-    assert 'sentencepiece>=0.2.0,<1' in modules.PIP_ALLOWLIST
-    assert 'protobuf>=4.25.3,<7' in modules.PIP_ALLOWLIST
+
+
+
+class SigLIPModuleDependencyTests(unittest.TestCase):
+    def test_module_declares_and_installs_sentencepiece_and_protobuf(self):
+        meta = modules.MODULES['siglip']
+        self.assertIn('sentencepiece', meta['imports'])
+        self.assertIn('google.protobuf', meta['imports'])
+        self.assertIn('sentencepiece>=0.2.0,<1', meta['packages'])
+        self.assertIn('protobuf>=4.25.3,<7', meta['packages'])
+        self.assertIn('sentencepiece>=0.2.0,<1', modules.PIP_ALLOWLIST)
+        self.assertIn('protobuf>=4.25.3,<7', modules.PIP_ALLOWLIST)
