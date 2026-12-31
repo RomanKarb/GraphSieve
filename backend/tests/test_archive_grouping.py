@@ -137,7 +137,8 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
             batch.index("state.last_signature = signature"),
             batch.index("raw = await self.ai.generate("),
         )
-        self.assertIn('"num_predict": 1200', batch)
+        self.assertIn('"num_ctx": 4096', batch)
+        self.assertIn('"num_predict": 760', batch)
         self.assertIn("thinking_override=False", batch)
         self.assertIn("keep_alive=-1", batch)
 
