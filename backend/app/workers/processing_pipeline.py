@@ -1459,42 +1459,49 @@ class ProcessingPipelineMixin:
                         "is_final": True,
                     },
                 )
-                data = self.ai.parse_json(raw, strict=True)
+                data = self.ai.parse_json(raw, strict=False)
                 suggestions = data.get("groups") if isinstance(data, dict) else None
+                if isinstance(suggestions, dict):
+                    suggestions = suggestions.get("groups") or suggestions.get("items") or [suggestions]
+                if isinstance(suggestions, str):
+                    parsed_suggestions = safe_json_loads(suggestions, None)
+                    suggestions = parsed_suggestions if isinstance(parsed_suggestions, list) else []
                 if not isinstance(suggestions, list):
-                    raise ValueError("LLM вернула JSON без массива groups.")
+                    logger.warning("Archive group response had no usable groups array; keeping normal indexing path: media_id=%s", file_id)
+                    return
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.exception(
-                    "Archive semantic group generation failed: media_id=%s archive_files=%s signature=%s",
+                    "Archive semantic group generation failed; optional group creation skipped without failing media indexing: media_id=%s archive_files=%s signature=%s",
                     file_id, total, signature,
                 )
-                raise RuntimeError(f"Этап 5/7: генерация смысловых групп архива не завершена: {exc}") from exc
+                return
 
             plans = []
             for item in suggestions[:max_groups]:
+                if isinstance(item, str):
+                    item = {"name": item}
                 if not isinstance(item, dict):
                     continue
-                name = " ".join(str(item.get("name") or "").split())[:120]
-                group_description = " ".join(str(item.get("description") or "").split())[:1200]
+                name = ensure_str(item.get("name") or item.get("title") or item.get("category"), max_length=120)
+                group_description = ensure_str(item.get("description") or item.get("summary"), max_length=1200)
                 if not name or not group_description:
                     continue
                 if any(marker in (name + " " + group_description).casefold() for marker in adult_markers):
                     continue
-                keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
+                keywords = ensure_list_of_str(item.get("keywords") or item.get("tags"), max_items=16, item_limit=80)
                 normalized_keywords = []
                 seen_keywords = set()
                 for keyword in keywords:
-                    value = " ".join(str(keyword or "").casefold().split())[:80]
+                    value = ensure_str(keyword).casefold()[:80]
                     if len(value) < 3 or value in seen_keywords:
                         continue
                     seen_keywords.add(value)
                     normalized_keywords.append(value)
                 if len(normalized_keywords) < 2:
                     continue
-                try:
-                    threshold = max(0.25, min(0.75, float(item.get("threshold", 0.45))))
-                except (TypeError, ValueError):
-                    threshold = 0.45
+                threshold = ensure_float(item.get("threshold"), 0.45, 0.25, 0.75)
 
                 group_terms = [name.casefold(), *normalized_keywords]
                 matches = []
@@ -1515,6 +1522,13 @@ class ProcessingPipelineMixin:
                         "threshold": threshold,
                         "matches": matches,
                     })
+
+            if not plans:
+                logger.warning(
+                    "No archive semantic groups passed the evidence coverage checks; existing groups will remain untouched: media_id=%s",
+                    file_id,
+                )
+                return
 
             # Never remove the last good generated groups until the replacement
             # generation and coverage checks have completed successfully.
