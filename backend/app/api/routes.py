@@ -268,17 +268,17 @@ def _context_menu_definitions(pythonw: str, sender: str) -> list[tuple[str, str,
     script = '"' + str(sender) + '"'
     return [
         (
-            r"Software\\Classes\\Directory\\shell\\GraphSieve",
+            r"Software\Classes\Directory\shell\GraphSieve",
             f'{py} {script} --folder "%1"',
             "Добавить папку в GraphSieve",
         ),
         (
-            r"Software\\Classes\\Directory\\Background\\shell\\GraphSieve",
+            r"Software\Classes\Directory\Background\shell\GraphSieve",
             f'{py} {script} --folder "%V"',
             "Добавить текущую папку в GraphSieve",
         ),
         (
-            r"Software\\Classes\\*\\shell\\GraphSieve",
+            r"Software\Classes\*\shell\GraphSieve",
             f'{py} {script} --path "%1"',
             "Добавить в GraphSieve",
         ),
@@ -288,15 +288,15 @@ def _context_menu_definitions(pythonw: str, sender: str) -> list[tuple[str, str,
 def _context_menu_roots() -> list[str]:
     """Current GraphSieve keys plus the old RoSH Memory keys for clean upgrades."""
     current = [
-        r"Software\\Classes\\Directory\\shell\\GraphSieve",
-        r"Software\\Classes\\Directory\\Background\\shell\\GraphSieve",
-        r"Software\\Classes\\*\\shell\\GraphSieve",
+        r"Software\Classes\Directory\shell\GraphSieve",
+        r"Software\Classes\Directory\Background\shell\GraphSieve",
+        r"Software\Classes\*\shell\GraphSieve",
     ]
     legacy = [
-        r"Software\\Classes\\Directory\\shell\\RoSHMemory",
-        r"Software\\Classes\\Directory\\Background\\shell\\RoSHMemory",
-        r"Software\\Classes\\SystemFileAssociations\\image\\shell\\RoSHMemory",
-        r"Software\\Classes\\SystemFileAssociations\\video\\shell\\RoSHMemory",
+        r"Software\Classes\Directory\shell\RoSHMemory",
+        r"Software\Classes\Directory\Background\shell\RoSHMemory",
+        r"Software\Classes\SystemFileAssociations\image\shell\RoSHMemory",
+        r"Software\Classes\SystemFileAssociations\video\shell\RoSHMemory",
     ]
     return current + legacy
 
@@ -321,38 +321,30 @@ def _context_menu_status() -> dict:
         commands = []
         for root in current_roots:
             try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r"\\command") as key:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r"\command") as key:
                     command, _ = winreg.QueryValueEx(key, None)
                     if command:
                         installed += 1
                         commands.append(command)
             except OSError:
                 pass
+        legacy_present = False
+        for root in _context_menu_roots()[3:]:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root):
+                    legacy_present = True
+                    break
+            except OSError:
+                continue
         return {
             "supported": True,
             "installed": installed == len(current_roots),
             "items": installed,
             "total": len(current_roots),
-            "legacy_keys_present": any(
-                winreg.OpenKey(winreg.HKEY_CURRENT_USER, root)
-                for root in _context_menu_roots()[3:]
-            ) if _context_menu_roots()[3:] else False,
+            "legacy_keys_present": legacy_present,
         }
     except Exception as exc:
-        # Keep status endpoint resilient when an individual old registry key is absent.
-        try:
-            import winreg
-            legacy_present = False
-            for root in _context_menu_roots()[3:]:
-                try:
-                    winreg.OpenKey(winreg.HKEY_CURRENT_USER, root).Close()
-                    legacy_present = True
-                    break
-                except OSError:
-                    continue
-        except Exception:
-            legacy_present = False
-        return {"supported": True, "installed": False, "items": 0, "total": 3, "legacy_keys_present": legacy_present, "error": str(exc)}
+        return {"supported": True, "installed": False, "items": 0, "total": 3, "error": str(exc)}
 
 
 def _delete_registry_tree(winreg, root: str) -> None:
@@ -368,7 +360,7 @@ def _delete_registry_tree(winreg, root: str) -> None:
                     child = winreg.EnumKey(key, 0)
                 except OSError:
                     break
-                _delete_registry_tree(winreg, root + r"\\" + child)
+                _delete_registry_tree(winreg, root + r"\" + child)
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
     except OSError:
         pass
@@ -420,7 +412,7 @@ def _install_context_menu() -> dict:
             winreg.SetValueEx(key, "MultiSelectModel", 0, winreg.REG_SZ, "Single")
         with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER,
-            root + r"\\command",
+            root + r"\command",
             0,
             winreg.KEY_WRITE,
         ) as key:
