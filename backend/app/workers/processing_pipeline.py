@@ -1614,6 +1614,10 @@ class ProcessingPipelineMixin:
             except OSError:
                 logger.debug("Could not remove stale video frame %s", old, exc_info=True)
         frames=[]
+        thumb=""
+        ocr_context=ensure_str(existing_ocr, max_length=20000)
+        raw_summary=""
+        descriptions=[]
         try:
             await self._pause_checkpoint()
             frames=await asyncio.to_thread(
@@ -1807,5 +1811,262 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
 
             if not descriptions:
-                logger.warning("No Vision frame descriptions; using metadata/OCR/Whisper only: media_id=%s file=%s", file_id, Path(path).name)
+                logger.warning(
+                    "No Vision frame descriptions; using metadata/OCR/Whisper only: media_id=%s file=%s",
+                    file_id, Path(path).name,
+                )
                 descriptions = [f"[Видео] {Path(path).name}; описание кадров недоступно."]
+
+            if job_id is not None:
+                with SessionLocal() as stage_db:
+                    stage_media = stage_db.get(MediaFile, file_id)
+                    if stage_media:
+                        self._stage(stage_db, job_id, stage_media, "summarization", 60)
+
+            prompt = (
+                "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
+                "description (3–5 содержательных предложений о действии и развитии сцены), "
+                "tags (6–12 точных поисковых тегов), objects (до 8 названий без координат), "
+                "scene, semantic_note (одна короткая фраза о теме/событии), "
+                "adult_content (boolean), adult_confidence (число 0..1), adult_reason. "
+                "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
+                + ensure_str(context, max_length=2000)
+                + "\nКадры с таймкодами:\n" + "\n".join(descriptions[:15])
+                + "\nРечь Whisper с таймкодами:\n" + (ensure_str(transcript, max_length=4000) or "[транскрипция не получена]")
+                + "\nТекст OCR с таймкодами:\n" + (ensure_str(ocr_context, max_length=3000) or "[текст на кадрах не обнаружен]")
+            )
+            await self._pause_checkpoint()
+            summary_context = {
+                "media_id": file_id,
+                "file_name": Path(path).name,
+                "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+            }
+            summary_options = {
+                "temperature": 0.2,
+                "num_ctx": 8192,
+                "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
+                "repeat_penalty": 1.25,
+                "repeat_last_n": 128,
+            }
+            raw_summary = ""
+            try:
+                raw_summary = await self.ai.generate(
+                    prompt,
+                    thinking_role="vision",
+                    options=summary_options,
+                    response_format="json",
+                    stream_context=summary_context,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Video summary generation failed; salvage from existing evidence: media_id=%s file=%s frames=%s",
+                    file_id, Path(path).name, len(descriptions),
+                )
+
+            summary = normalize_llm_payload(self.ai.parse_json(raw_summary, strict=False))
+            retry_needed = (
+                summary_context.get("done_reason") == "length"
+                or ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"}
+            )
+            if retry_needed:
+                compact_prompt = (
+                    prompt
+                    + "\n\nПредыдущий ответ оборвался или не образовал полный JSON. Ответь максимально кратко: "
+                    "ровно 2 коротких предложения в description, не более 4 объектов, 3–5 тегов "
+                    "и одна короткая semantic_note. Не повторяй объекты и не добавляй координаты. "
+                    "Верни только завершённый валидный JSON."
+                )
+                retry_context = {
+                    "media_id": file_id,
+                    "file_name": Path(path).name,
+                    "is_final": summary_context["is_final"],
+                }
+                try:
+                    retry_raw = await self.ai.generate(
+                        compact_prompt,
+                        thinking_role="vision",
+                        thinking_override=False,
+                        options={**summary_options, "num_predict": 1200},
+                        response_format="json",
+                        stream_context=retry_context,
+                    )
+                    retried = normalize_llm_payload(self.ai.parse_json(retry_raw, strict=False))
+                    if ensure_str(retried.get("description")) or retried.get("tags"):
+                        summary = retried
+                    else:
+                        logger.warning("Compact video summary contained no useful fields: media_id=%s", file_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Video compact summary retry failed; retain frame evidence: media_id=%s file=%s",
+                        file_id, Path(path).name,
+                    )
+
+            if not ensure_str(summary.get("description")):
+                summary = normalize_llm_payload({
+                    **summary,
+                    "description": " ".join(descriptions[:6]) or f"Видеофайл {Path(path).name}.",
+                    "tags": ensure_list_of_str([Path(path).stem, Path(path).parent.name]),
+                    "_parse_quality": "partial",
+                })
+            summary["transcript"] = ensure_str(transcript, max_length=20000)
+            summary["thumbnail"] = ensure_str(thumb, max_length=4096)
+            summary["ocr_text"] = ensure_str(ocr_context, max_length=20000)
+            summary["scene_frames"] = [int(stamp) for _, stamp in unique]
+            return summary
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "Unexpected video analysis failure isolated; returning partial evidence: media_id=%s file=%s",
+                file_id, Path(path).name,
+            )
+            fallback = fallback_media_payload(
+                path,
+                ensure_str(context) + " " + " ".join(ensure_str(item) for item in descriptions[:5]),
+                raw_summary,
+                ensure_str(exc, max_length=2000),
+            )
+            fallback["transcript"] = ensure_str(transcript, max_length=20000)
+            fallback["thumbnail"] = ensure_str(thumb, max_length=4096)
+            fallback["ocr_text"] = ensure_str(ocr_context, max_length=20000)
+            fallback["scene_frames"] = [int(stamp) for _, stamp in unique] if "unique" in locals() else []
+            return fallback
+
+        finally:
+            # Temporary frame files are disposable. Do not retain hundreds of
+            # extracted images when a user resets or a model call fails.
+            for frame_path, _stamp in frames:
+                try:
+                    Path(frame_path).unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Could not remove temporary video frame %s", frame_path, exc_info=True)
+            try:
+                frame_dir.rmdir()
+            except OSError:
+                logger.debug("Could not remove non-empty temporary frame directory %s", frame_dir, exc_info=True)
+
+    async def _transcribe(self,path):
+        engine = "Whisper"
+        try:
+            from app.services.modules import module_registry
+            registry=module_registry.state
+            engine=registry.get('audio_engine','faster_whisper')
+            model_name=settings.whisper_model
+            if not module_registry.is_enabled(engine if engine in {'faster_whisper','whisperx','vosk','whisper_cpp'} else 'faster_whisper'):return ''
+            # faster-whisper / WhisperX use CUDA through CTranslate2. Strict GPU
+            # mode must never silently select CPU or use a CPU-only audio engine.
+            compute_mode=getattr(settings,'compute_device_mode','auto')
+            if compute_mode=='gpu' and engine in {'whisper_cpp','vosk'}:
+                raise RuntimeError(f'В режиме GPU выбранный Whisper движок {engine} не использует CUDA в текущей конфигурации. Выбери faster-whisper/WhisperX с CUDA либо режим CPU/авто.')
+            whisper_device='cpu'
+            whisper_compute='int8'
+            if compute_mode in {'auto','gpu','balanced'} and engine in {'faster_whisper','whisperx'}:
+                try:
+                    import ctranslate2
+                    cuda_devices=int(ctranslate2.get_cuda_device_count())
+                except Exception as exc:
+                    cuda_devices=0
+                    if compute_mode=='gpu':
+                        raise RuntimeError(f'GPU Whisper требует CUDA-сборку CTranslate2. Сейчас CUDA недоступна: {exc}') from exc
+                from app.services.resource_scheduler import scheduler
+                snap=scheduler.snapshot()
+                free_vram=(snap.gpu_total_mb-snap.gpu_used_mb) if snap.gpu_total_mb is not None and snap.gpu_used_mb is not None else 0
+                required=max(settings.resource_gpu_free_mb,1200)
+                if compute_mode=='gpu' and cuda_devices<1:
+                    raise RuntimeError('GPU Whisper требует CUDA-сборку CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. Установка PyTorch сама по себе этого не гарантирует.')
+                if compute_mode=='gpu' and free_vram<required:
+                    raise RuntimeError(f'Недостаточно свободной VRAM для Whisper GPU: {free_vram} МБ, требуется {required} МБ.')
+                if cuda_devices>0 and free_vram>=required:
+                    whisper_device='cuda'; whisper_compute='float16'
+            if engine=='whisperx':
+                import whisperx
+                cache_key=f'whisperx:{model_name}:{whisper_device}:{whisper_compute}'
+                if self._whisper_model is None or self._whisper_name!=cache_key:
+                    try:
+                        self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,whisper_device,compute_type=whisper_compute)
+                    except Exception as exc:
+                        if getattr(settings,'compute_device_mode','auto')=='gpu':
+                            raise RuntimeError(f'GPU WhisperX недоступен: нужна CUDA-сборка CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. CPU fallback отключён в режиме GPU. Причина: {exc}') from exc
+                        whisper_device='cpu'; whisper_compute='int8'; cache_key=f'whisperx:{model_name}:cpu:int8'
+                        self._whisper_model=await asyncio.to_thread(whisperx.load_model,model_name,'cpu',compute_type='int8')
+                    self._whisper_name=cache_key
+                def run_whisperx():
+                    result=self._whisper_model.transcribe(path,batch_size=2)
+                    language=result.get('language','unknown')
+                    hf_token=os.environ.get('HF_TOKEN') or os.environ.get('HUGGINGFACE_TOKEN')
+                    # WhisperX diarization is optional and requires Hugging Face model access.
+                    if hf_token and result.get('segments'):
+                        try:
+                            audio=whisperx.load_audio(path)
+                            align_model,metadata=whisperx.load_align_model(language_code=language,device=whisper_device)
+                            aligned=whisperx.align(result['segments'],align_model,metadata,audio,whisper_device,return_char_alignments=False)
+                            diarization_model=whisperx.DiarizationPipeline(use_auth_token=hf_token,device=whisper_device)
+                            diarized=diarization_model(audio)
+                            result=whisperx.assign_word_speakers(diarized,aligned)
+                        except Exception as diarization_error:
+                            logger.warning('WhisperX diarization недоступна для %s: %s. Сохраняю транскрипцию без speaker labels.',path,diarization_error)
+                    lines=[]
+                    for segment in result.get('segments',[]):
+                        start=float(segment.get('start') or 0)
+                        end=float(segment.get('end') or start)
+                        spoken=str(segment.get('text') or '').strip()
+                        speaker=str(segment.get('speaker') or '').strip()
+                        if spoken:
+                            label=f"[{speaker}] " if speaker else ""
+                            lines.append(f"{start:.2f}-{end:.2f}: {label}{spoken}")
+                    return '\n'.join(lines),language
+                text,language=await asyncio.to_thread(run_whisperx)
+                return f"[language: {language}]\n{text}" if text else ''
+            if engine=='vosk':
+                import wave, tempfile
+                from vosk import Model, KaldiRecognizer
+                model_dir=registry.get('paths',{}).get('vosk')
+                if not model_dir or not Path(model_dir).is_dir():return ''
+                def run_vosk():
+                    with tempfile.NamedTemporaryFile(suffix='.wav',delete=False) as tmp: wav=tmp.name
+                    try:
+                        subprocess.run([module_registry.binary_path('ffmpeg','ffmpeg'),'-y','-i',str(path),'-ac','1','-ar','16000','-f','wav',wav],capture_output=True,timeout=900,check=True)
+                        model=Model(str(model_dir));wf=wave.open(wav,'rb');rec=KaldiRecognizer(model,wf.getframerate());parts=[]
+                        while True:
+                            data=wf.readframes(4000)
+                            if not data:break
+                            if rec.AcceptWaveform(data):parts.append(json.loads(rec.Result()).get('text',''))
+                        parts.append(json.loads(rec.FinalResult()).get('text',''));wf.close()
+                        return ' '.join(x for x in parts if x)
+                    finally:Path(wav).unlink(missing_ok=True)
+                text=await asyncio.to_thread(run_vosk)
+                return text
+            if engine=='whisper_cpp':
+                binary=registry.get('paths',{}).get('whisper_cpp') or shutil.which('whisper-cli')
+                runtime=Path(os.environ.get('ROSH_PROJECT_ROOT') or Path(__file__).resolve().parents[3]) / '.runtime' / 'models'
+                model=runtime/f'ggml-{model_name}.bin'
+                if not binary or not Path(binary).is_file() or not model.is_file():return ''
+                def run_cpp():
+                    p=subprocess.run([str(binary),'-m',str(model),'-f',str(path),'-nt','-np'],capture_output=True,text=True,timeout=1800,check=False)
+                    return (p.stdout or '').strip() if p.returncode==0 else ''
+                return await asyncio.to_thread(run_cpp)
+            from faster_whisper import WhisperModel
+            cache_key=f'faster-whisper:{model_name}:{whisper_device}:{whisper_compute}'
+            if self._whisper_model is None or self._whisper_name!=cache_key:
+                try:
+                    self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device=whisper_device,compute_type=whisper_compute)
+                except Exception as exc:
+                    if getattr(settings,'compute_device_mode','auto')=='gpu':
+                        raise RuntimeError(f'GPU Whisper недоступен: нужна CUDA-сборка CTranslate2 и совместимые CUDA/cuDNN runtime-библиотеки. CPU fallback отключён в режиме GPU. Причина: {exc}') from exc
+                    whisper_device='cpu'; whisper_compute='int8'; cache_key=f'faster-whisper:{model_name}:cpu:int8'
+                    self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
+                self._whisper_name=cache_key
+            def run():
+                segments,info=self._whisper_model.transcribe(path,language=None,vad_filter=True,beam_size=3)
+                return '\n'.join(f"{s.start:.2f}-{s.end:.2f}: {s.text.strip()}" for s in segments),info.language
+            text,language=await asyncio.to_thread(run)
+            return f"[language: {language}]\n{text}" if text else ''
+        except Exception as exc:
+            # The worker boundary logs the full exception once together with
+            # job/file/stage/retry context. Do not duplicate the traceback here.
+            raise RuntimeError(f'Ошибка {engine} для файла {Path(path).name}: {exc}') from exc
