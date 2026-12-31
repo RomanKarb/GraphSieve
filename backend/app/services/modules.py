@@ -801,11 +801,12 @@ class ModuleRegistry:
    model_name=str(settings.siglip_model)
    say(f'Скачиваю мультиязычную модель SigLIP 2: {model_name}…')
    download_code=(
-    "from transformers import AutoProcessor,AutoModel; "
+    "from huggingface_hub import snapshot_download; "
     f"model_name={model_name!r}; "
+    "path=snapshot_download(repo_id=model_name); "
+    "from transformers import AutoProcessor; "
     "AutoProcessor.from_pretrained(model_name); "
-    "model=AutoModel.from_pretrained(model_name, low_cpu_mem_usage=True); "
-    "print('SIGLIP_MODEL_DOWNLOAD_OK', model_name)"
+    "print('SIGLIP_MODEL_DOWNLOAD_OK', model_name, path)"
    )
    downloaded=_stream_process(
     [target_python,'-c',download_code],3600,log,cwd=str(_project_root())
