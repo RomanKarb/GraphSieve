@@ -1296,8 +1296,8 @@ def get_update_settings():
 def check_updates_now():
     try:
         import urllib.request
-        url = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
-        request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
+        url = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main"
+        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw", "User-Agent": "GraphSieve-Updater", "X-GitHub-Api-Version": "2022-11-28"})
         with urllib.request.urlopen(request, timeout=20) as response:
             manifest = json.loads(response.read().decode("utf-8"))
         if not isinstance(manifest, dict) or not manifest.get("version"):
@@ -1480,8 +1480,8 @@ async def apply_available_update():
     async with _UPDATE_APPLY_LOCK:
         try:
             import urllib.request
-            url = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
-            request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
+            url = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main"
+            request = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw", "User-Agent": "RoSH-Memory-Updater", "X-GitHub-Api-Version": "2022-11-28"})
             with urllib.request.urlopen(request, timeout=15) as response:
                 manifest = json.loads(response.read().decode("utf-8"))
             if not isinstance(manifest, dict) or not manifest.get("version"):
