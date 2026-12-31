@@ -3425,17 +3425,96 @@ _PROCESSING_STAGES = [
     (2, "Создание миниатюр"),
     (3, "Whisper, кадры, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
-    (5, "Правила и события"),
+    (5, "События и локальные связи"),
     (6, "Векторизация и Qdrant"),
-    (7, "ИИ-группы и граф KùzuDB"),
-    (8, "Полный ИИ-анализ и группировка лиц"),
+    (7, "Граф связей KùzuDB"),
+    (8, "Глобальная кластеризация лиц"),
+    (9, "Макро-кластеризация и ИИ-альбомы"),
 ]
 _STAGE_INDEX_BY_KEY = {
     "metadata": 1, "preprocessing": 2, "transcription": 3,
     "video_frames": 3, "ocr": 3, "visual_analysis": 4,
     "summarization": 4, "grouping": 5, "embedding": 6,
     "graph": 7, "completed": 7, "face_detection": 8, "face_ai": 8,
+    "archive_grouping_batch": 9, "stage_9_failed": 9, "catalog_completed": 9,
 }
+
+
+def _archive_album_stage_projection(db: Session, catalog_id: int | None, total_files: int) -> dict[str, Any]:
+    """Project durable per-scope album state as the catalog-wide ninth progress stage."""
+    scopes = archive_grouping_catalog_scopes(db, catalog_id)
+    if not scopes:
+        scopes = [None]
+    states = []
+    for scope_id in scopes:
+        state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
+        if state is not None:
+            states.append(state)
+
+    if total_files <= 0:
+        state_name = "skipped"
+        progress = processed = 0
+    elif len(states) == len(scopes) and all(
+        str(item.status or "") in {"completed", "empty", "cached", "disabled"}
+        and int(item.progress or 0) >= 100
+        for item in states
+    ):
+        state_name = "skipped" if all(str(item.status or "") == "disabled" for item in states) else "completed"
+        progress = 100
+        processed = total_files
+    elif any(str(item.status or "") == "failed" for item in states):
+        state_name = "failed"
+        progress = 0
+        processed = 0
+    elif any(str(item.status or "") in {"processing", "writing"} for item in states):
+        state_name = "processing"
+        progress = round(sum(max(0, min(100, int(item.progress or 0))) for item in states) / max(1, len(states)))
+        processed = int(total_files * progress / 100)
+    else:
+        state_name = "pending"
+        progress = 0
+        processed = 0
+
+    return {
+        "index": 9,
+        "key": "stage_9",
+        "label": "Макро-кластеризация и ИИ-альбомы",
+        "state": state_name,
+        "description": (
+            "После Qdrant, связей Kùzu и глобальной кластеризации лиц создаются крупные "
+            "семантические альбомы. Кластеры меньше порога не публикуются."
+        ),
+        "total": total_files,
+        "eligible_total": total_files,
+        "completed": total_files if state_name in {"completed", "skipped"} else 0,
+        "skipped": total_files if state_name == "skipped" else 0,
+        "processed": processed,
+        "estimated_processed": processed,
+        "verified": total_files if state_name in {"completed", "skipped"} else 0,
+        "unverified": 0,
+        "remaining": max(0, total_files - processed),
+        "queued": max(0, total_files - processed) if state_name == "pending" else 0,
+        "processing": 1 if state_name == "processing" else 0,
+        "errors": sum(1 for item in states if str(item.status or "") == "failed"),
+        "progress": progress,
+        "eta_seconds": None,
+        "eta_sample_count": 0,
+        "eta_estimated_files": 0,
+        "eta_missing_files": max(0, total_files - processed),
+        "eta_coverage_percent": 0,
+        "eta_complete": state_name in {"completed", "skipped"},
+        "group_count": sum(int(item.group_count or 0) for item in states),
+        "cluster_count": sum(int(item.cluster_count or 0) for item in states),
+        "state_details": [
+            {
+                "scope_key": str(item.scope_key),
+                "status": str(item.status or ""),
+                "progress": int(item.progress or 0),
+                "error": str(item.error or "")[:500],
+            }
+            for item in states
+        ],
+    }
 
 
 def _catalog_path_contains(path_value: str, root_value: str) -> bool:
