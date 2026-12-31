@@ -20,6 +20,54 @@ update_handoff = importlib.util.module_from_spec(_HANDOFF_SPEC)
 _HANDOFF_SPEC.loader.exec_module(update_handoff)
 
 
+
+
+class ManagerHealthIdentityTests(unittest.TestCase):
+    def _state(self, root: Path, pid: int = 4321):
+        service_dir = root / ".runtime" / "service"
+        service_dir.mkdir(parents=True)
+        (service_dir / "manager.pid").write_text(str(pid), encoding="ascii")
+        state_file = service_dir / "state.json"
+        state_file.write_text(json.dumps({
+            "running": True,
+            "manager_pid": pid,
+            "api_port": 8000,
+            "client_port": 7261,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }), encoding="utf-8")
+        return state_file
+
+    def test_foreign_process_with_matching_pid_does_not_pass_health_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            root.mkdir()
+            state_file = self._state(root)
+            with (
+                mock.patch.object(update_handoff, "process_alive", return_value=True),
+                mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=False) as identity,
+                mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True),
+            ):
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+            self.assertFalse(snapshot["ready"])
+            self.assertFalse(snapshot["manager_alive"])
+            self.assertIn("manager_identity=False", snapshot["detail"])
+            identity.assert_called_once_with(4321, "service.py", root.resolve())
+
+    def test_verified_project_manager_can_pass_health_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            root.mkdir()
+            state_file = self._state(root)
+            with (
+                mock.patch.object(update_handoff, "process_alive", return_value=True),
+                mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=True),
+                mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True),
+            ):
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+            self.assertTrue(snapshot["ready"])
+            self.assertTrue(snapshot["manager_alive"])
+
+
 class OllamaSupervisorTests(unittest.TestCase):
     def test_loopback_health_check_bypasses_system_proxies(self):
         response = mock.MagicMock()
