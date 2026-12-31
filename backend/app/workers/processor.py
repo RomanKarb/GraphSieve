@@ -24,6 +24,20 @@ VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
+
+def self_heal_failure_ratio(failed_count: int, total_count: int) -> float:
+    """Return a bounded failure ratio; empty catalogs never divide by zero."""
+    total = max(1, int(total_count or 0))
+    failed = max(0, int(failed_count or 0))
+    return min(1.0, failed / total)
+
+
+def self_heal_is_allowed(failed_count: int, total_count: int) -> bool:
+    """Allow per-file recovery for 1..50%; reject mass failures strictly above 50%."""
+    failed = max(0, int(failed_count or 0))
+    return failed > 0 and self_heal_failure_ratio(failed, total_count) <= 0.5
+
+
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
 class Processor(ProcessingPipelineMixin):
     def __init__(self):
@@ -245,9 +259,9 @@ class Processor(ProcessingPipelineMixin):
             denominator = total_files if catalog_id is not None else jobs_in_run
             denominator = max(1, denominator or len(file_ids))
             failed_count = len(set(file_ids))
-            failure_ratio = failed_count / denominator
+            failure_ratio = self_heal_failure_ratio(failed_count, denominator)
 
-            if failure_ratio > 0.5:
+            if not self_heal_is_allowed(failed_count, denominator):
                 signature = (catalog_id, stage_index, tuple(sorted(file_ids)))
                 seen = getattr(self, "_self_heal_mass_warnings", set())
                 if signature not in seen:
@@ -268,13 +282,17 @@ class Processor(ProcessingPipelineMixin):
                     "total_count": denominator,
                 }
 
+            job_ids = [
+                int(item.get("job_id") or 0) for item in failed_files
+                if int(item.get("job_id") or 0) > 0
+            ]
             records = db.scalars(
                 select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.file_id.in_(file_ids),
+                    ProcessingStageRecord.job_id.in_(job_ids),
                     ProcessingStageRecord.stage_index == stage_index,
                     ProcessingStageRecord.status == "failed",
                 )
-            ).all()
+            ).all() if job_ids else []
             record_by_file = {int(record.file_id): record for record in records}
             candidates = []
             for item in failed_files:
