@@ -1160,7 +1160,7 @@ class Processor(ProcessingPipelineMixin):
                                     completed_at=datetime.utcnow(),
                                 )
                                 db.add(stage_record)
-                                stage_attempts = 1
+                                stage_attempts = 3 if deterministic_worker_bug else 1
                             elif stage_record is not None:
                                 stage_record.status = "failed"
                                 stage_record.message = error_text
