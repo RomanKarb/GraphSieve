@@ -1269,7 +1269,7 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     {settingsTab==='mcp'&&<MCPSettingsPage notify={notify}/>}
     {settingsTab==='general'&&<>
     <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='databases'?'active':''} onClick={()=>goSettings('/settings/general/databases')}>Базы данных и поиск</button><button className={settingsSubTab==='analytics'?'active':''} onClick={()=>goSettings('/settings/general/analytics')}>Аналитика</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
-    {settingsSubTab==='analytics'&&<AnalyticsSettings notify={notify} currentUser={currentUser}/>}
+    {settingsSubTab==='analytics'&&<AnalyticsSettings notify={notify} currentUser={currentUser} askConfirm={askConfirm}/>}
     {settingsSubTab==='databases'&&(currentUser?.role==='owner'||currentUser?.role==='admin')&&<DatabasePerformanceSettings notify={notify}/>}
     {settingsSubTab==='databases'&&currentUser?.role!=='owner'&&currentUser?.role!=='admin'&&<div className="hint-box"><span>Управление базами данных доступно владельцу или администратору системы.</span></div>}
     {settingsSubTab==='processing'&&<>
