@@ -1,6 +1,7 @@
 fastapi==0.115.12
 mcp[cli]>=1.28,<2
 uvicorn[standard]==0.34.0
+websockets>=13,<18
 sqlalchemy==2.0.40
 pydantic-settings==2.8.1
 httpx==0.29.0
