@@ -176,16 +176,27 @@ class FaceWorker:
 
     def status(self) -> dict:
         with SessionLocal() as db:
+            face_media_filter = (
+                MediaFile.media_type.in_(("image", "video")),
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            )
             scan_counts = {
                 str(state): int(count)
                 for state, count in db.execute(
-                    select(FaceScanJob.status, func.count(FaceScanJob.id)).group_by(FaceScanJob.status)
+                    select(FaceScanJob.status, func.count(FaceScanJob.id))
+                    .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+                    .where(*face_media_filter)
+                    .group_by(FaceScanJob.status)
                 ).all()
             }
             region_counts = {
                 str(state): int(count)
                 for state, count in db.execute(
-                    select(FaceRegion.status, func.count(FaceRegion.id)).group_by(FaceRegion.status)
+                    select(FaceRegion.status, func.count(FaceRegion.id))
+                    .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                    .where(*face_media_filter)
+                    .group_by(FaceRegion.status)
                 ).all()
             }
             latest_face_jobs = (
@@ -217,6 +228,7 @@ class FaceWorker:
                     select(FaceScanJob.status, func.count(FaceScanJob.id))
                     .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
                     .where(
+                        *face_media_filter,
                         or_(
                             MediaFile.stage == "face_detection",
                             FaceScanJob.file_id.in_(latest_completed_stage8_files),
@@ -243,6 +255,7 @@ class FaceWorker:
                 .where(
                     FaceRegion.status == "detected",
                     MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
@@ -497,7 +510,7 @@ class FaceWorker:
                     )
                 ) or 0)
 
-        processing_ids = {file_id for file_id, state in scan_states.items() if state == "processing"}
+        scan_processing_ids = {file_id for file_id, state in scan_states.items() if state == "processing"}
         scan_error_ids = {file_id for file_id, state in scan_states.items() if state == "error"}
         scan_pending_ids = {file_id for file_id, state in scan_states.items() if state == "pending"}
         scan_completed_ids = {file_id for file_id, state in scan_states.items() if state == "completed"}
@@ -505,10 +518,23 @@ class FaceWorker:
         errors_ids = scan_error_ids | error_file_ids
         for file_id, error in scan_errors.items():
             error_details.setdefault(file_id, error)
+
+        # A detected face is not automatically an active file: only IDs in the
+        # current SFace/Vision batch are "processing". The rest stay queued.
+        active = self.current or {}
+        active_vector_ids = {
+            int(value) for value in (active.get("file_ids") or [])
+            if str(value).isdigit()
+        }
+        active_file_id = active.get("file_id")
+        if active_file_id is not None and str(active_file_id).isdigit():
+            active_vector_ids.add(int(active_file_id))
+        active_vector_ids.intersection_update(set(ids))
+        processing_ids = scan_processing_ids | active_vector_ids
         pending_ids = (
             missing_ids
             | scan_pending_ids
-            | (detected_file_ids - processing_ids - errors_ids)
+            | (detected_file_ids - active_vector_ids)
         ) - errors_ids
         completed_ids = scan_completed_ids - detected_file_ids - errors_ids
         return {
@@ -565,99 +591,269 @@ class FaceWorker:
         self.wake()
         return queued
 
+    def _recover_interrupted_scan_jobs(self) -> dict:
+        """Requeue only orphaned YuNet jobs when the face worker has no live task."""
+        recovered = 0
+        failed = 0
+        now = datetime.utcnow()
+        with SessionLocal() as db:
+            jobs = db.scalars(
+                select(FaceScanJob)
+                .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+                .where(
+                    FaceScanJob.status == "processing",
+                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            ).all()
+            for job in jobs:
+                if int(job.attempts or 0) >= 3:
+                    job.status = "error"
+                    job.error = "Обработка YuNet прерывалась три раза; требуется повтор этапа 8."
+                    failed += 1
+                else:
+                    job.status = "pending"
+                    job.error = "Восстановлено после прерывания face-worker; файл возвращён в очередь."
+                    recovered += 1
+                job.updated_at = now
+            if jobs:
+                db.commit()
+        return {"recovered": recovered, "failed": failed}
+
+    def _recover_interrupted_scan_job(self, job_id: int, reason: str) -> None:
+        """Release one scan claim when its coroutine is cancelled before finalization."""
+        with SessionLocal() as db:
+            job = db.get(FaceScanJob, int(job_id))
+            if not job or job.status != "processing":
+                return
+            now = datetime.utcnow()
+            if int(job.attempts or 0) >= 3:
+                job.status = "error"
+                job.error = (str(reason or "YuNet interrupted") + " · исчерпаны попытки")[:2000]
+            else:
+                job.status = "pending"
+                job.error = (str(reason or "YuNet interrupted") + " · повтор в очереди")[:2000]
+            job.updated_at = now
+            media = db.get(MediaFile, job.file_id)
+            if media:
+                latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                )) if latest_job_id else None
+                if stage_record:
+                    stage_record.status = "failed" if job.status == "error" else "pending"
+                    stage_record.completed_at = now if job.status == "error" else None
+                    stage_record.message = job.error
+            db.commit()
+
+    def _fail_region_batch(self, region_ids: list[int], message: str) -> int:
+        """Persist a fatal SFace batch failure instead of retrying the same faces forever."""
+        ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        if not ids:
+            return 0
+        safe_message = str(message or "Неизвестная ошибка SFace")[:1800]
+        now = datetime.utcnow()
+        with SessionLocal() as db:
+            regions = db.scalars(select(FaceRegion).where(
+                FaceRegion.id.in_(ids),
+                FaceRegion.status == "detected",
+            )).all()
+            file_ids = sorted({int(row.file_id) for row in regions})
+            for region in regions:
+                region.status = "error"
+                region.error = safe_message
+            for file_id in file_ids:
+                media = db.get(MediaFile, file_id)
+                if not media:
+                    continue
+                media.status = "error"
+                media.stage = "face_detection"
+                media.progress = max(88, int(media.progress or 0))
+                media.error = safe_message
+                media.analysis_error = safe_message
+                latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == file_id))
+                if latest_job_id:
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == latest_job_id,
+                        ProcessingStageRecord.stage_index == 8,
+                    ))
+                    if record:
+                        record.stage_key = "face_ai"
+                        record.status = "failed"
+                        record.completed_at = now
+                        record.message = safe_message
+            db.commit()
+            return len(file_ids)
+
     async def _run(self):
         self.running = True
+        logger.info("[SYSTEM_EVENT] Stage 8 face-worker started.")
         try:
+            recovery = await asyncio.to_thread(self._recover_interrupted_scan_jobs)
+            if recovery["recovered"] or recovery["failed"]:
+                logger.warning(
+                    "[SYSTEM_EVENT] Stage 8 startup recovery: requeued=%s failed=%s.",
+                    recovery["recovered"], recovery["failed"],
+                )
+            model_status = await asyncio.to_thread(face_models_status)
+            if not model_status.get("ready"):
+                missing = [
+                    str(item.get("filename") or key)
+                    for key, item in (model_status.get("models") or {}).items()
+                    if not item.get("installed")
+                ]
+                logger.warning(
+                    "Stage 8 model preflight: YuNet/SFace weights are not verified; "
+                    "the worker will attempt the managed local download. Missing: %s",
+                    ", ".join(missing) or "unknown",
+                )
             while not self._stop:
-                if self.paused:
-                    await asyncio.sleep(0.35)
-                    continue
-                scan = await asyncio.to_thread(self._take_next_scan)
-                if scan:
-                    try:
+                try:
+                    if self.paused or not settings.enable_face_detection:
+                        await asyncio.sleep(0.5)
+                        continue
+
+                    scan = await asyncio.to_thread(self._take_next_scan)
+                    if scan:
+                        try:
+                            self.current = {
+                                "kind": "detection",
+                                "file_id": scan["file_id"],
+                                "file_ids": [int(scan["file_id"])],
+                                "scan_job_id": scan["job_id"],
+                                "name": scan["name"],
+                                "path": scan.get("path", ""),
+                                "media_type": scan.get("media_type", "image"),
+                                "size_bytes": scan.get("size_bytes", 0),
+                                "media_duration_seconds": scan.get("duration", 0),
+                                "file_started_at": scan.get("file_started_at"),
+                                "stage_started_at": scan.get("stage_started_at"),
+                                "stage_index": 8,
+                                "stage_total": 8,
+                                "stage": "stage_8",
+                                "stage_label": "8/8 · YuNet: обнаружение лиц",
+                            }
+                            logger.info("[SYSTEM_EVENT] YuNet started file_id=%s.", scan["file_id"])
+                            await asyncio.to_thread(self._scan_media, scan["file_id"])
+                            await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
+                            self.last_error = ""
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.last_error = str(exc)
+                            logger.exception("Stage 8 YuNet failed for media_id=%s", scan.get("file_id"))
+                            await asyncio.to_thread(self._finish_scan, scan["job_id"], str(exc))
+                        finally:
+                            self.current = None
+                        continue
+
+                    pending = await asyncio.to_thread(self._pending_regions)
+                    if pending:
+                        region_ids = [int(row["id"]) for row in pending]
+                        active_file_ids = sorted({
+                            int(row["file_id"]) for row in pending if row.get("file_id") is not None
+                        })
+                        first_region = pending[0]
                         self.current = {
-                            "kind": "detection",
-                            "file_id": scan["file_id"],
-                            "name": scan["name"],
-                            "path": scan.get("path", ""),
-                            "media_type": scan.get("media_type", "image"),
-                            "size_bytes": scan.get("size_bytes", 0),
-                            "media_duration_seconds": scan.get("duration", 0),
-                            "file_started_at": scan.get("file_started_at"),
-                            "stage_started_at": scan.get("stage_started_at"),
+                            "kind": "vectorization",
+                            "file_id": first_region.get("file_id"),
+                            "file_ids": active_file_ids,
+                            "name": first_region.get("name", ""),
+                            "path": first_region.get("path", ""),
+                            "media_type": first_region.get("media_type", "image"),
+                            "size_bytes": first_region.get("size_bytes", 0),
+                            "media_duration_seconds": first_region.get("duration", 0),
+                            "file_started_at": first_region.get("file_started_at"),
+                            "stage_started_at": first_region.get("stage_started_at"),
                             "stage_index": 8,
                             "stage_total": 8,
                             "stage": "stage_8",
-                            "stage_label": "8/8 · YuNet: обнаружение лиц",
+                            "stage_label": "8/8 · SFace: векторизация и группировка",
+                            "processed_in_batch": 0,
+                            "batch_size": len(region_ids),
                         }
-                        await asyncio.to_thread(self._scan_media, scan["file_id"])
-                        await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
-                        self.last_error = ""
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self.last_error = str(exc)
-                        logger.exception("Face scan failed for media_id=%s", scan.get("file_id"))
-                        await asyncio.to_thread(self._finish_scan, scan["job_id"], str(exc))
-                    finally:
-                        self.current = None
-                    continue
-
-                pending = await asyncio.to_thread(self._pending_regions)
-                if pending:
-                    first_region = pending[0] if pending else {}
-                    self.current = {
-                        "kind": "vectorization",
-                        "file_id": first_region.get("file_id"),
-                        "name": first_region.get("name", ""),
-                        "path": first_region.get("path", ""),
-                        "media_type": first_region.get("media_type", "image"),
-                        "size_bytes": first_region.get("size_bytes", 0),
-                        "media_duration_seconds": first_region.get("duration", 0),
-                        "file_started_at": first_region.get("file_started_at"),
-                        "stage_started_at": first_region.get("stage_started_at"),
-                        "stage_index": 8,
-                        "stage_total": 8,
-                        "stage": "stage_8",
-                        "stage_label": "8/8 · SFace: векторизация и группировка",
-                        "processed_in_batch": 0,
-                        "batch_size": len(pending),
-                    }
-                    try:
-                        region_ids = [row["id"] for row in pending]
-                        await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
-                        if self.ai is not None and settings.vision_model:
-                            self.current = {
-                                **self.current,
-                                "kind": "vision_review",
-                                "stage": "stage_8",
-                                "stage_label": "8/8 · Vision: проверка качества и спорных кластеров",
-                                "processed_in_batch": len(region_ids),
-                                "batch_size": len(region_ids),
-                            }
+                        try:
+                            logger.info(
+                                "[SYSTEM_EVENT] SFace batch started: regions=%s files=%s.",
+                                len(region_ids), len(active_file_ids),
+                            )
                             try:
-                                await self._review_faces_with_vision(region_ids)
+                                await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
                             except asyncio.CancelledError:
                                 raise
-                            except Exception:
-                                # Vision is a verifier, not a single point of failure:
-                                # the already persisted SFace result remains usable.
-                                logger.exception("Stage-8 Vision review failed; keeping SFace clusters")
-                        self.last_error = ""
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self.last_error = str(exc)
-                        logger.exception("SFace vectorization batch failed")
-                    finally:
-                        self.current = None
-                    continue
-                await asyncio.sleep(0.65)
+                            except Exception as exc:
+                                self.last_error = str(exc)
+                                logger.exception("SFace vectorization batch failed; isolating affected files.")
+                                failed_files = await asyncio.to_thread(
+                                    self._fail_region_batch, region_ids, str(exc)
+                                )
+                                logger.error(
+                                    "[SYSTEM_EVENT] SFace batch failed and was isolated: failed_files=%s.",
+                                    failed_files,
+                                )
+                                continue
+
+                            if self.ai is not None and settings.vision_model:
+                                self.current = {
+                                    **self.current,
+                                    "kind": "vision_review",
+                                    "stage": "stage_8",
+                                    "stage_label": "8/8 · Vision: проверка качества и спорных кластеров",
+                                    "processed_in_batch": len(region_ids),
+                                    "batch_size": len(region_ids),
+                                }
+                                try:
+                                    await self._review_faces_with_vision(region_ids)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    logger.exception(
+                                        "Stage-8 Vision review failed; keeping SFace clusters."
+                                    )
+                                    self.last_error = "Vision-проверка лиц не завершилась; сохранены результаты SFace."
+                            logger.info(
+                                "[SYSTEM_EVENT] SFace batch completed: regions=%s files=%s.",
+                                len(region_ids), len(active_file_ids),
+                            )
+                            if not self.last_error.startswith("Vision-проверка"):
+                                self.last_error = ""
+                        except asyncio.CancelledError:
+                            raise
+                        finally:
+                            self.current = None
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    logger.exception("Unhandled Stage-8 worker iteration error; worker will recover and continue.")
+                    await asyncio.sleep(1.0)
+                await asyncio.sleep(0.25)
         except asyncio.CancelledError:
-            pass
+            logger.info("[SYSTEM_EVENT] Stage 8 face-worker cancellation requested.")
+            raise
         finally:
+            active = self.current or {}
+            scan_job_id = active.get("scan_job_id")
+            if scan_job_id:
+                try:
+                    await asyncio.to_thread(
+                        self._recover_interrupted_scan_job,
+                        int(scan_job_id),
+                        "YuNet worker was interrupted",
+                    )
+                    logger.warning(
+                        "[SYSTEM_EVENT] Released interrupted YuNet scan job_id=%s.",
+                        scan_job_id,
+                    )
+                except Exception:
+                    logger.exception("Could not release interrupted YuNet job_id=%s", scan_job_id)
             self.running = False
             self.current = None
+            logger.info("[SYSTEM_EVENT] Stage 8 face-worker stopped.")
+
 
     def _take_next_scan(self):
         with SessionLocal() as db:
@@ -667,6 +863,7 @@ class FaceWorker:
             .where(
                 FaceScanJob.status == "pending",
                 MediaFile.stage == "face_detection",
+                MediaFile.media_type.in_(("image", "video")),
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
             )
@@ -681,9 +878,11 @@ class FaceWorker:
             job.updated_at = datetime.utcnow()
             media = db.get(MediaFile, job.file_id)
             if not media or media.is_missing or not Path(media.path).is_file():
-                job.status = "completed"
-                job.error = "Исходный файл отсутствует; пропущен."
+                job.status = "error"
+                job.error = "Исходный файл отсутствует или недоступен для YuNet."
+                job.updated_at = datetime.utcnow()
                 db.commit()
+                logger.error("[SYSTEM_EVENT] YuNet input missing: face_scan_job_id=%s.", job.id)
                 return None
             result = {
                 "job_id": job.id, "file_id": media.id, "path": media.path,
@@ -746,6 +945,8 @@ class FaceWorker:
             media_type = media.media_type
             duration = float(media.duration or 0)
 
+        if media_type not in {"image", "video"}:
+            raise RuntimeError(f"Этап 8 поддерживает только изображения и видео; получен тип: {media_type!r}.")
         detections = []
         if media_type == "image":
             faces, state, message = detect_faces_detailed(path, media_id=media_id, frame_time=None)
