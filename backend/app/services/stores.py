@@ -256,6 +256,30 @@ class VectorStore:
             )
         return True
 
+    def retrieve_vectors(self, file_ids, batch_size: int = 256):
+        """Fetch already-computed text embeddings from Qdrant without re-embedding media."""
+        if not self.client:
+            return []
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return []
+        name = self.collection_name
+        self.flush(name)
+        points = []
+        size = max(1, min(500, int(batch_size or 256)))
+        with self._lock:
+            if not self.client.collection_exists(name):
+                return []
+            for offset in range(0, len(ids), size):
+                batch = ids[offset:offset + size]
+                points.extend(self.client.retrieve(
+                    collection_name=name,
+                    ids=batch,
+                    with_payload=True,
+                    with_vectors=True,
+                ))
+        return points
+
     def search(self, vector: list[float], limit=40, query_filter=None):
         if not self.client or not vector:
             return []
