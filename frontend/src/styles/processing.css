@@ -143,3 +143,41 @@ body:has(.processing-error-backdrop){overflow:hidden!important}
 .processing-hash-compact{display:flex;flex-direction:column;gap:8px;border:1px solid var(--border);border-radius:11px;background:var(--surface-2)}
 .processing-hash-compact .hash-backfill-row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .processing-hash-compact .hash-backfill-row>div{display:flex;flex-direction:column;min-width:0}
+
+
+/* Four live, clickable queue status cards on the processing dashboard. */
+.processing-queue-cards{
+ display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;
+}
+.processing-queue-card{
+ display:flex;align-items:center;gap:12px;min-width:0;min-height:94px;
+ padding:13px 14px;border:1px solid var(--border);border-radius:12px;
+ background:var(--surface-2);color:var(--text);text-align:left;cursor:pointer;
+ transition:border-color .18s ease,background .18s ease,transform .18s ease;
+}
+.processing-queue-card:hover{
+ border-color:color-mix(in srgb,var(--accent) 55%,var(--border));
+ background:color-mix(in srgb,var(--surface-2) 86%,var(--accent) 14%);
+ transform:translateY(-1px);
+}
+.processing-queue-card:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.processing-queue-card-icon{
+ flex:0 0 36px;width:36px;height:36px;display:grid;place-items:center;
+ border-radius:10px;background:color-mix(in srgb,var(--accent) 13%,transparent);color:var(--accent);
+}
+.processing-queue-card.is-processing .processing-queue-card-icon{color:#60a5fa;background:rgba(96,165,250,.12)}
+.processing-queue-card.is-errors .processing-queue-card-icon{color:var(--danger,#ef4444);background:rgba(239,68,68,.11)}
+.processing-queue-card.is-completed .processing-queue-card-icon{color:#22c55e;background:rgba(34,197,94,.11)}
+.processing-queue-card-content{display:flex;flex-direction:column;gap:3px;min-width:0}
+.processing-queue-card-content small{font-size:10px;color:var(--muted);line-height:1.35}
+.processing-queue-card-content b{font-size:23px;line-height:1.1;font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.processing-queue-card-content em{font-size:9px;font-style:normal;color:var(--muted);line-height:1.35}
+@media(max-width:900px){.processing-queue-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){
+ .processing-queue-cards{gap:7px}
+ .processing-queue-card{min-height:82px;padding:10px;gap:9px}
+ .processing-queue-card-icon{flex-basis:31px;width:31px;height:31px}
+ .processing-queue-card-content b{font-size:19px}
+ .processing-queue-card-content small{font-size:9px}
+ .processing-queue-card-content em{font-size:8px}
+}
