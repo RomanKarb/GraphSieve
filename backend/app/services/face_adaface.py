@@ -147,8 +147,16 @@ def ensure_model(
         )
         try:
             with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as stream:
+                # Hugging Face's Xet redirect may expose the payload length
+                # as X-Linked-Size rather than Content-Length.
+                raw_total = (
+                    response.headers.get("Content-Length")
+                    or response.headers.get("X-Linked-Size")
+                    or response.headers.get("x-linked-size")
+                    or 0
+                )
                 try:
-                    total_bytes = int(response.headers.get("Content-Length") or 0)
+                    total_bytes = int(raw_total)
                 except (TypeError, ValueError):
                     total_bytes = 0
                 _model_status["total_bytes"] = total_bytes
