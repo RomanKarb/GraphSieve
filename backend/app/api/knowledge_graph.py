@@ -148,6 +148,8 @@ def graph_network(
         edge_id = f"{relation}:{source}:{target}"
         if edge_id in links:
             links[edge_id]["weight"] = max(float(links[edge_id]["weight"]), float(weight))
+            labels = [value for value in (links[edge_id].get("label"), label) if value]
+            links[edge_id]["label"] = " · ".join(dict.fromkeys(labels))
             return
         links[edge_id] = {
             "id": edge_id, "source": source, "target": target,
@@ -338,6 +340,52 @@ def graph_network(
             added += 1
             if added >= max_similar_edges:
                 break
+
+        # Add high-confidence nearest neighbours from the existing Qdrant text
+        # embedding collection. This is deliberately capped: querying every
+        # embedding in a 100k-file archive would make opening the graph expensive.
+        try:
+            vector_scan_ids = media_ids[: min(180, len(media_ids))]
+            vector_points = processor.vectors.retrieve_vectors(
+                vector_scan_ids,
+                batch_size=180,
+            )
+            vector_pairs: dict[tuple[int, int], float] = {}
+            vector_threshold = {2: 0.84, 3: 0.78, 4: 0.72}.get(depth, 0.78)
+            for point in vector_points:
+                try:
+                    point_id = int(point.id)
+                    vector = point.vector
+                    if isinstance(vector, dict):
+                        vector = next(iter(vector.values()), None)
+                    if point_id not in media_id_set or not isinstance(vector, (list, tuple)) or not vector:
+                        continue
+                    nearest = processor.vectors.search(list(vector), limit=14)
+                except Exception:
+                    continue
+                for match in nearest or []:
+                    try:
+                        match_id = int(match.id)
+                        score = float(match.score or 0.0)
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if match_id not in media_id_set or match_id == point_id or score < vector_threshold:
+                        continue
+                    pair = (point_id, match_id) if point_id < match_id else (match_id, point_id)
+                    vector_pairs[pair] = max(vector_pairs.get(pair, 0.0), score)
+
+            for (left, right), score in sorted(
+                vector_pairs.items(),
+                key=lambda item: item[1],
+                reverse=True,
+            )[: min(600, limit * 2)]:
+                put_link(
+                    f"media:{left}", f"media:{right}", "similar",
+                    min(1.0, max(0.0, score)), "векторная близость",
+                )
+        except Exception:
+            # Missing/offline Qdrant must not break the Kùzu-backed graph.
+            pass
 
     node_values = list(nodes.values())
     link_values = list(links.values())
