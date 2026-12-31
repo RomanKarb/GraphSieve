@@ -188,6 +188,29 @@ class FaceWorker:
                     select(FaceRegion.status, func.count(FaceRegion.id)).group_by(FaceRegion.status)
                 ).all()
             }
+            latest_face_jobs = (
+                select(
+                    Job.file_id.label("file_id"),
+                    func.max(Job.id).label("job_id"),
+                )
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            latest_completed_stage8_files = (
+                select(ProcessingStageRecord.file_id)
+                .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .join(
+                    latest_face_jobs,
+                    and_(
+                        latest_face_jobs.c.job_id == Job.id,
+                        latest_face_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status == "completed",
+                )
+            )
             stage8_scan_counts = {
                 str(state): int(count)
                 for state, count in db.execute(
@@ -196,12 +219,7 @@ class FaceWorker:
                     .where(
                         or_(
                             MediaFile.stage == "face_detection",
-                            FaceScanJob.file_id.in_(
-                                select(ProcessingStageRecord.file_id).where(
-                                    ProcessingStageRecord.stage_index == 8,
-                                    ProcessingStageRecord.status == "completed",
-                                )
-                            ),
+                            FaceScanJob.file_id.in_(latest_completed_stage8_files),
                         )
                     )
                     .group_by(FaceScanJob.status)
