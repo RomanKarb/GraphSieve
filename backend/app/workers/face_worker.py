@@ -1017,11 +1017,22 @@ class FaceWorker:
                                     "processed_in_batch": len(region_ids),
                                     "batch_size": len(region_ids),
                                 }
+                                logger.info(
+                                    "[SYSTEM_EVENT] Stage 8 Vision review started: regions=%s files=%s.",
+                                    len(region_ids), len(active_file_ids),
+                                )
+                                if self.ai is not None:
+                                    self.ai.trace(
+                                        "-> Этап 8: начата Vision-проверка качества и схожести лиц",
+                                        media_id=first_region.get("file_id"),
+                                        file_name=first_region.get("name"),
+                                    )
                                 try:
                                     await asyncio.wait_for(
-                                self._review_faces_with_vision(region_ids),
-                                timeout=120.0,
-                            )
+                                        self._review_faces_with_vision(region_ids),
+                                        timeout=120.0,
+                                    )
+                                    logger.info("[SYSTEM_EVENT] Stage 8 Vision review completed.")
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception as exc:
