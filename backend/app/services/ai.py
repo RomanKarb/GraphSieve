@@ -279,6 +279,20 @@ def _regex_recover_payload(text: str) -> dict:
     return recovered
 
 
+def safe_json_loads(value, default=None):
+    """Decode persisted JSON defensively; corrupt legacy rows never crash a worker."""
+    if isinstance(value, (dict, list, int, float, bool)) or value is None:
+        return value if value is not None else default
+    text = ensure_str(value, max_length=2_000_000)
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        logger.warning("Corrupt persisted JSON field skipped (chars=%s)", len(text), exc_info=True)
+        return default
+
+
 def fallback_media_payload(path: str | Path, context: str = "", raw: str = "", reason: str = "") -> dict:
     """Create durable minimal metadata if Vision is blank, malformed or unavailable."""
     clean_raw = _strip_thinking_blocks(raw)
