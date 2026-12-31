@@ -589,10 +589,10 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     </div>
     <div>
      <small>До конца этапа · ETA</small>
-     <b>{stageEtaOverrun&&stageRemainingEstimate!==null?'Прогноз превышен':formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b>
+     <b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b>
      <span>
       {liveStage
-       ?String(liveStage.remaining)+' файлов остаётся · '+String(liveStage.eta_estimated_files||0)+' в оценке · '+String(liveStage.eta_coverage_percent??0)+'% реальных замеров'+(Number(liveStage.eta_blocked_files||0)>0?' · '+Number(liveStage.eta_blocked_files)+' заблокировано ошибками':'')
+       ?String(liveStage.remaining)+' файлов остаётся · '+String(liveStage.eta_estimated_files||0)+' в оценке · '+String(liveStage.eta_coverage_percent??0)+'% реальных замеров'+(stageEtaOverrun?' · текущий файл дольше среднего':'')+(Number(liveStage.eta_blocked_files||0)>0?' · '+Number(liveStage.eta_blocked_files)+' заблокировано ошибками':'')
        :'Нет статистики очереди этапа'}
      </span>
     </div>
