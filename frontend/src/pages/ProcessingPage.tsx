@@ -462,127 +462,93 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  };
 
  return <>
-  <div className="panel processing-stage-overview" style={{marginBottom:18,padding:20}}>
-   <div className="panel-title">
-    <div>
+  <section className="panel processing-stage-overview processing-overview-clean">
+   <div className="processing-overview-header">
+    <div className="processing-overview-title">
      <h3>{stageTitle}</h3>
      <p>{stageDescription}</p>
     </div>
-    <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
-     <button className="subtle-btn" onClick={openStageSummary}><Activity size={14}/> Сводка этапов</button>
-     <span className={`badge ${stageBadgeClass}`}>{stageBadge}</span>
+    <div className="processing-overview-actions">
+     <span className={'badge '+stageBadgeClass}>{stageBadge}</span>
+     <button className="subtle-btn" onClick={openStageSummary}><Activity size={14}/> Этапы</button>
+     {!running
+      ?<button className="primary-btn" onClick={()=>act('start')}><Play size={14}/> Старт</button>
+      :paused
+       ?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={14}/> Продолжить</button>
+       :<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={14}/> Пауза</button>}
+     {running&&current.job_id&&<button className="subtle-btn" onClick={restartCurrent} disabled={stopping}><RefreshCw size={13}/> Файл заново</button>}
+     {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={13}/> {stopping?'Остановка…':'Стоп'}</button>}
     </div>
    </div>
-   {stageIsAi&&activeCatalog?
-    <>
-     <div className="processing-stage-meta" style={{marginTop:2,marginBottom:10}}>
-      <span>Статистика текущего этапа: <b>{liveStageName}</b></span>
-      <span>Обработано: <b>{liveStage?.processed??'—'} / {liveStage?.total??activeCatalog.total??'—'}</b> · осталось: <b>{liveStage?.remaining??'—'}</b></span>
-     </div>
-     <div className="stats-grid compact-stats">
-      <Stat label="Ожидают этапа" value={liveStage?.queued??'—'} sub={liveStage? `Этап ${liveStage.index}/8 · нажми для списка`:'Загружаю актуальные счётчики этапа…'} icon={HardDrive} onClick={()=>openStageQueueDetails('pending','Ожидают текущий этап')}/>
-      <Stat label="В работе на этапе" value={liveStage?.processing??'—'} sub={liveStage? `Выполняется: ${liveStageName}`:'Ожидаю данные сводки этапов'} icon={Cpu} color="orange" onClick={()=>openStageQueueDetails('processing','Задачи в работе на текущем этапе')}/>
-      <Stat label="Успешно на этапе" value={liveStage?.processed??'—'} sub={liveStage? `Из ${liveStage.total} файлов · включая пропущенные`:'Ожидаю данные сводки этапов'} icon={CheckCircle2} color="green" onClick={()=>openStageQueueDetails('completed','Успешно завершённые задачи этапа')}/>
-      <Stat label="Ошибки этапа" value={liveStage?.errors??'—'} sub={liveStage? 'Ошибки именно текущего этапа · нажми для деталей':'Ожидаю данные сводки этапов'} icon={AlertCircle} color="violet" onClick={()=>openStageQueueDetails('failed','Ошибки текущего этапа')}/>
-     </div>
-    </>:
-    <div className="stats-grid compact-stats">
-     <Stat label="Ожидают хеширования" value={activeCatalog?.hash_pending??hashCounts.pending??0} sub="В очереди выбранного каталога · нажми для списка" icon={HardDrive} onClick={()=>openHashDetails('pending','Ожидают хеширования')}/>
-     <Stat label="Хешируются" value={activeCatalog?.hash_processing??hashCounts.processing??0} sub="XXH3 + SHA-256 · нажми для списка" icon={Shield} color="orange" onClick={()=>openHashDetails('processing','Хешируются сейчас')}/>
-     <Stat label="Проверено" value={activeCatalog?.hash_done??hashCounts.done??0} sub="Содержимое идентифицировано · нажми для списка" icon={CheckCircle2} color="green" onClick={()=>openHashDetails('done','Проверенные файлы')}/>
-     <Stat label="Ошибки хеширования" value={activeCatalog?.hash_failed??hashCounts.failed??0} sub="Нажми, чтобы увидеть детали" icon={AlertCircle} color="violet" onClick={()=>openErrors('hash')}/>
-    </div>}
-   {stageIsAi&&<div className="processing-stage-meta">
-    <span>Текущий этап: <b>{liveStageName}</b> · <b>{currentStageIndex||1}/{currentStageTotal}</b></span>
-    <span>Обработано на этапе: <b>{liveStage?.processed??'—'}/{liveStage?.total??activeCatalog?.total??'—'}</b> · осталось: <b>{liveStage?.remaining??'—'}</b></span>
+
+   <div className="processing-global-progress">
+    <div className="processing-global-progress-head">
+     <span>Общий прогресс каталога · <b>{completedStageUnits.toLocaleString('ru-RU')} / {totalStageUnits.toLocaleString('ru-RU')} этапов-файлов</b></span>
+     <strong>{overallProgress.toFixed(1)}%</strong>
+    </div>
+    <div className="progress-track processing-global-track" role="progressbar" aria-label="Общий прогресс всех файлов по восьми этапам" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overallProgress}>
+     <i style={{width:overallProgress+'%'}}/>
+    </div>
+    <small>{totalFilesForProgress>0?'Каждый файл учитывается восемь раз — по одному разу за каждый этап.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
+   </div>
+
+   <div className="processing-live-grid">
+    <div><small>Текущий файл</small><b>{fileElapsed===null?'—':formatDuration(fileElapsed)}</b><span>{current.name||current.path||'Ожидание файла'}</span></div>
+    <div><small>Текущий этап</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
+    <div><small>До конца файла · оценка</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По средним временам этапов на этом ПК</span></div>
+    <div><small>До конца этапа · оценка</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся на этапе':'Нет статистики очереди этапа'}</span></div>
+   </div>
+
+   {stageIsAi&&liveStage&&<div className="processing-queue-line">
+    <span>Этап {currentStageIndex||1}/8</span>
+    <span>Готово: <b>{liveStage.processed??0}/{liveStage.total??totalFilesForProgress}</b></span>
+    <span>В очереди: <b>{liveStage.queued??0}</b></span>
+    <span>В работе: <b>{liveStage.processing??0}</b></span>
+    <span>Ошибки: <b>{liveStage.errors??0}</b></span>
    </div>}
+
    {(stageIsBlocked||stageIsFailureContinue)&&<div className="hint-box warning" style={{marginTop:10,alignItems:'flex-start'}}>
     <AlertCircle size={16}/>
     <span><b>{current.name||'Ошибка этапа обработки'}</b><br/>{stageIsFailureContinue?'Этот файл помечен как ошибочный. Остальные файлы каталога продолжают обрабатываться. ':''}{current.error||current.warning||(stageIsBlocked?'Текущий этап заблокирован.':'Текущий файл пропущен.')}</span>
    </div>}
-   {hashCardVisible&&<section className="hash-backfill-card">
+
+   {hashCardVisible&&<section className="hash-backfill-card processing-hash-compact">
     <div className="hash-backfill-row">
      <div>
-      <b>Проверка полноты первого этапа</b>
-      <small>
-       Не хватает SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>
-       {hashAudit.perceptual_enabled&&hashAudit.perceptual_available&&<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>}
-       {hashAudit.perceptual_enabled&&!hashAudit.perceptual_available&&<> · <strong>ImageHash не установлен — pHash недоступен</strong></>}
-      </small>
-      <small>SHA-256 / XXH3 и pHash считаются на CPU: это чтение файлов и компактное преобразование изображения. GPU остаётся для Vision и других AI-моделей.</small>
+      <b>Хеширование</b>
+      <small>Недостаёт SHA-256 / XXH3: <strong>{Number(hashAudit.missing_core_hashes||0).toLocaleString('ru-RU')}</strong>{hashAudit.perceptual_enabled&&hashAudit.perceptual_available?<> · pHash: <strong>{Number(hashAudit.missing_perceptual_hashes||0).toLocaleString('ru-RU')}</strong></>:null}</small>
      </div>
-     <button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy||(!Number(hashAudit.missing_core_hashes||0)&&(!hashAudit.perceptual_enabled||!hashAudit.perceptual_available||!Number(hashAudit.missing_perceptual_hashes||0)))}>
-      <RefreshCw size={14}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие хеши'}
-     </button>
+     {hashAuditMissing>0&&<button className="subtle-btn" onClick={rebuildMissingHashes} disabled={hashBackfillBusy}><RefreshCw size={13}/> {hashBackfillBusy?'Постановка…':'Досчитать недостающие'}</button>}
     </div>
-    <div className="processing-stage-meta processing-stage-secondary">
-     <span>{stageIsHash?'Хеширование · отдельный этап':'Хеширование выполняется отдельной очередью'}</span>
-     <span>{hashCounts.processing??0} выполняются · {hashCounts.pending??0} ожидают · {hashCounts.done??0} проверено</span>
-    </div>
-    <div className="progress-track processing-stage-progress hash-queue-progress" role="progressbar" aria-label="Прогресс очереди хеширования" aria-valuemin={0} aria-valuemax={100} aria-valuenow={hashProgress}>
-     <i style={{width:hashProgress+'%'}}/>
-    </div>
-    <small className="muted">{stageIsHash&&hash.current?.path?('Текущий файл: '+hash.current.path):hashAuditMissing>0&&!(Number(hashCounts.pending||0)+Number(hashCounts.processing||0))?'Обнаружены недостающие хеши. Нажми «Досчитать недостающие хеши», чтобы поставить их в отдельную очередь.':'Полоса показывает прогресс отдельной очереди хеширования и не связана с прогрессом AI-этапа.'}</small>
+    {(hashQueuePending>0||hashQueueProcessing>0||hashQueueFailed>0||hash.current?.path)&&<div className="processing-hash-status">
+     <span>{hashQueueDone.toLocaleString('ru-RU')} проверено</span><span>{hashQueueProcessing} выполняется</span><span>{hashQueuePending} в очереди</span><span>{hashQueueFailed} ошибок</span>
+     {hash.current?.path&&<small>Сейчас: {hash.current.path}</small>}
+    </div>}
+    {(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
    </section>}
-   {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
-   {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
-   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'||current.stage==='archive_grouping_batch'))&&<div className="ollama-live-widget">
-    <div className="ollama-live-heading">
-     <div><b>{ollamaFileName||current.name||'Текущий файл'}</b><small>Потоковая генерация Ollama · {ollamaStartedAt!==null?'генерация выполняется':'ожидание генерации'}</small></div>
-     <div className="ollama-live-stats">
-      <span>Текущий файл: <b>{ollamaElapsed.toFixed(1)}с</b></span>
-      <span>{ollamaAverage>0?`~${ollamaAverage.toFixed(1)}с/файл · Осталось: ~${ollamaEta}`:'Собираю статистику скорости · ETA появится после первых файлов'}</span>
-     </div>
-    </div>
-    <div className="ollama-token-tail"><span>OLLAMA</span><code>{ollamaTail||'Ожидаю токены текущего файла…'}</code></div>
-    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(true)}><Terminal size={14}/> Полный вывод ИИ</button></div>
 
+   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'||current.stage==='archive_grouping_batch'))&&<div className="ollama-live-widget processing-ollama-compact">
+    <div className="ollama-live-heading"><div><b>Ollama · текущий вывод</b><small>{ollamaStartedAt!==null?'Генерация выполняется':'Ожидание генерации'}</small></div></div>
+    <div className="ollama-token-tail"><span>OUTPUT</span><code>{ollamaTail||'Поток токенов появится здесь…'}</code></div>
+    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(true)}><Terminal size={14}/> Полный вывод</button></div>
    </div>}
-    {ollamaFullOpen&&typeof document!=='undefined'&&document.body&&createPortal(
-     <div className="ollama-output-backdrop" onClick={e=>{if(e.target===e.currentTarget)setOllamaFullOpen(false)}}>
-      <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
-       <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current?.name||'Текущий файл'} · поток хранится в памяти страницы</small></div><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(false)}><X size={15}/> Закрыть</button></header>
-       <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
-      </section>
-     </div>,document.body)}
-   <div className="hint-box" style={{marginTop:10}}>
-    <Cpu size={16}/>
-    <span>Ресурсы: CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?`${resources.gpu_utilization_percent??'—'}% · ${resources.gpu_used_mb}/${resources.gpu_total_mb} MB`:'не обнаружен'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · резерв {gpuReserveMb} MB · нагрузка: {resources.pressure||'—'} · compute: {resources.compute_device_mode||'авто'}
-    </span>
+
+   <div className="processing-resource-line">
+    <Cpu size={15}/>
+    <span>CPU {resources.cpu_percent??'—'}% · RAM {resources.memory_percent??'—'}% · GPU {resources.gpu_used_mb!=null?String(resources.gpu_utilization_percent??'—')+'% · '+resources.gpu_used_mb+'/'+resources.gpu_total_mb+' MB':'—'} · свободно VRAM {freeGpuMb!=null?freeGpuMb+' MB':'—'} · {resources.pressure||'нагрузка неизвестна'}</span>
    </div>
    {resources.pressure==='critical'&&policy.pause_heavy_on_pressure!==false&&<div className="hint-box" style={{marginTop:9,border:'1px solid #9a5b32',background:'#a85c2018',color:'#f4c18b',alignItems:'flex-start'}}>
-    <AlertCircle size={16}/>
-    <span><b>Запуск новых тяжёлых задач приостановлен ограничителем ресурсов.</b><br/>
-     {freeGpuMb!=null&&freeGpuMb<gpuReserveMb? `Свободно VRAM ${freeGpuMb} МБ, требуется резерв ${gpuReserveMb} МБ. `:''}
-     Профиль «Сервер · автоматический» не отключает защиту от нехватки памяти. Освободи видеопамять или используй более лёгкую модель; снижать резерв ради обхода OOM не рекомендуется.
-    </span>
+    <AlertCircle size={16}/><span><b>Новые тяжёлые задачи приостановлены ограничителем ресурсов.</b> Свободной VRAM недостаточно для безопасного старта следующей операции.</span>
    </div>}
-   {!stageIsAi&&(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
-  </div>
+  </section>
 
-  <div className="processing-banner">
-   <div className="processing-top">
-    <div>
-     <div className="eyebrow">AI TASK CONTROLLER</div>
-     <h2>{running?(stopping?'Остановка после текущего этапа':paused?(current.waiting_for_pause||hash.current?.waiting_for_pause?'Обработка приостановлена':'Пауза запрошена · завершается текущая операция'):'Система обрабатывает файлы'):'Очередь AI ожидает задач'}</h2>
-     <p>{current.catalog_name&&<><b>Каталог: {current.catalog_name}</b> · </>}{current.name||current.path||'Индексация и AI-анализ выполняются отдельными очередями.'}</p>
-    </div>
-    <div className="processing-buttons">
-     {!running?<button className="primary-btn" onClick={()=>act('start')}><Play size={15}/> Старт</button>:paused?<button className="primary-btn" onClick={()=>act('resume')} disabled={stopping}><Play size={15}/> Продолжить</button>:<button className="subtle-btn" onClick={()=>act('pause')} disabled={stopping}><Pause size={15}/> Пауза</button>}
-     {running&&current.job_id&&<button className="subtle-btn" onClick={restartCurrent} disabled={stopping}><RefreshCw size={14}/> Перезапустить файл</button>}
-     {running&&<button className="subtle-btn danger-hover" onClick={()=>act('stop')} disabled={stopping}><Square size={15}/> {stopping?'Отменяется…':'Остановить'}</button>}
-    </div>
-   </div>
-   {current.stage&&<div className="current-task">
-    <div className="progress-meta">
-     <span>Текущий этап: {current.stage_label||statusLabel(current.stage)}</span>
-     <b>{currentStageIndex?currentStageIndex+'/8':statusLabel(current.stage)}</b>
-    </div>
-    <div className={`progress-track ${paused&&current.waiting_for_pause?'paused-progress':''}`}><i style={{width:currentProgress+'%'}}/></div>
-    <small className="muted">Счётчик этапов показывает реальный шаг конвейера. Процент — доля пройденных этапов, а не оценка времени.</small>
-   </div>}
-  </div>
-
+  {ollamaFullOpen&&typeof document!=='undefined'&&document.body&&createPortal(
+   <div className="ollama-output-backdrop" onClick={e=>{if(e.target===e.currentTarget)setOllamaFullOpen(false)}}>
+    <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
+     <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current?.name||'Текущий файл'} · поток хранится в памяти страницы</small></div><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(false)}><X size={15}/> Закрыть</button></header>
+     <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
+    </section>
+   </div>,document.body)}
   <div className="panel" style={{padding:18,marginBottom:18}}>
    <div className="panel-title">
     <div><h3>Обработка по каталогам</h3><p>Запуск другого каталога возвращает текущий файл в очередь на ближайшей безопасной точке.</p></div>
