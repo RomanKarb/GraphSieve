@@ -87,7 +87,11 @@ def read_mcp_settings(request: Request) -> dict[str, Any]:
 @router.post("/settings")
 def update_mcp_settings(payload: MCPSettingsPayload) -> dict[str, Any]:
     """Save settings, validating the selectable roots against indexed GraphSieve catalogs."""
-    updates = payload.model_dump(exclude_unset=True)
+    updates = {
+        key: value
+        for key, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None
+    }
     if "allowed_folders" in updates:
         with SessionLocal() as db:
             indexed_paths = {
