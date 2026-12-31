@@ -3551,14 +3551,20 @@ def processing_stage_summary(
     job_ids = [int(job.id) for _media, job in rows if job is not None]
     record_map = {}
     if job_ids:
-        records = []
-        # Keep the query below SQLite's variable limit for large photo libraries.
-        for offset in range(0, len(job_ids), 500):
-            batch_ids = job_ids[offset:offset + 500]
-            records.extend(db.scalars(select(ProcessingStageRecord).where(
-                ProcessingStageRecord.job_id.in_(batch_ids)
-            )).all())
-        record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+        try:
+            records = []
+            # Keep the query below SQLite's variable limit for large photo libraries.
+            for offset in range(0, len(job_ids), 500):
+                batch_ids = job_ids[offset:offset + 500]
+                records.extend(db.scalars(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id.in_(batch_ids)
+                )).all())
+            record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+        except Exception:
+            # Legacy journal schemas are migrated at startup; if a hand-edited DB
+            # is still inconsistent, fall back to worker/job state instead of 500.
+            logger.exception("Could not read processing stage journal; using inferred legacy progress.")
+            record_map = {}
 
     stage_output = []
     total = len(rows)
@@ -4121,7 +4127,7 @@ def processing_stage_summary(
     eta_missing += eta_face_missing
     eta_face_complete = eta_face_missing == 0
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
-    eta_available = bool(eta_enabled and eta_missing == 0 and not eta_blocked_file_ids)
+    eta_available = bool(eta_enabled and eta_missing == 0)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
@@ -4142,7 +4148,7 @@ def processing_stage_summary(
     )
     eta_catalog_value = (
         round(max(eta_core_seconds, eta_face_seconds), 1)
-        if eta_core_complete and eta_face_complete and not eta_blocked_file_ids else None
+        if eta_core_complete and eta_face_complete else None
     )
     eta_coverage = round(eta_predicted * 100 / eta_required) if eta_required else 100
 
@@ -4236,6 +4242,7 @@ def processing_stage_summary(
         "total": total, "eligible_total": eligible_media_total, "stage7_ready_total": face_total,
         "completed": face_done, "skipped": face_skipped + non_visual_skipped,
         "processed": face_processed + non_visual_skipped,
+        "estimated_processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
         "remaining": face_remaining,
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
