@@ -62,6 +62,33 @@ def _legacy_stage_summary_database():
     return engine
 
 
+
+class ProcessingJobCounterNormalizationTests(unittest.TestCase):
+    def test_failed_jobs_are_counted_as_errors_and_retry_wait_as_queued(self):
+        counts = routes._normalize_job_status_counts({
+            "queued": 4,
+            "retry_wait": 2,
+            "processing": 1,
+            "completed": 7,
+            "error": 1,
+            "failed": 3,
+            "cancelled": 2,
+        })
+        self.assertEqual(counts, {
+            "queued": 6,
+            "processing": 1,
+            "completed": 7,
+            "error": 4,
+            "cancelled": 2,
+        })
+
+    def test_missing_status_buckets_are_zero(self):
+        self.assertEqual(
+            routes._normalize_job_status_counts({"queued": 1}),
+            {"queued": 1, "processing": 0, "completed": 0, "error": 0, "cancelled": 0},
+        )
+
+
 class ProcessingStageSummaryLegacyDatabaseTests(unittest.TestCase):
     def _latest_jobs(self):
         return (
