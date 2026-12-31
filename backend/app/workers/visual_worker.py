@@ -145,7 +145,7 @@ class VisualEmbeddingWorker:
                 with SessionLocal() as db:
                     media=db.get(MediaFile,file_id)
                     if not media: raise FileNotFoundError(f'Media {file_id} not found')
-                    path=media.path; expected=(media.size,media.mtime); duration=float(media.duration or 0); content_fingerprint=media.content_fingerprint
+                    path=media.path; expected=(media.size,media.mtime); duration=float(media.duration or 0); content_fingerprint=media.content_fingerprint; is_nsfw=bool(media.is_nsfw)
                 stat=Path(path).stat()
                 if (stat.st_size,stat.st_mtime)!=(expected[0],expected[1]): raise RuntimeError('Файл изменился после индексации; обнови индекс каталога.')
                 from app.workers.processor import processor
@@ -174,7 +174,7 @@ class VisualEmbeddingWorker:
                     media_kind='image'
                 self.vectors.upsert_visual(
                     file_id, vector,
-                    {'path':path,'name':Path(path).name,'type':media_kind,'media_type':media_kind}
+                    {'path':path,'name':Path(path).name,'type':media_kind,'media_type':media_kind,'is_nsfw':is_nsfw}
                 )
                 # Refresh Kùzu visual similarity after the async vector flush. This
                 # makes SIMILAR_TO visual-first even when stage 7 ran before backfill.

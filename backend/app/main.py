@@ -6,6 +6,7 @@ import logging
 import asyncio
 import time
 import json
+import contextlib
 import urllib.request
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.responses import JSONResponse
@@ -16,6 +17,8 @@ from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
 from app.api.routes import router, _service_dir
 from app.api.knowledge_graph import router as knowledge_graph_router
+from app.api.mcp_routes import router as mcp_router
+from app.mcp_server import mcp as mcp_instance, sse_app as mcp_sse_app, streamable_http_app as mcp_streamable_http_app
 from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
 from app.workers.processor import processor
 from app.core.config import settings, resolve_data_path
@@ -170,6 +173,28 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(router)
 app.include_router(knowledge_graph_router)
+app.include_router(mcp_router)
+
+# FastMCP owns both transport protocols and their session lifecycle. HTTP transports
+# are localhost-only; remote agents should use the explicitly configured stdio mode.
+app.mount('/mcp/streamable', mcp_streamable_http_app())
+app.mount('/mcp', mcp_sse_app())
+
+# FastMCP's Streamable HTTP transport keeps a session manager that must be
+# entered for the lifetime of the parent FastAPI application. Preserve the
+# existing startup/shutdown event handlers and compose their lifespan with it.
+_graphsieve_base_lifespan = app.router.lifespan_context
+
+
+@contextlib.asynccontextmanager
+async def _graphsieve_with_mcp_lifespan(application):
+    async with contextlib.AsyncExitStack() as stack:
+        await stack.enter_async_context(_graphsieve_base_lifespan(application))
+        await stack.enter_async_context(mcp_instance.session_manager.run())
+        yield
+
+
+app.router.lifespan_context = _graphsieve_with_mcp_lifespan
 
 
 @app.middleware('http')
