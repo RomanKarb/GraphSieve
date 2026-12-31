@@ -968,10 +968,23 @@ def serve() -> int:
                             "status": "rolled_back", "version": update_version or "unknown",
                             "installed_version": project_version(ROOT), "previous_version": previous_version,
                             "attempted_version": update_version or "unknown", "server_version": update_version or "unknown",
-                            "attempt_id": update_attempt_id, "message": str(startup_error)[:1000],
+                            "attempt_id": update_attempt_id, "rollback_completed": True,
+                            "message": str(startup_error)[:1000],
                             "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                             "completed_at": utc_now(),
                         })
+                        if update_attempt_id:
+                            try:
+                                write_update_progress(SERVICE_DIR, {
+                                    "attempt_id": update_attempt_id,
+                                    "status": "rolled_back",
+                                    "phase": "rollback_completed",
+                                    "phase_label": "Предыдущая версия восстановлена",
+                                    "message": f"Обновление не прошло запуск. Восстановлена версия {previous_version}.",
+                                    "progress_percent": 100,
+                                })
+                            except Exception:
+                                manager_log.write(f"[{utc_now()}] [WARNING] could not write terminal rollback progress\n")
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
@@ -1064,6 +1077,16 @@ def serve() -> int:
                                 update_attempt_id = str(update_result.get("attempt_id") or "")
                             except Exception:
                                 update_attempt_id = ""
+                            progress_state = read_update_progress(SERVICE_DIR) or {}
+                            if progress_state.get("attempt_id") == update_attempt_id:
+                                _start_update_status_server(progress_state, manager_log)
+                                _write_update_phase(
+                                    update_attempt_id,
+                                    "stop_services",
+                                    "Остановка служб",
+                                    "Останавливаю старые backend и frontend перед установкой…",
+                                    1,
+                                )
                         update_started_at = None
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'user-approved rollback' if should_rollback else 'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
@@ -1184,6 +1207,19 @@ def serve() -> int:
                                 "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                                 "completed_at": utc_now(),
                             })
+                            if update_attempt_id:
+                                try:
+                                    write_update_progress(SERVICE_DIR, {
+                                        "attempt_id": update_attempt_id,
+                                        "status": "failed" if rollback_failed else "rolled_back",
+                                        "phase": "rollback_failed" if rollback_failed else "rollback_completed",
+                                        "phase_label": "Откат не завершён" if rollback_failed else "Предыдущая версия восстановлена",
+                                        "message": str(exc)[:1000],
+                                        "progress_percent": None if rollback_failed else 100,
+                                        "detail": str(rollback_backup or ""),
+                                    })
+                                except Exception:
+                                    manager_log.write(f"[{utc_now()}] [WARNING] could not write terminal update failure progress\n")
                             write_json(SERVICE_DIR / "update-state.json", {
                                 **(read_recovery_json(SERVICE_DIR / "update-state.json", {}) or {}),
                                 "installed_version": installed_after_failure,
