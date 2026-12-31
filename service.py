@@ -1031,10 +1031,23 @@ def serve() -> int:
                             "status": "rolled_back", "version": update_version or "unknown",
                             "installed_version": project_version(ROOT), "previous_version": previous_version,
                             "attempted_version": update_version or "unknown", "server_version": update_version or "unknown",
-                            "attempt_id": update_attempt_id, "message": str(handoff_error)[:1000],
+                            "attempt_id": update_attempt_id, "rollback_completed": True,
+                            "message": str(handoff_error)[:1000],
                             "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                             "completed_at": utc_now(),
                         })
+                        if update_attempt_id:
+                            try:
+                                write_update_progress(SERVICE_DIR, {
+                                    "attempt_id": update_attempt_id,
+                                    "status": "rolled_back",
+                                    "phase": "rollback_completed",
+                                    "phase_label": "Предыдущая версия восстановлена",
+                                    "message": f"Не удалось передать управление updater’у: {handoff_error}. Предыдущая версия восстановлена.",
+                                    "progress_percent": 100,
+                                })
+                            except Exception:
+                                manager_log.write(f"[{utc_now()}] [WARNING] could not persist update handoff failure progress\\n")
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
