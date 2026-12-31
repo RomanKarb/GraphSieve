@@ -43,6 +43,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const [stageSummary,setStageSummary]=useState<any>(null);
  const [liveStageSummary,setLiveStageSummary]=useState<any>(null);
  const stageSummaryRequest=useRef(0);
+ const loadInFlight=useRef(false);
  const [stageCatalogId,setStageCatalogId]=useState<number|null>(null);
  const [selectedStage,setSelectedStage]=useState(1);
  const [stageSummaryLoading,setStageSummaryLoading]=useState(false);
@@ -141,43 +142,86 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  },[errorOpen]);
 
  const load=async()=>{
+  // The stage summary can scan a large catalog. Never overlap polling passes:
+  // otherwise every 5-second tick invalidates the previous still-running summary.
+  if(loadInFlight.current)return;
+  loadInFlight.current=true;
   try{
-   const [page,hashData,capabilityData,catalogData,auditData]=await Promise.all([
+   const results=await Promise.allSettled([
     api.jobs(0,Math.min(500,Math.max(100,jobs.length))),
     api.hashQueue(),
     api.processingCapabilities(),
     api.processingCatalogs(),
     api.hashAudit()
    ]);
-   const items=Array.isArray(page)?page:(page.items||[]);
-   const merged=[...items,...jobs.filter((j:any)=>!items.some((item:any)=>item.id===j.id))];
-   setJobs(merged);
-   const total=Number(page.total??items.length);
-   setTotalJobs(total);
-   setJobCounts(page.counts||{});
-   setHasMore(!!page.has_more||total>merged.length);
-   setHash(hashData||{running:false,current:null,counts:{}});
-   setHashAudit(auditData||{missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
-   setCapabilities(capabilityData||null);
-   setCatalogs(catalogData.items||[]);
-   setCatalogCurrent(catalogData.current||null);
-   if(typeof catalogData.paused==='boolean')setControllerPaused(catalogData.paused);
+   const [pageResult,hashResult,capabilityResult,catalogResult,auditResult]=results;
+   const page=pageResult.status==='fulfilled'?pageResult.value:null;
+   const hashData=hashResult.status==='fulfilled'?hashResult.value:null;
+   const capabilityData=capabilityResult.status==='fulfilled'?capabilityResult.value:null;
+   const catalogData=catalogResult.status==='fulfilled'?(catalogResult.value||{}):null;
+   const auditData=auditResult.status==='fulfilled'?auditResult.value:null;
+
+   if(page!==null){
+    const items=Array.isArray(page)?page:(Array.isArray(page.items)?page.items:[]);
+    const merged=[...items,...jobs.filter((j:any)=>!items.some((item:any)=>item.id===j.id))];
+    setJobs(merged);
+    const total=Number(page.total??items.length);
+    setTotalJobs(total);
+    setHasMore(!!page.has_more||total>merged.length);
+   }
+   if(hashData!==null)setHash(hashData||{running:false,current:null,counts:{}});
+   if(capabilityData!==null)setCapabilities(capabilityData||null);
+   if(auditData!==null)setHashAudit(auditData||{missing_core_hashes:0,missing_perceptual_hashes:0,perceptual_enabled:false,perceptual_available:false});
+
+   const nextCatalogs=catalogData
+    ?(Array.isArray(catalogData.items)?catalogData.items:[])
+    :catalogs;
+   const nextCurrent=catalogData
+    ?(catalogData.current||null)
+    :catalogCurrent;
+   if(catalogData){
+    setCatalogs(nextCatalogs);
+    setCatalogCurrent(nextCurrent);
+    if(typeof catalogData.paused==='boolean')setControllerPaused(catalogData.paused);
+   }
+   const selectedItem=nextCatalogs.find((item:any)=>item.is_selected)||nextCatalogs.find((item:any)=>item.is_current);
    const liveCatalogId=Number(
-    catalogData.current?.catalog_id||catalogData.current_catalog_id||catalogData.active_catalog_id||
-    catalogData.current_catalog?.id||catalogData.items?.find((item:any)=>item.is_current||item.is_selected)?.id||0
+    nextCurrent?.catalog_id||catalogData?.current_catalog_id||catalogData?.active_catalog_id||
+    catalogData?.current_catalog?.id||selectedItem?.id||status.current?.catalog_id||0
    );
+
+   // The global recent-jobs list is independent from the four status cards.
+   // Their counters are scoped to the currently selected catalog when one exists.
+   let nextCounts:any=page&& !Array.isArray(page)?(page.counts||{}):{};
+   if(liveCatalogId){
+    try{
+     const countPage=await api.jobs(0,1,undefined,liveCatalogId);
+     if(countPage?.counts)nextCounts=countPage.counts;
+    }catch(error){
+     console.warn('GraphSieve: catalog queue counters could not be refreshed',error);
+    }
+   }
+   if(pageResult.status==='fulfilled'||Object.keys(nextCounts).length)setJobCounts(nextCounts);
+
    const summaryRequestId=++stageSummaryRequest.current;
    if(liveCatalogId){
+    if(liveStageSummary&&Number(liveStageSummary.catalogId)!==liveCatalogId)setLiveStageSummary(null);
     try{
      const progress=await api.processingStageSummary(liveCatalogId);
      if(summaryRequestId===stageSummaryRequest.current)setLiveStageSummary({catalogId:liveCatalogId,data:progress});
-    }catch{
-     if(summaryRequestId===stageSummaryRequest.current)setLiveStageSummary(null);
+    }catch(error){
+     // Keep the last good snapshot for this catalog on transient API failures.
+     if(summaryRequestId===stageSummaryRequest.current&&Number(liveStageSummary?.catalogId)!==liveCatalogId)setLiveStageSummary(null);
+     console.warn('GraphSieve: processing stage summary refresh failed',error);
     }
    }else if(summaryRequestId===stageSummaryRequest.current){
     setLiveStageSummary(null);
    }
-  }catch{}
+  }catch(error){
+   console.error('GraphSieve: processing dashboard refresh failed',error);
+  }finally{
+   loadInFlight.current=false;
+  }
  };
  const loadMore=async()=>{
   if(loadingMore||!hasMore)return;
@@ -338,9 +382,14 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  // Per-catalog processing status is refreshed by /processing/catalogs and is
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
- const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
- const liveStage=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
-  ?(liveStageSummary.data?.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
+ const activeCatalogId=Number(
+  current.catalog_id||catalogs.find((c:any)=>c.is_selected)?.id||catalogs.find((c:any)=>c.is_current)?.id||0
+ );
+ const activeCatalog=catalogs.find((c:any)=>Number(c.id)===activeCatalogId)||catalogs.find((c:any)=>c.is_selected||c.is_current)||null;
+ const liveSummaryData=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
+  ?liveStageSummary.data:null;
+ const liveStage=liveSummaryData
+  ?(liveSummaryData.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
   :null;
  const liveStageName=current.stage_label||liveStage?.label||statusLabel(current.stage);
  const ollamaAverage=ollamaDurations.length
@@ -367,10 +416,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const stageIsBarrierWait=current.stage==='stage_barrier_wait';
  const stageIsCatalogCompleted=current.stage==='catalog_completed';
  const stageIsOllama=current.stage==='waiting_for_ollama';
- const summaryStages=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
-  ?(liveStageSummary.data?.stages||[])
-  :(stageSummary?.stages||[]);
- const totalFilesForProgress=Number(liveStageSummary?.data?.total_files??activeCatalog?.total??0);
+ const summaryStages=liveSummaryData?.stages||[];
+ const totalFilesForProgress=Number(liveSummaryData?.total_files??activeCatalog?.total??0);
  const totalStageUnits=totalFilesForProgress*8;
  const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.processed||0)),0);
  const overallProgress=totalStageUnits>0?Math.max(0,Math.min(100,completedStageUnits/totalStageUnits*100)):0;
@@ -405,9 +452,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   return count>0?rows.reduce((sum:number,item:any)=>sum+Number(item.average_seconds||0)*Number(item.sample_count||0),0)/count:null;
  };
  const stageAverage=(index:number)=>averageForOperation('stage_'+index);
- const etaSummary=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
-  ?liveStageSummary.data?.eta
-  :stageSummary?.eta;
+ const etaSummary=liveSummaryData?.eta;
  const activeStageAverage=currentStageIndex>0?stageAverage(currentStageIndex):null;
  const localStageRemainingEstimate=activeStageAverage!==null&&liveStage
   ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
@@ -530,6 +575,25 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <i style={{width:overallProgress+'%'}}/>
     </div>
     <small>{totalFilesForProgress>0?'Каждый файл учитывается восемь раз — по одному разу за каждый этап.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
+   </div>
+
+   <div className="processing-queue-cards" aria-label="Состояние файлов в очереди">
+    <button type="button" className="processing-queue-card is-queued" onClick={()=>openQueueDetails('queued','Все файлы в очереди')}>
+     <span className="processing-queue-card-icon"><FolderOpen size={17}/></span>
+     <span className="processing-queue-card-content"><small>В очереди</small><b>{counts.queued.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+    </button>
+    <button type="button" className="processing-queue-card is-processing" onClick={()=>openQueueDetails('processing','Файлы в обработке')}>
+     <span className="processing-queue-card-icon"><Activity size={17}/></span>
+     <span className="processing-queue-card-content"><small>Сейчас обрабатываются</small><b>{counts.processing.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+    </button>
+    <button type="button" className="processing-queue-card is-errors" onClick={()=>openQueueDetails('error','Текущие ошибки анализа')}>
+     <span className="processing-queue-card-icon"><AlertCircle size={17}/></span>
+     <span className="processing-queue-card-content"><small>Ошибки</small><b>{counts.error.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+    </button>
+    <button type="button" className="processing-queue-card is-completed" onClick={()=>openQueueDetails('completed','Успешно обработанные файлы')}>
+     <span className="processing-queue-card-icon"><CheckCircle2 size={17}/></span>
+     <span className="processing-queue-card-content"><small>Успешно</small><b>{counts.completed.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+    </button>
    </div>
 
    <div className="processing-live-grid">
@@ -739,7 +803,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <div>
       <div className="eyebrow">{errorKind==='stage'?'PIPELINE STAGE DETAILS':errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
       <h2 id="processing-error-title">{errorTitle}</h2>
-      <p>{errorKind==='stage'?`Этап ${errorStageIndex}/8 · ${liveStageName}. `:''}Всего записей: {errorTotal}. Список соответствует выбранному каталогу и статусу этапа.</p>
+      <p>{errorKind==='stage'?`Этап ${errorStageIndex}/8 · ${liveStageName}. `:errorKind==='ai'?`Каталог: ${activeCatalog?.name||'все доступные каталоги'} · статус: ${statusLabel(errorStatus)}. `:''}Всего файлов: {errorTotal}. Список обновляется из реальной очереди обработки.</p>
      </div>
      <button className="subtle-btn processing-error-close" onClick={()=>setErrorOpen(false)} aria-label="Закрыть окно ошибок"><X size={16}/></button>
     </header>
