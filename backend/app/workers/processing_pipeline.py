@@ -27,6 +27,9 @@ VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
+# Uploaded-file queries and the background pipeline must never use one Whisper instance concurrently.
+_WHISPER_TRANSCRIBE_LOCK = asyncio.Lock()
+
 
 def _safe_metadata_value(value, depth=0):
     """Make EXIF/container metadata JSON-safe, bounded and free of unserializable objects."""
@@ -1073,6 +1076,11 @@ class ProcessingPipelineMixin:
                 torch.cuda.empty_cache()
         except Exception:
             logger.debug("CUDA cache cleanup after Whisper release failed.", exc_info=True)
+
+    async def _release_whisper_model_safely(self):
+        """Release the cached Whisper engine while excluding concurrent transcriptions."""
+        async with _WHISPER_TRANSCRIBE_LOCK:
+            self._release_whisper_model()
 
     def _thumbnail_image(self, path, file_id):
         return create_media_thumbnail(path, file_id, max_side=640, quality=82)
@@ -3789,6 +3797,10 @@ class ProcessingPipelineMixin:
                 logger.debug("Could not remove non-empty temporary frame directory %s", frame_dir, exc_info=True)
 
     async def _transcribe(self,path):
+        async with _WHISPER_TRANSCRIBE_LOCK:
+            return await self._transcribe_locked(path)
+
+    async def _transcribe_locked(self,path):
         engine = "Whisper"
         try:
             from app.services.modules import module_registry
