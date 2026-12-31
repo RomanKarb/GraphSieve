@@ -184,7 +184,8 @@ def migrate_existing_database():
             if {"is_user_modified", "auto_created_from", "is_auto_generated"}.issubset(group_columns):
                 conn.execute(text(
                     "UPDATE groups SET is_user_modified=1 "
-                    "WHERE is_auto_generated=1 AND auto_created_from LIKE 'ai-archive:%'"
+                    "WHERE is_auto_generated=1 AND "
+                    "(auto_created_from LIKE 'ai-archive:%' OR auto_created_from='ai')"
                 ))
         # The feature_version is part of the vector identity: never mix vectors
         # produced by different AdaFace checkpoints in a global clustering run.
