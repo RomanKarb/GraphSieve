@@ -11,11 +11,11 @@
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
-> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->v0.14.19<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
+> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.14.20**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
 ### Что нового в последнем обновлении
 <!-- RELEASE_NOTES:START -->
-Исправлена сводка обработки: восстановлены счётчики файлов, прогресс этапов и ETA; устранены HTTP 500 и проблемы совместимости со старыми SQLite-базами. Исправлен видеоанализ на этапе Vision и предотвращены повторные круги очереди при системных ошибках; успешные этапы сохраняются.
+Исправлен HTTP 500 на странице «Обработка»: некорректные значения размера и длительности в SQLite больше не ломают ETA. Чтение истории этапов использует минимальную проекцию, а при сбое дополнительной статистики API возвращает реальные счётчики очереди вместо ошибки 500.
 <!-- RELEASE_NOTES:END -->
 
 
@@ -288,7 +288,6 @@ Theme preference supports dark/light/system. Accent color is applied through sha
 
 <!-- CREDITS:START -->
 ### 💎 Главные спонсоры
-
 <table>
   <tr>
     <td align="center" width="130"><a href="https://t.me"><img src="https://github.com/RomanKarb.png?size=100" width="84px;" alt="MegaSponsor"/><br /><sub><b>MegaSponsor</b></sub></a><br /><sub>💎 Главный спонсор</sub></td>
@@ -296,7 +295,6 @@ Theme preference supports dark/light/system. Accent color is applied through sha
 </table>
 
 ### 🛠 Команда и помощники
-
 <table>
   <tr>
     <td align="center" width="130"><a href="https://github.com/RomanKarb"><img src="https://github.com/RomanKarb.png?size=100" width="64px;" alt="RoSHkam"/><br /><sub><b>RoSHkam</b></sub></a><br /><sub>👑 Автор и разработчик</sub></td>
@@ -304,7 +302,6 @@ Theme preference supports dark/light/system. Accent color is applied through sha
 </table>
 
 ### ❤️ Поддержали проект
-
 <table>
   <tr>
     <td align="center" width="130"><a href="https://github.com"><img src="https://github.com/RomanKarb.png?size=100" width="48px;" alt="Donater1"/><br /><sub><b>Donater1</b></sub></a></td>
