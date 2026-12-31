@@ -3807,7 +3807,6 @@ def processing_stage_jobs(
             (
                 or_(
                     FaceScanJob.status == "processing",
-                    latest_stage8_records.c.status == "processing",
                     active_condition,
                 ),
                 "processing",
