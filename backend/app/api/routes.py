@@ -6800,11 +6800,10 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         item["media_ids"].add(media.id)
         if media.media_type=="video": item["video_ids"].add(media.id)
         else: item["photo_ids"].add(media.id)
-        frame_key = -1 if region.frame_time is None else int(round(float(region.frame_time) * 1000))
-        item["frame_ids"].add((int(media.id), frame_key))
+        item["frame_ids"].add(face_observation_key(media.id, region.frame_time))
         area=max(1,int(region.width or 0)*int(region.height or 0))
         sharpness=float(getattr(region,"sharpness",0.0) or 0.0)
-        rank=float(region.score or 0)*0.55+min(area,2000000)/2000000*0.20+min(sharpness,1000.0)/1000.0*0.25
+        rank=min(sharpness,1000.0)/1000.0*0.55+float(region.score or 0)*0.35+min(area,2000000)/2000000*0.10
         thumbnail_valid=False
         if region.thumbnail_path:
             try:
