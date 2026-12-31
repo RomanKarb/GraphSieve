@@ -23,6 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from update_recovery import (
+    load_last_good_snapshot,
     project_version,
     promote_last_good_snapshot,
     read_json as read_recovery_json,
@@ -666,9 +667,12 @@ def restore_last_good_handoff(
     actual_server_version = str(payload.get("server_version") or rollback_request.get("server_version") or recovery.get("server_version") or "")
     updates_root = (root / ".runtime" / "updates").resolve()
     backup_dir = Path(str(snapshot.get("backup_dir") or "")).resolve()
-    stable_dir = (updates_root / "last-known-good").resolve()
-    if backup_dir != stable_dir or updates_root not in backup_dir.parents:
-        raise RuntimeError("Откат разрешён только из активной резервной копии last-known-good.")
+    validated_snapshot, validated_recovery = load_last_good_snapshot(root)
+    validated_backup = Path(str(validated_snapshot.get("backup_dir") or "")).resolve()
+    if (updates_root not in backup_dir.parents or backup_dir != validated_backup
+            or recovery.get("attempt_id") != validated_recovery.get("attempt_id")
+            or recovery.get("installed_version") != validated_recovery.get("installed_version")):
+        raise RuntimeError("Откат разрешён только из проверенной текущей резервной копии last-known-good.")
     if str(payload.get("version") or "") != target_version:
         raise RuntimeError("Целевая версия не совпадает с метаданными резервной копии.")
     log_line(log, f"user accepted safe server rollback: local={current_version}; server={recovery.get('server_version')}; restore={target_version}")
