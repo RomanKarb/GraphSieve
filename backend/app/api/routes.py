@@ -4548,7 +4548,16 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     if visual_scores:
         candidate_ids.update(visual_scores)
     if candidate_ids:
-        rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
+        candidate_order = sorted(
+            candidate_ids,
+            key=lambda item: (
+                -score_map.get(item, 0.0),
+                -visual_scores.get(item, 0.0),
+                -vector_scores.get(item, 0.0),
+                item,
+            ),
+        )
+        rows=db.scalars(stmt.where(MediaFile.id.in_(candidate_order[:1000]))).unique().all()
         found.update({f.id:f for f in rows})
     seed_ids=list(found.keys())[:40]
     graph_ids=(processor.graph.related_media(seed_ids,limit=240 if search_mode == "wide" else 120)
@@ -4583,6 +4592,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     graph_set=set(graph_ids)
     visible.sort(key=lambda f:(
         -score_map.get(f.id,0.0),
+        -visual_scores.get(f.id,0.0),
         -vector_scores.get(f.id,0.0),
         -(f.taken_at.timestamp()/1e12 if f.taken_at else 0)
     ))
