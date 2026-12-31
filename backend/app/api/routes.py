@@ -159,6 +159,20 @@ def _service_dir() -> Path:
     return project_root / '.runtime' / 'service'
 
 
+
+async def _broadcast_update_installing(version: str, manifest: dict, attempt_id: str, source: str) -> None:
+    """Notify every connected admin client before the supervisor stops the old stack."""
+    from app.services.realtime import hub
+    await hub.publish({
+        "type": "update.installing",
+        "version": str(version),
+        "release_notes": str(manifest.get("release_notes") or ""),
+        "attempt_id": str(attempt_id),
+        "source": "automatic" if source == "automatic" else "manual",
+        "retain_key": "system.update.lifecycle",
+    })
+
+
 def _write_update_result(payload: dict) -> Path:
     """Atomically persist update lifecycle state for clients reconnecting after restart."""
     service_dir = _service_dir()
@@ -1042,16 +1056,8 @@ async def apply_available_update():
                 "message": "Обновление принято. Установка и проверка запуска выполняются.",
             })
 
-            # Await the broadcast before the supervisor sees update.request and
-            # shuts down Uvicorn. All connected admin tabs switch to the same overlay.
-            from app.services.realtime import hub
-            await hub.publish({
-                "type": "update.installing",
-                "version": latest_version,
-                "release_notes": str(manifest.get("release_notes") or ""),
-                "attempt_id": attempt_id,
-                "retain_key": "system.update.lifecycle",
-            })
+            # All admin/owner tabs receive this before update.request stops Uvicorn.
+            await _broadcast_update_installing(latest_version, manifest, attempt_id, "manual")
 
             try:
                 # Exclusive create prevents a second supervisor update request.
