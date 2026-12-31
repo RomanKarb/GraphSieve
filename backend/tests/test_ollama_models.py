@@ -805,7 +805,7 @@ class LLMNormalizationAndRecoveryTests(unittest.TestCase):
 
     def test_parser_extracts_markdown_wrapped_json_with_extra_text(self):
         parsed = OllamaService.parse_json(
-            "ответ модели:\\n```json\\n{\"description\": {\"text\": \"Дом\"}, \"tags\": \"дом, улица\"}\\n```"
+            "ответ модели:\n```json\n{\"description\": {\"text\": \"Дом\"}, \"tags\": \"дом, улица\"}\n```"
         )
         self.assertEqual(parsed["description"], "Дом")
         self.assertEqual(parsed["tags"], ["дом", "улица"])
