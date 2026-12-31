@@ -799,6 +799,29 @@ class LLMNormalizationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(normalized["adult_confidence"], 0.87)
         self.assertEqual(normalized["semantic_note"], "летняя прогулка городской парк")
 
+    def test_unknown_nested_llm_fields_are_recursively_sanitized(self):
+        normalized = normalize_llm_payload({
+            "extra": {
+                "label": {"text": " вложенный текст "},
+                "is_enabled": "нет",
+                "confidence": "1.4",
+                "bad_numeric": float("nan"),
+            },
+            "groups": [{
+                "name": {"text": "Городские прогулки"},
+                "description": {"content": "Фотографии улиц и парков"},
+                "keywords": "улица, парк, вечер",
+                "threshold": "0.42",
+            }],
+        })
+        self.assertEqual(normalized["extra"]["label"], "вложенный текст")
+        self.assertFalse(normalized["extra"]["is_enabled"])
+        self.assertEqual(normalized["extra"]["confidence"], 1.0)
+        self.assertEqual(normalized["extra"]["bad_numeric"], 0.0)
+        self.assertEqual(normalized["groups"][0]["name"], "Городские прогулки")
+        self.assertEqual(normalized["groups"][0]["keywords"], ["улица", "парк", "вечер"])
+        self.assertEqual(normalized["groups"][0]["threshold"], 0.42)
+
     def test_invalid_boolean_and_float_values_fall_back_safely(self):
         self.assertFalse(ensure_bool({"unexpected": "maybe"}))
         self.assertEqual(ensure_float({"unexpected": object()}, 0.25), 0.25)
