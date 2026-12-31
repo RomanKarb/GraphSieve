@@ -852,6 +852,7 @@ class ProcessingPipelineMixin:
                     f"Расшифровка Whisper: {(transcript or 'не получена')[:9000]}"
                 )
                 summary = {}
+                raw_summary = ""
                 try:
                     raw_summary = await self.ai.generate(
                         prompt,
@@ -882,6 +883,12 @@ class ProcessingPipelineMixin:
                     "visible_text": "", "adult_content": False,
                     "adult_confidence": 0.0, "adult_reason": "",
                     "genre": genre, "mood": mood,
+                    "_parse_quality": ensure_str(summary.get("_parse_quality"), default="complete"),
+                    "_raw_response": ensure_str(raw_summary, max_length=20000),
+                    "_analysis_error": (
+                        "Аудиосводка неполная; сохранены метаданные/акустические признаки."
+                        if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} else ""
+                    ),
                 }
             else:
                 result={"description":media.description or "", "objects":safe_json_loads(media.objects, []),
@@ -1745,7 +1752,7 @@ class ProcessingPipelineMixin:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media:
-                            label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
+                            label="OCR — распознавание текста в кадрах" if ocr_enabled else ("Кадры извлечены; OCR пропущен — модуль недоступен" if settings.enable_ocr else "Кадры извлечены; OCR отключён")
                             self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
                 ocr_failures=[]
                 if ocr_enabled:
