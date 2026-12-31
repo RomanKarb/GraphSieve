@@ -434,7 +434,7 @@ class KnowledgeGraphBuildState(Base):
 
 
 class AnalyticsSettings(Base):
-    """Single local opt-in policy for anonymous processing-performance aggregates."""
+    """Single local policy for anonymous processing-performance aggregates; enabled by default."""
     __tablename__ = "analytics_settings"
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
