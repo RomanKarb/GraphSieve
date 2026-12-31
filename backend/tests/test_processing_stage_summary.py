@@ -4,6 +4,7 @@ from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import Job, MediaFile
+from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.services.processing_stage_summary import processing_stage_rows_query
 
 
@@ -84,5 +85,45 @@ def test_processing_stage_summary_projection_keeps_catalog_scope_filter():
             rows = db.execute(processing_stage_rows_query(latest_jobs, scope)).all()
         assert len(rows) == 1
         assert rows[0][0].name == "one.mp4"
+    finally:
+        engine.dispose()
+
+
+def test_legacy_stage_journal_file_ids_are_added_and_backfilled_from_jobs():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("""
+                CREATE TABLE jobs (
+                    id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL
+                )
+            """))
+            connection.execute(text("""
+                CREATE TABLE processing_stage_records (
+                    id INTEGER PRIMARY KEY,
+                    job_id INTEGER NOT NULL,
+                    stage_index INTEGER NOT NULL,
+                    status VARCHAR(24) DEFAULT 'pending',
+                    message TEXT DEFAULT ''
+                )
+            """))
+            connection.execute(text("INSERT INTO jobs (id, file_id) VALUES (21, 101), (22, 202)"))
+            connection.execute(text("""
+                INSERT INTO processing_stage_records (id, job_id, stage_index, status, message)
+                VALUES (1, 21, 1, 'completed', 'metadata saved'),
+                       (2, 22, 4, 'failed', 'vision failed')
+            """))
+            changed = ensure_processing_stage_file_ids(connection)
+            rows = connection.execute(text(
+                "SELECT job_id, file_id, stage_index, status, message "
+                "FROM processing_stage_records ORDER BY id"
+            )).all()
+
+        assert changed == 2
+        assert rows == [
+            (21, 101, 1, "completed", "metadata saved"),
+            (22, 202, 4, "failed", "vision failed"),
+        ]
     finally:
         engine.dispose()
