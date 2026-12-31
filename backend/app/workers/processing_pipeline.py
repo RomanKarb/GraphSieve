@@ -254,6 +254,9 @@ class ProcessingPipelineMixin:
             "stage_label": label,
             "file_started_at": file_started_at,
             "stage_started_at": stage_started_at,
+            "media_type": media.media_type,
+            "size_bytes": int(media.size or 0),
+            "media_duration_seconds": float(media.duration or 0),
         }
 
     @staticmethod
