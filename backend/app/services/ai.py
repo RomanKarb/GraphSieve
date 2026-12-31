@@ -659,6 +659,7 @@ class OllamaService:
         stream_context: dict | None = None,
         thinking_override: bool | None = None,
         response_format: str | dict | None = None,
+        keep_alive: str | int = -1,
     ):
         """Stream Ollama output while serializing all inference requests.
 
@@ -925,6 +926,9 @@ class OllamaService:
                         # Do not let a cached /api/show capability guess silently
                         # override the operator's Think Mode switch.
                         thinking = requested_thinking
+                    elif not requested_thinking:
+                        # Explicit no-thinking workloads do not need an /api/show probe.
+                        thinking = False
                     else:
                         thinking_supported = await self._model_supports_thinking(client, selected_model)
                         thinking = requested_thinking and thinking_supported
@@ -964,7 +968,7 @@ class OllamaService:
                         "prompt": inference_prompt,
                         "think": thinking,
                         "stream": True,
-                        "keep_alive": -1,
+                        "keep_alive": keep_alive,
                         "options": generation_options,
                     }
                     if response_format is not None:
@@ -1012,7 +1016,7 @@ class OllamaService:
                         ) + [{"role": "user", "content": inference_prompt, "images": images or []}],
                         "think": thinking,
                         "stream": True,
-                        "keep_alive": -1,
+                        "keep_alive": keep_alive,
                         "options": generation_options,
                     }
                     if response_format is not None:
