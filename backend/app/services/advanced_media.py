@@ -11,13 +11,31 @@ _NUDE_DETECTOR=None
 
 
 def perceptual_hash(path: str) -> str | None:
+    """Return a rotation-aware 128-bit pHash+dHash signature.
+
+    EXIF orientation is applied before either hash is calculated. The database
+    column stores two concatenated 64-bit hashes (32 hex characters); readers
+    still accept legacy 16-character pHash-only values.
+    """
+    oriented = image = None
     try:
         import imagehash
         from PIL import Image, ImageOps
-        with Image.open(path) as im:
-            return str(imagehash.phash(ImageOps.exif_transpose(im).convert('RGB')))
+
+        with Image.open(path) as source:
+            oriented = ImageOps.exif_transpose(source)
+            image = oriented.convert("RGB")
+            return f"{imagehash.phash(image)}{imagehash.dhash(image)}"
     except Exception:
         return None
+    finally:
+        if image is not None:
+            image.close()
+        if oriented is not None and oriented is not image:
+            try:
+                oriented.close()
+            except Exception:
+                pass
 
 
 def detect_nudity(path: str, threshold: float = .72) -> dict[str, Any]:

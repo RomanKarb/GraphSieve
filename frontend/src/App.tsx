@@ -1016,15 +1016,56 @@ function ChatPage({notify}:any){const [message,setMessage]=useState('');const [h
 
 function DuplicatesPage({notify,currentUser}:any){
  const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';
- const [data,setData]=useState<any>({groups:[],total_groups:0});const [busy,setBusy]=useState(false);const [mediaId,setMediaId]=useState('');const [visual,setVisual]=useState<any>(null);const [visualBusy,setVisualBusy]=useState(false);
+ const [data,setData]=useState<any>({groups:[],total_groups:0});
+ const [busy,setBusy]=useState(false);
+ const [mediaId,setMediaId]=useState('');
+ const [visual,setVisual]=useState<any>(null);
+ const [visualBusy,setVisualBusy]=useState(false);
+ const [sensitivity,setSensitivity]=useState(55);
+ const sensitivityLabel=sensitivity<34?'Строгие дубликаты':sensitivity<70?'Баланс · дубли и ракурсы':'Похожие ракурсы / серии';
  const load=()=>{setBusy(true);api.duplicates().then(setData).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))};
  useEffect(()=>{load()},[]);
- const findVisual=async()=>{const id=Number(mediaId);if(!Number.isInteger(id)||id<=0){notify('Введи корректный ID фотографии из библиотеки.');return}setVisualBusy(true);try{setVisual(await api.visualDuplicates(id,8))}catch(e:any){notify(e.message);setVisual(null)}finally{setVisualBusy(false)}};
+ const findVisual=async()=>{
+  const id=Number(mediaId);
+  if(!Number.isInteger(id)||id<=0){notify('Введи корректный ID фотографии из библиотеки.');return}
+  setVisualBusy(true);
+  try{setVisual(await api.visualDuplicates(id,sensitivity,10))}
+  catch(e:any){notify(e.message);setVisual(null)}
+  finally{setVisualBusy(false)}
+ };
  return <>
-  <div className="hint-box"><Copy size={17}/><span>Точные дубликаты определяются по SHA-256. Визуально похожие фотографии ищутся отдельно по perceptual hash. Ни один файл не удаляется и не объединяется автоматически.</span></div>
-  <div className="section-row"><div><h3>Визуально похожие фотографии</h3><p>Введи ID изображения, чтобы найти пережатые, изменённые или почти одинаковые копии.</p></div></div>
-  <div className="panel" style={{padding:18}}><div className="inline-actions"><input type="number" min="1" value={mediaId} onChange={e=>setMediaId(e.target.value)} placeholder="ID фотографии"/><button className="primary-btn" onClick={findVisual} disabled={visualBusy||!mediaId}>{visualBusy?'Ищу…':'Найти похожие'}</button>{canManage&&<button className="subtle-btn" onClick={async()=>{try{const r=await api.buildPerceptualHashes();notify(r.message)}catch(e:any){notify(e.message)}}}>Построить pHash для старых фото</button>}</div><small>Требуется включённый perceptual hash. Для старых фото можно построить pHash отдельно, без повторного AI-анализа. Порог сходства — 8 бит по умолчанию.</small>
-   {visual&&<><div className="section-row"><div><h3>Результаты для {visual.source?.name||`файла #${mediaId}`}</h3><p>{visual.matches?.length||0} похожих материалов · проверено кандидатов: {visual.candidate_count}</p></div></div><div className="media-grid">{(visual.matches||[]).map((match:any)=><a className="media-card search-result-card" href={match.media.content_url} target="_blank" rel="noreferrer" key={match.media.id}><div className="media-thumb">{match.media.thumbnail_url?<img src={match.media.thumbnail_url}/>:<ImageIcon/>}</div><div className="media-meta"><b>{match.media.name}</b><small>{match.media.path}</small><small>{match.distance!=null?`pHash: ${match.distance}/64 · `:''}Визуальное сходство {Math.round(match.similarity*100)}%{match.visual_similarity>0?` · SigLIP ${Math.round(match.visual_similarity*100)}%`:''}</small></div></a>)}</div>{!visual.matches?.length&&<p>Похожих изображений не найдено.</p>}</>}
+  <div className="hint-box"><Copy size={17}/><span>Точные дубликаты по SHA-256 и похожие кадры — разные категории. Визуальный поиск комбинирует SigLIP, векторы лиц, pHash+dHash и время съёмки. Ничего не удаляется и не объединяется автоматически.</span></div>
+  <div className="section-row"><div><h3>Визуально похожие фотографии</h3><p>Найди почти одинаковые снимки, портреты с другим ракурсом и серии кадров.</p></div></div>
+  <div className="panel" style={{padding:18}}>
+   <div className="inline-actions">
+    <input type="number" min="1" value={mediaId} onChange={e=>setMediaId(e.target.value)} placeholder="ID фотографии"/>
+    <button className="primary-btn" onClick={findVisual} disabled={visualBusy||!mediaId}>{visualBusy?'Ищу…':'Найти похожие'}</button>
+    {canManage&&<button className="subtle-btn" onClick={async()=>{try{const r=await api.buildPerceptualHashes();notify(r.message)}catch(e:any){notify(e.message)}}}>Обновить pHash + dHash</button>}
+   </div>
+   <div style={{marginTop:16,maxWidth:560}}>
+    <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center',flexWrap:'wrap'}}>
+     <label htmlFor="duplicate-sensitivity"><b>Чувствительность поиска</b></label>
+     <b>{sensitivityLabel}</b>
+    </div>
+    <input id="duplicate-sensitivity" type="range" min="0" max="100" step="5" value={sensitivity} onChange={e=>setSensitivity(Number(e.target.value))} style={{width:'100%',marginTop:8}} aria-label="Чувствительность поиска похожих фотографий"/>
+    <div style={{display:'flex',justifyContent:'space-between',fontSize:11,opacity:.72}}><span>Строго · меньше ложных совпадений</span><span>Серии · больше похожих ракурсов</span></div>
+   </div>
+   <small style={{display:'block',marginTop:12}}>Поиск показывает до 10 ближайших кадров. При высокой чувствительности допускается большее расстояние pHash/dHash и более низкий порог SigLIP. Для старых фото можно перестроить оба хеша без повторного AI-анализа.</small>
+   {visual&&<>
+    <div className="section-row"><div><h3>Результаты для {visual.source?.name||`файла #${mediaId}`}</h3><p>{visual.matches?.length||0} похожих материалов · кандидатов: {visual.candidate_count} · порог SigLIP: {Math.round((visual.visual_threshold||0)*100)}%</p></div></div>
+    <div className="media-grid">
+     {(visual.matches||[]).map((match:any)=><a className="media-card search-result-card" href={match.media.content_url} target="_blank" rel="noreferrer" key={match.media.id}>
+      <div className="media-thumb">{match.media.thumbnail_url?<img src={match.media.thumbnail_url}/>:<ImageIcon/>}</div>
+      <div className="media-meta">
+       <b>{match.media.name}</b>
+       <small>{match.media.path}</small>
+       <small><strong>{Math.round((match.similarity||0)*100)}% схожести · {match.label||'Визуально похоже'}</strong></small>
+       <small>{match.visual_similarity>0?`SigLIP ${Math.round(match.visual_similarity*100)}%`:''}{match.face_similarity>0?` · лицо ${Math.round(match.face_similarity*100)}%`:''}{match.distance!=null?` · pHash/dHash ${match.distance}/64`:''}{match.time_delta_seconds!=null?` · ${Math.round(match.time_delta_seconds)} сек.`:''}</small>
+      </div>
+     </a>)}
+    </div>
+    {!visual.matches?.length&&<p>Похожих изображений не найдено. Проверь, завершены ли хеширование и визуальная индексация исходного файла.</p>}
+   </>}
   </div>
   <div className="section-row"><div><h3>Одинаковое содержимое</h3><p>{data.total_groups||0} групп точных дубликатов</p></div><button className="subtle-btn" onClick={load} disabled={busy}><RefreshCw size={15}/> Обновить</button></div>
   {data.groups?.length?data.groups.map((group:any)=><section className="panel duplicate-group" key={group.sha256}><div className="duplicate-head"><b>{group.count} одинаковых файла</b><small>SHA-256 · {group.sha256}</small></div><div className="duplicate-items">{group.items.map((f:any)=><a href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><span className="duplicate-thumb">{f.thumbnail_url?<img src={f.thumbnail_url}/>:<ImageIcon size={20}/>}</span><span><b>{f.name}</b><small>{f.path}</small><small>{f.size?formatBytes(f.size):'—'} · ID {f.id}{f.duplicate_of?` · копия файла #${f.duplicate_of}`:' · оригинальная запись'}</small></span></a>)}</div></section>):<Empty icon={Copy} title={busy?'Проверяю…':'Дубликаты не найдены'} desc="После анализа файлов система автоматически сравнит их SHA-256."/>}

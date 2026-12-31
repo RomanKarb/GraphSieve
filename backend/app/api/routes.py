@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json, os, re, asyncio, sys, time, subprocess, shutil, logging
 import httpx
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -13,6 +13,7 @@ from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Ev
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
+from app.services.similarity import capture_datetime, hybrid_similarity, parse_perceptual_hash, perceptual_hash_distances
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -1690,7 +1691,7 @@ def build_perceptual_hashes(actor:User=Depends(require_admin),db:Session=Depends
         raise HTTPException(409,'Сначала включи perceptual hash в настройках.')
     try: import imagehash  # noqa: F401
     except Exception: raise HTTPException(409,'ImageHash не установлен. Обнови зависимости backend.')
-    rows=db.scalars(select(MediaFile).where(MediaFile.media_type=='image',MediaFile.is_missing.is_(False),MediaFile.sha256.is_not(None),MediaFile.hash_status=='done',or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''))).all()
+    rows=db.scalars(select(MediaFile).where(MediaFile.media_type=='image',MediaFile.is_missing.is_(False),MediaFile.sha256.is_not(None),MediaFile.hash_status=='done',or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash=='',func.length(MediaFile.perceptual_hash)<32))).all()
     count=0
     for media in rows:
         job=db.scalar(select(HashJob).where(HashJob.file_id==media.id))
@@ -1743,7 +1744,7 @@ def hash_queue_audit(
     )
     perceptual_missing=and_(
         MediaFile.media_type=='image',
-        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash=='',func.length(MediaFile.perceptual_hash)<32),
     )
     base=select(MediaFile.id).where(MediaFile.is_missing.is_(False))
     if catalog_id is not None:
@@ -1799,7 +1800,7 @@ def rebuild_missing_hashes(
     )
     perceptual_missing=and_(
         MediaFile.media_type=='image',
-        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash=='',func.length(MediaFile.perceptual_hash)<32),
     )
     needs_work=or_(core_missing,perceptual_missing) if queue_perceptual else core_missing
 
@@ -1839,7 +1840,8 @@ def rebuild_missing_hashes(
                 not row.content_fingerprint or row.hash_status!='done'
             )
             missing_p_hash=bool(
-                queue_perceptual and row.media_type=='image' and not row.perceptual_hash
+                queue_perceptual and row.media_type=='image'
+                and (not row.perceptual_hash or len(str(row.perceptual_hash))<32)
             )
             if not missing_core and not missing_p_hash:
                 continue
@@ -1992,37 +1994,62 @@ def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),reques
     return {'items':output,'total':total,'offset':offset,'limit':limit,'has_more':offset+len(rows)<total}
 
 
+@router.get('/similar')
 @router.get('/duplicates/visual')
-def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    threshold=max(0,min(16,int(threshold)))
+def visual_duplicates(
+    media_id:int,
+    threshold:int|None=Query(None,ge=0,le=16),
+    sensitivity:int=Query(55,ge=0,le=100),
+    limit:int=Query(10,ge=1,le=50),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Rank nearby media with SigLIP, face vectors, pHash+dHash and capture time."""
+    sensitivity=max(0,min(100,int(sensitivity)))
+    limit=max(1,min(50,int(limit)))
+    hash_limit=int(threshold) if threshold is not None else 6+round(sensitivity*0.10)
+    visual_limit=0.92-(sensitivity*0.0014)
+
     source=db.get(MediaFile,media_id)
-    if not source or source.is_missing:
-        raise HTTPException(404,'Материал не найден.')
+    if not source or source.is_missing or source.media_type not in ('image','video'):
+        raise HTTPException(404,'Фото или видео не найдено.')
     session_id=_current_session(request)
     source_state=media_adult_state(db,source,actor,session_id)
     if source_state=='forbidden':
         raise HTTPException(404,'Материал не найден.')
 
-    # Exact Hamming scan remains the inexpensive first source. SigLIP adds
-    # semantic visual similarity for related scenes, not just near-duplicates.
-    scored=[]
+    # 1. Perceptual candidates. Legacy 64-bit pHash rows and new 128-bit
+    # pHash+dHash rows are both accepted during the gradual backfill.
     hash_rows=[]
-    value=str(source.perceptual_hash or '').lower()
-    if value:
-        if len(value)!=16:
-            raise HTTPException(422,'Некорректный perceptual hash.')
+    hash_matches={}
+    source_hash=str(source.perceptual_hash or '')
+    source_p,source_d=parse_perceptual_hash(source_hash)
+    if source_p is not None:
         hash_rows=db.execute(
             select(MediaFile.id,MediaFile.perceptual_hash)
-            .where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None))
+            .where(
+                MediaFile.id!=source.id,
+                MediaFile.media_type==source.media_type,
+                MediaFile.is_missing.is_(False),
+                MediaFile.perceptual_hash.is_not(None),
+            )
             .limit(500000)
         ).all()
-        source_value=int(value,16)
         for candidate_id,candidate_hash in hash_rows:
-            try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
-            except Exception: continue
-            if distance<=threshold: scored.append((distance,int(candidate_id)))
+            p_distance,d_distance,combined=perceptual_hash_distances(source_hash,candidate_hash)
+            if combined is not None and combined<=hash_limit:
+                hash_matches[int(candidate_id)]={
+                    'distance':round(float(combined),2),
+                    'phash_distance':p_distance,
+                    'dhash_distance':d_distance,
+                }
 
+    # 2. SigLIP cosine neighbours. The visual index is queried independently
+    # of pHash, so a camera shift/rotation does not remove a candidate upfront.
     siglip_scores={}
+    source_vector=None
+    visual_index_ready=False
     if settings.enable_siglip:
         try:
             stored=processor.vectors.retrieve_visual_vectors([source.id],batch_size=1)
@@ -2030,45 +2057,197 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
             if isinstance(source_vector,dict):
                 source_vector=next(iter(source_vector.values()),None)
             if isinstance(source_vector,(list,tuple)) and source_vector:
-                visual_points=processor.vectors.search_visual(list(source_vector),limit=100)
-                siglip_scores={
-                    int(point.id):float(getattr(point,'score',0) or 0)
-                    for point in visual_points
-                    if str(point.id).isdigit() and int(point.id)!=source.id
-                }
+                visual_index_ready=True
+                visual_points=processor.vectors.search_visual(
+                    list(source_vector),limit=max(200,limit*20)
+                )
+                for point in visual_points:
+                    point_id=getattr(point,'id',None)
+                    if str(point_id).isdigit() and int(point_id)!=source.id:
+                        score=max(0.0,min(1.0,float(getattr(point,'score',0) or 0)))
+                        siglip_scores[int(point_id)]=score
         except Exception:
             logger.warning('SigLIP similar-media lookup failed for media_id=%s',source.id,exc_info=True)
 
-    by_id={}
-    for distance,candidate_id in scored[:100]:
-        by_id[candidate_id]={'distance':distance,'similarity':1.0-distance/64,'visual_similarity':0.0}
-    for candidate_id,visual_score in siglip_scores.items():
-        current=by_id.setdefault(candidate_id,{'distance':None,'similarity':0.0,'visual_similarity':0.0})
-        current['visual_similarity']=max(float(current['visual_similarity']),visual_score)
-        current['similarity']=max(float(current['similarity']),visual_score)
-    ranked=sorted(by_id.items(),key=lambda item:(-float(item[1]['similarity']),item[1]['distance'] if item[1]['distance'] is not None else 65))[:100]
-    ids=[candidate_id for candidate_id,_scores in ranked]
+    candidate_ids=set(hash_matches)|set(siglip_scores)
+
+    # 3. Burst/series candidates are constrained to the exact same folder and
+    # capture-time window. This is only a candidate source; visual similarity
+    # must still be >= 0.80 before the pair is labelled as a series.
+    source_time=capture_datetime(source)
+    source_parent=Path(source.path).parent
+    time_deltas={}
+    if source_time is not None and source.path:
+        folder_prefix=str(source_parent)+os.sep
+        folder_rows=db.scalars(
+            select(MediaFile).where(
+                MediaFile.id!=source.id,
+                MediaFile.media_type==source.media_type,
+                MediaFile.is_missing.is_(False),
+                MediaFile.path.like(folder_prefix+'%'),
+            ).limit(10000)
+        ).all()
+        for candidate in folder_rows:
+            try:
+                if Path(candidate.path).parent!=source_parent:
+                    continue
+                candidate_time=capture_datetime(candidate)
+                if candidate_time is None:
+                    continue
+                delta=abs((candidate_time-source_time).total_seconds())
+                if delta<=180.0:
+                    time_deltas[int(candidate.id)]=delta
+                    candidate_ids.add(int(candidate.id))
+            except (TypeError,ValueError,OSError):
+                continue
+
+    # 4. Compare existing SFace face vectors for the candidate pool. Same
+    # clustered profile is a strong corroborating signal; raw normalized face
+    # vectors still help when the face has not yet been assigned to a profile.
+    face_scores={}
+    source_face_rows=db.execute(
+        select(FaceRegion.profile_id,FaceRegion.feature).where(
+            FaceRegion.file_id==source.id,
+            FaceRegion.status!='ignored',
+            FaceRegion.feature.is_not(None),
+        )
+    ).all()
+    source_profile_ids={int(profile_id) for profile_id,_feature in source_face_rows if profile_id is not None}
+    source_face_vectors=[]
+    try:
+        import numpy as np
+        for _profile_id,blob in source_face_rows:
+            if not blob:
+                continue
+            vector=np.frombuffer(blob,dtype=np.float32)
+            if vector.size==128 and np.isfinite(vector).all():
+                norm=float(np.linalg.norm(vector))
+                if norm>1e-12:
+                    source_face_vectors.append((vector/norm).astype(np.float32))
+        if source_face_vectors:
+            face_rows_by_id={}
+            ids=list(candidate_ids)
+            for offset in range(0,len(ids),400):
+                chunk=ids[offset:offset+400]
+                rows=db.execute(
+                    select(FaceRegion.file_id,FaceRegion.profile_id,FaceRegion.feature)
+                    .where(
+                        FaceRegion.file_id.in_(chunk),
+                        FaceRegion.status!='ignored',
+                    )
+                ).all()
+                for file_id,profile_id,feature in rows:
+                    face_rows_by_id.setdefault(int(file_id),[]).append((profile_id,feature))
+            profile_ids=list(source_profile_ids)
+            for offset in range(0,len(profile_ids),400):
+                chunk=profile_ids[offset:offset+400]
+                rows=db.execute(
+                    select(FaceRegion.file_id,FaceRegion.profile_id,FaceRegion.feature)
+                    .where(
+                        FaceRegion.profile_id.in_(chunk),
+                        FaceRegion.status!='ignored',
+                    )
+                ).all()
+                for file_id,profile_id,feature in rows:
+                    face_rows_by_id.setdefault(int(file_id),[]).append((profile_id,feature))
+                    candidate_ids.add(int(file_id))
+
+            source_matrix=np.stack(source_face_vectors)
+            for candidate_id,regions in face_rows_by_id.items():
+                best=0.0
+                for profile_id,blob in regions:
+                    if profile_id is not None and int(profile_id) in source_profile_ids:
+                        best=1.0
+                        break
+                    if not blob:
+                        continue
+                    vector=np.frombuffer(blob,dtype=np.float32)
+                    if vector.size!=128 or not np.isfinite(vector).all():
+                        continue
+                    norm=float(np.linalg.norm(vector))
+                    if norm<=1e-12:
+                        continue
+                    cosine=float(np.max(source_matrix @ (vector/norm)))
+                    # Rescale SFace cosine into a bounded confidence component.
+                    best=max(best,max(0.0,min(1.0,(cosine-0.30)/0.50)))
+                if best>0:
+                    face_scores[candidate_id]=best
+    except Exception:
+        logger.warning('Face-embedding similarity lookup failed for media_id=%s',source.id,exc_info=True)
+
+    candidate_ids.update(face_scores)
+    ranked=[]
+    for candidate_id in candidate_ids:
+        if candidate_id==source.id:
+            continue
+        visual=siglip_scores.get(candidate_id)
+        face=face_scores.get(candidate_id)
+        hash_info=hash_matches.get(candidate_id,{})
+        hash_distance=hash_info.get('distance')
+        delta=time_deltas.get(candidate_id)
+        visual_match=visual is not None and visual>=visual_limit
+        series_match=visual is not None and visual>=0.80 and delta is not None and delta<=180.0
+        hash_match=hash_distance is not None and hash_distance<=hash_limit
+        face_match=face is not None and face>=0.70 and (
+            (visual is not None and visual>=0.55) or hash_match
+        )
+        if not (visual_match or series_match or hash_match or face_match):
+            continue
+
+        scored=hybrid_similarity(
+            visual_similarity=visual,
+            face_similarity=face,
+            phash_distance=hash_info.get('phash_distance'),
+            dhash_distance=hash_info.get('dhash_distance'),
+            time_delta_seconds=delta,
+            same_folder=delta is not None,
+        )
+        ranked.append((candidate_id,scored,hash_info))
+
+    ranked.sort(
+        key=lambda item:(
+            -float(item[1]['score']),
+            -float(item[1]['visual_similarity']),
+            item[2].get('distance',65),
+        )
+    )
+    ranked=ranked[:limit]
+    ids=[candidate_id for candidate_id,_scores,_hash in ranked]
     rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
-    rows_by_id={row.id:row for row in rows}; matches=[]
-    for candidate_id,scores in ranked:
+    rows_by_id={int(row.id):row for row in rows}
+    matches=[]
+    for candidate_id,scores,hash_info in ranked:
         item=rows_by_id.get(candidate_id)
-        if item and media_adult_state(db,item,actor,session_id)!='forbidden':
-            matches.append({
-                'distance':scores['distance'],
-                'similarity':round(float(scores['similarity']),4),
-                'visual_similarity':round(float(scores['visual_similarity']),4),
-                'media':media_dict(item,media_adult_state(db,item,actor,session_id)),
-            })
-    if not matches and not source.perceptual_hash and not siglip_scores:
-        raise HTTPException(404,'Для файла ещё нет pHash или готового SigLIP-вектора. Дождись завершения индексации.')
+        if not item or item.is_missing:
+            continue
+        item_state=media_adult_state(db,item,actor,session_id)
+        if item_state=='forbidden':
+            continue
+        matches.append({
+            'distance':hash_info.get('distance'),
+            'phash_distance':hash_info.get('phash_distance'),
+            'dhash_distance':hash_info.get('dhash_distance'),
+            'similarity':scores['score'],
+            'visual_similarity':scores['visual_similarity'],
+            'face_similarity':scores['face_similarity'],
+            'hash_similarity':scores['hash_similarity'],
+            'time_delta_seconds':scores['time_delta_seconds'],
+            'kind':scores['kind'],
+            'label':scores['label'],
+            'media':media_dict(item,item_state),
+        })
+
     return {
         'source':media_dict(source,source_state),
-        'matches':matches,'threshold':threshold,
-        'candidate_count':len(hash_rows)+len(siglip_scores),
-        'visual_index_enabled':bool(siglip_scores),
+        'matches':matches,
+        'sensitivity':sensitivity,
+        'threshold':hash_limit,
+        'visual_threshold':round(visual_limit,3),
+        'candidate_count':len(candidate_ids),
+        'visual_index_enabled':visual_index_ready,
+        'face_index_enabled':bool(source_face_vectors),
         'truncated':len(hash_rows)>=500000,
     }
-
 
 @router.get('/duplicates')
 def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
