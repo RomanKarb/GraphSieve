@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
-from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord
+from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
@@ -120,6 +120,8 @@ class FaceWorker:
         self._stop = False
         self._mutation_lock = threading.RLock()
         self.ai = None
+        self._vision_reviewed_regions: set[int] = set()
+        self._vision_reviewed_pairs: set[tuple[int, int]] = set()
 
     def start(self, loop=None):
         if loop is not None:
@@ -448,7 +450,23 @@ class FaceWorker:
                         "batch_size": len(pending),
                     }
                     try:
-                        await asyncio.to_thread(self._vectorize_and_cluster, [row["id"] for row in pending])
+                        region_ids = [row["id"] for row in pending]
+                        await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
+                        if self.ai is not None and settings.vision_model:
+                            self.current = {
+                                "kind": "vision_review",
+                                "stage": "8/8 · Vision: проверка качества и спорных кластеров",
+                                "processed_in_batch": len(region_ids),
+                                "batch_size": len(region_ids),
+                            }
+                            try:
+                                await self._review_faces_with_vision(region_ids)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                # Vision is a verifier, not a single point of failure:
+                                # the already persisted SFace result remains usable.
+                                logger.exception("Stage-8 Vision review failed; keeping SFace clusters")
                         self.last_error = ""
                     except asyncio.CancelledError:
                         raise
@@ -695,6 +713,370 @@ class FaceWorker:
                 if profile:
                     recompute_profile_centroid(db, profile)
             db.commit()
+
+    async def _review_faces_with_vision(self, region_ids: list[int]) -> None:
+        """Validate real-face crops and reconcile only borderline automatic profile pairs."""
+        if self.ai is None or not settings.vision_model:
+            return
+
+        ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        if not ids:
+            return
+
+        with SessionLocal() as db:
+            changed_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceRegion.profile_id).where(
+                        FaceRegion.id.in_(ids),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.profile_id.is_not(None),
+                    ).distinct()
+                ).all()
+            }
+            if not changed_profile_ids:
+                return
+
+            changed_profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.id.in_(changed_profile_ids),
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                )
+            ).all()
+            all_profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                ).order_by(FaceProfile.id)
+            ).all()
+            profiles_by_id = {int(profile.id): profile for profile in all_profiles}
+            changed_profiles = [
+                profile for profile in changed_profiles
+                if int(profile.id) in profiles_by_id
+            ]
+
+            sample_rows = db.scalars(
+                select(FaceRegion).where(
+                    FaceRegion.profile_id.in_(list(profiles_by_id)),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.aligned_path.is_not(None),
+                    FaceRegion.is_verified.is_(False),
+                ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+            ).all() if profiles_by_id else []
+            samples_by_profile: dict[int, list[dict]] = {}
+            for region in sample_rows:
+                profile_id = int(region.profile_id)
+                samples = samples_by_profile.setdefault(profile_id, [])
+                if len(samples) >= 2:
+                    continue
+                samples.append({
+                    "id": int(region.id),
+                    "file_id": int(region.file_id),
+                    "path": str(region.aligned_path or ""),
+                    "thumbnail": str(region.thumbnail_path or ""),
+                })
+
+            centroids = {}
+            for profile in all_profiles:
+                vector = _normalized_centroid(profile)
+                if vector is not None:
+                    centroids[int(profile.id)] = vector
+
+        data_root = resolve_data_path(settings.data_dir)
+
+        def encode_sample(sample):
+            for value in (sample.get("path"), sample.get("thumbnail")):
+                if not value:
+                    continue
+                try:
+                    path = (data_root / Path(value)).resolve()
+                    if path.is_file():
+                        return base64.b64encode(path.read_bytes()).decode("ascii")
+                except (OSError, ValueError):
+                    continue
+            return ""
+
+        # First reject obvious non-human detections (statues, posters, drawings,
+        # and crops without a usable face). Four provisional people fit one prompt.
+        quality_candidates = []
+        for profile in changed_profiles:
+            profile_id = int(profile.id)
+            for sample in samples_by_profile.get(profile_id, [])[:2]:
+                if sample["id"] in self._vision_reviewed_regions:
+                    continue
+                encoded = encode_sample(sample)
+                if encoded:
+                    quality_candidates.append((profile_id, sample, encoded))
+        quality_candidates = quality_candidates[:8]
+
+        invalid_region_ids: set[int] = set()
+        if quality_candidates:
+            quality_images = [item[2] for item in quality_candidates]
+            quality_prompt = (
+                "Проверь отдельные кропы автоматического детектора лиц. Каждый кадр может "
+                "быть настоящим человеческим лицом, статуей, портретом на плакате/экране, "
+                "рисунком, частью предмета или размытым пятном. Не устанавливай личность и "
+                "не делай выводов о чувствительных признаках. Для каждого индекса верни, "
+                "видно ли на изображении настоящее лицо живого человека и достаточно ли "
+                "чётко оно различимо. Верни только JSON вида "
+                '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}. '
+                "Используй confidence от 0 до 1. Не исключай реального человека только "
+                "из-за очков, поворота головы, освещения или необычного ракурса."
+            )
+            quality_raw = await self.ai.generate(
+                quality_prompt,
+                settings.vision_model,
+                images=quality_images,
+                thinking_role="vision",
+                thinking_override=False,
+                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
+                response_format="json",
+                stream_context={
+                    "media_id": "faces:quality-review",
+                    "file_name": "Проверка качества обнаруженных лиц",
+                    "is_final": True,
+                },
+            )
+            try:
+                quality_result = self.ai.parse_json(quality_raw, strict=True)
+            except Exception:
+                quality_result = None
+                logger.warning("Vision quality response is not valid JSON", exc_info=True)
+            if isinstance(quality_result, dict) and isinstance(quality_result.get("items"), list):
+                for item in quality_result["items"]:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        index = int(item.get("index"))
+                        confidence = float(item.get("confidence") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= index < len(quality_candidates):
+                        sample_id = int(quality_candidates[index][1]["id"])
+                        self._vision_reviewed_regions.add(sample_id)
+                        if item.get("valid_human_face") is False and confidence >= 0.85:
+                            invalid_region_ids.add(sample_id)
+            else:
+                logger.warning("Vision quality response did not contain an items array")
+
+        if invalid_region_ids:
+            with self._mutation_lock, SessionLocal() as db:
+                invalid_rows = db.scalars(
+                    select(FaceRegion).where(
+                        FaceRegion.id.in_(sorted(invalid_region_ids)),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.is_verified.is_(False),
+                    )
+                ).all()
+                affected_profiles = set()
+                for region in invalid_rows:
+                    if region.profile_id:
+                        affected_profiles.add(int(region.profile_id))
+                    duplicate = db.scalar(select(IgnoredFace.id).where(
+                        IgnoredFace.file_id == region.file_id,
+                        IgnoredFace.frame_time == region.frame_time,
+                        IgnoredFace.x == region.x,
+                        IgnoredFace.y == region.y,
+                        IgnoredFace.width == region.width,
+                        IgnoredFace.height == region.height,
+                    ).limit(1))
+                    if duplicate is None:
+                        db.add(IgnoredFace(
+                            file_id=region.file_id,
+                            frame_time=region.frame_time,
+                            x=region.x,
+                            y=region.y,
+                            width=region.width,
+                            height=region.height,
+                        ))
+                    region.profile_id = None
+                    region.status = "ignored"
+                    region.error = "Vision: исключено как не являющееся реальным лицом человека."
+                for profile_id in affected_profiles:
+                    profile = db.get(FaceProfile, profile_id)
+                    if profile and not profile.manual_name:
+                        recompute_profile_centroid(db, profile)
+                        remaining = db.scalar(select(FaceRegion.id).where(
+                            FaceRegion.profile_id == profile_id,
+                            FaceRegion.status == "clustered",
+                        ).limit(1))
+                        if remaining is None:
+                            db.delete(profile)
+                db.commit()
+
+        # Compare only the few closest automatic profile centroids near the SFace
+        # decision boundary. Strong matches were already merged mathematically.
+        with SessionLocal() as db:
+            profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                ).order_by(FaceProfile.id)
+            ).all()
+            current_centroids = {
+                int(profile.id): _normalized_centroid(profile)
+                for profile in profiles
+            }
+            current_centroids = {
+                profile_id: vector for profile_id, vector in current_centroids.items()
+                if vector is not None
+            }
+
+        candidate_pairs = []
+        lower_bound = max(0.18, AUTOMATIC_PROFILE_THRESHOLD - 0.16)
+        for profile_id in changed_profile_ids:
+            left = current_centroids.get(profile_id)
+            if left is None:
+                continue
+            for other_id, right in current_centroids.items():
+                if other_id == profile_id:
+                    continue
+                pair = tuple(sorted((profile_id, other_id)))
+                if pair in self._vision_reviewed_pairs:
+                    continue
+                score = float(np.dot(left, right))
+                if lower_bound <= score < AUTOMATIC_PROFILE_THRESHOLD + 0.08:
+                    candidate_pairs.append((score, pair))
+        candidate_pairs.sort(key=lambda item: item[0], reverse=True)
+
+        for score, pair in candidate_pairs[:3]:
+            left_id, right_id = pair
+            with SessionLocal() as db:
+                left_profile = db.get(FaceProfile, left_id)
+                right_profile = db.get(FaceProfile, right_id)
+                if (
+                    not left_profile or not right_profile
+                    or left_profile.manual_name or right_profile.manual_name
+                ):
+                    self._vision_reviewed_pairs.add(pair)
+                    continue
+                rows = db.scalars(
+                    select(FaceRegion).where(
+                        FaceRegion.profile_id.in_([left_id, right_id]),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.aligned_path.is_not(None),
+                        FaceRegion.is_verified.is_(False),
+                    ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc())
+                ).all()
+                left_samples = [row for row in rows if int(row.profile_id or 0) == left_id][:2]
+                right_samples = [row for row in rows if int(row.profile_id or 0) == right_id][:2]
+                sample_objects = left_samples + right_samples
+                encoded_pair = []
+                for region in sample_objects:
+                    sample = {"path": region.aligned_path, "thumbnail": region.thumbnail_path}
+                    encoded_pair.append((int(region.id), encode_sample(sample)))
+            encoded_pair = [(region_id, encoded) for region_id, encoded in encoded_pair if encoded]
+            if len(encoded_pair) < 2:
+                self._vision_reviewed_pairs.add(pair)
+                continue
+
+            pair_prompt = (
+                "Сравни две предварительные группы лиц. Первые изображения принадлежат "
+                "профилю A, следующие — профилю B. Это может быть один и тот же человек "
+                "в очках, при другом освещении, повороте головы или с разницей в ракурсе. "
+                "Объединяй только при уверенном визуальном совпадении. Не считай одинаковые "
+                "плакаты, статуи или рисунки одним человеком. Верни только JSON: "
+                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true]}. '
+                "valid_human_face содержит один boolean для каждого переданного изображения."
+            )
+            pair_raw = await self.ai.generate(
+                pair_prompt,
+                settings.vision_model,
+                images=[item[1] for item in encoded_pair],
+                thinking_role="vision",
+                thinking_override=False,
+                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
+                response_format="json",
+                stream_context={
+                    "media_id": f"faces:compare:{left_id}:{right_id}",
+                    "file_name": f"Vision-сравнение профилей {left_id} и {right_id}",
+                    "is_final": True,
+                },
+            )
+            try:
+                pair_result = self.ai.parse_json(pair_raw, strict=True)
+            except Exception:
+                self._vision_reviewed_pairs.add(pair)
+                logger.warning("Vision face-pair response is not valid JSON for %s", pair, exc_info=True)
+                continue
+            if not isinstance(pair_result, dict):
+                self._vision_reviewed_pairs.add(pair)
+                continue
+            try:
+                confidence = float(pair_result.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            valid_values = pair_result.get("valid_human_face")
+            pair_invalid_ids = set()
+            if isinstance(valid_values, list):
+                for index, valid in enumerate(valid_values[:len(encoded_pair)]):
+                    if valid is False:
+                        pair_invalid_ids.add(encoded_pair[index][0])
+
+            self._vision_reviewed_pairs.add(pair)
+            with self._mutation_lock, SessionLocal() as db:
+                left_profile = db.get(FaceProfile, left_id)
+                right_profile = db.get(FaceProfile, right_id)
+                if (
+                    not left_profile or not right_profile
+                    or left_profile.manual_name or right_profile.manual_name
+                ):
+                    continue
+                for region_id in pair_invalid_ids:
+                    region = db.get(FaceRegion, region_id)
+                    if region and not region.is_verified and region.status == "clustered":
+                        if region.profile_id:
+                            affected_id = int(region.profile_id)
+                            affected = db.get(FaceProfile, affected_id)
+                            if affected and not affected.manual_name:
+                                recompute_profile_centroid(db, affected)
+                        db.add(IgnoredFace(
+                            file_id=region.file_id,
+                            frame_time=region.frame_time,
+                            x=region.x,
+                            y=region.y,
+                            width=region.width,
+                            height=region.height,
+                        ))
+                        region.profile_id = None
+                        region.status = "ignored"
+                        region.error = "Vision: исключено как ложное обнаружение."
+                if pair_result.get("same_person") is True and confidence >= 0.78:
+                    # Preserve the larger centroid as the target; both profiles must
+                    # be automatic so a user's manually named identity is immutable.
+                    left_count = db.scalar(select(func.count(FaceRegion.id)).where(
+                        FaceRegion.profile_id == left_id,
+                        FaceRegion.status == "clustered",
+                    )) or 0
+                    right_count = db.scalar(select(func.count(FaceRegion.id)).where(
+                        FaceRegion.profile_id == right_id,
+                        FaceRegion.status == "clustered",
+                    )) or 0
+                    target_id, source_id = (
+                        (left_id, right_id) if left_count >= right_count else (right_id, left_id)
+                    )
+                    source = db.get(FaceProfile, source_id)
+                    target = db.get(FaceProfile, target_id)
+                    if source and target and not source.manual_name and not target.manual_name:
+                        db.query(FaceRegion).filter(
+                            FaceRegion.profile_id == source_id,
+                            FaceRegion.status == "clustered",
+                        ).update(
+                            {"profile_id": target_id, "is_verified": False, "is_single": False},
+                            synchronize_session=False,
+                        )
+                        recompute_profile_centroid(db, target)
+                        db.delete(source)
+                        logger.info(
+                            "Vision merged automatic face profiles %s -> %s (similarity=%.3f confidence=%.2f)",
+                            source_id, target_id, score, confidence,
+                        )
+                else:
+                    for profile_id in pair:
+                        profile = db.get(FaceProfile, profile_id)
+                        if profile and not profile.manual_name:
+                            recompute_profile_centroid(db, profile)
+                db.commit()
 
     def recompute_and_reevaluate(self, profile_ids: list[int] | None = None) -> int:
         with self._mutation_lock:
