@@ -50,7 +50,7 @@ class FaceStageStatusTests(unittest.TestCase):
             "processing",
         )
 
-    def test_detected_faces_wait_for_sface_unless_in_the_live_batch(self):
+    def test_detected_faces_wait_for_adaface_unless_in_the_live_batch(self):
         self.assertEqual(
             resolve_face_stage_status("completed", has_detected_faces=True),
             "pending",
