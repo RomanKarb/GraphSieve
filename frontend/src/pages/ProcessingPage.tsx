@@ -689,7 +689,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
         <span>AI: {c.ai_completed||0} готово · {c.ai_queued||0} в очереди · {c.ai_processing||0} в работе · {c.ai_error||0} ошибок</span>
        </div>
        {(queueCount>0||c.has_errors)&&<div className="catalog-current-stage">
-        <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/8</b></div>
+        <div className="progress-meta"><span>{c.is_blocked?'Заблокирован следующий этап':c.hash_pending?'Ожидает хеширования':'Ожидает AI-анализа'}</span><b>Следующий: {c.stage_index||1}/9</b></div>
         <div className="progress-track"><i style={{width:barWidth+'%'}}/></div>
         {c.is_blocked&&<small style={{display:'block',marginTop:7,color:'var(--danger,#ef4444)',overflowWrap:'anywhere'}}><b>{c.blocked_file||'Ошибка этапа'}:</b> {c.blocked_error||'Этап остановлен'}</small>}
        </div>}
