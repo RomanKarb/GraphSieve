@@ -160,6 +160,11 @@ def normalize_llm_payload(payload, *, fallback_description: str = "") -> dict:
         result["confidence"] = ensure_float(result.get("confidence"), 0.0, 0.0, 1.0)
     if "bpm" in result:
         result["bpm"] = ensure_float(result.get("bpm"), 0.0, 0.0, 400.0)
+    if "nsfw_score" in result or "score" in result:
+        score_key = "nsfw_score" if "nsfw_score" in result else "score"
+        result[score_key] = ensure_float(result.get(score_key), 0.0, 0.0, 100.0)
+    if "nsfw_confidence" in result:
+        result["nsfw_confidence"] = ensure_float(result.get("nsfw_confidence"), 0.0, 0.0, 1.0)
     result["_parse_quality"] = ensure_str(result.get("_parse_quality"), default="complete", max_length=24) or "complete"
     return result
 
@@ -1424,25 +1429,25 @@ class OllamaService:
                 response_format="json",
             )
             data = self.parse_json(raw, strict=True)
-            score = data.get("nsfw_score", data.get("score"))
-            if score is None:
-                if '"adult_content"' not in raw and "'adult_content'" not in raw:
+            score_value = data.get("nsfw_score", data.get("score"))
+            if score_value is None:
+                if "adult_content" not in data:
                     raise RuntimeError("Ollama Vision не вернула nsfw_score.")
-                score = 90 if bool(data.get("adult_content")) else 0
-            confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
-            try:
-                confidence = float(confidence or 0)
-                if confidence > 1:
-                    confidence /= 100.0
-            except (TypeError, ValueError):
-                confidence = 0.0
+                score_value = 90 if ensure_bool(data.get("adult_content"), False) else 0
+            score = ensure_float(score_value, -1.0, 0.0, 100.0)
+            if score < 0:
+                raise RuntimeError("Ollama Vision вернула некорректный nsfw_score.")
+            confidence_value = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
+            confidence = ensure_float(confidence_value, 0.0, 0.0, 100.0)
+            if confidence > 1:
+                confidence /= 100.0
             if not 0.0 < confidence <= 1.0:
                 raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
             return {
-                "score": max(0.0, min(100.0, float(score))),
+                "score": score,
                 "confidence": confidence,
-                "category": str(data.get("category") or "unknown").strip().casefold(),
-                "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
+                "category": ensure_str(data.get("category"), default="unknown", max_length=80).casefold(),
+                "reason": ensure_str(data.get("reason") or data.get("adult_reason"), max_length=500),
             }
         finally:
             del encoded
