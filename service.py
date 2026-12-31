@@ -24,6 +24,7 @@ from update_recovery import (
     read_json as read_recovery_json,
     tail_log as update_log_tail,
 )
+from update_progress import read_update_progress, write_update_progress
 
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
@@ -355,13 +356,22 @@ def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, su
 
 
 
-def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_size: int = 2 * 1024 * 1024 * 1024) -> None:
+def safe_extract_zip(
+    archive: zipfile.ZipFile,
+    destination: Path,
+    *,
+    max_total_size: int = 2 * 1024 * 1024 * 1024,
+    progress_callback=None,
+) -> None:
     """Extract a source archive without allowing path traversal, symlinks or zip bombs."""
     root = destination.resolve()
     root.mkdir(parents=True, exist_ok=True)
     total_size = 0
     seen: set[str] = set()
-    for member in archive.infolist():
+    members = archive.infolist()
+    extractable_count = sum(1 for item in members if not item.is_dir())
+    extracted_count = 0
+    for member in members:
         normalized = member.filename.replace("\\", "/")
         posix_path = PurePosixPath(normalized)
         windows_path = PureWindowsPath(member.filename)
@@ -387,6 +397,9 @@ def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_s
         target.parent.mkdir(parents=True, exist_ok=True)
         with archive.open(member, "r") as source, target.open("wb") as output:
             shutil.copyfileobj(source, output)
+        extracted_count += 1
+        if progress_callback is not None:
+            progress_callback(extracted_count, extractable_count, normalized)
 
 
 
@@ -465,6 +478,120 @@ def start_rollback_handoff(snapshot: dict, recovery: dict, log, request_metadata
     return proc.pid
 
 
+def _start_update_status_server(progress: dict, log) -> subprocess.Popen | None:
+    """Launch a detached WebSocket bridge that survives Uvicorn and supervisor restarts."""
+    try:
+        port = int(progress.get("status_ws_port") or 0)
+        token = str(progress.get("status_ws_token") or "")
+        attempt_id = str(progress.get("attempt_id") or "")
+        if not (1 <= port <= 65535) or len(token) < 24 or not attempt_id:
+            log.write(f"[{utc_now()}] [WARNING] updater WebSocket credentials are missing; REST progress polling remains available\n")
+            log.flush()
+            return None
+        script = ROOT / "scripts" / "update_status_server.py"
+        if not script.is_file():
+            raise FileNotFoundError(f"Missing updater progress server: {script}")
+        compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
+        python = _windowless_interpreter(
+            ROOT / "backend" / ".venv" / ("Scripts" / "python.exe" if os.name == "nt" else "bin" / "python")
+        )
+        if not python.is_file():
+            python = _windowless_interpreter(Path(sys.executable))
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc = subprocess.Popen(
+            [str(python), str(script), "--service-dir", str(SERVICE_DIR),
+             "--host", "0.0.0.0", "--port", str(port), "--token", token],
+            cwd=str(ROOT),
+            env={**os.environ, "ROSH_PROJECT_ROOT": str(ROOT), "ROSH_SERVICE_DIR": str(SERVICE_DIR)},
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+            close_fds=True,
+        )
+        log.write(f"[{utc_now()}] [SYSTEM_EVENT] detached update WebSocket started pid={proc.pid} port={port} attempt={attempt_id}\n")
+        log.flush()
+        return proc
+    except Exception as exc:
+        log.write(f"[{utc_now()}] [WARNING] could not start detached update WebSocket; using REST progress polling: {exc!r}\n")
+        log.flush()
+        return None
+
+
+def _write_update_phase(
+    attempt_id: str,
+    phase: str,
+    phase_label: str,
+    message: str,
+    progress_percent: int | None,
+    *,
+    detail: str = "",
+    **extra,
+) -> dict:
+    payload = {
+        "attempt_id": attempt_id,
+        "status": "installing",
+        "phase": phase,
+        "phase_label": phase_label,
+        "message": message,
+        "progress_percent": progress_percent,
+        "detail": detail,
+        **extra,
+    }
+    try:
+        return write_update_progress(SERVICE_DIR, payload)
+    except Exception:
+        return payload
+
+
+def _run_update_phase(
+    args: list[str],
+    *,
+    cwd: Path,
+    log,
+    timeout: int,
+    attempt_id: str,
+    phase: str,
+    phase_label: str,
+    progress_percent: int,
+):
+    """Run a slow installer while publishing honest indeterminate heartbeats."""
+    stop_heartbeat = threading.Event()
+
+    def heartbeat():
+        started = time.monotonic()
+        while not stop_heartbeat.wait(2.0):
+            elapsed = int(time.monotonic() - started)
+            _write_update_phase(
+                attempt_id,
+                phase,
+                phase_label,
+                phase_label,
+                None,
+                detail=f"Команда выполняется {elapsed} с. Точный процент этой операции определить нельзя.",
+                elapsed_seconds=elapsed,
+                progress_determinate=False,
+            )
+
+    _write_update_phase(
+        attempt_id,
+        phase,
+        phase_label,
+        phase_label,
+        progress_percent,
+        detail="Подготовка команды…",
+    )
+    thread = threading.Thread(target=heartbeat, name=f"update-progress-{phase}", daemon=True)
+    thread.start()
+    try:
+        _run_hidden(args, cwd=cwd, log=log, timeout=timeout)
+    finally:
+        stop_heartbeat.set()
+        thread.join(timeout=3.0)
+
+
 def apply_project_update(manifest: dict, log) -> dict:
     """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
@@ -498,6 +625,11 @@ def apply_project_update(manifest: dict, log) -> dict:
         "attempt_id": str(manifest.get("attempt_id") or ""),
     }
     transaction_file = SERVICE_DIR / "update-transaction.json"
+    attempt_id = str(snapshot.get("attempt_id") or "")
+
+    def report(phase: str, label: str, message: str, percent: int | None, *, detail: str = "", **extra) -> None:
+        if attempt_id:
+            _write_update_phase(attempt_id, phase, label, message, percent, detail=detail, **extra)
 
     def persist_transaction() -> None:
         # Persist the recovery list before touching each installed destination.
@@ -513,6 +645,7 @@ def apply_project_update(manifest: dict, log) -> dict:
 
     try:
         persist_transaction()
+        report("download", "Загрузка архива", "Подключаюсь к GitHub и загружаю архив обновления…", 2)
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
         max_archive_bytes = 1024 * 1024 * 1024
@@ -524,6 +657,8 @@ def apply_project_update(manifest: dict, log) -> dict:
             if declared_size > max_archive_bytes:
                 raise RuntimeError("Сжатый архив обновления превышает допустимый размер (1 ГБ).")
             downloaded = 0
+            last_report = 0.0
+            report("download", "Загрузка архива", "Загружаю архив обновления…", 3 if declared_size else None)
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -532,8 +667,36 @@ def apply_project_update(manifest: dict, log) -> dict:
                 if downloaded > max_archive_bytes:
                     raise RuntimeError("Сжатый архив обновления превысил допустимый размер (1 ГБ).")
                 target.write(chunk)
+                now = time.monotonic()
+                if now - last_report >= 0.35:
+                    percent = (3 + min(17, int(downloaded * 17 / declared_size))) if declared_size else None
+                    report(
+                        "download",
+                        "Загрузка архива",
+                        "Загружаю архив обновления…",
+                        percent,
+                        detail=(
+                            f"{downloaded / 1024 / 1024:.1f} МБ из {declared_size / 1024 / 1024:.1f} МБ"
+                            if declared_size > 0 else f"Загружено {downloaded / 1024 / 1024:.1f} МБ"
+                        ),
+                        downloaded_bytes=downloaded,
+                        total_bytes=declared_size or None,
+                    )
+                    last_report = now
+        report("extract", "Проверка и распаковка", "Проверяю архив и распаковываю файлы…", 21)
         with zipfile.ZipFile(archive_path) as archive:
-            safe_extract_zip(archive, extract_dir)
+            def extraction_progress(done: int, total: int, relative_path: str) -> None:
+                percent = 21 + int(10 * done / max(1, total))
+                report(
+                    "extract",
+                    "Проверка и распаковка",
+                    f"Распаковано {done} из {total} файлов",
+                    min(31, percent),
+                    detail=relative_path,
+                    completed_items=done,
+                    total_items=total,
+                )
+            safe_extract_zip(archive, extract_dir, progress_callback=extraction_progress)
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
         if len(roots) != 1:
             raise RuntimeError("В архиве обновления не найдена корневая папка проекта.")
@@ -544,6 +707,13 @@ def apply_project_update(manifest: dict, log) -> dict:
             snapshot["dist_backed_up"] = True
             persist_transaction()
         protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
+        update_file_total = 0
+        for walk_current, walk_dirs, walk_files in os.walk(source_root):
+            walk_dirs[:] = [d for d in walk_dirs if d not in protected and not d.startswith(".pytest_cache")]
+            update_file_total += sum(1 for name in walk_files if name not in {".env", ".env.local"})
+        update_file_done = 0
+        report("snapshot", "Замена файлов", f"Подготовлено к обновлению файлов: {update_file_total}", 32,
+               completed_items=0, total_items=update_file_total)
         for current, dirs, files in os.walk(source_root):
             current_path = Path(current)
             relative = current_path.relative_to(source_root)
@@ -574,6 +744,18 @@ def apply_project_update(manifest: dict, log) -> dict:
                     temporary_destination.replace(dst)
                 finally:
                     temporary_destination.unlink(missing_ok=True)
+                update_file_done += 1
+                percent = 32 + int(20 * update_file_done / max(1, update_file_total))
+                if update_file_done == update_file_total or update_file_done % 5 == 0:
+                    report(
+                        "snapshot",
+                        "Замена файлов",
+                        f"Обновляю файлы проекта: {update_file_done} из {update_file_total}",
+                        min(52, percent),
+                        completed_items=update_file_done,
+                        total_items=update_file_total,
+                        detail=rel,
+                    )
 
         # The complete file list is durable before package installers can mutate environments.
         persist_transaction()
@@ -595,21 +777,49 @@ def apply_project_update(manifest: dict, log) -> dict:
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
                 persist_transaction()
-                _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
-                _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
-                            cwd=ROOT / "backend", log=log, timeout=1800)
+                _run_update_phase(
+                    [str(python), "-m", "ensurepip", "--upgrade"],
+                    cwd=ROOT / "backend", log=log, timeout=300,
+                    attempt_id=attempt_id, phase="python_runtime",
+                    phase_label="Подготовка Python",
+                    progress_percent=53,
+                )
+                _run_update_phase(
+                    [str(python), "-m", "pip", "install", "-r", str(requirements)],
+                    cwd=ROOT / "backend", log=log, timeout=1800,
+                    attempt_id=attempt_id, phase="python_dependencies",
+                    phase_label="Установка Python-зависимостей",
+                    progress_percent=55,
+                )
         npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
         if not npm:
             raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
         log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
         snapshot["frontend_dependencies_touched"] = True
         persist_transaction()
-        _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
-                    cwd=FRONTEND, log=log, timeout=1800)
+        _run_update_phase(
+            [npm, "install", "--include=dev", "--no-audit", "--no-fund"],
+            cwd=FRONTEND, log=log, timeout=1800,
+            attempt_id=attempt_id, phase="frontend_dependencies",
+            phase_label="Установка frontend-зависимостей",
+            progress_percent=67,
+        )
         log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
-        _run_hidden([npm, "run", "build"], cwd=FRONTEND, log=log, timeout=1800)
+        _run_update_phase(
+            [npm, "run", "build"],
+            cwd=FRONTEND, log=log, timeout=1800,
+            attempt_id=attempt_id, phase="frontend_build",
+            phase_label="Сборка интерфейса",
+            progress_percent=79,
+        )
         if not (FRONTEND / "dist" / "index.html").is_file():
             raise RuntimeError("Frontend build completed without frontend/dist/index.html.")
+        report(
+            "handoff",
+            "Проверка запуска",
+            "Файлы установлены. Передаю управление новому менеджеру и проверяю API и интерфейс…",
+            86,
+        )
         log.write(f"[{utc_now()}] update files installed; waiting for startup validation\n"); log.flush()
         archive_path.unlink(missing_ok=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
