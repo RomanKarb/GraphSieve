@@ -565,20 +565,24 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
     log_line(log, "previous application files and dependency manifests restored")
 
 
-def write_update_result(service_dir: Path, payload: dict, log) -> None:
+def write_update_result(service_dir: Path, payload: dict, log) -> bool:
     result_path = service_dir / "update-result.json"
+    temporary = result_path.with_name(result_path.name + f".{time.time_ns()}.tmp")
     try:
         value = dict(payload)
         if value.get("status") in {"failed", "rolled_back"} and not value.get("error_log"):
             service_lines = update_log_tail(service_dir / "service.log", 100)
             backend_lines = update_log_tail(service_dir / "backend.log", 50)
             value["error_log"] = service_lines + (["--- backend.log ---"] + backend_lines if backend_lines else [])
-        temporary = result_path.with_name(result_path.name + f".{time.time_ns()}.tmp")
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(result_path)
         log_line(log, f"update result persisted: status={value.get('status')} version={value.get('version')}")
+        return True
     except Exception as exc:
         log_line(log, f"could not persist update result marker: {exc!r}")
+        return False
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
@@ -808,11 +812,8 @@ def main() -> int:
                 if updated_ready:
                     duration_seconds = update_duration_seconds(update_started_at)
                     record_update_analytics(root, version, attempt_id, duration_seconds, log)
-                    shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
-                    (service_dir / "update-transaction.json").unlink(missing_ok=True)
-                    handoff_file.unlink(missing_ok=True)
                     log_line(log, f"updated supervisor is healthy pid={proc.pid}; last-known-good previous version={previous_version}")
-                    write_update_result(service_dir, {
+                    result_saved = write_update_result(service_dir, {
                         "status": "completed",
                         "version": version,
                         "installed_version": version,
@@ -824,6 +825,12 @@ def main() -> int:
                         "message": f"Система GraphSieve успешно обновлена до {version}. Предыдущая рабочая версия {previous_version} сохранена для отката.",
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                     }, log)
+                    if not result_saved:
+                        log_line(log, "WARNING: update is healthy and backup is committed, but result marker could not be saved; handoff markers retained for next-start reconciliation")
+                        return 4
+                    shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                    (service_dir / "update-transaction.json").unlink(missing_ok=True)
+                    handoff_file.unlink(missing_ok=True)
                     show_notification(root, service_dir, version, log)
                     return 0
 
@@ -846,11 +853,8 @@ def main() -> int:
                     status="rolled_back",
                     log=log,
                 )
-                shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
-                (service_dir / "update-transaction.json").unlink(missing_ok=True)
-                handoff_file.unlink(missing_ok=True)
                 log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; recovery snapshot retained")
-                write_update_result(service_dir, {
+                result_saved = write_update_result(service_dir, {
                     "status": "rolled_back",
                     "version": version,
                     "installed_version": project_version(root),
@@ -862,6 +866,12 @@ def main() -> int:
                     "message": f"Установка {version} не прошла проверку. Восстановлена и сохранена рабочая версия {previous_version}.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
+                if not result_saved:
+                    log_line(log, "WARNING: previous version is healthy but rollback result could not be saved; markers retained for next-start reconciliation")
+                    return 4
+                shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                (service_dir / "update-transaction.json").unlink(missing_ok=True)
+                handoff_file.unlink(missing_ok=True)
                 return 2
             kill_tree(restored, log)
             write_update_result(service_dir, {
