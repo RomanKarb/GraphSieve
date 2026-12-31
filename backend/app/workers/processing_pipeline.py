@@ -1331,9 +1331,10 @@ class ProcessingPipelineMixin:
                 with SessionLocal() as stage_db:
                     stage_media=stage_db.get(MediaFile,file_id)
                     if stage_media: self._stage(stage_db,job_id,stage_media,'visual_analysis',48)
-                image_context=context
+                image_context = ensure_str(context, max_length=1200)
                 if ocr:
-                    image_context += "\\nТекст, предварительно распознанный OCR: " + ocr[:8000]
+                    image_context += "\\nТекст, предварительно распознанный OCR: " + ensure_str(ocr, max_length=4800)
+                image_context = image_context[:6000]
                 self.ai.trace("-> Передаю изображение в Vision", media_id=file_id, file_name=name)
                 result = await self.ai.describe_image(
                     path, context=image_context, media_id=file_id, file_name=name,
@@ -2395,6 +2396,20 @@ class ProcessingPipelineMixin:
                 "target_groups": min(20, max(1, total // 10)),
                 "minimum_files_per_group": minimum_group_size,
             }
+            # Keep the entire catalog statistics packet small enough for a 4K model context.
+            statistics_json = json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
+            for key in (
+                "transcript_examples",
+                "ocr_examples",
+                "top_text_keywords",
+                "top_themes",
+                "top_tags",
+                "folders",
+                "evidence_based_categories",
+            ):
+                while len(statistics_json) > 6500 and statistics.get(key):
+                    statistics[key].pop()
+                    statistics_json = json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
             prompt = (
                 "Ты архитектор смысловой структуры личного медиаархива. Пиши строго на русском языке. "
                 "Создай компактные, массовые и "
@@ -2409,7 +2424,7 @@ class ProcessingPipelineMixin:
                 "name, description, keywords (5–12 коротких фраз, подтверждённых статистикой), "
                 "threshold (0.25–0.75), estimated_count (целое число, только оценка). "
                 "Верни только JSON вида {\"groups\":[...]}.\n"
-                + json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
+                + statistics_json[:6500]
             )
 
             stream_media_id = f"archive-groups:{scope_key}"
