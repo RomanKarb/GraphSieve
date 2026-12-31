@@ -275,60 +275,7 @@ function AppShell(){
     }).catch(()=>{});
     return()=>{alive=false};
   },[user?.id,user?.role]);
-  useEffect(()=>{
-    if(!user||!['owner','admin'].includes(user.role)||updateFlow.status!=='installing')return;
-    let active=true;
-    let timer:number|undefined;
-    const poll=async()=>{
-      try{
-        const value=await api.updateSettings();
-        if(!active)return;
-        const expectedAttempt=updateFlowRef.current.attemptId;
-        const progress=value?.update_progress;
-        const result=value?.last_update;
-        const progressAttempt=String(progress?.attempt_id||'');
-        const resultAttempt=String(result?.attempt_id||'');
-        if(expectedAttempt==='pending'){
-          // The POST response will provide the attempt ID; never consume an older run.
-        }else if(
-          (progressAttempt&&expectedAttempt&&progressAttempt!==expectedAttempt)
-          ||(resultAttempt&&expectedAttempt&&resultAttempt!==expectedAttempt)
-        ){
-          // An event from another attempt cannot dismiss this update overlay.
-        }else{
-          if(progress&&progressAttempt&&progressAttempt===expectedAttempt&&['installing','rolling_back'].includes(String(progress.status||''))){
-            const current=updateFlowRef.current;
-            const next={...current,progress,statusWs:value.update_status_ws||current.statusWs||null,message:progress.message||current.message};
-            setUpdateFlow(next);updateFlowRef.current=next;
-          }
-          if(result?.status==='completed'){
-            if(String(value.current_version)===String(result.installed_version||result.version))showUpdateCompleted(result);
-            else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но установленная версия не совпадает с версией релиза.'});
-            return;
-          }else if(result?.status==='restored'){
-            showUpdateRestored(result);
-            return;
-          }else if(result?.status==='rolled_back'||result?.status==='failed'){
-            showUpdateFailure(result);
-            return;
-          }else if(progressAttempt===expectedAttempt&&progress?.status==='failed'){
-            showUpdateFailure({
-              ...progress,
-              version:progress.version||updateFlowRef.current.version,
-              installed_version:progress.installed_version||value.current_version,
-              attempted_version:progress.version||updateFlowRef.current.version,
-              message:progress.message||'Updater сообщил об ошибке.',
-              rollback_completed:progress.rollback_completed===true,
-            });
-            return;
-          }
-        }
-      }catch{}
-      if(active)timer=window.setTimeout(poll,1200);
-    };
-    void poll();
-    return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer)};
-  },[user?.id,user?.role,updateFlow.status,updateFlow.attemptId]);
+
   const dismissRollbackOffer=async()=>{
     const offer=rollbackOffer;
     if(!offer)return;
@@ -683,7 +630,9 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     };
   },[flow.status,flow.attemptId,socketConfig?.port,socketConfig?.token,socketConfig?.path]);
   useEffect(()=>{
-    if(flow.status!=='installing')return;
+    // The dedicated updater WebSocket is the primary progress source.
+    // REST is only a reconnect fallback while that socket is unavailable.
+    if(flow.status!=='installing'||socketConnected)return;
     let disposed=false;
     let timer:number|undefined;
     const poll=async()=>{
@@ -696,7 +645,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           onProgress?.(latest);
         }
       }catch{}
-      if(!disposed)timer=window.setTimeout(poll,socketConnected?6000:1400);
+      if(!disposed)timer=window.setTimeout(poll,1400);
     };
     void poll();
     return()=>{
