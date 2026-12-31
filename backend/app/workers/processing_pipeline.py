@@ -142,7 +142,6 @@ class ProcessingPipelineMixin:
         stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         label = stage_label or default_label
         job = db.get(Job, job_id)
-        completed_stage_samples = []
         def finish_record(record):
             if record and record.status in {"pending", "processing"} and record.started_at:
                 elapsed = max(0.0, (now - record.started_at).total_seconds())
