@@ -648,14 +648,14 @@ def show_notification(
         os.environ.setdefault("ROSH_SERVICE_DIR", str(service_dir.resolve()))
         from app.services.system_notifications import (
             get_notification_settings,
-            get_notification_preferences_path,
+            notification_preferences_path,
             notify_update_completed,
         )
         if not get_notification_settings().get("enabled", False):
             log_line(log, "Windows update notification skipped: global Windows notifications are disabled")
             return
 
-        preferences_path = get_notification_preferences_path()
+        preferences_path = notification_preferences_path()
         notification_status = notify_update_completed(version, attempt_id)
         if notification_status == "shown":
             log_line(log, f"Native Windows update notification submitted successfully for version {version}.")
