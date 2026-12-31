@@ -239,6 +239,58 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
         self.assertLess(group_merges[1], commit_index)
         self.assertEqual(statements[commit_index], "COMMIT")
 
+    def test_write_conflict_stops_after_three_attempts(self):
+        class AlwaysConflictingConnection(_FakeConnection):
+            def __init__(self, database):
+                super().__init__(database)
+                self.conflicts = 0
+
+            def execute(self, statement, parameters=None):
+                self.statements.append((statement, parameters))
+                if "MERGE (g:GroupNode" in statement:
+                    self.conflicts += 1
+                    raise RuntimeError("Write-write conflict of updating the same row")
+                return _EmptyResult()
+
+        graph = GraphStore()
+        connection = AlwaysConflictingConnection(None)
+        graph.conn = connection
+        with patch("app.services.stores.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "Write-write conflict"):
+                graph.add_group_link(41, 5, "Retries exhausted")
+
+        self.assertEqual(connection.conflicts, 3)
+        self.assertEqual(
+            [statement for statement, _params in connection.statements].count("BEGIN TRANSACTION"),
+            3,
+        )
+        self.assertEqual(
+            [statement for statement, _params in connection.statements].count("ROLLBACK"),
+            3,
+        )
+        self.assertEqual(sleep.call_count, 2)
+        for call in sleep.call_args_list:
+            self.assertGreaterEqual(call.args[0], 0.05)
+            self.assertLessEqual(call.args[0], 0.15)
+
+    def test_stage_seven_calls_one_atomic_graph_batch(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "workers"
+            / "processing_pipeline.py"
+        ).read_text(encoding="utf-8")
+        process_start = source.index("    async def process(")
+        graph_start = source.index("self.graph.add_processed_media(", process_start)
+        graph_end = source.index("except Exception as exc:", graph_start)
+        graph_block = source[graph_start:graph_end]
+        self.assertIn("media_fields={", graph_block)
+        self.assertIn("group_links=group_links", graph_block)
+        self.assertIn("multimodal_fields={", graph_block)
+        self.assertIn("transcript_segments=transcript_segments", graph_block)
+        self.assertNotIn("with self.graph.transaction():", graph_block)
+
+
     def test_writes_across_graph_store_instances_share_the_global_lock(self):
         import threading
 
