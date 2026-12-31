@@ -4074,6 +4074,12 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     if previous_auto_fill != bool(settings.auto_fill_groups):
         _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
     save_config()
+    if not settings.enable_siglip:
+        try:
+            from app.services.siglip import siglip_encoder
+            siglip_encoder.unload()
+        except Exception:
+            logger.warning("Could not release SigLIP resources after disable", exc_info=True)
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
@@ -5207,6 +5213,9 @@ def modules_update(module_id: str, payload: dict):
     try:
         result=module_registry.update(module_id, payload)
         if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
+        if module_id=='siglip' and payload.get('enabled') is False:
+            from app.services.siglip import siglip_encoder
+            siglip_encoder.unload()
         return result
     except ValueError as exc: raise HTTPException(400, str(exc))
 
