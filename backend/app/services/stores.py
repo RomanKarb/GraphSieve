@@ -863,34 +863,35 @@ class GraphStore:
         for offset in range(0, len(ids), size):
             batch = ids[offset:offset + size]
             for query, key in queries:
-                result = self._execute(query, {"ids": batch})
-                while result.has_next():
-                    row = result.get_next()
-                    if not row or row[0] is None:
-                        continue
-                    media_id = str(row[0])
-                    target = context.get(media_id)
-                    if target is None:
-                        continue
-                    if key == "locations":
-                        item = {
-                            "country": str(row[1] or ""),
-                            "region": str(row[2] or ""),
-                            "city": str(row[3] or ""),
-                            "label": str(row[4] or ""),
-                            "lat": row[5],
-                            "lon": row[6],
-                        }
-                        if item not in target[key]:
-                            target[key].append(item)
-                    elif key == "places":
-                        item = {"lat": row[1], "lon": row[2]}
-                        if item not in target[key]:
-                            target[key].append(item)
-                    else:
-                        value = str(row[1] or "").strip()
-                        if value and value not in target[key]:
-                            target[key].append(value)
+                with _GRAPH_WRITE_LOCK, self._lock:
+                    result = self._execute(query, {"ids": batch})
+                    while result.has_next():
+                        row = result.get_next()
+                        if not row or row[0] is None:
+                            continue
+                        media_id = str(row[0])
+                        target = context.get(media_id)
+                        if target is None:
+                            continue
+                        if key == "locations":
+                            item = {
+                                "country": str(row[1] or ""),
+                                "region": str(row[2] or ""),
+                                "city": str(row[3] or ""),
+                                "label": str(row[4] or ""),
+                                "lat": row[5],
+                                "lon": row[6],
+                            }
+                            if item not in target[key]:
+                                target[key].append(item)
+                        elif key == "places":
+                            item = {"lat": row[1], "lon": row[2]}
+                            if item not in target[key]:
+                                target[key].append(item)
+                        else:
+                            value = str(row[1] or "").strip()
+                            if value and value not in target[key]:
+                                target[key].append(value)
         return context
 
     @_serialized_graph_write
