@@ -63,11 +63,20 @@ def visual_threshold_from_sensitivity(sensitivity: int) -> float:
     return round(0.94 - value * 0.0015, 3)
 
 
-def _hash_blocks(value: int, block_bits: int = 2) -> Iterable[tuple[int, int]]:
-    mask = (1 << block_bits) - 1
-    count = 64 // block_bits
-    for index in range(count):
-        yield index, (value >> (index * block_bits)) & mask
+def _hash_blocks(value: int, partitions: int = 17) -> Iterable[tuple[int, int, int]]:
+    """Partition 64 bits into 17 disjoint blocks for a Hamming<=16 guarantee.
+
+    If two 64-bit hashes differ in at most 16 bit positions, at least one of
+    these 17 disjoint blocks is identical (pigeonhole principle).
+    """
+    partitions = max(1, min(64, int(partitions)))
+    base, remainder = divmod(64, partitions)
+    offset = 0
+    for index in range(partitions):
+        width = base + (1 if index < remainder else 0)
+        mask = (1 << width) - 1
+        yield index, width, (value >> offset) & mask
+        offset += width
 
 
 def perceptual_duplicate_groups(
@@ -78,9 +87,9 @@ def perceptual_duplicate_groups(
 ) -> tuple[list[dict[str, Any]], int, bool]:
     """Build near-duplicate components using pHash/dHash LSH, then exact Hamming checks.
 
-    Each candidate is generated from shared 2-bit blocks in either pHash or dHash.
-    A pair whose distance is <=16 bits in either 64-bit hash shares at least one
-    unchanged block often; candidate work is hard-bounded for pathological archives.
+    Each candidate is generated from shared 17-way disjoint partitions in either
+    pHash or dHash. If either 64-bit hash has Hamming distance <=16, the pair
+    must share at least one unchanged partition. Candidate work is hard-bounded.
     """
     from app.services.similarity import parse_perceptual_hash, perceptual_hash_distances
 
@@ -97,8 +106,8 @@ def perceptual_duplicate_groups(
         for label, value in (("p", phash), ("d", dhash)):
             if value is None:
                 continue
-            for block_index, block_value in _hash_blocks(value):
-                buckets[(label, block_index, block_value)].append(index)
+            for block_index, block_width, block_value in _hash_blocks(value):
+                buckets[(label, block_index, block_width, block_value)].append(index)
 
     candidate_pairs: set[tuple[int, int]] = set()
     truncated = False
