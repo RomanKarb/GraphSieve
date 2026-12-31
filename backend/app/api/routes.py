@@ -5105,8 +5105,36 @@ def restart_catalog_from_stage(
         stage_index = int(payload.get("stage_index", 0))
     except (TypeError, ValueError):
         stage_index = 0
-    if stage_index < 1 or stage_index > 8:
-        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 8.")
+    if stage_index < 1 or stage_index > 9:
+        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 9.")
+
+    if stage_index == 9:
+        grouping_scopes = archive_grouping_catalog_scopes(db, catalog_id)
+        scope_keys = []
+        for grouping_scope in grouping_scopes:
+            scope_key = archive_grouping_scope_key(grouping_scope)
+            scope_keys.append(scope_key)
+            state = db.get(ArchiveGroupingState, scope_key)
+            if state is None:
+                state = ArchiveGroupingState(scope_key=scope_key, catalog_id=grouping_scope)
+                db.add(state)
+            state.catalog_id = grouping_scope
+            state.force_requested = True
+            state.status = "queued"
+            state.progress = 0
+            state.error = "Перезапуск финального этапа ИИ-альбомов запрошен пользователем."
+        db.commit()
+        try:
+            processor.start()
+        except RuntimeError:
+            logger.warning("Stage-9 album rebuild was queued but the processor loop is not bound yet.")
+        return {
+            "ok": True,
+            "catalog_id": catalog_id,
+            "stage_index": 9,
+            "queued": len(scope_keys),
+            "message": "Финальная генерация альбомов поставлена в очередь. Она начнётся только после повторной проверки готовности этапов 1–8.",
+        }
 
     if stage_index == 8:
         scope_filter = catalog_path_filter(db, catalog_id)
