@@ -2447,7 +2447,7 @@ class ProcessingPipelineMixin:
                     error=f"Для макро-альбомов нужно минимум 15 файлов; найдено {len(rows)}.",
                     last_success_at=datetime.utcnow(),
                 )
-                return {"status": "empty", "groups": 0, "files": len(rows), "signature": signature}
+                return {"status": "empty", "groups": len(existing_groups), "files": len(rows), "signature": signature}
 
             file_ids = [int(row.id) for row in rows]
             if not getattr(self.vectors, "client", None):
@@ -2539,7 +2539,7 @@ class ProcessingPipelineMixin:
                     error="Не удалось сформировать ни одного макро-кластера минимального размера.",
                     last_success_at=datetime.utcnow(),
                 )
-                return {"status": "empty", "groups": 0, "files": len(ordered_ids), "signature": signature}
+                return {"status": "empty", "groups": len(existing_groups), "files": len(ordered_ids), "signature": signature}
 
             update_state(
                 progress=22, total_vectors=len(ordered_ids), processed_vectors=len(ordered_ids),
@@ -2902,7 +2902,7 @@ class ProcessingPipelineMixin:
                     error="Ollama не нашла достаточно сильных тем; ранее созданные альбомы сохранены.",
                     last_success_at=datetime.utcnow(),
                 )
-                return {"status": "empty", "groups": 0, "files": len(ordered_ids),
+                return {"status": "empty", "groups": len(existing_groups), "files": len(ordered_ids),
                         "clusters": len(dossiers), "signature": signature}
 
             plans = []
@@ -2938,7 +2938,7 @@ class ProcessingPipelineMixin:
                     last_success_at=datetime.utcnow(),
                 )
                 return {
-                    "status": "empty", "groups": len(protected_groups),
+                    "status": "empty", "groups": len(existing_groups),
                     "files": len(ordered_ids), "clusters": len(dossiers),
                     "signature": signature,
                 }
