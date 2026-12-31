@@ -105,7 +105,12 @@ def migrate_existing_database():
             'nsfw_category': "VARCHAR(40) DEFAULT 'unknown'", 'ai_media_type': "VARCHAR(80) DEFAULT ''",
             'location_country': "VARCHAR(120) DEFAULT ''", 'location_region': "VARCHAR(160) DEFAULT ''",
             'location_city': "VARCHAR(160) DEFAULT ''", 'location_label': "VARCHAR(255) DEFAULT ''", 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
-        'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
+        'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'is_user_modified': 'BOOLEAN DEFAULT 0', 'is_pinned': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
+        'archive_grouping_states': {
+            'progress': 'INTEGER DEFAULT 0', 'total_vectors': 'INTEGER DEFAULT 0',
+            'processed_vectors': 'INTEGER DEFAULT 0', 'group_count': 'INTEGER DEFAULT 0',
+            'cluster_count': 'INTEGER DEFAULT 0',
+        },
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
         'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'feature_model': "VARCHAR(100) DEFAULT ''", 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'face_profiles': {'is_single_passerby': 'BOOLEAN DEFAULT 0'},
