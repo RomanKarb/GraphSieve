@@ -11,7 +11,10 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
-from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
+from app.services.ai import (
+    OllamaService, normalize_ollama_model_name, ollama_model_matches,
+    ollama_error_message, safe_json_loads, ensure_list_of_str, ensure_str,
+)
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
 from app.services.watcher import watcher
@@ -343,9 +346,14 @@ def media_dict(f, adult_state: str = "safe"):
     if timeline_date is None:
         timeline_date=f.created_at
         if timeline_date is not None: timeline_source='imported_at'
+    audio_features = safe_json_loads(getattr(f, "audio_features", "{}"), {})
+    if not isinstance(audio_features, dict):
+        audio_features = {}
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
-        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
-        "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
+        "status":f.status,"stage":f.stage,"progress":f.progress,"analysis_quality":ensure_str(getattr(f, "analysis_quality", "complete"), max_length=24) or "complete",
+        "analysis_error":ensure_str(getattr(f, "analysis_error", ""), max_length=4000),
+        "description":f.description,"transcript":f.transcript,
+        "ocr_text":f.ocr_text,"tags":ensure_list_of_str(safe_json_loads(f.tags, [])),"objects":ensure_list_of_str(safe_json_loads(f.objects, [])),"scene":f.scene,
         "nsfw_nudenet_score":float(getattr(f,"nsfw_nudenet_score",0) or 0),
         "nsfw_llm_score":float(getattr(f,"nsfw_llm_score",0) or 0),
         "nsfw_final_score":float(getattr(f,"nsfw_final_score",0) or 0),
@@ -370,7 +378,7 @@ def media_dict(f, adult_state: str = "safe"):
         "audio_sample_rate":int(getattr(f,"audio_sample_rate",0) or 0),
         "audio_bitrate":int(getattr(f,"audio_bitrate",0) or 0),
         "audio_has_vocals":bool(getattr(f,"audio_has_vocals",False)),
-        "audio_features":json.loads(getattr(f,"audio_features","{}") or "{}"),
+        "audio_features":audio_features,
         "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
         "thumbnail_url":f'/api/media/{f.id}/preview' if f.media_type in ('image','audio') else f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
