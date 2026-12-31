@@ -592,16 +592,27 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
+                faces = []
                 if settings.enable_face_detection:
-                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
-                    if face_status != "completed":
-                        logger.warning(
-                            "Face detection skipped for one video frame: media_id=%s timestamp=%s reason=%s",
-                            file_id, stamp, face_message, exc_info=True,
+                    try:
+                        faces, face_status, face_message = await asyncio.to_thread(
+                            detect_faces_detailed, path, media_id=file_id, frame_time=None
                         )
-                        continue
-                    video_faces.extend(detected)
-                    faces = []
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Face detection failed for still image; OCR and AI analysis will continue: media_id=%s file=%s",
+                            file_id, name,
+                        )
+                        faces = []
+                    else:
+                        if face_status != "completed":
+                            logger.warning(
+                                "Face detection skipped for still image; continuing with OCR and AI: media_id=%s reason=%s",
+                                file_id, face_message,
+                            )
+                            faces = []
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
