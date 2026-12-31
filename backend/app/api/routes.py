@@ -3272,6 +3272,18 @@ def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin)
     return {"ok":True}
 
 
+def _normalize_job_status_counts(raw_counts: dict[str, int]) -> dict[str, int]:
+    """Normalize legacy/retry statuses into the four stable dashboard buckets."""
+    values = {str(key): max(0, int(value or 0)) for key, value in (raw_counts or {}).items()}
+    return {
+        "queued": values.get("queued", 0) + values.get("retry_wait", 0),
+        "processing": values.get("processing", 0),
+        "completed": values.get("completed", 0),
+        "error": values.get("error", 0) + values.get("failed", 0),
+        "cancelled": values.get("cancelled", 0),
+    }
+
+
 @router.get('/jobs')
 def jobs(
     offset:int=Query(0,ge=0),
@@ -3284,7 +3296,7 @@ def jobs(
 ):
     # The dashboard describes the current state of each file, not its historical
     # retry records. Use only the newest Job row per media file for counts and pages.
-    allowed_statuses={None,'queued','processing','completed','error','cancelled'}
+    allowed_statuses={None,'queued','retry_wait','processing','completed','error','failed','cancelled'}
     if status_filter not in allowed_statuses:
         raise HTTPException(400,'Недопустимый фильтр статуса задачи.')
 
@@ -3320,16 +3332,21 @@ def jobs(
         else:
             base_query=base_query.where(False)
 
-    if status_filter:
+    if status_filter == "error":
+        base_query=base_query.where(Job.status.in_(("error", "failed")))
+    elif status_filter == "queued":
+        base_query=base_query.where(Job.status.in_(("queued", "retry_wait")))
+    elif status_filter:
         base_query=base_query.where(Job.status==status_filter)
     filtered_query=base_query.subquery()
     total=int(db.scalar(select(func.count()).select_from(filtered_query)) or 0)
-    counts={
+    raw_counts={
         str(status):int(count)
         for status,count in db.execute(
             select(filtered_query.c.status,func.count()).group_by(filtered_query.c.status)
         ).all()
     }
+    counts=_normalize_job_status_counts(raw_counts)
     output=[]
     rows=db.scalars(base_query.order_by(Job.id.desc()).offset(offset).limit(limit)).all()
     for job in rows:
