@@ -274,6 +274,46 @@ class ProcessingPipelineMixin:
             if current is None or int(record.stage_index) > int(current.stage_index):
                 failed_by_job[int(record.job_id)] = record
 
+        # Vision may deliberately return a durable partial result instead of
+        # raising. Once every file has reached stage 5+, batch those partials
+        # behind the same catalog-wide 50% circuit breaker before stage 5 starts.
+        partial_stage4_files = []
+        if target is not None and target >= 5:
+            partial_query = (
+                select(Job)
+                .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+                .join(MediaFile, Job.file_id == MediaFile.id)
+                .where(
+                    Job.status.in_(("queued", "processing")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.analysis_quality == "partial",
+                )
+            )
+            if scope is not None:
+                partial_query = partial_query.where(scope)
+            partial_jobs = db.scalars(partial_query.order_by(Job.id)).all()
+            partial_job_ids = [int(job.id) for job in partial_jobs]
+            partial_records = db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id.in_(partial_job_ids),
+                ProcessingStageRecord.stage_index == 4,
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+                ProcessingStageRecord.repair_attempts < 1,
+            )).all() if partial_job_ids else []
+            partial_record_ids = {int(record.job_id) for record in partial_records}
+            for partial_job in partial_jobs:
+                if int(partial_job.id) not in partial_record_ids:
+                    continue
+                partial_media = db.get(MediaFile, partial_job.file_id)
+                if partial_media:
+                    partial_stage4_files.append({
+                        "job_id": int(partial_job.id),
+                        "file_id": int(partial_job.file_id),
+                        "name": partial_media.name,
+                        "attempts": 0,
+                        "error": str(partial_media.analysis_error or "Vision/audio analysis returned partial metadata.")[:1200],
+                        "partial": True,
+                    })
+
         failures_by_stage = {}
         job_by_id = {int(job.id): job for job in failed_jobs}
         for job in failed_jobs:
@@ -323,6 +363,9 @@ class ProcessingPipelineMixin:
                  "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
                 for job, record in candidates
             ]
+            if failed_stage == 4 and partial_stage4_files:
+                known_file_ids = {int(item["file_id"]) for item in exhausted}
+                exhausted.extend(item for item in partial_stage4_files if int(item["file_id"]) not in known_file_ids)
             return {
                 "blocked": True,
                 "stage_index": failed_stage,
@@ -331,6 +374,18 @@ class ProcessingPipelineMixin:
                 "stage_by_job": stages,
                 "failed_files": exhausted,
                 "stage_label": f"Этап {failed_stage}/7: {len(exhausted)} файл(ов) исчерпали 3 попытки; запускаю recovery guard",
+            }
+
+        if partial_stage4_files:
+            return {
+                "blocked": True,
+                "partial_recovery": True,
+                "stage_index": 4,
+                "queued_ids": [],
+                "processing_ids": [],
+                "stage_by_job": stages,
+                "failed_files": partial_stage4_files,
+                "stage_label": f"Этап 4/7: {len(partial_stage4_files)} частичных результатов ожидают пакетного Chat-восстановления",
             }
 
         if not jobs:
