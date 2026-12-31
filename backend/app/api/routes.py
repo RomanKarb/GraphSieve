@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
+from app.services.archive_grouping import archive_grouping_scope_key
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -2347,6 +2348,52 @@ def groups(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
             "is_adult":bool(g.is_adult or any(token in (g.name + " " + g.description + " " + g.rules).casefold() for token in ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых"))),"adult_locked":state=='locked',"adult_access_mode":g.adult_access_mode,
             "is_auto_generated":bool(g.is_auto_generated)})
     return items
+
+
+@router.post('/groups/regenerate-ai')
+def request_ai_group_regeneration(
+    actor:User=Depends(require_admin),
+    db:Session=Depends(get_db),
+):
+    """Queue an explicit replacement of the AI-generated groups for the current scope."""
+    catalog_id = processing_scope.get_active_catalog_id()
+    if catalog_id is not None:
+        catalog = db.get(Catalog, int(catalog_id))
+        if not catalog:
+            raise HTTPException(404, "Выбранный каталог больше не существует.")
+        scope_label = catalog.name
+    else:
+        scope_label = "Вся библиотека"
+
+    scope_key = archive_grouping_scope_key(catalog_id)
+    state = db.get(ArchiveGroupingState, scope_key)
+    if state is None:
+        state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
+        db.add(state)
+    state.catalog_id = catalog_id
+    state.force_requested = True
+    state.status = "queued"
+    state.error = "Пользователь запросил принудительную пакетную генерацию групп."
+    db.commit()
+
+    # Start an idle worker without unpausing it. If processing is paused, the
+    # explicit request remains durable until the queue is resumed.
+    try:
+        processor.start()
+    except RuntimeError:
+        logger.warning("AI grouping request was saved but the processor loop is not bound yet.")
+
+    return {
+        "ok": True,
+        "queued": True,
+        "catalog_id": catalog_id,
+        "scope_key": scope_key,
+        "message": (
+            f"Перегенерация AI-групп для области «{scope_label}» поставлена в очередь. "
+            "Она начнётся после завершения этапа 4 текущего набора файлов; "
+            "предыдущие группы останутся доступны до успешной замены."
+        ),
+    }
 
 
 @router.post('/groups')
