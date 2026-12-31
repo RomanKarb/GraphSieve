@@ -2422,11 +2422,15 @@ class ProcessingPipelineMixin:
                         ).distinct()
                     ).all()
                 }
+                # Keep the last published album count visible while a new
+                # revision is being analysed or recovered.
+                state.group_count = len(existing_groups)
+                db.commit()
 
             if len(rows) < 15:
                 update_state(
                     status="empty", progress=100, total_vectors=0, processed_vectors=0,
-                    group_count=0, cluster_count=0,
+                    group_count=len(existing_groups), cluster_count=0,
                     error=f"Для макро-альбомов нужно минимум 15 файлов; найдено {len(rows)}.",
                     last_success_at=datetime.utcnow(),
                 )
@@ -2518,7 +2522,7 @@ class ProcessingPipelineMixin:
             if not clusters:
                 update_state(
                     status="empty", progress=100, total_vectors=len(ordered_ids),
-                    processed_vectors=len(ordered_ids), group_count=0, cluster_count=0,
+                    processed_vectors=len(ordered_ids), group_count=len(existing_groups), cluster_count=0,
                     error="Не удалось сформировать ни одного макро-кластера минимального размера.",
                     last_success_at=datetime.utcnow(),
                 )
@@ -2832,7 +2836,7 @@ class ProcessingPipelineMixin:
                 # A weak LLM result must never erase the last usable albums.
                 update_state(
                     status="empty", progress=100, total_vectors=len(ordered_ids),
-                    processed_vectors=len(ordered_ids), group_count=0,
+                    processed_vectors=len(ordered_ids), group_count=len(existing_groups),
                     cluster_count=len(dossiers),
                     error="Ollama не нашла достаточно сильных тем; ранее созданные альбомы сохранены.",
                     last_success_at=datetime.utcnow(),
@@ -2868,7 +2872,7 @@ class ProcessingPipelineMixin:
                 update_state(
                     status="empty", progress=100,
                     total_vectors=len(ordered_ids), processed_vectors=len(ordered_ids),
-                    group_count=len(protected_groups), cluster_count=len(dossiers),
+                    group_count=len(existing_groups), cluster_count=len(dossiers),
                     error="После защиты пользовательских альбомов не осталось достаточно крупных групп; прежние альбомы сохранены.",
                     last_success_at=datetime.utcnow(),
                 )
