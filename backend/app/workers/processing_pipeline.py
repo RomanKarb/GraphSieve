@@ -2456,10 +2456,16 @@ class ProcessingPipelineMixin:
                         ),
                     )
 
+            missing_vector_count = len(file_ids) - len(vectors_by_id)
+            if missing_vector_count:
+                raise RuntimeError(
+                    f"В Qdrant отсутствуют векторы для {missing_vector_count} из {len(file_ids)} "
+                    "файлов выбранного архива. Проверь stage 6 и повтори индексацию до генерации альбомов."
+                )
             if len(vectors_by_id) < 15:
                 raise RuntimeError(
-                    f"В Qdrant найдено только {len(vectors_by_id)} векторов из {len(rows)} "
-                    "проиндексированных файлов; финальная генерация альбомов остановлена."
+                    f"Для генерации макро-альбомов нужно не менее 15 векторов; "
+                    f"в Qdrant подтверждено только {len(vectors_by_id)}."
                 )
 
             ordered_ids = sorted(vectors_by_id)
