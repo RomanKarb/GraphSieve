@@ -57,7 +57,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const ollamaMediaIdRef=useRef<number|string|null>(null);
  const ollamaCurrentFileKeyRef=useRef('');
  const ollamaStartedRef=useRef<number|null>(null);
- const ollamaFullOpenRef=useRef(false);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
   const onOllamaEvent=(event:Event)=>{
@@ -331,10 +330,10 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  useEffect(()=>{
   if(!currentFileKey)return;
   if(ollamaCurrentFileKeyRef.current&&ollamaCurrentFileKeyRef.current!==currentFileKey){
+   // Keep the full-output dialog open across file changes.
+   // Only the user closing it (X or backdrop click) may dismiss it.
    setOllamaTail('');
    setOllamaFullOutput('');
-   setOllamaFullOpen(false);
-   ollamaFullOpenRef.current=false;
   }
   ollamaCurrentFileKeyRef.current=currentFileKey;
  },[currentFileKey]);
@@ -510,13 +509,13 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
      </div>
     </div>
     <div className="ollama-token-tail"><span>OLLAMA</span><code>{ollamaTail||'Ожидаю токены текущего файла…'}</code></div>
-    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=true;setOllamaFullOpen(true)}}><Terminal size={14}/> Полный вывод ИИ</button></div>
+    <div className="ollama-live-actions"><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(true)}><Terminal size={14}/> Полный вывод ИИ</button></div>
 
    </div>}
     {ollamaFullOpen&&typeof document!=='undefined'&&document.body&&createPortal(
-     <div className="ollama-output-backdrop" onMouseDown={e=>{try{if(e.target===e.currentTarget){ollamaFullOpenRef.current=false;setOllamaFullOpen(false)}}catch(error){console.error('GraphSieve: failed to close AI output dialog',error)}}}>
+     <div className="ollama-output-backdrop" onClick={e=>{if(e.target===e.currentTarget)setOllamaFullOpen(false)}}>
       <section className="ollama-output-modal" role="dialog" aria-modal="true" aria-label="Полный вывод ИИ">
-       <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current?.name||'Текущий файл'} · поток хранится в памяти страницы</small></div><button type="button" className="subtle-btn" onClick={()=>{ollamaFullOpenRef.current=false;setOllamaFullOpen(false)}}><X size={15}/> Закрыть</button></header>
+       <header><div><b>Полный вывод ИИ</b><small>{ollamaFileName||current?.name||'Текущий файл'} · поток хранится в памяти страницы</small></div><button type="button" className="subtle-btn" onClick={()=>setOllamaFullOpen(false)}><X size={15}/> Закрыть</button></header>
        <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
       </section>
      </div>,document.body)}
