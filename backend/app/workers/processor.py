@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
@@ -22,6 +22,7 @@ AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
+from app.services.archive_grouping import archive_grouping_scope_key
 class Processor(ProcessingPipelineMixin):
     def __init__(self):
         self.paused = False
@@ -42,6 +43,7 @@ class Processor(ProcessingPipelineMixin):
         self.ollama_preflight_at = 0.0
         self.cancelled_job_ids: set[int] = set()
         self._last_logged_catalog_stage: tuple[int | None, int] | None = None
+        self._last_archive_grouping_gate: str | None = None
 
     def bind_loop(self, loop):
         """Remember FastAPI's loop so sync endpoints can safely enqueue work."""
@@ -328,6 +330,87 @@ class Processor(ProcessingPipelineMixin):
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
+                # Run exactly one archive-level grouping batch after all active files
+                # have crossed stage 4. File-by-file stage 5 remains local-only.
+                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
+                scope_key = archive_grouping_scope_key(active_catalog_id)
+                with SessionLocal() as grouping_state_db:
+                    grouping_state = grouping_state_db.get(ArchiveGroupingState, scope_key)
+                    force_grouping = bool(grouping_state and grouping_state.force_requested)
+
+                if stage_target != 5:
+                    self._last_archive_grouping_gate = None
+
+                run_grouping_batch = (
+                    force_grouping and (stage_barrier is None or stage_target == 5)
+                ) or (
+                    stage_barrier is not None
+                    and stage_target == 5
+                    and bool(settings.auto_create_groups)
+                    and self._last_archive_grouping_gate != scope_key
+                )
+                if run_grouping_batch:
+                    allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(
+                        low_resource_mode=settings.low_resource_mode
+                    )
+                    if not allowed and settings.pause_heavy_on_pressure:
+                        self.current = {
+                            "stage": "waiting_for_resources",
+                            "stage_index": 5,
+                            "stage_total": 8,
+                            "progress": 0,
+                            "resources": resource_state,
+                            "stage_label": "Ожидание ресурсов перед пакетной генерацией AI-групп",
+                            "catalog_id": active_catalog_id,
+                        }
+                        await asyncio.sleep(wait_seconds)
+                        continue
+
+                    with SessionLocal() as grouping_label_db:
+                        grouping_catalog = (
+                            grouping_label_db.get(Catalog, active_catalog_id)
+                            if active_catalog_id is not None else None
+                        )
+                        grouping_label = (
+                            f"каталог «{grouping_catalog.name}»"
+                            if grouping_catalog else "вся библиотека"
+                        )
+                    self.current = {
+                        "stage": "archive_grouping_batch",
+                        "stage_index": 5,
+                        "stage_total": 8,
+                        "progress": 0,
+                        "stage_label": f"Одна пакетная генерация тематических групп · {grouping_label}",
+                        "catalog_id": active_catalog_id,
+                    }
+                    grouping_result = await self._create_ai_groups(
+                        file_name=f"AI-группировка · {grouping_label}",
+                        catalog_id=active_catalog_id,
+                        force=force_grouping,
+                    )
+                    # Resource waits are the only non-terminal result. Keep the
+                    # gate open so this one batch can resume after memory pressure.
+                    if grouping_result.get("status") == "waiting_resources":
+                        await asyncio.sleep(1.0)
+                        continue
+                    self._last_archive_grouping_gate = scope_key
+                    if grouping_result.get("status") == "failed":
+                        logger.error(
+                            "Archive grouping batch failed; per-file stage 5 continues locally: %s",
+                            grouping_result.get("error", ""),
+                        )
+                    if stage_barrier:
+                        self.current = {
+                            "stage": "stage_queue_wait",
+                            "stage_index": stage_target,
+                            "stage_total": 8,
+                            "progress": 0,
+                            "stage_label": "Пакетная группировка завершена; продолжаю файлы каталога",
+                            "catalog_id": active_catalog_id,
+                        }
+                    else:
+                        self.current = None
+
                 # Terminal errors belong to individual files, not the catalog gate.
                 if stage_barrier and stage_barrier["processing_ids"] and not stage_barrier["queued_ids"]:
                     self.current = {
@@ -339,7 +422,6 @@ class Processor(ProcessingPipelineMixin):
                     }
                     await asyncio.sleep(1.0)
                     continue
-                stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
                 if stage_barrier:
                     stage_log_signature = (active_catalog_id, stage_target)
                     if stage_log_signature != self._last_logged_catalog_stage:
@@ -397,7 +479,6 @@ class Processor(ProcessingPipelineMixin):
                         continue
                 needs_model_resources = (
                     stage_target == 4
-                    or (stage_target == 5 and settings.auto_create_groups)
                     or stage_target == 6
                 )
                 if needs_model_resources:
