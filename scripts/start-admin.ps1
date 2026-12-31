@@ -14,6 +14,66 @@ function Stop-WithMessage {
     exit 1
 }
 
+function Show-UpdateRecoveryError {
+    param(
+        [string]$ProjectRoot,
+        [string]$ServiceDir,
+        [string]$FallbackMessage
+    )
+    $installedVersion = 'unknown'
+    $attemptedVersion = 'unknown'
+    $serverVersion = 'unknown'
+    $backupPath = Join-Path $ProjectRoot '.runtime\updates\last-known-good'
+    try {
+        $manifest = Get-Content -LiteralPath (Join-Path $ProjectRoot 'version.json') -Raw | ConvertFrom-Json
+        $installedVersion = [string]$manifest.version
+    } catch {}
+    try {
+        $transaction = Get-Content -LiteralPath (Join-Path $ServiceDir 'update-transaction.json') -Raw | ConvertFrom-Json
+        if ($transaction.version) { $attemptedVersion = [string]$transaction.version }
+        if ($transaction.snapshot.server_version) { $serverVersion = [string]$transaction.snapshot.server_version }
+    } catch {}
+    try {
+        $recovery = Get-Content -LiteralPath (Join-Path $backupPath 'recovery.json') -Raw | ConvertFrom-Json
+        if ($recovery.attempted_version) { $attemptedVersion = [string]$recovery.attempted_version }
+        if ($recovery.server_version) { $serverVersion = [string]$recovery.server_version }
+        if ($recovery.previous_version) { $backupPath = [string]$recovery.snapshot }
+    } catch {}
+    $logPath = Join-Path $ServiceDir 'service.log'
+    $logTail = @()
+    try { $logTail = @(Get-Content -LiteralPath $logPath -Tail 28 -ErrorAction Stop) } catch {}
+    if ($logTail.Count -eq 0) { $logTail = @('Журнал службы недоступен. Полный путь: ' + $logPath) }
+    $message = @(
+        'Не удалось безопасно завершить установку обновления GraphSieve.'
+        ''
+        ('Установленная версия: ' + $installedVersion)
+        ('Пытались установить: ' + $attemptedVersion)
+        ('Версия GitHub: ' + $serverVersion)
+        ('Резервная копия: ' + $backupPath)
+        ''
+        'Последние строки журнала:'
+        ($logTail -join [Environment]::NewLine)
+        ''
+        'Что делать:'
+        '1. Не удаляй папку .runtime и резервную копию.'
+        '2. Проверь service.log и backend.log.'
+        '3. Не запускай новое обновление до восстановления рабочей версии.'
+        ''
+        $FallbackMessage
+    ) -join [Environment]::NewLine
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show(
+            $message,
+            'GraphSieve — ошибка установки обновления',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+    } catch {
+        Write-Host $message -ForegroundColor Red
+    }
+}
+
 try {
     $resolvedRoot = Resolve-Path -LiteralPath $ProjectRoot -ErrorAction Stop
     $ProjectRoot = [System.IO.Path]::GetFullPath($resolvedRoot.Path).TrimEnd([char[]]@('\', '/'))
@@ -209,6 +269,7 @@ if ($pendingHandoffs.Count -gt 0) {
         Write-Host 'Передача прервалась. Автоматически восстанавливаю сохранённую рабочую версию…' -ForegroundColor Yellow
         & $venvPython $handoffScript --project-root $ProjectRoot --service-dir $serviceDir --repair-snapshot
         if ($LASTEXITCODE -ne 0) {
+            Show-UpdateRecoveryError -ProjectRoot $ProjectRoot -ServiceDir $serviceDir -FallbackMessage 'Автоматический откат не завершился. Резервная копия сохранена; восстановление нужно продолжить после проверки журналов.'
             Stop-WithMessage 'Не удалось автоматически восстановить прерванное обновление. Резервная копия сохранена; смотри .runtime\service\service.log. Не удаляй .runtime.'
         }
         Write-Host 'Проверка восстановления завершена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
