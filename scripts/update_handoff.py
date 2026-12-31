@@ -719,6 +719,12 @@ def start_manager(root: Path, service_dir: Path, log):
     )
 
 
+def start_manager_after_supervision_cleanup(root: Path, service_dir: Path, log):
+    """Stop every leftover project watchdog/supervisor before claiming the manager lock."""
+    stop_update_supervision(service_dir, None, log)
+    return start_manager(root, service_dir, log)
+
+
 def _parse_utc_timestamp(value: str | None) -> float | None:
     try:
         if not value:
@@ -790,10 +796,25 @@ def manager_health_snapshot(state_file: Path) -> dict:
 
     api_ok = _loopback_http_ok(f"http://127.0.0.1:{api_port}/api/auth/status")
     frontend_ok = _loopback_http_ok(f"http://127.0.0.1:{client_port}/")
-    ready = bool(state.get("running")) and manager_alive and state_fresh and api_ok and frontend_ok
+    state_running = bool(state.get("running"))
+    state_stopping = bool(state.get("stopping"))
+    state_updating = bool(state.get("updating"))
+    # During Windows handoff the state file can briefly carry running=false while
+    # the successor has already claimed manager.pid and both HTTP services are up.
+    # Trust the verified process identity + fresh heartbeat + real HTTP health,
+    # while still rejecting an explicit stop/update transition.
+    ready = (
+        manager_alive
+        and state_fresh
+        and api_ok
+        and frontend_ok
+        and not state_stopping
+        and not state_updating
+    )
     detail = (
         f"manager_pid={manager_pid} manager_alive={manager_alive} manager.pid={pid_file_value} "
         f"state_age={state_age:.1f}s manager_identity={manager_identity} "
+        f"state_running={state_running} state_stopping={state_stopping} state_updating={state_updating} "
         f"api={'OK' if api_ok else 'DOWN'} frontend={'OK' if frontend_ok else 'DOWN'}"
     )
     snapshot.update({
@@ -801,6 +822,9 @@ def manager_health_snapshot(state_file: Path) -> dict:
         "manager_pid": manager_pid,
         "original_pid": state.get("handoff_parent_pid"),
         "state_fresh": state_fresh,
+        "state_running": state_running,
+        "state_stopping": state_stopping,
+        "state_updating": state_updating,
         "state_age_seconds": round(state_age, 1) if math.isfinite(state_age) else None,
         "manager_alive": manager_alive,
         "api_ok": api_ok,
@@ -813,7 +837,7 @@ def manager_health_snapshot(state_file: Path) -> dict:
 def wait_for_ready(
     proc: subprocess.Popen,
     state_file: Path,
-    timeout: float = 120.0,
+    timeout: float = 75.0,
     stable_seconds: float = 8.0,
     progress_callback=None,
     log=None,
@@ -1050,7 +1074,7 @@ def legacy_bootstrap(root: Path, service_dir: Path, old_pid: int, log) -> int:
         proc = None
         try:
             log_line(log, f"legacy bootstrap starting updated supervisor (attempt {attempt}/2)")
-            proc = start_manager(root, service_dir, log)
+            proc = start_manager_after_supervision_cleanup(root, service_dir, log)
             if wait_for_ready(proc, state_file, timeout=120.0):
                 log_line(log, f"legacy bootstrap completed; updated supervisor is healthy pid={proc.pid}")
                 return 0
@@ -1102,7 +1126,7 @@ def restore_last_good_handoff(
     if restored_version != target_version:
         raise RuntimeError(f"После восстановления version.json содержит {restored_version}, ожидалась {target_version}.")
     log_line(log, f"restored application files and dependencies for version {restored_version}; starting supervisor")
-    restored = start_manager(root, service_dir, log)
+    restored = start_manager_after_supervision_cleanup(root, service_dir, log)
     if not wait_for_ready(restored, state_file):
         kill_tree(restored, log)
         raise RuntimeError("Предыдущая версия восстановлена на диске, но её службы не прошли проверку запуска. Резервная копия сохранена.")
@@ -1247,8 +1271,23 @@ def main() -> int:
             )
             if not old_manager_exited:
                 raise RuntimeError("Old supervisor did not exit within 90 seconds; refusing to start a duplicate.")
+            report(
+                "stopping_stale_supervision",
+                "Очистка старых фоновых процессов",
+                "Останавливаю все оставшиеся watchdog и manager этой установки перед запуском новой версии…",
+                88,
+            )
+            run_with_progress_heartbeat(
+                service_dir,
+                attempt_id,
+                lambda: stop_update_supervision(service_dir, None, log),
+                status="installing",
+                phase="stopping_stale_supervision",
+                phase_label="Очистка старых фоновых процессов",
+                progress_percent=88,
+            )
             state_file = service_dir / "state.json"
-            log_line(log, f"starting updated supervisor for version {version}")
+            log_line(log, f"starting updated supervisor for version {version} after all old watchdogs/managers were stopped")
             report("starting_manager", "Запуск новой версии", f"Запускаю GraphSieve {version}…", 89)
             proc = None
             try:
