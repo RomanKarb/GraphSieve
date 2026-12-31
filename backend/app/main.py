@@ -285,7 +285,18 @@ def migrate_existing_database():
             conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
 
 migrate_existing_database()
-app = FastAPI(title='GraphSieve API', version='0.14.27', docs_url=None, redoc_url=None, openapi_url=None)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _installed_release_version() -> str:
+    try:
+        manifest = json.loads((PROJECT_ROOT / "version.json").read_text(encoding="utf-8"))
+        return str(manifest.get("version") or "unknown") if isinstance(manifest, dict) else "unknown"
+    except (OSError, ValueError, TypeError):
+        return "unknown"
+
+
+app = FastAPI(title='GraphSieve API', version=_installed_release_version(), docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'],
