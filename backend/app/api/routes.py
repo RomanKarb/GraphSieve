@@ -1998,6 +1998,10 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
     source=db.get(MediaFile,media_id)
     if not source or source.is_missing:
         raise HTTPException(404,'Материал не найден.')
+    session_id=_current_session(request)
+    source_state=media_adult_state(db,source,actor,session_id)
+    if source_state=='forbidden':
+        raise HTTPException(404,'Материал не найден.')
 
     # Exact Hamming scan remains the inexpensive first source. SigLIP adds
     # semantic visual similarity for related scenes, not just near-duplicates.
@@ -2045,7 +2049,7 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
     ranked=sorted(by_id.items(),key=lambda item:(-float(item[1]['similarity']),item[1]['distance'] if item[1]['distance'] is not None else 65))[:100]
     ids=[candidate_id for candidate_id,_scores in ranked]
     rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
-    rows_by_id={row.id:row for row in rows}; session_id=_current_session(request); matches=[]
+    rows_by_id={row.id:row for row in rows}; matches=[]
     for candidate_id,scores in ranked:
         item=rows_by_id.get(candidate_id)
         if item and media_adult_state(db,item,actor,session_id)!='forbidden':
@@ -2058,7 +2062,7 @@ def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:Us
     if not matches and not source.perceptual_hash and not siglip_scores:
         raise HTTPException(404,'Для файла ещё нет pHash или готового SigLIP-вектора. Дождись завершения индексации.')
     return {
-        'source':media_dict(source,media_adult_state(db,source,actor,session_id)),
+        'source':media_dict(source,source_state),
         'matches':matches,'threshold':threshold,
         'candidate_count':len(hash_rows)+len(siglip_scores),
         'visual_index_enabled':bool(siglip_scores),
