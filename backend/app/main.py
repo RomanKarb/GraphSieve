@@ -30,6 +30,7 @@ from app.workers.nude_worker import nude_worker
 from app.workers.face_worker import face_worker
 from app.services.realtime import hub
 from app.services.modules import module_registry
+from app.services.metadata import media_type_for_extension, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
 
 # Application logs must reach the same file exposed by /system/logs even when
 # Uvicorn is launched outside service.py (where stderr redirection is absent).
@@ -561,42 +562,132 @@ async def context_import(request: Request):
             raise HTTPException(403, 'Интеграция Проводника доступна только с этого компьютера.')
     except ValueError:
         raise HTTPException(403, 'Интеграция Проводника доступна только с этого компьютера.')
-    key_path = Path(__file__).resolve().parents[2] / '.runtime' / 'service' / 'context-menu.key'
-    try: expected = key_path.read_text(encoding='ascii').strip()
-    except OSError: raise HTTPException(503, 'Интеграция Проводника не настроена. Переустанови контекстное меню в настройках.')
-    if not expected or not hmac.compare_digest(expected, request.headers.get('x-rosh-context-key', '')):
-        raise HTTPException(401, 'Ключ интеграции Проводника недействителен.')
-    payload = await request.json(); paths = payload.get('paths') if isinstance(payload, dict) else None
-    if not isinstance(paths, list) or not paths: raise HTTPException(400, 'Проводник не передал выбранные файлы или каталоги.')
+    configured_service_dir = os.environ.get("ROSH_SERVICE_DIR")
+    service_dir = Path(configured_service_dir).expanduser().resolve() if configured_service_dir else (Path(__file__).resolve().parents[2] / ".runtime" / "service")
+    key_path = service_dir / "context-menu.key"
+    try:
+        expected = key_path.read_text(encoding="ascii").strip()
+    except OSError:
+        raise HTTPException(503, "Интеграция Проводника не настроена. Переустанови её в настройках GraphSieve.")
+    provided_key = request.headers.get("x-graphsieve-context-key") or request.headers.get("x-rosh-context-key", "")
+    if not expected or not hmac.compare_digest(expected, provided_key):
+        raise HTTPException(401, "Ключ интеграции GraphSieve недействителен.")
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "Некорректный JSON от интеграции Проводника.") from exc
+    paths = payload.get("paths") if isinstance(payload, dict) else None
+    if not isinstance(paths, list) or not paths:
+        raise HTTPException(400, "Проводник не передал выбранные файлы или каталоги.")
+
     from sqlalchemy import select
     from app.db.models import Catalog, MediaFile
     from app.services.watcher import watcher
     from app.workers.hash_worker import hash_worker
     from app.api.routes import _schedule_catalog_scan
-    allowed = {x.strip().lower() for x in settings.scan_extensions.split(',') if x.strip()}
-    dirs, files, errors = [], [], []
+
+    configured_extensions = {
+        item.strip().lower()
+        for item in settings.scan_extensions.split(",")
+        if item.strip()
+    }
+    supported_extensions = IMAGE_EXT | VIDEO_EXT | AUDIO_EXT
+    allowed = supported_extensions.intersection(configured_extensions) or supported_extensions
+    dirs: list[dict] = []
+    files: list[dict] = []
+    errors: list[dict] = []
+    skipped = 0
+
     with SessionLocal() as db:
         for raw in paths[:500]:
             try:
-                path = Path(str(raw).strip().strip('"')).expanduser()
+                raw_value = str(raw or "").strip().strip('"')
+                if not raw_value:
+                    errors.append({"path": str(raw), "error": "Пустой путь от Проводника"})
+                    continue
+                path = Path(raw_value).expanduser()
+                if not path.exists():
+                    errors.append({"path": raw_value, "error": "Путь не существует или недоступен"})
+                    continue
+
                 if path.is_dir():
-                    resolved = str(path.resolve()); item = db.scalar(select(Catalog).where(Catalog.path == resolved))
-                    if item is None:
-                        item = Catalog(path=resolved, name=path.name, recursive=True, watch=False); db.add(item); db.flush()
-                    item.scan_status = 'scanning'
-                    dirs.append({'id': item.id, 'path': resolved, 'name': item.name})
-                elif path.is_file() and path.suffix.lower() in allowed:
                     resolved = str(path.resolve())
-                    if db.scalar(select(MediaFile.id).where(MediaFile.path == resolved)): continue
-                    stat = path.stat(); kind = 'video' if path.suffix.lower() in {'.mp4','.mov','.mkv','.avi','.webm','.m4v','.3gp','.mts','.m2ts'} else 'image'
-                    media = MediaFile(path=resolved, name=path.name, extension=path.suffix.lower(), media_type=kind, size=stat.st_size, mtime=stat.st_mtime, status='queued')
-                    db.add(media); db.flush(); hash_worker.enqueue(db, media, queue_ai=bool(settings.auto_ai_analysis))
-                    files.append({'id': media.id, 'path': resolved, 'name': media.name, 'media_type': kind})
-                else: errors.append({'path': str(raw), 'error': 'Путь недоступен или формат не поддерживается'})
-            except Exception as exc: errors.append({'path': str(raw), 'error': str(exc)})
+                    item = db.scalar(select(Catalog).where(Catalog.path == resolved))
+                    if item is None:
+                        item = Catalog(
+                            path=resolved,
+                            name=path.name or resolved,
+                            recursive=True,
+                            watch=False,
+                        )
+                        db.add(item)
+                        db.flush()
+                    item.scan_status = "scanning"
+                    dirs.append({"id": item.id, "path": resolved, "name": item.name})
+                    continue
+
+                if not path.is_file():
+                    errors.append({"path": raw_value, "error": "Выбранный объект не является обычным файлом или каталогом"})
+                    continue
+
+                extension = path.suffix.lower()
+                media_type = media_type_for_extension(extension)
+                if extension not in allowed or media_type is None:
+                    errors.append({
+                        "path": raw_value,
+                        "error": f"Формат {extension or '(без расширения)'} не поддерживается импортом GraphSieve",
+                    })
+                    continue
+
+                resolved = str(path.resolve())
+                if db.scalar(select(MediaFile.id).where(MediaFile.path == resolved)):
+                    skipped += 1
+                    continue
+
+                stat_result = path.stat()
+                media = MediaFile(
+                    path=resolved,
+                    name=path.name,
+                    extension=extension,
+                    media_type=media_type,
+                    size=stat_result.st_size,
+                    mtime=stat_result.st_mtime,
+                    status="queued",
+                )
+                db.add(media)
+                db.flush()
+                hash_worker.enqueue(
+                    db,
+                    media,
+                    queue_ai=bool(settings.auto_ai_analysis),
+                )
+                files.append({
+                    "id": media.id,
+                    "path": resolved,
+                    "name": media.name,
+                    "media_type": media_type,
+                })
+            except Exception as exc:
+                logger.exception("Explorer import failed for path=%r", raw)
+                errors.append({"path": str(raw), "error": str(exc)[:800]})
+
         db.commit()
-    if files: hash_worker.wake()
-    for catalog in dirs: _schedule_catalog_scan(catalog['id'])
+
+    if files:
+        hash_worker.wake()
+    for catalog in dirs:
+        _schedule_catalog_scan(catalog["id"])
     watcher.refresh()
-    await hub.publish({'type':'library.changed','reason':'explorer-import','catalogs':dirs,'files':files})
-    return {'ok': True, 'catalogs': dirs, 'files': files, 'errors': errors}
+    await hub.publish({
+        "type": "library.changed",
+        "reason": "explorer-import",
+        "catalogs": dirs,
+        "files": files,
+    })
+    return {
+        "ok": True,
+        "catalogs": dirs,
+        "files": files,
+        "skipped": skipped,
+        "errors": errors,
+    }
