@@ -27,6 +27,14 @@ UPDATE_REQUEST = SERVICE_DIR / "update.request"
 UPDATE_MANIFEST = SERVICE_DIR / "update.json"
 
 
+def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if not use_windows_rules or python.name.lower() == "pythonw.exe":
+        return python
+    candidate = python.with_name("pythonw.exe")
+    return candidate if candidate.is_file() else python
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -329,11 +337,7 @@ def start_update_handoff(snapshot: dict, version: str, log) -> int:
         "old_manager_pid": os.getpid(),
         "created_at": utc_now(),
     })
-    python = Path(sys.executable)
-    if os.name == "nt" and python.name.lower() != "pythonw.exe":
-        windowless = python.with_name("pythonw.exe")
-        if windowless.is_file():
-            python = windowless
+    python = _windowless_interpreter(Path(sys.executable))
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(ROOT)
     env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
@@ -510,11 +514,7 @@ def serve() -> int:
 
         while True:
             if recovery_enabled() and (watchdog_process is None or watchdog_process.poll() is not None):
-                watchdog_python = python
-                if os.name == "nt":
-                    candidate_pythonw = python.with_name("pythonw.exe")
-                    if candidate_pythonw.is_file():
-                        watchdog_python = candidate_pythonw
+                watchdog_python = _windowless_interpreter(python)
                 watchdog_process = start_watchdog(watchdog_python, base_env, manager_log)
             stop_file.unlink(missing_ok=True)
             restart_file.unlink(missing_ok=True)
