@@ -1009,10 +1009,14 @@ def apply_available_update():
         request_marker = service_dir / "update.request"
         if request_marker.exists():
             raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
+        manifest_path = service_dir / "update.json"
+        temporary_manifest = service_dir / "update.json.tmp"
+        temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        temporary_manifest.replace(manifest_path)
         try:
+            # Exclusive create makes concurrent installation requests mutually exclusive.
             with request_marker.open("x", encoding="ascii") as marker:
                 marker.write("requested\n")
-            (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         except FileExistsError:
             raise HTTPException(409, "Обновление уже запрошено. Дождись завершения текущего процесса.")
         try:
