@@ -37,6 +37,7 @@ ADA_MODEL = {
 _lock = threading.RLock()
 _model = None
 _device = None
+_verified_signature = None
 _model_status = {
     "status": "missing", "progress": 0, "phase": "not_started",
     "downloaded_bytes": 0, "total_bytes": ADA_MODEL["size"], "error": "",
@@ -57,11 +58,18 @@ def _sha256(path: Path) -> str:
 
 def model_status() -> dict:
     path = model_path()
+    global _verified_signature
     installed = False
     actual_size = path.stat().st_size if path.is_file() else 0
     if path.is_file() and actual_size == ADA_MODEL["size"]:
         try:
-            installed = _sha256(path) == ADA_MODEL["sha256"]
+            stat = path.stat()
+            signature = (int(stat.st_size), int(stat.st_mtime_ns))
+            if _verified_signature == signature:
+                installed = True
+            else:
+                installed = _sha256(path) == ADA_MODEL["sha256"]
+                _verified_signature = signature if installed else None
         except OSError:
             installed = False
     result = dict(_model_status)
@@ -122,6 +130,8 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
             if actual_hash != ADA_MODEL["sha256"]:
                 raise ValueError(f"SHA-256 AdaFace не совпадает: {actual_hash}")
             temporary.replace(path)
+            stat = path.stat()
+            _verified_signature = (int(stat.st_size), int(stat.st_mtime_ns))
             _model_status.update({"status": "ready", "progress": 100, "phase": "ready", "downloaded_bytes": downloaded, "error": ""})
             if on_progress:
                 on_progress(dict(_model_status))
@@ -223,9 +233,17 @@ def _load_runtime():
         if unexpected:
             logger.debug("AdaFace ignored non-backbone checkpoint keys: %s", unexpected[:8])
         model.eval()
-        model.to(device)
-        if device.type == "cuda":
-            model.half()
+        try:
+            model.to(device)
+            if device.type == "cuda":
+                model.half()
+        except RuntimeError as exc:
+            if device.type != "cuda":
+                raise
+            logger.warning("AdaFace CUDA initialization failed; falling back to CPU: %s", exc)
+            torch.cuda.empty_cache()
+            device = torch.device("cpu")
+            model = model.float().to(device)
         _model, _device = model, device
         logger.info("AdaFace IR-101 loaded on %s.", device)
         return _model, _device
@@ -265,21 +283,36 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
             raise ValueError(f"AdaFace ожидает BGR-кроп 112×112×3, получено {image.shape}.")
         images.append(np.ascontiguousarray(image, dtype=np.uint8))
 
-    output: list[np.ndarray] = []
-    for offset in range(0, len(images), batch_size):
-        batch = np.stack(images[offset:offset + batch_size], axis=0)
-        tensor = torch.from_numpy(batch).to(device=device, dtype=torch.float32)
-        tensor = tensor.permute(0, 3, 1, 2).contiguous()
-        tensor = (tensor / 127.5) - 1.0  # official AdaFace preprocessing: BGR, mean/std=0.5
-        if device.type == "cuda":
-            tensor = tensor.half()
-        tta = torch.cat((tensor, torch.flip(tensor, dims=(3,))), dim=0)
-        with torch.no_grad():
-            features, _norms = model(tta)
-            original, flipped = features.chunk(2, dim=0)
-            averaged = torch.nn.functional.normalize((original.float() + flipped.float()) * 0.5, p=2, dim=1)
-        output.extend(_normalize_embedding(row.detach().cpu().numpy()) for row in averaged)
-        del tensor, tta, features, original, flipped, averaged
+    def run_batches(active_model, active_device, active_batch_size):
+        values: list[np.ndarray] = []
+        for offset in range(0, len(images), active_batch_size):
+            batch = np.stack(images[offset:offset + active_batch_size], axis=0)
+            tensor = torch.from_numpy(batch).to(device=active_device, dtype=torch.float32)
+            tensor = tensor.permute(0, 3, 1, 2).contiguous()
+            tensor = (tensor / 127.5) - 1.0  # official AdaFace preprocessing: BGR, mean/std=0.5
+            if active_device.type == "cuda":
+                tensor = tensor.half()
+            tta = torch.cat((tensor, torch.flip(tensor, dims=(3,))), dim=0)
+            with torch.no_grad():
+                features, _norms = active_model(tta)
+                original, flipped = features.chunk(2, dim=0)
+                averaged = torch.nn.functional.normalize((original.float() + flipped.float()) * 0.5, p=2, dim=1)
+            values.extend(_normalize_embedding(row.detach().cpu().numpy()) for row in averaged)
+            del tensor, tta, features, original, flipped, averaged
+        return values
+
+    try:
+        output = run_batches(model, device, batch_size)
+    except RuntimeError as exc:
+        # Keep the stage alive on GPUs that cannot fit the requested batch.
+        if device.type != "cuda":
+            raise
+        logger.warning("AdaFace CUDA inference failed; retrying the batch on CPU: %s", exc)
+        torch.cuda.empty_cache()
+        with _lock:
+            model = model.float().to("cpu")
+            _model, _device = model, torch.device("cpu")
+        output = run_batches(model, torch.device("cpu"), max(8, min(16, batch_size)))
     return output
 
 
