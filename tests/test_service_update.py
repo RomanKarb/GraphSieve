@@ -335,6 +335,21 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             recovered = update_handoff.resolve_update_start_time({}, service_dir, StringIO())
             self.assertEqual(recovered, start + 3)
 
+
+    def test_legacy_handoff_omits_duration_when_shutdown_pair_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            (service_dir / "update-result.json").write_text(
+                json.dumps({"started_at": 1_800_000_000.0}), encoding="utf-8"
+            )
+            (service_dir / "service.log").write_text(
+                "[2026-12-31T12:00:00+00:00] unrelated service event\\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(
+                update_handoff.resolve_update_start_time({}, service_dir, StringIO())
+            )
+
     def test_manual_repair_restores_snapshot_and_clears_stale_update_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "GraphSieve"
