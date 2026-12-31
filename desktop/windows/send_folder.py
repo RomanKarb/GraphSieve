@@ -1,48 +1,205 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Windows Explorer bridge. Uses a per-install local secret, never a browser session token."""
-import ctypes, json, os, sys, urllib.error, urllib.request
+"""Windows Explorer bridge for GraphSieve.
+
+Explorer expands %1/%V in the registered command. Arguments are intentionally
+kept as separate argv items; never split a Windows path on spaces.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVICE = ROOT / '.runtime' / 'service'
+SERVICE = Path(os.environ.get("ROSH_SERVICE_DIR") or (ROOT / ".runtime" / "service")).expanduser().resolve()
 API_DEFAULT = 8000
+APP_TITLE = "GraphSieve"
 
-def notify(title, message, error=False):
-    try: ctypes.windll.user32.MessageBoxW(None, message, title, 0x10 if error else 0x40)
-    except Exception: print(title + ': ' + message)
 
-def api_base():
-    config = SERVICE / 'network.json'
+def _append_log(message: str) -> None:
     try:
-        data = json.loads(config.read_text(encoding='utf-8'))
-        port = int(data.get('api_port') or API_DEFAULT)
-        host = '127.0.0.1'
-        return f'http://{host}:{port}/api'
-    except Exception:
-        return f'http://127.0.0.1:{API_DEFAULT}/api'
-
-def main():
-    paths = [arg.strip().strip('"') for arg in sys.argv[1:] if arg.strip()]
-    if not paths:
-        notify('GraphSieve', 'Проводник не передал выбранный путь. Выбери папку, фото или видео и повтори.', True); return 2
-    key_file = SERVICE / 'context-menu.key'
-    try: secret = key_file.read_text(encoding='ascii').strip()
+        SERVICE.mkdir(parents=True, exist_ok=True)
+        with (SERVICE / "explorer-bridge.log").open("a", encoding="utf-8") as stream:
+            stream.write(message.rstrip() + "\n")
     except OSError:
-        notify('GraphSieve', 'Ключ интеграции не найден. Открой Настройки → Контекстное меню Windows и включи интеграцию заново.', True); return 2
-    request = urllib.request.Request(api_base() + '/system/context-import', data=json.dumps({'paths': paths}, ensure_ascii=False).encode('utf-8'), headers={'Content-Type':'application/json; charset=utf-8','X-RoSH-Context-Key':secret}, method='POST')
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response: result = json.loads(response.read().decode('utf-8'))
-        catalogs = result.get('catalogs', []); files = result.get('files', []); errors = result.get('errors', [])
-        lines = [f'Добавлено каталогов: {len(catalogs)}', f'Добавлено отдельных файлов: {len(files)}']
-        if errors: lines.append('Не добавлено: ' + str(len(errors)) + '\n' + '\n'.join(f"{x.get('path')}: {x.get('error')}" for x in errors[:5]))
-        notify('GraphSieve', '\n'.join(lines) + '\n\nОткрой библиотеку — изменения появятся автоматически.')
-        return 0
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode('utf-8', 'replace')[:1200]
-        try: detail = json.loads(detail).get('detail', detail)
-        except Exception: pass
-        notify('GraphSieve', f'Сервер отклонил запрос ({exc.code}):\n{detail}', True); return 1
-    except Exception as exc:
-        notify('GraphSieve', 'Не удалось подключиться к GraphSieve. Проверь, что сервер запущен.\n\n' + str(exc), True); return 1
+        pass
 
-if __name__ == '__main__': raise SystemExit(main())
+
+def notify(title: str, message: str, error: bool = False) -> None:
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, title, 0x10 if error else 0x40)
+    except Exception:
+        print(title + ": " + message)
+
+
+def api_base() -> str:
+    config = SERVICE / "network.json"
+    try:
+        data = json.loads(config.read_text(encoding="utf-8"))
+        port = int(data.get("api_port") or API_DEFAULT)
+        if not 1024 <= port <= 65535:
+            raise ValueError("invalid API port")
+    except Exception:
+        port = API_DEFAULT
+    return f"http://127.0.0.1:{port}/api"
+
+
+def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
+    """Normalize arguments from Explorer verbs without damaging spaces/Unicode."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    expect_value = False
+    expected_value_is_path = False
+
+    def add_path(raw_value: str) -> None:
+        value = str(raw_value or "").strip().strip('"')
+        if not value or value.startswith("--") or value.casefold() in {"%1", "%v", "%l", "%*", "%w"}:
+            return
+        key = os.path.normcase(os.path.normpath(value))
+        if key not in seen:
+            seen.add(key)
+            paths.append(value)
+
+    for raw in arguments:
+        value = str(raw or "").strip()
+        if expect_value:
+            expect_value = False
+            if expected_value_is_path and value:
+                add_path(value)
+            expected_value_is_path = False
+            continue
+        if not value:
+            continue
+        lowered = value.casefold()
+        if lowered in {"--path", "--folder", "--selection", "--explorer-path"}:
+            expect_value = True
+            expected_value_is_path = True
+            continue
+        if lowered == "--service-dir":
+            expect_value = True
+            expected_value_is_path = False
+            continue
+        if value.startswith("--path=") or value.startswith("--folder="):
+            add_path(value.split("=", 1)[1])
+            continue
+        if value.startswith("--paths-json="):
+            try:
+                nested = json.loads(value.split("=", 1)[1])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(nested, list):
+                for item in nested:
+                    if isinstance(item, str):
+                        add_path(item)
+            continue
+        add_path(value)
+    return paths[:500]
+
+def main(argv: list[str] | None = None) -> int:
+    global SERVICE
+    raw_arguments = list(sys.argv[1:] if argv is None else argv)
+    for index, value in enumerate(raw_arguments[:-1]):
+        if str(value).strip().casefold() == "--service-dir":
+            SERVICE = Path(str(raw_arguments[index + 1]).strip().strip('"')).expanduser().resolve()
+            break
+    paths = parse_explorer_paths(raw_arguments)
+    _append_log(
+        "invoke pid={} cwd={!r} argv={!r} normalized_paths={}".format(
+            os.getpid(), os.getcwd(), raw_arguments[:80], len(paths)
+        )
+    )
+    if not paths:
+        _append_log("ERROR: Explorer invocation contained no expanded path argument.")
+        notify(
+            APP_TITLE,
+            "Windows не передала путь обработчику GraphSieve. "
+            "Переустанови интеграцию в Настройки → Сервер и обслуживание, "
+            "затем попробуй команду «Добавить в GraphSieve» в меню файла или папки.",
+            True,
+        )
+        return 2
+
+    key_file = SERVICE / "context-menu.key"
+    try:
+        secret = key_file.read_text(encoding="ascii").strip()
+    except OSError:
+        _append_log(f"ERROR: integration key missing at {key_file}")
+        notify(
+            APP_TITLE,
+            "Ключ интеграции не найден. Открой Настройки → Сервер и обслуживание "
+            "и переустанови интеграцию с Проводником.",
+            True,
+        )
+        return 2
+    if not secret:
+        _append_log("ERROR: integration key is empty.")
+        notify(APP_TITLE, "Ключ интеграции пустой. Переустанови интеграцию с Проводником.", True)
+        return 2
+
+    payload = json.dumps({"paths": paths}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        api_base() + "/system/context-import",
+        data=payload,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-GraphSieve-Context-Key": secret,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        catalogs = result.get("catalogs", [])
+        files = result.get("files", [])
+        errors = result.get("errors", [])
+        skipped = int(result.get("skipped", 0) or 0)
+        lines = [
+            f"Добавлено каталогов: {len(catalogs)}",
+            f"Добавлено файлов: {len(files)}",
+        ]
+        if skipped:
+            lines.append(f"Уже в библиотеке: {skipped}")
+        if errors:
+            lines.append(
+                "Не добавлено: {}\n{}".format(
+                    len(errors),
+                    "\n".join(
+                        f"{item.get('path')}: {item.get('error')}" for item in errors[:6]
+                    ),
+                )
+            )
+        if not catalogs and not files and not errors and not skipped:
+            lines.append("Сервер не обнаружил новых материалов.")
+        _append_log(
+            "SUCCESS: paths={} catalogs={} files={} skipped={} errors={}".format(
+                len(paths), len(catalogs), len(files), skipped, len(errors)
+            )
+        )
+        notify(APP_TITLE, "\n".join(lines) + "\n\nМатериалы добавлены в библиотеку GraphSieve.")
+        return 0 if not errors else 1
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:1200]
+        try:
+            detail = json.loads(detail).get("detail", detail)
+        except Exception:
+            pass
+        _append_log(f"HTTP ERROR {exc.code}: {detail}")
+        notify(APP_TITLE, f"Сервер GraphSieve отклонил запрос ({exc.code}):\n{detail}", True)
+        return 1
+    except Exception as exc:
+        _append_log(f"CONNECTION ERROR: {exc!r}")
+        notify(
+            APP_TITLE,
+            "Не удалось подключиться к GraphSieve. Проверь, что служба запущена.\n\n"
+            + str(exc),
+            True,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,6 +15,20 @@ IMAGE_EXT = {'.jpg','.jpeg','.png','.webp','.bmp','.gif','.tif','.tiff','.heic'}
 VIDEO_EXT = {'.mp4','.mov','.mkv','.avi','.webm','.m4v','.3gp','.mts','.m2ts'}
 AUDIO_EXT = {'.mp3','.wav','.flac','.ogg','.opus','.m4a','.aac','.wma','.aiff'}
 
+def media_type_for_extension(extension: str) -> str | None:
+    """Return the canonical GraphSieve media type for an allow-listed extension."""
+    suffix = str(extension or "").strip().lower()
+    if not suffix.startswith("."):
+        suffix = "." + suffix if suffix else ""
+    if suffix in IMAGE_EXT:
+        return "image"
+    if suffix in VIDEO_EXT:
+        return "video"
+    if suffix in AUDIO_EXT:
+        return "audio"
+    return None
+
+
 def _parse_date(value):
     if not value:
         return None

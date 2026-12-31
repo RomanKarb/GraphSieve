@@ -8,6 +8,8 @@ python-multipart==0.0.20
 Pillow==11.1.0
 pillow-heif>=0.20.0
 watchdog==6.0.0
+# Optional Windows 10/11 native toast notifications for completed analysis.
+winotify>=1.0,<2
 faster-whisper==1.1.1
 # faster-whisper 1.1.1 passes metadata_errors to av.open(); PyAV 19 removed that argument.
 av>=11,<19

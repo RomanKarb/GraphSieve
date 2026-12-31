@@ -165,7 +165,7 @@ Backend API по умолчанию остаётся на loopback-интерф�
 
 По умолчанию служебные данные расположены в `backend/data/`:
 
-- `rosh_memory.db` — SQLite (legacy filename retained for existing installations);
+- `SQLite` — локальная база библиотеки (путь существующей установки сохраняется при обновлениях);
 - `qdrant/` — локальное векторное хранилище;
 - `graph/` — графовая БД Kuzu;
 - `thumbnails/` и `frames/` — миниатюры и извлечённые кадры;
@@ -177,7 +177,7 @@ Backend API по умолчанию остаётся на loopback-интерф�
 
 ```dotenv
 DATA_DIR=E:/GraphSieveData
-DATABASE_URL=sqlite:///E:/GraphSieveData/rosh_memory.db
+DATABASE_URL=sqlite:///E:/GraphSieveData/graphsieve.db
 QDRANT_LOCAL=true
 QDRANT_LOCAL_PATH=E:/GraphSieveData/qdrant
 KUZU_PATH=E:/GraphSieveData/graph
