@@ -2423,7 +2423,7 @@ def duplicates(
                 score=(sum(scores)/len(scores)) if scores else visual_threshold
                 groups.append({
                     'kind':'series',
-                    'key':'series:'+','.join(str(item['id']) for item in items[:8]),
+                    'key':'series:'+str(root),
                     'label':'Серии и близкие ракурсы · SigLIP + EXIF',
                     'score':round(score,4),
                     'similarity_percent':round(score*100),
