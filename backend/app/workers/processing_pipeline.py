@@ -3154,7 +3154,11 @@ class ProcessingPipelineMixin:
         import math
         from app.db.models import Group, GroupFile
         with SessionLocal() as db:
-            groups=db.scalars(select(Group).where(Group.auto_enabled.is_(True),Group.kind=='semantic')).all()
+            groups=db.scalars(select(Group).where(
+                Group.auto_enabled.is_(True),
+                Group.kind=='semantic',
+                Group.is_auto_generated.is_(False),
+            )).all()
             for group in groups:
                 prompt=f"{group.name}. {group.description}. Правила: {group.rules}. Примеры содержания этой группы."
                 key=(settings.embedding_model,group.id,group.name,group.description,group.rules)
