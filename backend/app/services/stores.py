@@ -256,6 +256,58 @@ class VectorStore:
             )
         return True
 
+    def clear_album_payload_batch(self, file_ids, *, batch_size=500):
+        """Clear only dedicated AI-album payload keys in bounded Qdrant requests."""
+        if not self.client:
+            return 0
+        from qdrant_client.models import PointIdsList
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return 0
+        name = self.collection_name
+        self.flush(name)
+        size = max(250, min(500, int(batch_size or 500)))
+        changed = 0
+        with self._lock:
+            if not self.client.collection_exists(name):
+                return 0
+            for offset in range(0, len(ids), size):
+                batch = ids[offset:offset + size]
+                self.client.delete_payload(
+                    collection_name=name,
+                    keys=["album_id", "album_name"],
+                    points=PointIdsList(points=batch),
+                    wait=True,
+                )
+                changed += len(batch)
+        return changed
+
+    def set_album_payload_batch(self, album_id, album_name, file_ids, *, batch_size=500):
+        """Set the dedicated album identity without overwriting existing group metadata."""
+        if not self.client:
+            return 0
+        from qdrant_client.models import PointIdsList
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return 0
+        name = self.collection_name
+        self.flush(name)
+        size = max(250, min(500, int(batch_size or 500)))
+        changed = 0
+        with self._lock:
+            if not self.client.collection_exists(name):
+                return 0
+            for offset in range(0, len(ids), size):
+                batch = ids[offset:offset + size]
+                self.client.set_payload(
+                    collection_name=name,
+                    payload={"album_id": str(album_id), "album_name": str(album_name or "")},
+                    points=PointIdsList(points=batch),
+                    wait=True,
+                )
+                changed += len(batch)
+        return changed
+
     def retrieve_vectors(self, file_ids, batch_size: int = 256):
         """Fetch already-computed text embeddings from Qdrant without re-embedding media."""
         if not self.client:
