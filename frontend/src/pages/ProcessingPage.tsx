@@ -16,7 +16,7 @@ function statusLabel(value:string){
  const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Пакетная генерация тематических групп',stage_8_wait:'Этап 8/8 · распознавание лиц',stage_8_blocked:'Ошибка этапа 8/8',catalog_completed:'Обработка каталога завершена',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
-export function Processing({status,notify,askConfirm,Empty,Stat}:any){
+export function Processing({status,notify,askConfirm,Empty}:any){
  const [jobs,setJobs]=useState<any[]>([]);
  const [totalJobs,setTotalJobs]=useState(0);
  const [jobCounts,setJobCounts]=useState<any>({});
@@ -367,8 +367,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const stageIsBarrierWait=current.stage==='stage_barrier_wait';
  const stageIsCatalogCompleted=current.stage==='catalog_completed';
  const stageIsOllama=current.stage==='waiting_for_ollama';
- const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
-
  const summaryStages=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
   ?(liveStageSummary.data?.stages||[])
   :(stageSummary?.stages||[]);
@@ -381,7 +379,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const stageElapsed=elapsedSince(current.stage_started_at);
  const currentSizeBucket=(()=>{
   const size=Math.max(0,Number(current.size_bytes||0));
-  const ranges:[[number,string]]|[number,string][]=[
+  const ranges:[number,string][]=[
    [10*1024,'0–10 KB'],[50*1024,'10–50 KB'],[100*1024,'50–100 KB'],[200*1024,'100–200 KB'],
    [500*1024,'200–500 KB'],[1024*1024,'500 KB–1 MB'],[5*1024**2,'1–5 MB'],
    [20*1024**2,'5–20 MB'],[100*1024**2,'20–100 MB'],
