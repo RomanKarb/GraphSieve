@@ -393,15 +393,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const liveStage=liveSummaryData
   ?(liveSummaryData.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
   :null;
- // The four cards describe the selected stage, matching the progress line below.
- // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
- const hasLiveStageCounts=!!(stageIsAi&&liveStage&&Number(liveStage.total||0)>0);
- const counts={
-  queued:hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0),
-  processing:hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0),
-  completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
-  error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
- };
  const liveStageName=current.stage_label||liveStage?.label||statusLabel(current.stage);
  const ollamaAverage=ollamaDurations.length
   ?ollamaDurations.reduce((sum,value)=>sum+value,0)/ollamaDurations.length
@@ -420,6 +411,15 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
  );
+ // The four cards describe the selected stage, matching the progress line below.
+ // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
+ const hasLiveStageCounts=!!(stageIsAi&&liveStage&&Number(liveStage.total||0)>0);
+ const counts={
+  queued:hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0),
+  processing:hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0),
+  completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
+  error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
+ };
  const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked';
  const stageIsFailureContinue=current.stage==='stage_error_continue';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
