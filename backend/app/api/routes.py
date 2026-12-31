@@ -3726,29 +3726,32 @@ def processing_stage_summary(
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
         for eta_media_row, eta_job, eta_record, eta_status in eta_media:
-            prediction = estimate_operation_seconds(
-                eta_buckets,
-                f"stage_{index}",
-                eta_media_row.media_type,
-                eta_media_row.size,
-                eta_media_row.duration,
-            )
-            average = prediction.get("average_seconds")
-            if average is None:
-                stage_eta_missing += 1
-                continue
-            seconds = float(average)
+            prediction = predict_stage_seconds(eta_media_row, index)
+            seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
             if (
                 eta_status == "processing"
                 and eta_job is not None
                 and int(eta_job.id) == active_job_id
                 and active_stage_index == index
             ):
+                elapsed = 0.0
                 started_at = eta_record.started_at if eta_record else None
                 if started_at is not None:
-                    elapsed = max(0.0, (eta_now - started_at).total_seconds())
-                    seconds = max(0.0, seconds - elapsed)
-            stage_eta_seconds += seconds
+                    try:
+                        elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        elapsed = 0.0
+                else:
+                    try:
+                        started_timestamp = pipeline_current.get("stage_started_at")
+                        if started_timestamp:
+                            elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                    except (TypeError, ValueError, OverflowError):
+                        elapsed = 0.0
+                # If a live operation already exceeded its prior estimate, keep a
+                # small positive tail instead of displaying a false zero-minute ETA.
+                seconds = max(seconds, elapsed * 1.15) - elapsed
+            stage_eta_seconds += max(0.0, seconds)
             stage_eta_samples += int(prediction.get("sample_count") or 0)
             stage_eta_estimated += 1
         eta_required += len(eta_media)
@@ -4046,21 +4049,11 @@ def processing_stage_summary(
     eta_face_estimated = 0
     eta_face_missing = 0
     for face_media in eta_face_media:
-        prediction = estimate_operation_seconds(
-            eta_buckets,
-            "stage_8",
-            face_media.media_type,
-            face_media.size,
-            face_media.duration,
-        )
-        average = prediction.get("average_seconds")
-        if average is None:
-            eta_face_missing += 1
-            continue
-        seconds = float(average)
+        prediction = predict_stage_seconds(face_media, 8)
+        seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
-            seconds = max(0.0, seconds - active_face_stage_elapsed)
-        eta_face_seconds += seconds
+            seconds = max(seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed
+        eta_face_seconds += max(0.0, seconds)
         eta_face_samples += int(prediction.get("sample_count") or 0)
         eta_face_estimated += 1
     eta_required += len(eta_face_media)
