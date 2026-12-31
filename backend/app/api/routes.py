@@ -4655,10 +4655,13 @@ def _processing_stage_summary_impl(
     eta_face_estimated = 0
     eta_face_measured_files = 0
     eta_face_missing = 0
+    eta_face_overrun = False
     for face_media in eta_face_media:
         prediction = predict_stage_seconds(face_media, 8)
         seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
+            if active_face_stage_elapsed >= seconds:
+                eta_face_overrun = True
             seconds = max(0.0, seconds - active_face_stage_elapsed)
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(prediction.get("sample_count") or 0)
@@ -4689,6 +4692,7 @@ def _processing_stage_summary_impl(
         "missing_files": eta_face_missing,
         "blocked_files": face_errors,
         "coverage_percent": eta_face_coverage,
+        "overrun": eta_face_overrun,
         "complete": eta_face_complete,
     }
     eta_stage_values[8] = eta_face_values
@@ -4735,8 +4739,7 @@ def _processing_stage_summary_impl(
 
         album_file_count = max(
             1,
-            int(album_state.last_media_count or 0) if album_state else 0,
-            total,
+            int(album_state.last_media_count or 0) if album_state and int(album_state.last_media_count or 0) > 0 else total,
         )
         if album_file_count < 15:
             album_eta_scopes.append({
@@ -4809,7 +4812,7 @@ def _processing_stage_summary_impl(
     eta_catalog_value = eta_total_known_value if eta_catalog_complete else None
     eta_total_work_value = eta_catalog_value
     eta_available = bool(eta_enabled and eta_missing == 0 and eta_face_complete and eta_album_complete)
-    eta_coverage_denominator = eta_required + len(eta_blocked_file_ids) + face_errors
+    eta_coverage_denominator = eta_required + len(eta_blocked_file_ids)
     eta_coverage = (
         round(eta_measured_files * 100 / eta_coverage_denominator)
         if eta_coverage_denominator else 100
@@ -4977,7 +4980,7 @@ def _processing_stage_summary_impl(
             "stage_journal_sample_count": journal_sample_count,
             "mathematical_fallback": fallback_eta_count > 0,
             "mathematical_fallback_files": fallback_eta_count,
-            "blocked_files": len(eta_blocked_file_ids) + face_errors,
+            "blocked_files": len(eta_blocked_file_ids),
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
             "catalog_partial_seconds": eta_total_known_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
