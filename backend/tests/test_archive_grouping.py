@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from app.services.archive_grouping import (
+    archive_grouping_catalog_scopes,
     archive_grouping_growth_threshold,
     contains_grouping_phrase,
     score_group_evidence,
@@ -135,6 +136,36 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
         self.assertIn('"num_predict": 1200', batch)
         self.assertIn("thinking_override=False", batch)
         self.assertIn("keep_alive=-1", batch)
+
+    def test_selected_parent_scope_includes_nested_catalogs_but_not_siblings(self):
+        from types import SimpleNamespace
+
+        class Result:
+            def __init__(self, values):
+                self.values = values
+
+            def all(self):
+                return self.values
+
+        class FakeDb:
+            def __init__(self, catalogs):
+                self.catalogs = catalogs
+
+            def scalars(self, _statement):
+                return Result(self.catalogs)
+
+            def get(self, _model, catalog_id):
+                return next((item for item in self.catalogs if item.id == catalog_id), None)
+
+        catalogs = [
+            SimpleNamespace(id=1, path="/media/archive", enabled=True),
+            SimpleNamespace(id=2, path="/media/archive/2024", enabled=True),
+            SimpleNamespace(id=3, path="/media/archive-old", enabled=True),
+        ]
+        db = FakeDb(catalogs)
+        self.assertEqual(archive_grouping_catalog_scopes(db, 1), [1, 2])
+        self.assertEqual(archive_grouping_catalog_scopes(db, 2), [2])
+        self.assertEqual(archive_grouping_catalog_scopes(db, None), [1, 2, 3])
 
 
 if __name__ == "__main__":
