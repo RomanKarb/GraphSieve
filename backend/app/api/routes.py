@@ -1121,13 +1121,12 @@ async def request_server_rollback(payload: dict):
                 "attempt_id": attempt_id,
                 "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
             }
-            temporary_marker = rollback_marker.with_name(rollback_marker.name + f".{time.time_ns()}.tmp")
-            temporary_marker.write_text(json.dumps(marker_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            temporary_marker.replace(rollback_marker)
             _write_update_state({
                 "rollback_offer": offer,
                 "rollback_pending": True,
                 "rollback_attempt_id": attempt_id,
+                "last_attempt_id": attempt_id,
+                "last_update_status": "rolling_back",
             })
             _write_update_result({
                 "status": "rolling_back",
@@ -1147,6 +1146,27 @@ async def request_server_rollback(payload: dict):
                 processor.stop()
             except Exception:
                 logger.warning("Could not stop active processor before rollback; supervisor will stop the stack.", exc_info=True)
+            # Publish the rolling_back state before creating the control marker.
+            # The supervisor cannot observe the request until all UI metadata is durable.
+            temporary_marker = rollback_marker.with_name(rollback_marker.name + f".{time.time_ns()}.tmp")
+            try:
+                temporary_marker.write_text(json.dumps(marker_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                temporary_marker.replace(rollback_marker)
+            except Exception as marker_error:
+                temporary_marker.unlink(missing_ok=True)
+                _write_update_state({"rollback_pending": False, "last_update_status": "failed"})
+                _write_update_result({
+                    "status": "failed",
+                    "version": requested,
+                    "installed_version": installed,
+                    "previous_version": requested,
+                    "attempted_version": str(recovery.get("attempted_version") or installed),
+                    "server_version": server_version,
+                    "attempt_id": attempt_id,
+                    "message": f"Не удалось создать запрос безопасного отката: {marker_error}",
+                    "completed_at": time.time(),
+                })
+                raise HTTPException(500, f"Не удалось записать запрос отката: {marker_error}") from marker_error
             return {
                 "ok": True, "rollback_requested": True,
                 "restore_version": requested, "attempt_id": attempt_id,
