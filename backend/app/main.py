@@ -359,7 +359,7 @@ async def startup():
             .join(models.MediaFile, models.MediaFile.id == models.Job.file_id)
             .where(
                 models.Job.status == "completed",
-                models.MediaFile.status == "completed",
+                models.MediaFile.status.in_(("completed", "processing", "error")),
                 models.MediaFile.analysis_fingerprint != "",
                 models.MediaFile.is_missing.is_(False),
                 models.MediaFile.is_hidden.is_(False),
