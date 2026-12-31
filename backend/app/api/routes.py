@@ -4077,6 +4077,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
     hash_catalog_id=hash_current.get('catalog_id')
     current_catalog_id=ai_catalog_id if ai_catalog_id is not None else hash_catalog_id
     display_current=ai_current if ai_current.get('stage') else hash_current
+    face_current=face_worker.current or {}
+    if ai_current.get('stage')=='stage_8_wait' and face_current:
+        display_current={**face_current,'catalog_id':ai_catalog_id or active_catalog_id}
     current_catalog=db.get(Catalog,int(current_catalog_id)) if current_catalog_id is not None else None
     if display_current and current_catalog:
         display_current={**display_current,'catalog_id':current_catalog.id,'catalog_name':current_catalog.name}
@@ -4126,7 +4129,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         )
         is_current=ai_is_current or hash_is_current
         paused=bool(is_selected and (processor.paused or hash_worker.paused))
-        current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
+        current_item=(display_current if ai_is_current and display_current else ai_current) if ai_is_current else hash_current if hash_is_current else {}
         current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
 
         stage_jobs=(
