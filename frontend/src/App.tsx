@@ -1180,7 +1180,7 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
   const goSettings=(path:string)=>settingsNavigate(path);
   useEffect(()=>{setSettingsTab(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
   const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'',current_release_notes:'',available_update:null});const [updatePrefsReady,setUpdatePrefsReady]=useState(false);const [updateSaveState,setUpdateSaveState]=useState<'idle'|'saving'|'saved'|'error'>('idle');const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const [updateCheck,setUpdateCheck]=useState<any>(null);
-  const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({analysis_complete:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
+  const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({enabled:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
   const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);
   const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
@@ -1226,9 +1226,9 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
   const toggleSystemNotifications=async(enabled:boolean)=>{
     setNotificationsBusy(true);
     try{
-      const saved=await api.saveSystemNotifications({analysis_complete:enabled});
+      const saved=await api.saveSystemNotifications({enabled});
       setDesktopNotifications(saved);
-      notify(enabled?'Уведомления Windows о завершении анализа включены.':'Уведомления Windows о завершении анализа выключены.');
+      notify(enabled?'Все уведомления Windows GraphSieve включены.':'Все уведомления Windows GraphSieve выключены.');
     }catch(e:any){notify(e.message||'Не удалось сохранить настройку уведомлений')}
     finally{setNotificationsBusy(false)}
   };
@@ -1433,16 +1433,16 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     <div className="settings-card service-control"><div className="service-control-copy"><b>Интеграция с Проводником</b><p>{menu?.supported===false?'Доступно только в Windows.':menu?.installed?`Установлено команд: ${menu.items} из ${menu.total}.`:'Команды ещё не добавлены.'}</p><small>Папки и файлы: фото, RAW, видео, аудио; также текущая папка.</small></div><div className="inline-actions">{menu?.installed?<span className="badge completed">Установлено</span>:<span className="badge queued">Не установлено</span>}<button className="primary-btn" onClick={()=>contextAction('install')} disabled={busy||menu?.supported===false}><Command size={14}/> Добавить</button><button className="subtle-btn danger-btn" onClick={()=>contextAction('remove')} disabled={busy||!menu?.installed}><X size={14}/> Удалить</button></div></div>
     <div className="settings-card service-control">
       <div className="service-control-copy">
-        <b>Уведомление о завершении анализа</b>
-        <p>Показывать системное уведомление Windows, когда все файлы выбранной библиотеки пройдут конвейер 1–8, включая YuNet, AdaFace и локальную VLM-проверку.</p>
-        <small>Если анализ завершился с ошибками, уведомление сообщит их количество. Повторные уведомления одного и того же запуска не отправляются.</small>
+        <b>Системные уведомления Windows</b>
+        <p>Общий переключатель всех уведомлений GraphSieve в Windows: завершение анализа библиотеки, успешная установка обновлений и другие системные события.</p>
+        <small>При выключении GraphSieve не показывает системные всплывающие уведомления. Внутренние сообщения и состояние приложения продолжают работать.</small>
       </div>
       <div className="inline-actions">
-        <label className="switch-control" title="Уведомлять после завершения всех восьми этапов">
-          <input type="checkbox" checked={!!desktopNotifications.analysis_complete} disabled={notificationsBusy} onChange={e=>void toggleSystemNotifications(e.target.checked)} aria-label="Уведомление Windows после завершения анализа"/>
+        <label className="switch-control" title="Показывать все системные уведомления GraphSieve в Windows">
+          <input type="checkbox" checked={!!desktopNotifications.enabled} disabled={notificationsBusy} onChange={e=>void toggleSystemNotifications(e.target.checked)} aria-label="Все системные уведомления Windows GraphSieve"/>
           <span/>
         </label>
-        <span className="badge">{notificationsBusy?'Сохраняю…':desktopNotifications.analysis_complete?'Включено':'Выключено'}</span>
+        <span className="badge">{notificationsBusy?'Сохраняю…':desktopNotifications.enabled?'Включено':'Выключено'}</span>
       </div>
     </div>
     {message&&<div className="hint-box"><CheckCircle2 size={17}/><span>{message}</span></div>}
