@@ -264,6 +264,237 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             engine.dispose()
 
 
+    def test_catalog_eta_sums_sequential_stages_one_to_seven_face_worker_and_album_builder(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/ETA", name="ETA", enabled=True)
+                db.add(catalog)
+                db.flush()
+                for index in range(15):
+                    media = MediaFile(
+                        path=f"C:/ETA/{index:02}.jpg",
+                        name=f"{index:02}.jpg",
+                        extension=".jpg",
+                        media_type="image",
+                        size=2 * 1024 * 1024,
+                        duration=0,
+                        status="queued",
+                        stage="queued",
+                        is_missing=False,
+                        is_hidden=False,
+                    )
+                    db.add(media)
+                    db.flush()
+                    db.add(Job(file_id=media.id, status="queued", stage="queued", error=""))
+                db.commit()
+
+                def estimate(_buckets, operation, _media_type, _size, _duration=None):
+                    return {
+                        "average_seconds": 120.0 if operation == "stage_9" else 10.0,
+                        "sample_count": 1,
+                        "precision": "exact",
+                    }
+
+                with (
+                    patch.object(routes.settings, "enable_face_detection", True),
+                    patch.object(routes.settings, "auto_create_groups", True),
+                    patch.object(
+                        routes,
+                        "analytics_summary",
+                        return_value={"enabled": True, "collect_performance": True, "buckets": []},
+                    ),
+                    patch.object(routes, "estimate_operation_seconds", side_effect=estimate),
+                    patch.object(
+                        routes.face_worker,
+                        "status",
+                        return_value={"current": {}, "models": {}, "last_error": "", "running": False},
+                    ),
+                    patch.object(routes.processor, "current", {}),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            eta = result["eta"]
+            self.assertEqual(eta["core_pipeline_seconds"], 15 * 7 * 10)
+            self.assertEqual(eta["face_worker_seconds"], 15 * 10)
+            self.assertEqual(eta["album_builder_seconds"], 120)
+            self.assertEqual(
+                eta["catalog_seconds"],
+                eta["core_pipeline_seconds"] + eta["face_worker_seconds"] + eta["album_builder_seconds"],
+            )
+            self.assertGreater(eta["catalog_seconds"], max(eta["core_pipeline_seconds"], eta["face_worker_seconds"]))
+            self.assertEqual(
+                eta["model"],
+                "sequential(stage_1_to_7 + stage_8_face_worker + stage_9_album_builder)",
+            )
+        finally:
+            Base.metadata.drop_all(engine)
+            engine.dispose()
+
+    def test_stage_eta_is_unavailable_when_remaining_files_are_blocked_by_errors(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            now = datetime.utcnow()
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/BLOCKED", name="BLOCKED", enabled=True)
+                db.add(catalog)
+                db.flush()
+                for index in range(2):
+                    media = MediaFile(
+                        path=f"C:/BLOCKED/{index}.jpg",
+                        name=f"{index}.jpg",
+                        extension=".jpg",
+                        media_type="image",
+                        size=1024 * 1024,
+                        duration=0,
+                        status="processing",
+                        stage="visual_analysis",
+                        is_missing=False,
+                        is_hidden=False,
+                    )
+                    db.add(media)
+                    db.flush()
+                    job = Job(file_id=media.id, status="processing", stage="visual_analysis", error="")
+                    db.add(job)
+                    db.flush()
+                    db.add(ProcessingStageRecord(
+                        job_id=job.id,
+                        file_id=media.id,
+                        stage_index=4,
+                        stage_key="visual_analysis",
+                        status="processing" if index == 0 else "failed",
+                        message="" if index == 0 else "Vision failed",
+                        started_at=now - timedelta(seconds=2),
+                        completed_at=None if index == 0 else now,
+                        updated_at=now,
+                    ))
+                db.commit()
+
+                def estimate(*_args, **_kwargs):
+                    return {"average_seconds": 10.0, "sample_count": 1, "precision": "exact"}
+
+                with (
+                    patch.object(routes.settings, "enable_face_detection", False),
+                    patch.object(routes.settings, "auto_create_groups", False),
+                    patch.object(routes, "analytics_summary", return_value={"enabled": True, "buckets": []}),
+                    patch.object(routes, "estimate_operation_seconds", side_effect=estimate),
+                    patch.object(routes.face_worker, "status", return_value={"current": {}, "running": False}),
+                    patch.object(routes.processor, "current", {}),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            stage4 = next(item for item in result["stages"] if item["index"] == 4)
+            self.assertEqual(stage4["remaining"], 2)
+            self.assertEqual(stage4["eta_estimated_files"], 1)
+            self.assertEqual(stage4["eta_blocked_files"], 1)
+            self.assertFalse(stage4["eta_complete"])
+            self.assertIsNone(stage4["eta_seconds"])
+            self.assertLess(stage4["eta_coverage_percent"], 100)
+        finally:
+            Base.metadata.drop_all(engine)
+            engine.dispose()
+
+    def test_elapsed_time_overrun_reduces_live_stage_eta_and_is_reported(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            now = datetime.utcnow()
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/OVERRUN", name="OVERRUN", enabled=True)
+                db.add(catalog)
+                db.flush()
+                media = MediaFile(
+                    path="C:/OVERRUN/current.jpg",
+                    name="current.jpg",
+                    extension=".jpg",
+                    media_type="image",
+                    size=1024 * 1024,
+                    duration=0,
+                    status="processing",
+                    stage="visual_analysis",
+                    is_missing=False,
+                    is_hidden=False,
+                )
+                db.add(media)
+                db.flush()
+                job = Job(file_id=media.id, status="processing", stage="visual_analysis", error="")
+                db.add(job)
+                db.flush()
+                db.add(ProcessingStageRecord(
+                    job_id=job.id,
+                    file_id=media.id,
+                    stage_index=4,
+                    stage_key="visual_analysis",
+                    status="processing",
+                    started_at=now - timedelta(seconds=20),
+                    updated_at=now,
+                ))
+                db.commit()
+
+                def estimate(_buckets, operation, *_args):
+                    return {
+                        "average_seconds": 10.0,
+                        "sample_count": 1,
+                        "precision": "exact",
+                    }
+
+                current = {
+                    "job_id": job.id,
+                    "file_id": media.id,
+                    "stage_index": 4,
+                    "stage": "visual_analysis",
+                    "stage_started_at": (now - timedelta(seconds=20)).timestamp(),
+                    "catalog_id": catalog.id,
+                }
+                with (
+                    patch.object(routes.settings, "enable_face_detection", False),
+                    patch.object(routes.settings, "auto_create_groups", False),
+                    patch.object(routes, "analytics_summary", return_value={"enabled": True, "buckets": []}),
+                    patch.object(routes, "estimate_operation_seconds", side_effect=estimate),
+                    patch.object(routes.face_worker, "status", return_value={"current": {}, "running": False}),
+                    patch.object(routes.processor, "current", current),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            stage4 = next(item for item in result["stages"] if item["index"] == 4)
+            self.assertTrue(stage4["eta_overrun"])
+            self.assertEqual(stage4["eta_seconds"], 0.0)
+            self.assertTrue(result["eta"]["current_file_overrun"])
+            self.assertEqual(result["eta"]["current_file_seconds"], 30.0)
+        finally:
+            Base.metadata.drop_all(engine)
+            engine.dispose()
+
+
 class ProcessingAnalyticsBucketInputTests(unittest.TestCase):
     def test_invalid_or_non_finite_file_size_uses_smallest_bucket(self):
         for value in ("not-a-size", float("nan"), float("inf"), None):
