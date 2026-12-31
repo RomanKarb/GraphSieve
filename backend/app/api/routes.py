@@ -2982,10 +2982,20 @@ def processing_stage_summary(
         })
     # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
     # including files that have not yet been added to FaceScanJob.
+    completed_stage7_file_ids = (
+        select(ProcessingStageRecord.file_id)
+        .join(Job, ProcessingStageRecord.job_id == Job.id)
+        .where(
+            Job.status == "completed",
+            ProcessingStageRecord.stage_index == 7,
+            ProcessingStageRecord.status.in_(("completed", "skipped")),
+        )
+    )
     face_media_filters = (
         MediaFile.is_missing.is_(False),
         MediaFile.is_hidden.is_(False),
         MediaFile.media_type.in_(("image", "video")),
+        MediaFile.id.in_(completed_stage7_file_ids),
     )
     face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
     if scope_filter is not None:
@@ -3059,16 +3069,25 @@ def processing_stage_summary(
     face_errors = len(face_error_file_ids)
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
     face_status = face_worker.status()
+    face_disabled = not bool(settings.enable_face_detection)
+    face_skipped = face_total if face_disabled else 0
+    if face_disabled:
+        face_done = face_processing = face_errors = face_pending = 0
+    face_processed = face_done + face_skipped
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
-        "description": "Обнаружение, выравнивание, построение 128D-векторов и группировка лиц по людям.",
-        "total": face_total, "completed": face_done, "skipped": 0, "processed": face_done,
+        "description": (
+            "Этап отключён настройкой — обработка файлов корректно пропущена."
+            if face_disabled else
+            "Обнаружение, выравнивание, построение 128D-векторов и группировка лиц по людям."
+        ),
+        "total": face_total, "completed": face_done, "skipped": face_skipped, "processed": face_processed,
         "verified": face_done, "unverified": 0,
-        "remaining": max(0, face_total - face_done),
+        "remaining": max(0, face_total - face_processed),
         "queued": face_pending, "processing": face_processing, "errors": face_errors,
-        "progress": round(face_done * 100 / face_total) if face_total else 0,
-        "detected_faces": region_counts.get("detected", 0),
-        "clustered_faces": region_counts.get("clustered", 0),
+        "progress": 100 if face_disabled or not face_total else round(face_processed * 100 / face_total),
+        "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
+        "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "models_ready": bool(face_status.get("models", {}).get("ready")),
         "worker_running": bool(face_status.get("running")),
         "current": face_status.get("current"), "error_samples": [],
@@ -3267,11 +3286,22 @@ def restart_catalog_from_stage(
 
     if stage_index == 8:
         scope_filter = catalog_path_filter(db, catalog_id)
+        completed_stage7_file_ids = (
+            select(ProcessingStageRecord.file_id)
+            .join(Job, ProcessingStageRecord.job_id == Job.id)
+            .where(
+                Job.status == "completed",
+                ProcessingStageRecord.stage_index == 7,
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+            )
+        )
         media_rows = db.scalars(select(MediaFile).where(
             scope_filter, MediaFile.is_missing.is_(False), MediaFile.is_hidden.is_(False),
             MediaFile.media_type.in_(("image", "video")),
+            MediaFile.id.in_(completed_stage7_file_ids),
         ).order_by(MediaFile.id.asc())).all()
         queued = 0
+        media_ids = [int(media.id) for media in media_rows]
         for media in media_rows:
             scan = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
             if scan is None:
@@ -3281,7 +3311,18 @@ def restart_catalog_from_stage(
                 scan.attempts = 0
                 scan.error = ""
                 scan.updated_at = datetime.utcnow()
+            media.status = "processing"
+            media.stage = "face_detection"
+            media.progress = 88
             queued += 1
+        if media_ids:
+            failed_regions = db.scalars(select(FaceRegion).where(
+                FaceRegion.file_id.in_(media_ids),
+                FaceRegion.status == "error",
+            )).all()
+            for region in failed_regions:
+                region.status = "detected"
+                region.error = ""
         db.commit()
         face_worker.wake()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
