@@ -338,7 +338,7 @@ def restore_project_update(snapshot: dict, log) -> None:
     log.write(f"[{utc_now()}] previous application files and dependencies restored from update snapshot\n")
     log.flush()
 def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
-                         timeout: float = 60.0) -> tuple[bool, str]:
+                         timeout: float = 180.0) -> tuple[bool, str]:
     api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
     client_url = f"http://127.0.0.1:{client_port}/"
     deadline = time.monotonic() + timeout
