@@ -15,6 +15,7 @@ from sqlalchemy import inspect, text, select
 from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
+from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.api.routes import router, _service_dir
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.api.mcp_routes import router as mcp_router
@@ -109,6 +110,9 @@ def migrate_existing_database():
         'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'processing_stage_records': {
+            # file_id was added after the original stage journal table existed.
+            # Keep it additive for upgrades from those early journal schemas.
+            'file_id': 'INTEGER',
             'stage_key': "VARCHAR(50) DEFAULT ''", 'status': "VARCHAR(24) DEFAULT 'pending'",
             'message': "TEXT DEFAULT ''", 'attempts': 'INTEGER DEFAULT 0',
             'recovery_status': "VARCHAR(24) DEFAULT 'pending'", 'recovery_message': "TEXT DEFAULT ''",
@@ -164,6 +168,9 @@ def migrate_existing_database():
                     conn.execute(text(
                         f'UPDATE {table} SET {column}=CURRENT_TIMESTAMP WHERE {column} IS NULL'
                     ))
+        # Backfill file IDs on early stage journals without discarding history.
+        ensure_processing_stage_file_ids(conn)
+
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
         # through triggers; a new index is populated once from the existing archive.
         try:
@@ -204,6 +211,7 @@ def migrate_existing_database():
             "CREATE INDEX IF NOT EXISTS ix_media_status_created ON media_files(status, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_nsfw_created ON media_files(is_nsfw, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_path_status ON media_files(path, status)",
+            "CREATE INDEX IF NOT EXISTS ix_processing_stage_records_file_id ON processing_stage_records(file_id)",
             "CREATE INDEX IF NOT EXISTS ix_group_files_group_file ON group_files(group_id, file_id)",
             "CREATE INDEX IF NOT EXISTS ix_media_events_file_event ON media_events(file_id, event_id)",
             "CREATE INDEX IF NOT EXISTS ix_transcript_media_start ON transcript_segments(media_id, start_seconds)",
