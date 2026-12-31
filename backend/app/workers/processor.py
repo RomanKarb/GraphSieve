@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_, and_, func
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord, ArchiveGroupingState
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
@@ -141,6 +141,54 @@ class Processor(ProcessingPipelineMixin):
                             stage_record.message = "Полный ИИ-анализ лиц завершён: YuNet + SFace + Vision."
             db.commit()
         return changed
+
+    def _sync_face_stage_graph(self, file_ids) -> None:
+        """Refresh Kùzu PersonNode/APPEARS_IN links and Qdrant people payload after stage 8."""
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return
+        people_by_file = {media_id: [] for media_id in ids}
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(FaceRegion.file_id, FaceProfile.id, FaceProfile.name)
+                .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
+                .where(
+                    FaceRegion.file_id.in_(ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.profile_id.is_not(None),
+                    FaceProfile.name != "",
+                )
+                .distinct()
+                .order_by(FaceProfile.id)
+            ).all()
+            for media_id, profile_id, name in rows:
+                people_by_file.setdefault(int(media_id), []).append({
+                    "id": str(profile_id),
+                    "name": str(name or ""),
+                })
+
+        for media_id, people in people_by_file.items():
+            try:
+                # people=[] intentionally removes stale person edges from files
+                # where Vision rejected all detections.
+                self.graph.add_multimodal_context(str(media_id), people=people)
+            except Exception:
+                logger.warning(
+                    "Kùzu face/person graph synchronization failed for media_id=%s",
+                    media_id,
+                    exc_info=True,
+                )
+            try:
+                self.vectors.update_payload(media_id, {
+                    "people": people,
+                    "people_names": [item["name"] for item in people],
+                })
+            except Exception:
+                logger.warning(
+                    "Qdrant people payload synchronization failed for media_id=%s",
+                    media_id,
+                    exc_info=True,
+                )
 
     @staticmethod
     def _mark_face_stage_failed(file_ids, error_by_file=None) -> int:
@@ -525,6 +573,7 @@ class Processor(ProcessingPipelineMixin):
 
                         successful_ids = sorted(set(face_file_ids) - set(error_ids))
                         self._mark_face_stage_completed(successful_ids)
+                        self._sync_face_stage_graph(successful_ids)
 
                     if stage8_pending:
                         self.current = {
@@ -550,8 +599,7 @@ class Processor(ProcessingPipelineMixin):
                 # moves to stage 7. Create/assign AI groups here, before any stage-7
                 # file writes the final group/person/event links into Kùzu.
                 run_grouping_batch = (
-                    stage_barrier is not None
-                    and stage_target == 7
+                    (stage_barrier is None or stage_target == 7)
                     and (
                         force_grouping
                         or (bool(settings.auto_create_groups) and self._last_archive_grouping_gate != gate_key)
