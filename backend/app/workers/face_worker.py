@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from sqlalchemy import func, select, or_
+from sqlalchemy import func, select, or_, and_
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
@@ -314,33 +314,85 @@ class FaceWorker:
                 ).distinct()
             ).all())
             for media in media_rows:
-                job = existing_jobs.get(int(media.id))
+                media_id = int(media.id)
+                job = existing_jobs.get(media_id)
+                latest_job_id = db.scalar(
+                    select(func.max(Job.id)).where(Job.file_id == media.id)
+                )
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                )) if latest_job_id else None
+                stage8_not_completed = (
+                    stage_record is None or stage_record.status != "completed"
+                )
+
                 if job is None:
-                    db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
+                    # No scan journal exists: a real YuNet pass is required.
+                    job = FaceScanJob(file_id=media.id, status="pending", attempts=0, error="")
+                    db.add(job)
                     queued += 1
-                    needs_stage8 = True
-                elif job.status == "cancelled":
+                elif job.status == "cancelled" or (
+                    job.status == "error" and stage8_not_completed
+                ):
                     job.status = "pending"
                     job.attempts = 0
                     job.error = ""
                     job.updated_at = datetime.utcnow()
                     queued += 1
-                    needs_stage8 = True
-                else:
-                    needs_stage8 = job.status in {"pending", "processing"} or int(media.id) in unvectorized_ids
+
+                # Older releases completed YuNet/SFace before the Vision review
+                # was introduced. Re-use their detections: uncluster only
+                # unverified automatic profiles and let the existing SFace crops
+                # pass through the current stage-eight review, without rerunning
+                # YuNet over every already-scanned image/video.
+                if stage8_not_completed and job.status == "completed":
+                    automatic_profiles = select(FaceProfile.id).where(
+                        FaceProfile.manual_name.is_(False)
+                    )
+                    legacy_regions = db.scalars(select(FaceRegion).where(
+                        FaceRegion.file_id == media.id,
+                        FaceRegion.status == "clustered",
+                        FaceRegion.is_verified.is_(False),
+                        or_(
+                            FaceRegion.profile_id.in_(automatic_profiles),
+                            FaceRegion.profile_id.is_(None),
+                        ),
+                    )).all()
+                    affected_profiles = {
+                        int(region.profile_id)
+                        for region in legacy_regions
+                        if region.profile_id is not None
+                    }
+                    for region in legacy_regions:
+                        region.profile_id = None
+                        region.status = "detected"
+                        region.is_single = True
+                        region.error = ""
+                    for profile_id in affected_profiles:
+                        profile = db.get(FaceProfile, profile_id)
+                        if profile is None or profile.manual_name:
+                            continue
+                        remaining = db.scalar(select(FaceRegion.id).where(
+                            FaceRegion.profile_id == profile_id,
+                            FaceRegion.status == "clustered",
+                        ).limit(1))
+                        if remaining is None:
+                            db.delete(profile)
+                        else:
+                            recompute_profile_centroid(db, profile)
+
+                needs_stage8 = (
+                    stage8_not_completed
+                    or job.status in {"pending", "processing"}
+                    or media_id in unvectorized_ids
+                )
                 if needs_stage8:
                     work_pending += 1
                     media.status = "processing"
                     media.stage = "face_detection"
                     media.progress = max(88, int(media.progress or 0))
-                    latest_job_id = db.scalar(
-                        select(func.max(Job.id)).where(Job.file_id == media.id)
-                    )
                     if latest_job_id:
-                        stage_record = db.scalar(select(ProcessingStageRecord).where(
-                            ProcessingStageRecord.job_id == latest_job_id,
-                            ProcessingStageRecord.stage_index == 8,
-                        ))
                         if stage_record is None:
                             db.add(ProcessingStageRecord(
                                 job_id=latest_job_id,
