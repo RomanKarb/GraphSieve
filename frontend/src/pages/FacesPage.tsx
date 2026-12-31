@@ -465,7 +465,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             <header className="faces-modal-header">
               <button className="faces-back-btn" onClick={() => setDetail(null)} aria-label="Закрыть"><ChevronLeft size={18} /></button>
               <div className="faces-modal-title">
-                <input value={nameDraft} maxLength={120} onChange={(event) => setNameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void saveName(); }} />
+                <input value={nameDraft} maxLength={120} onChange={(event) => setNameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void saveName(); }} disabled={faceAnalysisActive} />
                 <small>{detail.media_count} фото и видео · {detail.face_count} обнаружений</small>
               </div>
               <button className="primary-btn" onClick={saveName} disabled={busy || faceAnalysisActive || !nameDraft.trim() || nameDraft.trim() === detail.name}>
@@ -501,7 +501,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             {showMove && (
               <div className="faces-inline-panel faces-move-panel">
                 <label>Перенести выбранные лица в</label>
-                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" />
+                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" disabled={faceAnalysisActive} />
                 <select value={moveTarget} onChange={(event) => setMoveTarget(event.target.value)} disabled={faceAnalysisActive}>
                   <option value="">Выбери человека…</option>
                   {filteredProfiles.filter((profile) => profile.id !== detail.id).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
