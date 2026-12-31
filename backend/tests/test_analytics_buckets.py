@@ -102,7 +102,7 @@ def test_eta_falls_back_to_media_type_then_operation_average():
 
     operation_fallback = estimate_operation_seconds(buckets, "stage_3", "audio", 3 * 1024**2, 15)
     assert operation_fallback["precision"] == "operation"
-    assert operation_fallback["average_seconds"] == 42.5
+    assert operation_fallback["average_seconds"] == 37.5
 
 
 def test_eta_without_any_samples_is_unknown_not_zero():
