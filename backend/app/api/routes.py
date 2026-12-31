@@ -26,7 +26,10 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
-from app.services.analytics import get_analytics_settings, save_analytics_settings, analytics_summary
+from app.services.analytics import (
+    get_analytics_settings, save_analytics_settings, analytics_summary,
+    estimate_operation_seconds,
+)
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
@@ -3455,6 +3458,18 @@ def processing_stage_summary(
 
     stage_output = []
     total = len(rows)
+    eta_analytics = analytics_summary()
+    eta_enabled = bool(eta_analytics.get("enabled") and eta_analytics.get("collect_performance"))
+    eta_buckets = eta_analytics.get("buckets") or [] if eta_enabled else []
+    pipeline_current = processor.current or {}
+    eta_now = datetime.utcnow()
+    eta_required = 0
+    eta_predicted = 0
+    eta_missing = 0
+    eta_blocked_file_ids: set[int] = set()
+    eta_core_seconds = 0.0
+    eta_core_complete = True
+    eta_stage_values: dict[int, dict[str, Any]] = {}
     unattributed_errors = []
     unattributed_error_count = 0
     known_recorded_jobs = {
@@ -3476,6 +3491,7 @@ def processing_stage_summary(
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         error_samples = []
+        eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
         for media, job in rows:
             status = "pending"
             record = record_map.get((int(job.id), index)) if job else None
@@ -3494,11 +3510,61 @@ def processing_stage_summary(
                 # actually failed. Only a durable ProcessingStageRecord is proof.
                 status = "unverified"
             counts[status] += 1
+            if status in {"pending", "processing"}:
+                eta_media.append((media, job, record, status))
+            elif status in {"failed", "unverified"}:
+                eta_blocked_file_ids.add(int(media.id))
             if status == "failed" and len(error_samples) < 3:
                 error_samples.append({
                     "file": media.name,
                     "message": (record.message if record else "")[:500],
                 })
+        stage_eta_seconds = 0.0
+        stage_eta_samples = 0
+        stage_eta_estimated = 0
+        stage_eta_missing = 0
+        active_job_id = int(pipeline_current.get("job_id") or 0)
+        active_stage_index = int(pipeline_current.get("stage_index") or 0)
+        for eta_media_row, eta_job, eta_record, eta_status in eta_media:
+            prediction = estimate_operation_seconds(
+                eta_buckets,
+                f"stage_{index}",
+                eta_media_row.media_type,
+                eta_media_row.size,
+                eta_media_row.duration,
+            )
+            average = prediction.get("average_seconds")
+            if average is None:
+                stage_eta_missing += 1
+                continue
+            seconds = float(average)
+            if (
+                eta_status == "processing"
+                and eta_job is not None
+                and int(eta_job.id) == active_job_id
+                and active_stage_index == index
+            ):
+                started_at = eta_record.started_at if eta_record else None
+                if started_at is not None:
+                    elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                    seconds = max(0.0, seconds - elapsed)
+            stage_eta_seconds += seconds
+            stage_eta_samples += int(prediction.get("sample_count") or 0)
+            stage_eta_estimated += 1
+        eta_required += len(eta_media)
+        eta_predicted += stage_eta_estimated
+        eta_missing += stage_eta_missing
+        if stage_eta_missing:
+            eta_core_complete = False
+        eta_core_seconds += stage_eta_seconds
+        eta_stage_values[index] = {
+            "seconds": round(stage_eta_seconds, 1),
+            "sample_count": stage_eta_samples,
+            "estimated_files": stage_eta_estimated,
+            "missing_files": stage_eta_missing,
+            "coverage_percent": round(stage_eta_estimated * 100 / len(eta_media)) if eta_media else 100,
+            "complete": stage_eta_missing == 0,
+        }
         processed = counts["completed"] + counts["skipped"]
         remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
         stage_output.append({
@@ -3508,6 +3574,12 @@ def processing_stage_summary(
             "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(processed * 100 / total) if total else 100,
+            "eta_seconds": round(stage_eta_seconds, 1) if eta_stage_estimated else (0.0 if not eta_media else None),
+            "eta_sample_count": stage_eta_samples,
+            "eta_estimated_files": stage_eta_estimated,
+            "eta_missing_files": stage_eta_missing,
+            "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
+            "eta_complete": stage_eta_missing == 0,
         })
     # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
     # including files that have not yet been added to FaceScanJob.
@@ -3742,6 +3814,166 @@ def processing_stage_summary(
                 "file": str(name or f"Media #{int(media_id)}"),
                 "message": message,
             })
+    # Face Worker runs independently from the main processor. Estimate its
+    # outstanding work from every eligible image/video, including files that
+    # have not reached stage 7 yet and therefore have no FaceScanJob row.
+    eta_face_media = [
+        media for media, _job in rows
+        if not face_disabled
+        and media.media_type in {"image", "video"}
+        and not media.is_missing
+        and not media.is_hidden
+        and int(media.id) not in face_done_file_ids
+        and int(media.id) not in face_error_file_ids
+    ]
+    face_current_eta = face_status.get("current") or {}
+    active_face_file_id = face_current_eta.get("file_id")
+    active_face_stage_elapsed = 0.0
+    if active_face_file_id is not None and str(active_face_file_id).isdigit():
+        started_timestamp = face_current_eta.get("stage_started_at")
+        try:
+            if started_timestamp:
+                active_face_stage_elapsed = max(
+                    0.0,
+                    datetime.utcnow().timestamp() - float(started_timestamp),
+                )
+        except (TypeError, ValueError, OverflowError):
+            active_face_stage_elapsed = 0.0
+    eta_face_seconds = 0.0
+    eta_face_samples = 0
+    eta_face_estimated = 0
+    eta_face_missing = 0
+    for face_media in eta_face_media:
+        prediction = estimate_operation_seconds(
+            eta_buckets,
+            "stage_8",
+            face_media.media_type,
+            face_media.size,
+            face_media.duration,
+        )
+        average = prediction.get("average_seconds")
+        if average is None:
+            eta_face_missing += 1
+            continue
+        seconds = float(average)
+        if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
+            seconds = max(0.0, seconds - active_face_stage_elapsed)
+        eta_face_seconds += seconds
+        eta_face_samples += int(prediction.get("sample_count") or 0)
+        eta_face_estimated += 1
+    eta_required += len(eta_face_media)
+    eta_predicted += eta_face_estimated
+    eta_missing += eta_face_missing
+    eta_face_complete = eta_face_missing == 0
+    eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
+    eta_available = bool(eta_enabled and eta_missing == 0 and not eta_blocked_file_ids)
+    if eta_face_missing:
+        # Keep the known partial value available in diagnostics, but do not
+        # publish it as a complete whole-stage estimate.
+        pass
+    eta_stage_values[8] = {
+        "seconds": round(eta_face_seconds, 1),
+        "sample_count": eta_face_samples,
+        "estimated_files": eta_face_estimated,
+        "missing_files": eta_face_missing,
+        "coverage_percent": round(eta_face_estimated * 100 / len(eta_face_media)) if eta_face_media else 100,
+        "complete": eta_face_complete,
+    }
+    eta_core_value = round(eta_core_seconds, 1) if eta_core_complete else None
+    eta_face_value = round(eta_face_seconds, 1) if eta_face_complete else None
+    eta_total_work_value = (
+        round(eta_core_seconds + eta_face_seconds, 1)
+        if eta_core_complete and eta_face_complete else None
+    )
+    eta_catalog_value = (
+        round(max(eta_core_seconds, eta_face_seconds), 1)
+        if eta_core_complete and eta_face_complete and not eta_blocked_file_ids else None
+    )
+    eta_coverage = round(eta_predicted * 100 / eta_required) if eta_required else 100
+
+    # Predict the currently running file through all remaining stages using
+    # that file's own media/size/duration bucket rather than a catalog-wide mean.
+    current_file_eta_seconds = None
+    current_file_eta_id = None
+    current_file_eta_complete = False
+    current_pipeline_job_id = int(pipeline_current.get("job_id") or 0)
+    current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
+    if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
+        current_pair = next(
+            ((media, job) for media, job in rows if job is not None and int(job.id) == current_pipeline_job_id),
+            None,
+        )
+        if current_pair is not None:
+            current_media, current_job = current_pair
+            current_file_eta_id = int(current_media.id)
+            estimate_total = 0.0
+            estimate_complete = True
+            for estimate_stage in range(current_pipeline_stage, 8):
+                stage_record = record_map.get((int(current_job.id), estimate_stage))
+                if stage_record and stage_record.status in {"completed", "skipped"}:
+                    continue
+                if stage_record and stage_record.status in {"failed", "unverified"}:
+                    estimate_complete = False
+                    break
+                prediction = estimate_operation_seconds(
+                    eta_buckets,
+                    f"stage_{estimate_stage}",
+                    current_media.media_type,
+                    current_media.size,
+                    current_media.duration,
+                )
+                average = prediction.get("average_seconds")
+                if average is None:
+                    estimate_complete = False
+                    break
+                seconds = float(average)
+                if estimate_stage == current_pipeline_stage:
+                    started_at = (
+                        stage_record.started_at
+                        if stage_record and stage_record.started_at
+                        else None
+                    )
+                    if started_at:
+                        seconds = max(0.0, seconds - max(0.0, (eta_now - started_at).total_seconds()))
+                estimate_total += seconds
+
+            if (
+                estimate_complete
+                and not face_disabled
+                and current_media.media_type in {"image", "video"}
+                and int(current_media.id) not in face_done_file_ids
+                and int(current_media.id) not in face_error_file_ids
+            ):
+                face_prediction = estimate_operation_seconds(
+                    eta_buckets, "stage_8", current_media.media_type,
+                    current_media.size, current_media.duration,
+                )
+                if face_prediction.get("average_seconds") is None:
+                    estimate_complete = False
+                else:
+                    estimate_total += float(face_prediction["average_seconds"])
+            if estimate_complete:
+                current_file_eta_seconds = round(estimate_total, 1)
+                current_file_eta_complete = True
+
+    if not current_pipeline_job_id and active_face_file_id is not None and str(active_face_file_id).isdigit():
+        active_media = next(
+            (media for media, _job in rows if int(media.id) == int(active_face_file_id)),
+            None,
+        )
+        if active_media is not None:
+            prediction = estimate_operation_seconds(
+                eta_buckets, "stage_8", active_media.media_type,
+                active_media.size, active_media.duration,
+            )
+            if prediction.get("average_seconds") is not None:
+                current_file_eta_id = int(active_media.id)
+                current_file_eta_seconds = round(
+                    max(0.0, float(prediction["average_seconds"]) - active_face_stage_elapsed),
+                    1,
+                )
+                current_file_eta_complete = True
+
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
         "state": stage8_state,
@@ -3760,6 +3992,12 @@ def processing_stage_summary(
         "remaining": face_remaining,
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
         "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
+        "eta_seconds": round(eta_face_seconds, 1) if eta_face_estimated else (0.0 if not eta_face_media else None),
+        "eta_sample_count": eta_face_samples,
+        "eta_estimated_files": eta_face_estimated,
+        "eta_missing_files": eta_face_missing,
+        "eta_coverage_percent": eta_stage_values[8]["coverage_percent"],
+        "eta_complete": eta_face_complete,
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
@@ -3774,6 +4012,23 @@ def processing_stage_summary(
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
         "total_files": total,
         "stages": stage_output,
+        "eta": {
+            "enabled": eta_enabled,
+            "available": eta_available,
+            "blocked_files": len(eta_blocked_file_ids),
+            "catalog_seconds": eta_catalog_value if eta_enabled else None,
+            "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
+            "core_pipeline_seconds": eta_core_value if eta_enabled else None,
+            "face_worker_seconds": eta_face_value if eta_enabled else None,
+            "coverage_percent": eta_coverage if eta_enabled else 0,
+            "estimated_files": eta_predicted if eta_enabled else 0,
+            "required_estimates": eta_required if eta_enabled else 0,
+            "missing_predictions": eta_missing if eta_enabled else 0,
+            "current_file_id": current_file_eta_id,
+            "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
+            "current_file_complete": bool(eta_enabled and current_file_eta_complete),
+            "model": "max(stage_1_to_7_worker, stage_8_face_worker)",
+        },
         "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
     }

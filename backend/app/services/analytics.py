@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Opt-in local processing analytics. Stores aggregated timing buckets only."""
+"""Default-on local processing analytics. Stores aggregated timing buckets only."""
 from __future__ import annotations
 
 import hashlib
@@ -100,10 +100,54 @@ def _hardware_key(profile: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def _move_local_buckets_to_hardware(db, hardware_key: str) -> None:
+    """Preserve samples collected before the hardware profile was first captured."""
+    target_key = str(hardware_key or "local")
+    if target_key == "local":
+        return
+    local_rows = db.scalars(
+        select(ProcessingAnalyticsBucket).where(
+            ProcessingAnalyticsBucket.hardware_key == "local"
+        )
+    ).all()
+    for row in local_rows:
+        existing = db.scalar(
+            select(ProcessingAnalyticsBucket).where(
+                ProcessingAnalyticsBucket.operation == row.operation,
+                ProcessingAnalyticsBucket.media_type == row.media_type,
+                ProcessingAnalyticsBucket.size_bucket == row.size_bucket,
+                ProcessingAnalyticsBucket.duration_bucket == row.duration_bucket,
+                ProcessingAnalyticsBucket.hardware_key == target_key,
+                ProcessingAnalyticsBucket.id != row.id,
+            ).limit(1)
+        )
+        if existing is None:
+            row.hardware_key = target_key
+            continue
+        existing.sample_count = int(existing.sample_count or 0) + int(row.sample_count or 0)
+        existing.total_seconds = float(existing.total_seconds or 0) + float(row.total_seconds or 0)
+        existing.min_seconds = min(
+            value for value in (float(existing.min_seconds or 0), float(row.min_seconds or 0)) if value > 0
+        ) if (existing.min_seconds or row.min_seconds) else 0.0
+        existing.max_seconds = max(float(existing.max_seconds or 0), float(row.max_seconds or 0))
+        existing.updated_at = datetime.utcnow()
+        db.delete(row)
+
+
+def _refresh_hardware_profile(db, row: AnalyticsSettings) -> None:
+    profile = _hardware_snapshot()
+    hardware_key = _hardware_key(profile)
+    if str(row.hardware_key or "local") == "local" and hardware_key != "local":
+        _move_local_buckets_to_hardware(db, hardware_key)
+    row.hardware_profile = json.dumps(profile, ensure_ascii=False)
+    row.hardware_key = hardware_key
+    row.hardware_updated_at = datetime.utcnow()
+
+
 def _get_or_create_settings(db) -> AnalyticsSettings:
     row = db.get(AnalyticsSettings, 1)
     if row is None:
-        row = AnalyticsSettings(id=1, enabled=False, collect_performance=True,
+        row = AnalyticsSettings(id=1, enabled=True, collect_performance=True,
                                 collect_hardware=True, upload_enabled=False,
                                 hardware_profile="{}", hardware_key="local")
         db.add(row)
@@ -111,14 +155,113 @@ def _get_or_create_settings(db) -> AnalyticsSettings:
     return row
 
 
+def _enable_untouched_legacy_default(row: AnalyticsSettings) -> None:
+    """Upgrade the old auto-created OFF default without overriding a saved opt-out."""
+    if bool(row.enabled):
+        return
+    created = getattr(row, "created_at", None)
+    updated = getattr(row, "updated_at", None)
+    if created is None or updated is None:
+        return
+    try:
+        # Old releases created a disabled row as soon as the settings page was
+        # opened. A user changing the toggle always updates updated_at. Only
+        # flip rows whose timestamps still match their original auto-creation.
+        age = abs((updated - created).total_seconds())
+        if age <= 5.0:
+            row.enabled = True
+            row.updated_at = datetime.utcnow()
+    except Exception:
+        return
+
+
+def estimate_operation_seconds(
+    buckets: list[dict[str, Any]],
+    operation: str,
+    media_type: str,
+    size_bytes: int | float | None,
+    media_duration_seconds: int | float | None = None,
+) -> dict[str, Any]:
+    """Estimate one operation from the closest available local hardware/media bucket.
+
+    Matching priority is exact (type + size + duration), type + size, media type,
+    then operation-wide. Weighted aggregation uses the sample totals, not an
+    unweighted average of bucket averages.
+    """
+    operation_key = str(operation or "").strip()[:48]
+    media_kind = str(media_type or "unknown").lower()[:20]
+    size_key = file_size_bucket(size_bytes)
+    duration_key = (
+        media_duration_bucket(media_duration_seconds)
+        if media_kind in {"audio", "video"} else "not_applicable"
+    )
+    candidates = [
+        (
+            "exact",
+            [
+                row for row in (buckets or [])
+                if row.get("operation") == operation_key
+                and str(row.get("media_type") or "").lower() == media_kind
+                and row.get("size_bucket") == size_key
+                and row.get("duration_bucket") == duration_key
+            ],
+        ),
+        (
+            "type_size",
+            [
+                row for row in (buckets or [])
+                if row.get("operation") == operation_key
+                and str(row.get("media_type") or "").lower() == media_kind
+                and row.get("size_bucket") == size_key
+            ],
+        ),
+        (
+            "media_type",
+            [
+                row for row in (buckets or [])
+                if row.get("operation") == operation_key
+                and str(row.get("media_type") or "").lower() == media_kind
+            ],
+        ),
+    ]
+    precision = "none"
+    selected: list[dict[str, Any]] = []
+    for precision, rows in candidates:
+        if rows:
+            selected = rows
+            break
+    if not selected:
+        return {
+            "average_seconds": None,
+            "sample_count": 0,
+            "precision": "none",
+        }
+    sample_count = sum(max(0, int(row.get("sample_count") or 0)) for row in selected)
+    if sample_count <= 0:
+        return {
+            "average_seconds": None,
+            "sample_count": 0,
+            "precision": "none",
+        }
+    total_seconds = sum(
+        max(0.0, float(row.get("total_seconds") or (
+            float(row.get("average_seconds") or 0) * max(0, int(row.get("sample_count") or 0))
+        )))
+        for row in selected
+    )
+    return {
+        "average_seconds": round(total_seconds / sample_count, 3),
+        "sample_count": sample_count,
+        "precision": precision,
+    }
+
+
 def get_analytics_settings(refresh_hardware: bool = False) -> dict[str, Any]:
     with SessionLocal() as db:
         row = _get_or_create_settings(db)
+        _enable_untouched_legacy_default(row)
         if refresh_hardware and row.enabled and row.collect_hardware:
-            profile = _hardware_snapshot()
-            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
-            row.hardware_key = _hardware_key(profile)
-            row.hardware_updated_at = datetime.utcnow()
+            _refresh_hardware_profile(db, row)
         # Upload is intentionally not wired to any network endpoint yet.
         row.upload_enabled = False
         db.commit()
@@ -145,10 +288,7 @@ def save_analytics_settings(payload: dict[str, Any]) -> dict[str, Any]:
         # Deliberate stub: never enable a network upload before a reviewed protocol exists.
         row.upload_enabled = False
         if row.enabled and row.collect_hardware:
-            profile = _hardware_snapshot()
-            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
-            row.hardware_key = _hardware_key(profile)
-            row.hardware_updated_at = datetime.utcnow()
+            _refresh_hardware_profile(db, row)
         elif not row.collect_hardware:
             row.hardware_profile = "{}"
             row.hardware_key = "local"
@@ -175,7 +315,12 @@ def record_operation_in_session(
         # transaction. In particular, telemetry errors must never fail an AI worker.
         with db.begin_nested():
             settings_row = db.get(AnalyticsSettings, 1)
-            if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+            if settings_row is None:
+                # The worker may start before any user opens the settings page.
+                # Create the default-on local analytics policy inside this savepoint.
+                settings_row = _get_or_create_settings(db)
+            _enable_untouched_legacy_default(settings_row)
+            if not settings_row.enabled or not settings_row.collect_performance:
                 return
 
             media_kind = str(media_type or "unknown").lower()[:20]
@@ -238,6 +383,9 @@ def record_operation(
 def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
         settings_row = _get_or_create_settings(db)
+        _enable_untouched_legacy_default(settings_row)
+        if settings_row.enabled and settings_row.collect_hardware and not settings_row.hardware_updated_at:
+            _refresh_hardware_profile(db, settings_row)
         bucket_query = select(ProcessingAnalyticsBucket)
         if settings_row.collect_hardware:
             bucket_query = bucket_query.where(
