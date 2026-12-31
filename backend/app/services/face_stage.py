@@ -23,7 +23,7 @@ def resolve_face_stage_status(
     if state == "processing" or active_batch:
         return "processing"
     if has_detected_faces:
-        # YuNet finished, but SFace has not picked this file up yet.
+        # YuNet finished, but AdaFace has not vectorized this file yet.
         return "pending"
     if state == "completed":
         return "completed"
