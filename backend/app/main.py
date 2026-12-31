@@ -180,10 +180,14 @@ def migrate_existing_database():
             "AND (COALESCE(feature_model,'') != :feature_version OR feature IS NULL OR length(feature) != 2048))"
         ), {"feature_version": ada_feature_version})
         conn.execute(text(
-            "UPDATE face_regions SET status='detected', feature=NULL, feature_dim=0, feature_model='', error='' "
+            "UPDATE face_regions SET "
+            "status=CASE WHEN (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '') "
+            "THEN 'detected' ELSE 'error' END, "
+            "feature=NULL, feature_dim=0, feature_model='', "
+            "error=CASE WHEN (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '') "
+            "THEN '' ELSE 'Нет выровненного кропа 112×112 для текущей AdaFace-модели. Повторите YuNet-детекцию.' END "
             "WHERE status IN ('detected','clustered') "
-            "AND (COALESCE(feature_model,'') != :feature_version OR feature IS NULL OR length(feature) != 2048) "
-            "AND (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '')"
+            "AND (COALESCE(feature_model,'') != :feature_version OR feature IS NULL OR length(feature) != 2048)"
         ), {"feature_version": ada_feature_version})
         # Keep user labels and confirmations. The worker re-embeds the same regions
         # before recalculating their profile centroids; no profile is deleted.
