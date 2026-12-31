@@ -59,7 +59,7 @@ def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
             continue
         if expect_value:
             expect_value = False
-        elif value.casefold() in {"--path", "--folder", "--selection", "--explorer-path"}:
+        elif value.casefold() in {"--path", "--folder", "--selection", "--explorer-path", "--service-dir"}:
             expect_value = True
             continue
         elif value.startswith("--path=") or value.startswith("--folder="):
@@ -93,7 +93,12 @@ def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global SERVICE
     raw_arguments = list(sys.argv[1:] if argv is None else argv)
+    for index, value in enumerate(raw_arguments[:-1]):
+        if str(value).strip().casefold() == "--service-dir":
+            SERVICE = Path(str(raw_arguments[index + 1]).strip().strip('"')).expanduser().resolve()
+            break
     paths = parse_explorer_paths(raw_arguments)
     _append_log(
         "invoke pid={} cwd={!r} argv={!r} normalized_paths={}".format(
