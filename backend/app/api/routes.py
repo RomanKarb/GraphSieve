@@ -4695,13 +4695,13 @@ def _processing_stage_summary_impl(
     eta_predicted += eta_face_estimated
     eta_measured_files += eta_face_measured_files
     eta_missing += eta_face_missing
-    eta_face_complete = eta_face_missing == 0 and not face_upstream_blocked_ids
+    eta_face_complete = eta_face_missing == 0 and (face_disabled or not face_upstream_blocked_ids)
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
         pass
-    eta_face_blocked_files = face_errors + len(face_upstream_blocked_ids)
+    eta_face_blocked_files = face_errors + (0 if face_disabled else len(face_upstream_blocked_ids))
     eta_face_coverage_denominator = len(eta_face_media) + eta_face_blocked_files
     eta_face_coverage = (
         round(eta_face_measured_files * 100 / eta_face_coverage_denominator)
@@ -4826,13 +4826,18 @@ def _processing_stage_summary_impl(
     eta_face_value = round(eta_face_seconds, 1) if eta_face_complete else None
     eta_album_value = round(album_eta_seconds, 1) if eta_album_complete else None
     eta_total_known_value = (
-        round(eta_core_seconds + eta_face_seconds + album_eta_seconds, 1)
-        if eta_core_complete and eta_face_complete else None
+        round(
+            eta_core_seconds
+            + (eta_face_seconds if eta_face_complete else 0.0)
+            + album_eta_seconds,
+            1,
+        )
+        if eta_core_complete else None
     )
     eta_catalog_complete = eta_core_complete and eta_face_complete and eta_album_complete
     eta_catalog_value = eta_total_known_value if eta_catalog_complete else None
     eta_total_work_value = eta_catalog_value
-    eta_available = bool(eta_enabled and eta_missing == 0 and eta_face_complete and eta_album_complete)
+    eta_available = bool(eta_enabled and eta_core_complete and eta_face_complete and eta_album_complete)
     eta_coverage_denominator = eta_required + len(eta_blocked_file_ids)
     eta_coverage = (
         round(eta_measured_files * 100 / eta_coverage_denominator)
