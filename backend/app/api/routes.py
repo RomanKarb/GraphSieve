@@ -5367,21 +5367,24 @@ async def search_by_file(
         ) if value).strip()
         text_search_threshold=max(0.25,float(load_database_settings().get('score_threshold',0.35))*0.75)
 
-        selected_types=['image','video'] if media_type=='image' else ['image','video'] if media_type=='video' else ['video','audio']
         try:
             from qdrant_client.models import Filter,FieldCondition,MatchAny
-            text_filter=Filter(must=[
-                FieldCondition(key='media_type',match=MatchAny(any=selected_types))
+            semantic_filter=Filter(must=[
+                FieldCondition(key='media_type',match=MatchAny(any=['image','video','audio']))
+            ])
+            audio_filter=Filter(must=[
+                FieldCondition(key='media_type',match=MatchAny(any=['video','audio']))
             ])
         except Exception:
-            text_filter=None
+            semantic_filter=None
+            audio_filter=None
 
         semantic_enabled=False
         if semantic_text and analyze_visual_ai:
             try:
                 semantic_vector=await processor.ai.embed(semantic_text[:12000])
                 semantic_points=await asyncio.to_thread(
-                    processor.vectors.search,semantic_vector,limit=250,query_filter=text_filter
+                    processor.vectors.search,semantic_vector,limit=250,query_filter=semantic_filter
                 )
                 semantic_enabled=True
                 for point in semantic_points:
@@ -5397,7 +5400,7 @@ async def search_by_file(
             try:
                 audio_vector=await processor.ai.embed(audio_text[:12000])
                 audio_points=await asyncio.to_thread(
-                    processor.vectors.search,audio_vector,limit=250,query_filter=text_filter
+                    processor.vectors.search,audio_vector,limit=250,query_filter=audio_filter
                 )
                 audio_search_enabled=True
                 for point in audio_points:
