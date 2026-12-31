@@ -30,7 +30,7 @@ from app.workers.nude_worker import nude_worker
 from app.workers.face_worker import face_worker
 from app.services.realtime import hub
 from app.services.modules import module_registry
-from app.services.metadata import media_type_for_extension, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
+from app.services.metadata import media_type_for_extension, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
 
 # Application logs must reach the same file exposed by /system/logs even when
 # Uvicorn is launched outside service.py (where stderr redirection is absent).
@@ -650,6 +650,7 @@ async def context_import(request: Request):
                     name=path.name,
                     extension=extension,
                     media_type=media_type,
+                    is_raw=extension in RAW_EXT,
                     size=stat_result.st_size,
                     mtime=stat_result.st_mtime,
                     status="queued",
