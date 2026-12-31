@@ -8,6 +8,7 @@ import time
 import json
 import contextlib
 import urllib.request
+from datetime import datetime, timezone
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -572,7 +573,7 @@ async def _update_monitor():
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("[SYSTEM_EVENT] GitHub update check failed; keeping the installed version: %s", exc, exc_info=True)
+            _app_logger.warning("[SYSTEM_EVENT] GitHub update check failed; keeping the installed version: %s", exc, exc_info=True)
         await asyncio.sleep(UPDATE_CHECK_INTERVAL_SECONDS)
 
 async def _publish_initialization(phase: str, title: str, detail: str, progress: int, state: str = "running"):
