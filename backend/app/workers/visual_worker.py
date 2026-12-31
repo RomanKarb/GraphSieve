@@ -129,7 +129,33 @@ class VisualEmbeddingWorker:
                 else:
                     with scheduler.inference_lock(): vector=siglip_encoder.image_vector(path)
                     media_kind='image'
-                self.vectors.upsert_visual(file_id,vector,{'path':path,'name':Path(path).name,'type':media_kind})
+                self.vectors.upsert_visual(
+                    file_id, vector,
+                    {'path':path,'name':Path(path).name,'type':media_kind,'media_type':media_kind}
+                )
+                # Refresh Kùzu visual similarity after the async vector flush. This
+                # makes SIMILAR_TO visual-first even when stage 7 ran before backfill.
+                try:
+                    nearest = self.vectors.search_visual(vector, limit=12)
+                    neighbours = []
+                    for point in nearest or []:
+                        try:
+                            neighbour_id = str(int(point.id))
+                            score = float(getattr(point, 'score', 0) or 0)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if neighbour_id != str(file_id) and score > 0.72:
+                            neighbours.append((neighbour_id, score))
+                    from app.workers.processor import processor
+                    if processor.graph:
+                        neighbours.sort(key=lambda item: item[1], reverse=True)
+                        processor.graph.replace_similar_links(str(file_id), neighbours[:3])
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "Could not refresh SigLIP SIMILAR_TO edges for media_id=%s",
+                        file_id, exc_info=True
+                    )
                 with SessionLocal() as db:
                     job=db.get(VisualEmbeddingJob,job_id); media=db.get(MediaFile,file_id)
                     if job: job.status='done'; job.error=''; job.retry_after=None; job.model_fingerprint=hashlib.sha256(f'{content_fingerprint}|{settings.siglip_model}'.encode()).hexdigest()
