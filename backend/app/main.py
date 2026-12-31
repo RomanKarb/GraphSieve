@@ -356,11 +356,14 @@ async def startup():
         # the separate stage-8 queue and final archive grouping were dispatched.
         has_completed_stage7 = db.scalar(
             select(models.Job.id)
-            .join(models.ProcessingStageRecord, models.ProcessingStageRecord.job_id == models.Job.id)
+            .join(models.MediaFile, models.MediaFile.id == models.Job.file_id)
             .where(
                 models.Job.status == "completed",
-                models.ProcessingStageRecord.stage_index == 7,
-                models.ProcessingStageRecord.status.in_(("completed", "skipped")),
+                models.MediaFile.status == "completed",
+                models.MediaFile.analysis_fingerprint != "",
+                models.MediaFile.is_missing.is_(False),
+                models.MediaFile.is_hidden.is_(False),
+                models.MediaFile.media_type.in_(("image", "video")),
             )
             .limit(1)
         )
