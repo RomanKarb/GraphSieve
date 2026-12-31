@@ -131,6 +131,9 @@ def migrate_existing_database():
             'collect_hardware': 'BOOLEAN DEFAULT 1', 'upload_enabled': 'BOOLEAN DEFAULT 0',
             'hardware_profile': "TEXT DEFAULT '{}'", 'hardware_key': "VARCHAR(64) DEFAULT 'local'",
             'hardware_updated_at': 'DATETIME',
+            # A reset cutoff hides old stage-journal durations from future ETA
+            # while retaining durable per-file stage status/history.
+            'performance_reset_at': 'DATETIME',
             'created_at': 'DATETIME',
             'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
         },
