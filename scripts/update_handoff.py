@@ -311,17 +311,32 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     if updates_root not in backup_dir.parents:
         raise RuntimeError("Rollback-снимок находится вне .runtime/updates; файлы не изменены.")
 
-    if not backup_dir.is_dir():
-        # A crash can happen after last-known-good is committed but before the
-        # short-lived handoff marker is removed. Do not roll back a healthy release.
-        # When the attempt snapshot is missing but the permanent copy is valid,
-        # prefer that last-known-good over trying to start an incomplete install.
+    # A crash can happen after the durable backup and version state have been
+    # committed but before the temporary source directory or handoff marker is
+    # removed. Match the attempt ID as well as the installed version so an older
+    # last-known-good cannot accidentally hide a genuinely interrupted update.
+    committed_same_attempt = False
+    if not is_server_rollback and attempt_id:
+        try:
+            candidate_snapshot, candidate_recovery = load_last_good_snapshot(root)
+            committed_same_attempt = (
+                str(candidate_recovery.get("attempt_id") or "") == attempt_id
+                and str(candidate_recovery.get("installed_version") or "") == project_version(root)
+                and candidate_recovery.get("status") in {"completed", "rolled_back"}
+            )
+        except Exception:
+            committed_same_attempt = False
+
+    if not backup_dir.is_dir() or committed_same_attempt:
         try:
             stable_snapshot, stable_recovery = load_last_good_snapshot(root)
         except Exception as exc:
             raise RuntimeError(f"Временный rollback-снимок отсутствует, а last-known-good недоступен: {exc}") from exc
         current_version = project_version(root)
-        if str(stable_recovery.get("installed_version") or "") == current_version and stable_recovery.get("status") in {"completed", "rolled_back"}:
+        attempt_matches = not attempt_id or str(stable_recovery.get("attempt_id") or "") == attempt_id
+        if (not is_server_rollback and attempt_matches
+                and str(stable_recovery.get("installed_version") or "") == current_version
+                and stable_recovery.get("status") in {"completed", "rolled_back"}):
             committed_status = "completed" if stable_recovery.get("status") == "completed" else "rolled_back"
             committed_attempt = str(stable_recovery.get("attempt_id") or attempt_id)
             committed_attempted = str(stable_recovery.get("attempted_version") or attempted_version)
