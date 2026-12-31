@@ -557,6 +557,7 @@ class GraphStore:
                     "CREATE NODE TABLE IF NOT EXISTS CatalogNode(name STRING, path STRING, PRIMARY KEY(path))",
                     "CREATE NODE TABLE IF NOT EXISTS EventNode(id STRING, name STRING, date STRING, PRIMARY KEY(id))",
                     "CREATE NODE TABLE IF NOT EXISTS GroupNode(id STRING, name STRING, PRIMARY KEY(id))",
+                    "CREATE NODE TABLE IF NOT EXISTS AlbumNode(id STRING, name STRING, PRIMARY KEY(id))",
                     "CREATE NODE TABLE IF NOT EXISTS DateNode(day STRING, PRIMARY KEY(day))",
                     "CREATE NODE TABLE IF NOT EXISTS PlaceNode(id STRING, lat DOUBLE, lon DOUBLE, PRIMARY KEY(id))",
                     "CREATE NODE TABLE IF NOT EXISTS ObjectNode(name STRING, PRIMARY KEY(name))",
@@ -573,6 +574,7 @@ class GraphStore:
                     "CREATE REL TABLE IF NOT EXISTS IN_CATALOG(FROM Media TO CatalogNode)",
                     "CREATE REL TABLE IF NOT EXISTS IN_EVENT(FROM Media TO EventNode)",
                     "CREATE REL TABLE IF NOT EXISTS IN_GROUP(FROM Media TO GroupNode)",
+                    "CREATE REL TABLE IF NOT EXISTS BELONGS_TO_ALBUM(FROM Media TO AlbumNode)",
                     "CREATE REL TABLE IF NOT EXISTS TAKEN_ON(FROM Media TO DateNode)",
                     "CREATE REL TABLE IF NOT EXISTS AT_PLACE(FROM Media TO PlaceNode)",
                     "CREATE REL TABLE IF NOT EXISTS DEPICTS(FROM Media TO ObjectNode)",
@@ -1066,6 +1068,76 @@ class GraphStore:
         parameters = {"id": str(group_id), "name": str(group_name or "")}
         self._execute("MATCH (g:GroupNode {id:$id}) SET g.name=$name", parameters)
         self._execute("MATCH (g:AIGroupNode {id:$id}) SET g.name=$name", parameters)
+        self._execute("MATCH (g:AlbumNode {id:$id}) SET g.name=$name", parameters)
+
+    def sync_album_links_batch(self, album_id, album_name, media_ids, *, batch_size=500):
+        """Idempotently upsert at most 500 album membership edges per Kùzu transaction."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        album_id = str(album_id)
+        clean_ids = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
+        size = max(250, min(500, int(batch_size or 500)))
+        written = 0
+        for offset in range(0, len(clean_ids), size):
+            batch = clean_ids[offset:offset + size]
+            with self.transaction():
+                self._execute(
+                    "MERGE (a:AlbumNode {id:$id}) SET a.name=$name",
+                    {"id": album_id, "name": str(album_name or "")},
+                )
+                self._execute(
+                    "MERGE (g:GroupNode {id:$id}) SET g.name=$name",
+                    {"id": album_id, "name": str(album_name or "")},
+                )
+                for media_id in batch:
+                    self._execute(
+                        "MATCH (m:Media {id:$media_id}), (a:AlbumNode {id:$album_id}) "
+                        "MERGE (m)-[:BELONGS_TO_ALBUM]->(a)",
+                        {"media_id": media_id, "album_id": album_id},
+                    )
+                    self._execute(
+                        "MATCH (m:Media {id:$media_id}), (g:GroupNode {id:$group_id}) "
+                        "MERGE (m)-[:IN_GROUP]->(g)",
+                        {"media_id": media_id, "group_id": album_id},
+                    )
+            written += len(batch)
+        return written
+
+    def remove_album_links_batch(self, media_ids, album_ids, *, batch_size=500):
+        """Remove only selected AI-album edges, bounded to 500 media per transaction."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        clean_ids = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
+        clean_albums = sorted({str(value) for value in (album_ids or []) if str(value or "").strip()})
+        if not clean_ids or not clean_albums:
+            return 0
+        size = max(250, min(500, int(batch_size or 500)))
+        changed = 0
+        for offset in range(0, len(clean_ids), size):
+            batch = clean_ids[offset:offset + size]
+            with self.transaction():
+                self._execute(
+                    "MATCH (m:Media)-[r:BELONGS_TO_ALBUM]->(a:AlbumNode) "
+                    "WHERE m.id IN $media_ids AND a.id IN $album_ids DELETE r",
+                    {"media_ids": batch, "album_ids": clean_albums},
+                )
+                self._execute(
+                    "MATCH (m:Media)-[r:IN_GROUP]->(g:GroupNode) "
+                    "WHERE m.id IN $media_ids AND g.id IN $album_ids DELETE r",
+                    {"media_ids": batch, "album_ids": clean_albums},
+                )
+            changed += len(batch)
+        return changed
+
+    @_serialized_graph_write
+    def delete_album_nodes(self, album_ids):
+        if not self.conn:
+            return
+        ids = sorted({str(value) for value in (album_ids or []) if str(value or "").strip()})
+        if not ids:
+            return
+        with self.transaction():
+            self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": ids})
 
     @_serialized_graph_write
     def delete_group_links(self, group_id):
@@ -1075,6 +1147,8 @@ class GraphStore:
         with self.transaction():
             self._execute("MATCH (m:Media)-[r:IN_GROUP]->(g:GroupNode {id:$id}) DELETE r", {"id": gid})
             self._execute("MATCH (g:GroupNode {id:$id}) DELETE g", {"id": gid})
+            self._execute("MATCH (m:Media)-[r:BELONGS_TO_ALBUM]->(a:AlbumNode {id:$id}) DELETE r", {"id": gid})
+            self._execute("MATCH (a:AlbumNode {id:$id}) DELETE a", {"id": gid})
 
     @_serialized_graph_write
     def clear_ai_clusters(self):
