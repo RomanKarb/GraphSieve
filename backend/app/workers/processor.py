@@ -330,8 +330,8 @@ class Processor(ProcessingPipelineMixin):
                         continue
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
-                # Run exactly one archive-level grouping batch after all active files
-                # have crossed stage 4. File-by-file stage 5 remains local-only.
+                # Run one catalog-level grouping batch after every active file has completed
+                # its local-only stage 5 work and before any stage-6 embedding starts.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
@@ -351,11 +351,11 @@ class Processor(ProcessingPipelineMixin):
                     if active_catalog_id is None else
                     archive_grouping_scope_key(active_catalog_id)
                 )
-                if stage_target != 5:
+                if stage_target != 6:
                     self._last_archive_grouping_gate = None
 
                 run_grouping_batch = (
-                    force_grouping and (stage_barrier is None or stage_target == 5)
+                    force_grouping and (stage_barrier is None or stage_target == 6)
                 ) or (
                     stage_barrier is not None
                     and stage_target == 5
