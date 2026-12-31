@@ -90,6 +90,22 @@ def promote_last_good_snapshot(
     source = Path(str(snapshot.get("backup_dir") or "")).resolve()
     if not _inside(source, updates_root) or source == updates_root or not source.is_dir():
         raise RuntimeError("Временный rollback-снимок отсутствует или находится вне .runtime/updates.")
+    backed_up = snapshot.get("backed_up") or []
+    if not isinstance(backed_up, list):
+        raise RuntimeError("Список файлов резервной копии имеет некорректный формат.")
+    for relative in backed_up:
+        relative_path = Path(str(relative))
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise RuntimeError(f"Небезопасный путь в резервной копии: {relative}")
+        stored_file = (source / "files" / relative_path).resolve()
+        if not _inside(stored_file, source / "files") or not stored_file.is_file():
+            raise FileNotFoundError(f"В резервной копии отсутствует файл: {relative}")
+    if snapshot.get("dist_backed_up") and not (source / "frontend-dist" / "index.html").is_file():
+        raise FileNotFoundError("В резервной копии отсутствует production-сборка frontend/dist.")
+    if snapshot.get("python_dependencies_touched"):
+        freeze_file = Path(str(snapshot.get("python_freeze_file") or "")).resolve()
+        if not _inside(freeze_file, source) or not freeze_file.is_file():
+            raise FileNotFoundError("В резервной копии отсутствует полный список Python-зависимостей.")
     stable = updates_root / BACKUP_NAME
     # Recover the previous directory if power loss happened between the two
     # Windows-safe renames used to replace a non-empty last-known-good folder.
@@ -239,6 +255,23 @@ def load_last_good_snapshot(root: Path) -> tuple[dict, dict]:
                 continue
         if not isinstance(snapshot.get("backed_up"), list) or not isinstance(snapshot.get("created"), list):
             errors.append(f"{candidate.name}: snapshot file lists are invalid")
+            continue
+        try:
+            for relative in snapshot.get("backed_up", []):
+                relative_path = Path(str(relative))
+                if relative_path.is_absolute() or ".." in relative_path.parts:
+                    raise RuntimeError(f"unsafe backup path: {relative}")
+                stored_file = (candidate / "files" / relative_path).resolve()
+                if not _inside(stored_file, candidate / "files") or not stored_file.is_file():
+                    raise FileNotFoundError(f"missing backup file: {relative}")
+            if snapshot.get("dist_backed_up") and not (candidate / "frontend-dist" / "index.html").is_file():
+                raise FileNotFoundError("missing frontend/dist/index.html")
+            if snapshot.get("python_dependencies_touched"):
+                freeze_file = Path(str(snapshot.get("python_freeze_file") or "")).resolve()
+                if not _inside(freeze_file, candidate) or not freeze_file.is_file():
+                    raise FileNotFoundError("missing Python dependency freeze file")
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"{candidate.name}: incomplete snapshot: {exc}")
             continue
         missing = [key for key in ("previous_version", "installed_version", "attempted_version") if not recovery.get(key)]
         if missing:
