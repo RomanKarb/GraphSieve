@@ -6771,7 +6771,7 @@ async def faces_models_download(actor:User=Depends(require_admin)):
         paths=await asyncio.to_thread(ensure_face_models,progress,True)
         return {"ok":True,"ready":True,"models":face_models_status(),"directory":str(next(iter(paths.values())).parent)}
     except Exception as exc:
-        raise HTTPException(502,f"Не удалось загрузить YuNet/SFace: {exc}")
+        raise HTTPException(502,f"Не удалось загрузить YuNet/AdaFace: {exc}")
 
 
 @router.get('/faces')
@@ -6792,6 +6792,7 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         profile_id=int(region.profile_id)
         item=grouped.setdefault(profile_id,{
             "face_count":0,"media_ids":set(),"photo_ids":set(),"video_ids":set(),
+            "frame_ids":set(),
             "avatar":None,"avatar_rank":-1.0,
             "avatar_url":None,"avatar_fallback_rank":-1.0,
         })
@@ -6799,6 +6800,8 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         item["media_ids"].add(media.id)
         if media.media_type=="video": item["video_ids"].add(media.id)
         else: item["photo_ids"].add(media.id)
+        frame_key = -1 if region.frame_time is None else int(round(float(region.frame_time) * 1000))
+        item["frame_ids"].add((int(media.id), frame_key))
         area=max(1,int(region.width or 0)*int(region.height or 0))
         sharpness=float(getattr(region,"sharpness",0.0) or 0.0)
         rank=float(region.score or 0)*0.55+min(area,2000000)/2000000*0.20+min(sharpness,1000.0)/1000.0*0.25
@@ -6830,7 +6833,8 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
             "id":profile.id,
             "name":profile.name,
             "manual_name":bool(profile.manual_name),
-            "is_single":len(counts["media_ids"])<=1,
+            "is_single":len(counts["frame_ids"])==1,
+            "is_single_passerby":len(counts["frame_ids"])==1,
             "face_count":counts["face_count"],
             "media_count":len(counts["media_ids"]),
             "photo_count":len(counts["photo_ids"]),
