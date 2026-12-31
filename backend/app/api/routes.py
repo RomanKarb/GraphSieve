@@ -2250,21 +2250,223 @@ def visual_duplicates(
     }
 
 @router.get('/duplicates')
-def duplicates(page:int=1,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    page=max(1,page)
-    hashes=db.scalars(select(MediaFile.sha256).where(MediaFile.sha256.is_not(None),MediaFile.is_hidden.is_(False)).group_by(MediaFile.sha256).having(func.count(MediaFile.id)>1).order_by(MediaFile.sha256)).all()
+def duplicates(
+    page:int=Query(1,ge=1),
+    include_sha256:bool=True,
+    include_phash:bool=False,
+    include_series:bool=False,
+    sensitivity:int=Query(55,ge=0,le=100),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Return exact SHA-256 groups, perceptual near-duplicates and SigLIP bursts."""
+    from app.services.file_similarity import (
+        perceptual_duplicate_groups,
+        series_candidate_pairs,
+        visual_vector_from_point,
+        vector_cosine,
+        hamming_threshold_from_sensitivity,
+        visual_threshold_from_sensitivity,
+    )
+
+    if not any((include_sha256,include_phash,include_series)):
+        raise HTTPException(400,'Включи хотя бы один режим поиска дубликатов.')
+    session_id=_current_session(request)
     groups=[]
-    for digest in hashes:
-        files=db.scalars(select(MediaFile).where(MediaFile.sha256==digest,MediaFile.is_hidden.is_(False)).order_by(MediaFile.id)).all()
-        visible=[]
-        for item in files:
-            state=media_adult_state(db,item,actor,_current_session(request))
-            if state!='forbidden': visible.append(media_dict(item,state))
-        if len(visible)>1:
-            groups.append({"sha256":digest,"count":len(visible),"items":visible})
+    exact_count=phash_count=series_count=0
+    phash_candidates=0
+    phash_truncated=False
+    series_truncated=False
+    hash_threshold=hamming_threshold_from_sensitivity(sensitivity)
+    visual_threshold=max(0.80,visual_threshold_from_sensitivity(sensitivity))
+
+    if include_sha256:
+        digests=db.scalars(
+            select(MediaFile.sha256)
+            .where(
+                MediaFile.sha256.is_not(None),
+                MediaFile.sha256!='',
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            )
+            .group_by(MediaFile.sha256)
+            .having(func.count(MediaFile.id)>1)
+            .order_by(MediaFile.sha256)
+        ).all()
+        for digest in digests:
+            files=db.scalars(
+                select(MediaFile)
+                .where(
+                    MediaFile.sha256==digest,
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+                .order_by(MediaFile.id)
+            ).all()
+            visible=[]
+            for item in files:
+                state=media_adult_state(db,item,actor,session_id)
+                if state!='forbidden':
+                    visible.append(media_dict(item,state))
+            if len(visible)>1:
+                groups.append({
+                    'kind':'sha256',
+                    'key':'sha256:'+str(digest),
+                    'label':'Точные дубликаты · SHA-256',
+                    'score':1.0,
+                    'similarity_percent':100,
+                    'sha256':digest,
+                    'count':len(visible),
+                    'items':visible,
+                })
+                exact_count+=1
+
+    if include_phash:
+        image_rows=db.scalars(
+            select(MediaFile)
+            .where(
+                MediaFile.media_type=='image',
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                MediaFile.perceptual_hash.is_not(None),
+                MediaFile.perceptual_hash!='',
+            )
+            .order_by(MediaFile.id)
+            .limit(50000)
+        ).all()
+        perceptual_groups,phash_candidates,phash_truncated=perceptual_duplicate_groups(
+            image_rows,hash_threshold,max_candidates=250000
+        )
+        for group in perceptual_groups:
+            visible=[]
+            for item in group.pop('_media',[]):
+                state=media_adult_state(db,item,actor,session_id)
+                if state!='forbidden':
+                    visible.append(media_dict(item,state))
+            if len(visible)>1:
+                group['items']=visible
+                groups.append(group)
+                phash_count+=1
+        if len(image_rows)>=50000:
+            phash_truncated=True
+
+    if include_series:
+        burst_rows=db.scalars(
+            select(MediaFile)
+            .where(
+                MediaFile.media_type.in_(('image','video')),
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            )
+            .order_by(MediaFile.id)
+            .limit(10000)
+        ).all()
+        pairs,series_truncated=series_candidate_pairs(burst_rows,window_seconds=180,max_files=10000)
+        candidate_ids=sorted({value for left,right,_delta in pairs for value in (left,right)})
+        visual_vectors={}
+        try:
+            if settings.enable_siglip and candidate_ids:
+                points=processor.vectors.retrieve_visual_vectors(candidate_ids,batch_size=500)
+                visual_vectors={
+                    int(point.id):visual_vector_from_point(point)
+                    for point in points
+                    if str(getattr(point,'id','')).isdigit()
+                }
+        except Exception:
+            logger.warning('SigLIP burst grouping failed while retrieving vectors',exc_info=True)
+
+        parents={int(item.id):int(item.id) for item in burst_rows}
+        component_sizes={int(item.id):1 for item in burst_rows}
+        edge_scores=defaultdict(list)
+        def series_find(value):
+            while parents[value]!=value:
+                parents[value]=parents[parents[value]]
+                value=parents[value]
+            return value
+        for left,right,delta in pairs:
+            left_vector=visual_vectors.get(left)
+            right_vector=visual_vectors.get(right)
+            if left_vector is None or right_vector is None:
+                continue
+            cosine=vector_cosine(left_vector,right_vector)
+            if cosine is None or cosine<visual_threshold:
+                continue
+            a,b=series_find(left),series_find(right)
+            if a!=b:
+                if component_sizes[a]<component_sizes[b]:
+                    a,b=b,a
+                parents[b]=a
+                component_sizes[a]+=component_sizes[b]
+            root=series_find(left)
+            edge_scores[root].append(float(cosine))
+        component_members=defaultdict(set)
+        for media_id in parents:
+            root=series_find(media_id)
+            if component_sizes[root]>1:
+                component_members[root].add(media_id)
+        rows_by_id={int(item.id):item for item in burst_rows}
+        for root,member_ids in component_members.items():
+            items=[]
+            for media_id in sorted(member_ids):
+                media_item=rows_by_id.get(media_id)
+                if not media_item:
+                    continue
+                state=media_adult_state(db,media_item,actor,session_id)
+                if state!='forbidden':
+                    items.append(media_dict(media_item,state))
+            if len(items)>1:
+                scores=edge_scores.get(root,[])
+                score=(sum(scores)/len(scores)) if scores else visual_threshold
+                groups.append({
+                    'kind':'series',
+                    'key':'series:'+','.join(str(item['id']) for item in items[:8]),
+                    'label':'Серии и близкие ракурсы · SigLIP + EXIF',
+                    'score':round(score,4),
+                    'similarity_percent':round(score*100),
+                    'count':len(items),
+                    'items':items,
+                })
+                series_count+=1
+
+    groups.sort(
+        key=lambda item:(
+            0 if item['kind']=='sha256' else 1 if item['kind']=='phash' else 2,
+            -int(item.get('similarity_percent',0)),
+            -int(item.get('count',0)),
+            str(item.get('key','')),
+        )
+    )
     total=len(groups)
     offset=(page-1)*30
-    return {"groups":groups[offset:offset+30],"total_groups":total,"page":page}
+    return {
+        'groups':groups[offset:offset+30],
+        'total_groups':total,
+        'page':page,
+        'pages':(total+29)//30,
+        'modes':{
+            'sha256':bool(include_sha256),
+            'phash':bool(include_phash),
+            'series':bool(include_series),
+        },
+        'counts':{
+            'sha256':exact_count,
+            'phash':phash_count,
+            'series':series_count,
+        },
+        'thresholds':{
+            'phash_hamming':hash_threshold,
+            'siglip_cosine':round(visual_threshold,3),
+            'series_seconds':180,
+        },
+        'candidate_counts':{
+            'phash_pairs':phash_candidates,
+        },
+        'truncated':{
+            'phash':bool(phash_truncated),
+            'series':bool(series_truncated),
+        },
+    }
 
 @router.get('/media')
 def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,favorite:bool=False,
