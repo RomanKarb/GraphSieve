@@ -2337,6 +2337,28 @@ class ProcessingPipelineMixin:
                     ]
                     signature_hasher.update(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
                     signature_hasher.update(b"\n")
+
+                # OCR/Whisper changes must also invalidate the album revision.
+                # Hash them in small SQL batches instead of selecting all full text
+                # columns with the archive-wide metadata snapshot.
+                signature_file_ids = [int(row.id) for row in rows]
+                for text_offset in range(0, len(signature_file_ids), 50):
+                    text_ids = signature_file_ids[text_offset:text_offset + 50]
+                    text_rows = db.execute(
+                        select(MediaFile.id, MediaFile.ocr_text, MediaFile.transcript)
+                        .where(MediaFile.id.in_(text_ids))
+                        .order_by(MediaFile.id)
+                    ).all()
+                    for text_row in text_rows:
+                        ocr_hash = hashlib.sha256(
+                            str(text_row.ocr_text or "").encode("utf-8", errors="replace")
+                        ).hexdigest()
+                        transcript_hash = hashlib.sha256(
+                            str(text_row.transcript or "").encode("utf-8", errors="replace")
+                        ).hexdigest()
+                        signature_hasher.update(
+                            f"{int(text_row.id)}:{ocr_hash}:{transcript_hash}\n".encode("ascii")
+                        )
                 signature = signature_hasher.hexdigest()
                 force = bool(force or state.force_requested)
 
@@ -2551,13 +2573,16 @@ class ProcessingPipelineMixin:
                     for offset in range(0, len(members), 500):
                         member_batch = members[offset:offset + 500]
                         text_rows = evidence_db.execute(
-                            select(MediaFile.id, MediaFile.ocr_text, MediaFile.transcript)
-                            .where(MediaFile.id.in_(member_batch))
+                            select(
+                                MediaFile.id,
+                                func.substr(MediaFile.ocr_text, 1, 2400).label("ocr_excerpt"),
+                                func.substr(MediaFile.transcript, 1, 2400).label("transcript_excerpt"),
+                            ).where(MediaFile.id.in_(member_batch))
                         ).all()
                         for text_row in text_rows:
                             text_source = " ".join((
-                                compact_grouping_excerpt(text_row.ocr_text, 2400),
-                                compact_grouping_excerpt(text_row.transcript, 2400),
+                                compact_grouping_excerpt(text_row.ocr_excerpt, 2400),
+                                compact_grouping_excerpt(text_row.transcript_excerpt, 2400),
                             ))
                             for term in extract_grouping_terms(text_source):
                                 if term in keywords or len(keywords) < 5000:
@@ -2569,9 +2594,13 @@ class ProcessingPipelineMixin:
                     ]
                     medoid_rows = evidence_db.execute(
                         select(
-                            MediaFile.id, MediaFile.name, MediaFile.description,
-                            MediaFile.semantic_note, MediaFile.tags,
-                            MediaFile.ocr_text, MediaFile.transcript,
+                            MediaFile.id,
+                            MediaFile.name,
+                            func.substr(MediaFile.description, 1, 1000).label("description"),
+                            func.substr(MediaFile.semantic_note, 1, 500).label("semantic_note"),
+                            func.substr(MediaFile.tags, 1, 2000).label("tags"),
+                            func.substr(MediaFile.ocr_text, 1, 1200).label("ocr_text"),
+                            func.substr(MediaFile.transcript, 1, 1200).label("transcript"),
                         ).where(MediaFile.id.in_(medoid_ids))
                     ).all()
                     medoid_by_id = {int(row.id): row for row in medoid_rows}
