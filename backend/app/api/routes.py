@@ -28,7 +28,8 @@ from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
-    estimate_operation_seconds,
+    estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
+    file_size_bucket, media_duration_bucket,
 )
 from app.services.system_notifications import get_notification_settings, save_notification_settings
 from app.workers.hash_worker import hash_worker
@@ -3550,24 +3551,113 @@ def processing_stage_summary(
     job_ids = [int(job.id) for _media, job in rows if job is not None]
     record_map = {}
     if job_ids:
-        records = []
-        # Keep the query below SQLite's variable limit for large photo libraries.
-        for offset in range(0, len(job_ids), 500):
-            batch_ids = job_ids[offset:offset + 500]
-            records.extend(db.scalars(select(ProcessingStageRecord).where(
-                ProcessingStageRecord.job_id.in_(batch_ids)
-            )).all())
-        record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+        try:
+            records = []
+            # Keep the query below SQLite's variable limit for large photo libraries.
+            for offset in range(0, len(job_ids), 500):
+                batch_ids = job_ids[offset:offset + 500]
+                records.extend(db.scalars(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id.in_(batch_ids)
+                )).all())
+            record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+        except Exception:
+            # Legacy journal schemas are migrated at startup; if a hand-edited DB
+            # is still inconsistent, fall back to worker/job state instead of 500.
+            logger.exception("Could not read processing stage journal; using inferred legacy progress.")
+            record_map = {}
 
     stage_output = []
     total = len(rows)
-    eta_analytics = analytics_summary()
-    eta_enabled = bool(eta_analytics.get("enabled") and eta_analytics.get("collect_performance"))
-    eta_buckets = eta_analytics.get("buckets") or [] if eta_enabled else []
+    try:
+        eta_analytics = analytics_summary()
+    except Exception:
+        # ETA is an optional UI enrichment. A malformed/legacy telemetry table
+        # must never turn the complete processing dashboard into HTTP 500.
+        logger.exception("Could not read processing analytics; using stage journal and mathematical ETA.")
+        eta_analytics = {"enabled": False, "collect_performance": False, "buckets": []}
+
+    saved_eta_buckets = eta_analytics.get("buckets") or []
+    observed_eta_buckets = []
+    for media_row, job_row in rows:
+        if job_row is None:
+            continue
+        for observed_index in range(1, 9):
+            timing_record = record_map.get((int(job_row.id), observed_index))
+            if not timing_record or timing_record.status not in {"completed", "skipped"}:
+                continue
+            started_at = timing_record.started_at
+            finished_at = timing_record.completed_at or timing_record.updated_at
+            if started_at is None or finished_at is None:
+                continue
+            try:
+                elapsed_seconds = max(0.0, (finished_at - started_at).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                continue
+            # Ignore zero-duration optional skips and implausible/corrupt samples.
+            if elapsed_seconds < 0.1 or elapsed_seconds > 24 * 60 * 60:
+                continue
+            kind = str(media_row.media_type or "unknown").lower()
+            observed_eta_buckets.append({
+                "operation": f"stage_{observed_index}",
+                "media_type": kind,
+                "size_bucket": file_size_bucket(media_row.size),
+                "duration_bucket": (
+                    media_duration_bucket(media_row.duration)
+                    if kind in {"audio", "video"} else "not_applicable"
+                ),
+                "sample_count": 1,
+                "total_seconds": elapsed_seconds,
+            })
+
+    eta_buckets = merge_estimation_buckets(saved_eta_buckets, observed_eta_buckets)
+    saved_sample_count = sum(max(0, int(item.get("sample_count") or 0)) for item in saved_eta_buckets)
+    journal_sample_count = len(observed_eta_buckets)
+    if saved_sample_count and journal_sample_count:
+        eta_source = "saved_analytics+stage_journal"
+        eta_source_label = "Сохранённая аналитика + реальные длительности этапов"
+    elif saved_sample_count:
+        eta_source = "saved_analytics"
+        eta_source_label = "Сохранённая аналитика скорости обработки"
+    elif journal_sample_count:
+        eta_source = "stage_journal"
+        eta_source_label = "Фактические длительности ранее обработанных файлов"
+    else:
+        eta_source = "mathematical_fallback"
+        eta_source_label = "Математическая оценка по типу, размеру и длительности файла"
+
+    # ETA is always available as an estimate. Analytics controls data collection,
+    # not whether the user is allowed to see a remaining-time prediction.
+    eta_enabled = True
+    eta_collection_enabled = bool(
+        eta_analytics.get("enabled") and eta_analytics.get("collect_performance")
+    )
+
+    fallback_eta_count = 0
+
+    def predict_stage_seconds(media_row: MediaFile, stage_index: int) -> dict[str, Any]:
+        nonlocal fallback_eta_count
+        prediction = estimate_operation_seconds(
+            eta_buckets,
+            f"stage_{stage_index}",
+            media_row.media_type,
+            media_row.size,
+            media_row.duration,
+        )
+        if prediction.get("average_seconds") is not None:
+            return prediction
+        fallback_eta_count += 1
+        return fallback_operation_seconds(
+            f"stage_{stage_index}",
+            media_row.media_type,
+            media_row.size,
+            media_row.duration,
+        )
+
     pipeline_current = processor.current or {}
     eta_now = datetime.utcnow()
     eta_required = 0
     eta_predicted = 0
+    eta_measured_files = 0
     eta_missing = 0
     eta_blocked_file_ids: set[int] = set()
     eta_core_seconds = 0.0
@@ -3593,10 +3683,12 @@ def processing_stage_summary(
         if index == 8:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+        inferred_completed = 0
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
         for media, job in rows:
             status = "pending"
+            inferred_legacy_status = False
             record = record_map.get((int(job.id), index)) if job else None
             if record:
                 status = record.status if record.status in counts else "pending"
@@ -3605,18 +3697,38 @@ def processing_stage_summary(
                 resume_index = int(stage_key.split(":", 1)[1]) if stage_key.startswith("resume:") and stage_key.split(":", 1)[1].isdigit() else 0
                 if resume_index:
                     status = "unverified" if index < resume_index else "pending"
+            elif job and job.status == "processing":
+                # Older databases may have no per-stage journal rows. The live
+                # worker's stage is still a reliable lower bound: earlier stages
+                # were passed, this one is running, and later stages remain pending.
+                active_index = _STAGE_INDEX_BY_KEY.get(str(job.stage or "")) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+                if active_index:
+                    if index < active_index:
+                        status = "unverified"
+                        inferred_completed += 1
+                        inferred_legacy_status = True
+                    elif index == active_index:
+                        status = "processing"
+                    else:
+                        status = "pending"
                 else:
-                    status = "pending"
-            elif job and job.status in {"completed", "processing", "error"}:
-                # The legacy Job.stage column is overwritten with "error" or
-                # "retry_wait" on failures; it cannot tell which pipeline step
-                # actually failed. Only a durable ProcessingStageRecord is proof.
+                    status = "unverified"
+            elif job and job.status == "completed":
+                # A completed legacy job is useful progress evidence even when
+                # its old installation did not persist stage-level records.
+                status = "unverified"
+                inferred_completed += 1
+                inferred_legacy_status = True
+            elif job and job.status == "error":
+                # Do not guess which stage failed when the old worker overwrote
+                # Job.stage with the generic "error" value.
                 status = "unverified"
             counts[status] += 1
             if status in {"pending", "processing"}:
                 eta_media.append((media, job, record, status))
             elif status in {"failed", "unverified"}:
-                eta_blocked_file_ids.add(int(media.id))
+                if not inferred_legacy_status:
+                    eta_blocked_file_ids.add(int(media.id))
             if status == "failed" and len(error_samples) < 3:
                 error_samples.append({
                     "file": media.name,
@@ -3625,37 +3737,45 @@ def processing_stage_summary(
         stage_eta_seconds = 0.0
         stage_eta_samples = 0
         stage_eta_estimated = 0
+        stage_eta_measured_files = 0
         stage_eta_missing = 0
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
         for eta_media_row, eta_job, eta_record, eta_status in eta_media:
-            prediction = estimate_operation_seconds(
-                eta_buckets,
-                f"stage_{index}",
-                eta_media_row.media_type,
-                eta_media_row.size,
-                eta_media_row.duration,
-            )
-            average = prediction.get("average_seconds")
-            if average is None:
-                stage_eta_missing += 1
-                continue
-            seconds = float(average)
+            prediction = predict_stage_seconds(eta_media_row, index)
+            seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
             if (
                 eta_status == "processing"
                 and eta_job is not None
                 and int(eta_job.id) == active_job_id
                 and active_stage_index == index
             ):
+                elapsed = 0.0
                 started_at = eta_record.started_at if eta_record else None
                 if started_at is not None:
-                    elapsed = max(0.0, (eta_now - started_at).total_seconds())
-                    seconds = max(0.0, seconds - elapsed)
-            stage_eta_seconds += seconds
-            stage_eta_samples += int(prediction.get("sample_count") or 0)
+                    try:
+                        elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        elapsed = 0.0
+                else:
+                    try:
+                        started_timestamp = pipeline_current.get("stage_started_at")
+                        if started_timestamp:
+                            elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                    except (TypeError, ValueError, OverflowError):
+                        elapsed = 0.0
+                # If a live operation already exceeded its prior estimate, keep a
+                # small positive tail instead of displaying a false zero-minute ETA.
+                seconds = max(seconds, elapsed * 1.15) - elapsed
+            stage_eta_seconds += max(0.0, seconds)
+            prediction_samples = int(prediction.get("sample_count") or 0)
+            stage_eta_samples += prediction_samples
+            if prediction_samples > 0:
+                stage_eta_measured_files += 1
             stage_eta_estimated += 1
         eta_required += len(eta_media)
         eta_predicted += stage_eta_estimated
+        eta_measured_files += stage_eta_measured_files
         eta_missing += stage_eta_missing
         if stage_eta_missing:
             eta_core_complete = False
@@ -3664,19 +3784,23 @@ def processing_stage_summary(
             "seconds": round(stage_eta_seconds, 1),
             "sample_count": stage_eta_samples,
             "estimated_files": stage_eta_estimated,
+            "measured_files": stage_eta_measured_files,
+            "mathematical_fallback_files": max(0, stage_eta_estimated - stage_eta_measured_files),
             "missing_files": stage_eta_missing,
-            "coverage_percent": round(stage_eta_estimated * 100 / len(eta_media)) if eta_media else 100,
+            "coverage_percent": round(stage_eta_measured_files * 100 / len(eta_media)) if eta_media else 100,
             "complete": stage_eta_missing == 0,
         }
         processed = counts["completed"] + counts["skipped"]
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
+        estimated_processed = min(total, processed + inferred_completed)
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
-            "processed": processed, "verified": processed, "unverified": counts["unverified"],
+            "processed": processed, "estimated_processed": estimated_processed,
+            "inferred": inferred_completed, "verified": processed, "unverified": counts["unverified"],
             "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
-            "progress": round(processed * 100 / total) if total else 100,
+            "progress": round(estimated_processed * 100 / total) if total else 100,
             "eta_seconds": round(stage_eta_seconds, 1) if eta_stage_estimated else (0.0 if not eta_media else None),
             "eta_sample_count": stage_eta_samples,
             "eta_estimated_files": stage_eta_estimated,
@@ -3684,189 +3808,113 @@ def processing_stage_summary(
             "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
             "eta_complete": stage_eta_missing == 0,
         })
+        # Face stage is supplemental and must not break the main pipeline summary.
+    face_disabled = not bool(settings.enable_face_detection)
+    eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
+    face_total = eligible_media_total
+    face_done_file_ids = set()
+    face_error_file_ids = set()
+    region_counts = {}
+    face_status = {'current': face_worker.current or {}, 'models': {}, 'last_error': ''}
+    face_done = face_processing = face_errors = 0
+    face_pending = eligible_media_total
+    face_skipped = eligible_media_total if face_disabled else 0
+    face_processed = face_skipped
+    non_visual_skipped = max(0, total - eligible_media_total)
+    face_remaining = 0 if face_disabled else eligible_media_total
+    face_queued = 0 if face_disabled else eligible_media_total
+    stage8_state = 'skipped' if face_disabled or eligible_media_total == 0 else 'pending'
+    face_error_samples = []
+    try:
     # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
-    # including files that have not yet been added to FaceScanJob.
-    latest_stage_jobs = (
-        select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
-        .group_by(Job.file_id)
-        .subquery()
-    )
-    completed_stage7_file_ids = (
-        select(MediaFile.id)
-        .join(latest_stage_jobs, latest_stage_jobs.c.file_id == MediaFile.id)
-        .join(Job, Job.id == latest_stage_jobs.c.job_id)
-        .outerjoin(
-            ProcessingStageRecord,
-            and_(
-                ProcessingStageRecord.job_id == Job.id,
-                ProcessingStageRecord.stage_index == 7,
-            ),
+        # including files that have not yet been added to FaceScanJob.
+        latest_stage_jobs = (
+            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+            .group_by(Job.file_id)
+            .subquery()
         )
-        .where(
-            Job.status == "completed",
-            MediaFile.media_type.in_(("image", "video")),
+        completed_stage7_file_ids = (
+            select(MediaFile.id)
+            .join(latest_stage_jobs, latest_stage_jobs.c.file_id == MediaFile.id)
+            .join(Job, Job.id == latest_stage_jobs.c.job_id)
+            .outerjoin(
+                ProcessingStageRecord,
+                and_(
+                    ProcessingStageRecord.job_id == Job.id,
+                    ProcessingStageRecord.stage_index == 7,
+                ),
+            )
+            .where(
+                Job.status == "completed",
+                MediaFile.media_type.in_(("image", "video")),
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                or_(
+                    ProcessingStageRecord.status.in_(("completed", "skipped")),
+                    and_(
+                        ProcessingStageRecord.id.is_(None),
+                        MediaFile.status == "completed",
+                        MediaFile.analysis_fingerprint != "",
+                    ),
+                ),
+            )
+        )
+        face_media_filters = (
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
-            or_(
-                ProcessingStageRecord.status.in_(("completed", "skipped")),
-                and_(
-                    ProcessingStageRecord.id.is_(None),
-                    MediaFile.status == "completed",
-                    MediaFile.analysis_fingerprint != "",
-                ),
-            ),
+            MediaFile.media_type.in_(("image", "video")),
+            MediaFile.id.in_(completed_stage7_file_ids),
         )
-    )
-    face_media_filters = (
-        MediaFile.is_missing.is_(False),
-        MediaFile.is_hidden.is_(False),
-        MediaFile.media_type.in_(("image", "video")),
-        MediaFile.id.in_(completed_stage7_file_ids),
-    )
-    face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
-    if scope_filter is not None:
-        face_media_query = face_media_query.where(scope_filter)
-    face_total = int(db.scalar(face_media_query) or 0)
-    eligible_media_query = select(func.count(MediaFile.id)).where(
-        MediaFile.is_missing.is_(False),
-        MediaFile.is_hidden.is_(False),
-        MediaFile.media_type.in_(("image", "video")),
-    )
-    if scope_filter is not None:
-        eligible_media_query = eligible_media_query.where(scope_filter)
-    eligible_media_total = int(db.scalar(eligible_media_query) or 0)
-
-    face_query = (
-        select(FaceScanJob.status, func.count(FaceScanJob.id))
-        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        face_query = face_query.where(scope_filter)
-    face_counts = {
-        str(state): int(count)
-        for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()
-    }
-    region_query = (
-        select(FaceRegion.status, func.count(FaceRegion.id))
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        region_query = region_query.where(scope_filter)
-    region_counts = {
-        str(state): int(count)
-        for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
-    }
-
-    scan_file_query = (
-        select(FaceScanJob.file_id, FaceScanJob.status)
-        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        scan_file_query = scan_file_query.where(scope_filter)
-    scan_file_states = db.execute(scan_file_query).all()
-
-    # A completed YuNet scan is not a completed stage 8. The durable per-file
-    # stage journal is set to completed only after SFace and Vision have both run.
-    stage8_record_query = (
-        select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
-        .join(Job, ProcessingStageRecord.job_id == Job.id)
-        .join(
-            latest_stage_jobs,
-            and_(
-                latest_stage_jobs.c.job_id == Job.id,
-                latest_stage_jobs.c.file_id == Job.file_id,
-            ),
+        face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
+        if scope_filter is not None:
+            face_media_query = face_media_query.where(scope_filter)
+        face_total = int(db.scalar(face_media_query) or 0)
+        eligible_media_query = select(func.count(MediaFile.id)).where(
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+            MediaFile.media_type.in_(("image", "video")),
         )
-        .join(MediaFile, MediaFile.id == Job.file_id)
-        .where(*face_media_filters, ProcessingStageRecord.stage_index == 8)
-    )
-    if scope_filter is not None:
-        stage8_record_query = stage8_record_query.where(scope_filter)
-    stage8_record_states = db.execute(stage8_record_query).all()
-
-    detected_region_query = (
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "detected")
-    )
-    if scope_filter is not None:
-        detected_region_query = detected_region_query.where(scope_filter)
-    detected_file_ids = set(db.scalars(detected_region_query).all())
-
-    error_region_query = (
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "error")
-    )
-    if scope_filter is not None:
-        error_region_query = error_region_query.where(scope_filter)
-    region_error_file_ids = set(db.scalars(error_region_query).all())
-
-    scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
-    stage8_status_by_file = {
-        int(file_id): str(status) for file_id, status in stage8_record_states
-    }
-    face_status = face_worker.status()
-    scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
-    record_error_file_ids = {
-        file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
-    }
-    face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
-    face_done_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items()
-        if status == "completed"
-        and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
-        and file_id not in detected_file_ids
-        and file_id not in face_error_file_ids
-    }
-    face_done = len(face_done_file_ids)
-
-    # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
-    # as "processing". Detected files not yet taken by SFace remain in the queue.
-    face_current = face_status.get("current") or {}
-    active_face_file_ids = {
-        int(value) for value in (face_current.get("file_ids") or [])
-        if str(value).isdigit()
-    }
-    if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
-        active_face_file_ids.add(int(face_current["file_id"]))
-    face_processing_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
-    }
-    face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
-    face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
-    face_processing = len(face_processing_file_ids)
-    face_errors = len(face_error_file_ids)
-    face_pending = max(0, face_total - face_done - face_processing - face_errors)
-    face_disabled = not bool(settings.enable_face_detection)
-    face_skipped = eligible_media_total if face_disabled else 0
-    if face_disabled:
-        face_done = face_processing = face_errors = face_pending = 0
-    # Terminal failures are attempted but are not counted as completed work.
-    face_attempted = face_done + face_errors + face_skipped
-    face_processed = face_done + face_skipped
-    non_visual_skipped = max(0, total - eligible_media_total)
-    face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
-    face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
-    stage8_state = (
-        "skipped" if face_disabled or eligible_media_total == 0 else
-        "processing" if face_processing else
-        "failed" if face_errors else
-        "completed" if face_done + face_skipped == eligible_media_total else
-        "pending"
-    )
-    face_error_samples = []
-    if face_error_file_ids:
-        sample_ids = sorted(face_error_file_ids)[:8]
-        stage8_error_messages = (
-            select(
-                ProcessingStageRecord.file_id.label("file_id"),
-                func.max(ProcessingStageRecord.message).label("message"),
-            )
-            .join(Job, Job.id == ProcessingStageRecord.job_id)
+        if scope_filter is not None:
+            eligible_media_query = eligible_media_query.where(scope_filter)
+        eligible_media_total = int(db.scalar(eligible_media_query) or 0)
+    
+        face_query = (
+            select(FaceScanJob.status, func.count(FaceScanJob.id))
+            .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            face_query = face_query.where(scope_filter)
+        face_counts = {
+            str(state): int(count)
+            for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()
+        }
+        region_query = (
+            select(FaceRegion.status, func.count(FaceRegion.id))
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            region_query = region_query.where(scope_filter)
+        region_counts = {
+            str(state): int(count)
+            for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
+        }
+    
+        scan_file_query = (
+            select(FaceScanJob.file_id, FaceScanJob.status)
+            .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            scan_file_query = scan_file_query.where(scope_filter)
+        scan_file_states = db.execute(scan_file_query).all()
+    
+        # A completed YuNet scan is not a completed stage 8. The durable per-file
+        # stage journal is set to completed only after SFace and Vision have both run.
+        stage8_record_query = (
+            select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
+            .join(Job, ProcessingStageRecord.job_id == Job.id)
             .join(
                 latest_stage_jobs,
                 and_(
@@ -3874,49 +3922,181 @@ def processing_stage_summary(
                     latest_stage_jobs.c.file_id == Job.file_id,
                 ),
             )
-            .where(
-                ProcessingStageRecord.stage_index == 8,
-                ProcessingStageRecord.status == "failed",
-            )
-            .group_by(ProcessingStageRecord.file_id)
-            .subquery()
+            .join(MediaFile, MediaFile.id == Job.file_id)
+            .where(*face_media_filters, ProcessingStageRecord.stage_index == 8)
         )
-        sample_rows = db.execute(
-            select(
-                MediaFile.id,
-                MediaFile.name,
-                FaceScanJob.error,
-                func.max(FaceRegion.error),
-                stage8_error_messages.c.message,
+        if scope_filter is not None:
+            stage8_record_query = stage8_record_query.where(scope_filter)
+        stage8_record_states = db.execute(stage8_record_query).all()
+    
+        detected_region_query = (
+            select(FaceRegion.file_id)
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters, FaceRegion.status == "detected")
+        )
+        if scope_filter is not None:
+            detected_region_query = detected_region_query.where(scope_filter)
+        detected_file_ids = set(db.scalars(detected_region_query).all())
+    
+        error_region_query = (
+            select(FaceRegion.file_id)
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters, FaceRegion.status == "error")
+        )
+        if scope_filter is not None:
+            error_region_query = error_region_query.where(scope_filter)
+        region_error_file_ids = set(db.scalars(error_region_query).all())
+    
+        scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
+        stage8_status_by_file = {
+            int(file_id): str(status) for file_id, status in stage8_record_states
+        }
+        face_status = face_worker.status()
+        scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
+        record_error_file_ids = {
+            file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
+        }
+        face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
+        face_done_file_ids = {
+            file_id for file_id, status in scan_status_by_file.items()
+            if status == "completed"
+            and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
+            and file_id not in detected_file_ids
+            and file_id not in face_error_file_ids
+        }
+        face_done = len(face_done_file_ids)
+    
+        # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
+        # as "processing". Detected files not yet taken by SFace remain in the queue.
+        face_current = face_status.get("current") or {}
+        active_face_file_ids = {
+            int(value) for value in (face_current.get("file_ids") or [])
+            if str(value).isdigit()
+        }
+        if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
+            active_face_file_ids.add(int(face_current["file_id"]))
+        face_processing_file_ids = {
+            file_id for file_id, status in scan_status_by_file.items() if status == "processing"
+        }
+        face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
+        face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        face_processing = len(face_processing_file_ids)
+        face_errors = len(face_error_file_ids)
+        face_pending = max(0, face_total - face_done - face_processing - face_errors)
+        face_disabled = not bool(settings.enable_face_detection)
+        face_skipped = eligible_media_total if face_disabled else 0
+        if face_disabled:
+            face_done = face_processing = face_errors = face_pending = 0
+        # Terminal failures are attempted but are not counted as completed work.
+        face_attempted = face_done + face_errors + face_skipped
+        face_processed = face_done + face_skipped
+        non_visual_skipped = max(0, total - eligible_media_total)
+        face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
+        face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
+        stage8_state = (
+            "skipped" if face_disabled or eligible_media_total == 0 else
+            "processing" if face_processing else
+            "failed" if face_errors else
+            "completed" if face_done + face_skipped == eligible_media_total else
+            "pending"
+        )
+        face_error_samples = []
+        if face_error_file_ids:
+            sample_ids = sorted(face_error_file_ids)[:8]
+            stage8_error_messages = (
+                select(
+                    ProcessingStageRecord.file_id.label("file_id"),
+                    func.max(ProcessingStageRecord.message).label("message"),
+                )
+                .join(Job, Job.id == ProcessingStageRecord.job_id)
+                .join(
+                    latest_stage_jobs,
+                    and_(
+                        latest_stage_jobs.c.job_id == Job.id,
+                        latest_stage_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status == "failed",
+                )
+                .group_by(ProcessingStageRecord.file_id)
+                .subquery()
             )
-            .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
-            .outerjoin(
-                FaceRegion,
-                and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
-            )
-            .outerjoin(
-                stage8_error_messages,
-                stage8_error_messages.c.file_id == MediaFile.id,
-            )
-            .where(MediaFile.id.in_(sample_ids))
-            .group_by(
-                MediaFile.id,
-                MediaFile.name,
-                FaceScanJob.error,
-                stage8_error_messages.c.message,
-            )
-            .order_by(MediaFile.id.asc())
-            .limit(3)
-        ).all()
-        for media_id, name, scan_error, region_error, record_error in sample_rows:
-            message = str(
-                scan_error or region_error or record_error
-                or "Этап 8 завершился ошибкой без подробного сообщения."
-            )[:1200]
-            face_error_samples.append({
-                "file": str(name or f"Media #{int(media_id)}"),
-                "message": message,
-            })
+            sample_rows = db.execute(
+                select(
+                    MediaFile.id,
+                    MediaFile.name,
+                    FaceScanJob.error,
+                    func.max(FaceRegion.error),
+                    stage8_error_messages.c.message,
+                )
+                .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
+                .outerjoin(
+                    FaceRegion,
+                    and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
+                )
+                .outerjoin(
+                    stage8_error_messages,
+                    stage8_error_messages.c.file_id == MediaFile.id,
+                )
+                .where(MediaFile.id.in_(sample_ids))
+                .group_by(
+                    MediaFile.id,
+                    MediaFile.name,
+                    FaceScanJob.error,
+                    stage8_error_messages.c.message,
+                )
+                .order_by(MediaFile.id.asc())
+                .limit(3)
+            ).all()
+            for media_id, name, scan_error, region_error, record_error in sample_rows:
+                message = str(
+                    scan_error or region_error or record_error
+                    or "Этап 8 завершился ошибкой без подробного сообщения."
+                )[:1200]
+                face_error_samples.append({
+                    "file": str(name or f"Media #{int(media_id)}"),
+                    "message": message,
+                })
+    except Exception:
+        # Keep stages 1-7 available if the optional face worker/schema is stale.
+        logger.exception('Could not build Face Worker stage-8 summary; using journal-only counters.')
+        face_status = {'current': face_worker.current or {}, 'models': {}, 'last_error': 'Статистика Face Worker временно недоступна.'}
+        face_done_file_ids = set()
+        face_error_file_ids = set()
+        face_processing_file_ids = set()
+        for media_row, job_row in rows:
+            if job_row is None or media_row.media_type not in {'image', 'video'}:
+                continue
+            record = record_map.get((int(job_row.id), 8))
+            if record and record.status in {'completed', 'skipped'}:
+                face_done_file_ids.add(int(media_row.id))
+            elif record and record.status == 'failed':
+                face_error_file_ids.add(int(media_row.id))
+            elif record and record.status == 'processing':
+                face_processing_file_ids.add(int(media_row.id))
+        live_face_current = face_status.get('current') or {}
+        for value in (live_face_current.get('file_ids') or []):
+            if str(value).isdigit():
+                face_processing_file_ids.add(int(value))
+        if str(live_face_current.get('file_id') or '').isdigit():
+            face_processing_file_ids.add(int(live_face_current['file_id']))
+        face_done = len(face_done_file_ids)
+        face_errors = len(face_error_file_ids)
+        face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        face_processing = len(face_processing_file_ids)
+        if face_disabled:
+            face_done = face_errors = face_processing = 0
+            face_skipped = eligible_media_total
+        else:
+            face_skipped = 0
+        face_processed = face_done + face_skipped
+        face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
+        face_remaining = face_pending + face_errors
+        face_queued = face_pending
+        stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
+        face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
     # outstanding work from every eligible image/video, including files that
     # have not reached stage 7 yet and therefore have no FaceScanJob row.
@@ -3945,31 +4125,26 @@ def processing_stage_summary(
     eta_face_seconds = 0.0
     eta_face_samples = 0
     eta_face_estimated = 0
+    eta_face_measured_files = 0
     eta_face_missing = 0
     for face_media in eta_face_media:
-        prediction = estimate_operation_seconds(
-            eta_buckets,
-            "stage_8",
-            face_media.media_type,
-            face_media.size,
-            face_media.duration,
-        )
-        average = prediction.get("average_seconds")
-        if average is None:
-            eta_face_missing += 1
-            continue
-        seconds = float(average)
+        prediction = predict_stage_seconds(face_media, 8)
+        seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
-            seconds = max(0.0, seconds - active_face_stage_elapsed)
-        eta_face_seconds += seconds
-        eta_face_samples += int(prediction.get("sample_count") or 0)
+            seconds = max(seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed
+        eta_face_seconds += max(0.0, seconds)
+        prediction_samples = int(prediction.get("sample_count") or 0)
+        eta_face_samples += prediction_samples
+        if prediction_samples > 0:
+            eta_face_measured_files += 1
         eta_face_estimated += 1
     eta_required += len(eta_face_media)
     eta_predicted += eta_face_estimated
+    eta_measured_files += eta_face_measured_files
     eta_missing += eta_face_missing
     eta_face_complete = eta_face_missing == 0
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
-    eta_available = bool(eta_enabled and eta_missing == 0 and not eta_blocked_file_ids)
+    eta_available = bool(eta_enabled and eta_missing == 0)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
@@ -3978,8 +4153,10 @@ def processing_stage_summary(
         "seconds": round(eta_face_seconds, 1),
         "sample_count": eta_face_samples,
         "estimated_files": eta_face_estimated,
+        "measured_files": eta_face_measured_files,
+        "mathematical_fallback_files": max(0, eta_face_estimated - eta_face_measured_files),
         "missing_files": eta_face_missing,
-        "coverage_percent": round(eta_face_estimated * 100 / len(eta_face_media)) if eta_face_media else 100,
+        "coverage_percent": round(eta_face_measured_files * 100 / len(eta_face_media)) if eta_face_media else 100,
         "complete": eta_face_complete,
     }
     eta_core_value = round(eta_core_seconds, 1) if eta_core_complete else None
@@ -3990,9 +4167,9 @@ def processing_stage_summary(
     )
     eta_catalog_value = (
         round(max(eta_core_seconds, eta_face_seconds), 1)
-        if eta_core_complete and eta_face_complete and not eta_blocked_file_ids else None
+        if eta_core_complete and eta_face_complete else None
     )
-    eta_coverage = round(eta_predicted * 100 / eta_required) if eta_required else 100
+    eta_coverage = round(eta_measured_files * 100 / eta_required) if eta_required else 100
 
     # Predict the currently running file through all remaining stages using
     # that file's own media/size/duration bucket rather than a catalog-wide mean.
@@ -4018,27 +4195,29 @@ def processing_stage_summary(
                 if stage_record and stage_record.status in {"failed", "unverified"}:
                     estimate_complete = False
                     break
-                prediction = estimate_operation_seconds(
-                    eta_buckets,
-                    f"stage_{estimate_stage}",
-                    current_media.media_type,
-                    current_media.size,
-                    current_media.duration,
-                )
-                average = prediction.get("average_seconds")
-                if average is None:
-                    estimate_complete = False
-                    break
-                seconds = float(average)
+                prediction = predict_stage_seconds(current_media, estimate_stage)
+                seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
                 if estimate_stage == current_pipeline_stage:
+                    elapsed = 0.0
                     started_at = (
                         stage_record.started_at
                         if stage_record and stage_record.started_at
                         else None
                     )
                     if started_at:
-                        seconds = max(0.0, seconds - max(0.0, (eta_now - started_at).total_seconds()))
-                estimate_total += seconds
+                        try:
+                            elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                        except (TypeError, ValueError, OverflowError):
+                            elapsed = 0.0
+                    else:
+                        try:
+                            started_timestamp = pipeline_current.get("stage_started_at")
+                            if started_timestamp:
+                                elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                        except (TypeError, ValueError, OverflowError):
+                            elapsed = 0.0
+                    seconds = max(seconds, elapsed * 1.15) - elapsed
+                estimate_total += max(0.0, seconds)
 
             if (
                 estimate_complete
@@ -4047,14 +4226,8 @@ def processing_stage_summary(
                 and int(current_media.id) not in face_done_file_ids
                 and int(current_media.id) not in face_error_file_ids
             ):
-                face_prediction = estimate_operation_seconds(
-                    eta_buckets, "stage_8", current_media.media_type,
-                    current_media.size, current_media.duration,
-                )
-                if face_prediction.get("average_seconds") is None:
-                    estimate_complete = False
-                else:
-                    estimate_total += float(face_prediction["average_seconds"])
+                face_prediction = predict_stage_seconds(current_media, 8)
+                estimate_total += max(0.1, float(face_prediction.get("average_seconds") or 0.1))
             if estimate_complete:
                 current_file_eta_seconds = round(estimate_total, 1)
                 current_file_eta_complete = True
@@ -4065,17 +4238,22 @@ def processing_stage_summary(
             None,
         )
         if active_media is not None:
-            prediction = estimate_operation_seconds(
-                eta_buckets, "stage_8", active_media.media_type,
-                active_media.size, active_media.duration,
+            prediction = predict_stage_seconds(active_media, 8)
+            current_file_eta_id = int(active_media.id)
+            estimated_face_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+            current_file_eta_seconds = round(
+                max(0.0, max(estimated_face_seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed),
+                1,
             )
-            if prediction.get("average_seconds") is not None:
-                current_file_eta_id = int(active_media.id)
-                current_file_eta_seconds = round(
-                    max(0.0, float(prediction["average_seconds"]) - active_face_stage_elapsed),
-                    1,
-                )
-                current_file_eta_complete = True
+            current_file_eta_complete = True
+
+    if fallback_eta_count:
+        if saved_sample_count and journal_sample_count:
+            eta_source_label = "Сохранённая аналитика + реальные этапы; для остальных — математическая оценка"
+        elif saved_sample_count:
+            eta_source_label = "Сохранённая аналитика; для несовпадающих файлов — математическая оценка"
+        elif journal_sample_count:
+            eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
@@ -4091,6 +4269,7 @@ def processing_stage_summary(
         "total": total, "eligible_total": eligible_media_total, "stage7_ready_total": face_total,
         "completed": face_done, "skipped": face_skipped + non_visual_skipped,
         "processed": face_processed + non_visual_skipped,
+        "estimated_processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
         "remaining": face_remaining,
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
@@ -4118,6 +4297,13 @@ def processing_stage_summary(
         "eta": {
             "enabled": eta_enabled,
             "available": eta_available,
+            "source": eta_source,
+            "source_label": eta_source_label,
+            "analytics_collection_enabled": eta_collection_enabled,
+            "saved_sample_count": saved_sample_count,
+            "stage_journal_sample_count": journal_sample_count,
+            "mathematical_fallback": fallback_eta_count > 0,
+            "mathematical_fallback_files": fallback_eta_count,
             "blocked_files": len(eta_blocked_file_ids),
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
@@ -4125,6 +4311,8 @@ def processing_stage_summary(
             "face_worker_seconds": eta_face_value if eta_enabled else None,
             "coverage_percent": eta_coverage if eta_enabled else 0,
             "estimated_files": eta_predicted if eta_enabled else 0,
+            "measured_files": eta_measured_files if eta_enabled else 0,
+            "mathematical_fallback_files": fallback_eta_count,
             "required_estimates": eta_required if eta_enabled else 0,
             "missing_predictions": eta_missing if eta_enabled else 0,
             "current_file_id": current_file_eta_id,

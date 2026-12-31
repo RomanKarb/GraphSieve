@@ -10,6 +10,7 @@ from app.workers.processing_pipeline import (
 )
 from app.services.ai import _stream_fragment_text, normalize_llm_payload
 from app.services.media_preview import image_profile_limits
+from app.services.analytics import estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets
 
 
 class StreamAndVisionNormalizationTests(unittest.TestCase):
@@ -143,6 +144,37 @@ class ProcessingStageBarrierTests(unittest.TestCase):
             3: self._record("completed"),
         }}
         self.assertEqual(Processor._stage_index_for_job(job, records), 4)
+
+
+class ProcessingEtaFallbackTests(unittest.TestCase):
+    def test_math_eta_is_available_without_saved_analytics(self):
+        estimate = fallback_operation_seconds("stage_4", "image", 2 * 1024**2)
+        larger = fallback_operation_seconds("stage_4", "image", 20 * 1024**2)
+        self.assertGreater(estimate["average_seconds"], 0)
+        self.assertEqual(estimate["precision"], "heuristic")
+        self.assertGreater(larger["average_seconds"], estimate["average_seconds"])
+
+    def test_saved_analytics_and_live_stage_timings_are_weighted_together(self):
+        buckets = merge_estimation_buckets(
+            [{
+                "operation": "stage_4", "media_type": "image",
+                "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+                "sample_count": 2, "average_seconds": 10.0, "total_seconds": 20.0,
+            }],
+            [{
+                "operation": "stage_4", "media_type": "image",
+                "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+                "sample_count": 1, "total_seconds": 5.0,
+            }],
+        )
+        result = estimate_operation_seconds(buckets, "stage_4", "image", 3 * 1024**2)
+        self.assertEqual(result["sample_count"], 3)
+        self.assertEqual(result["average_seconds"], 8.333)
+
+    def test_math_eta_handles_missing_or_malformed_file_metadata(self):
+        estimate = fallback_operation_seconds("stage_8", "image", "bad-size", "bad-duration")
+        self.assertGreater(estimate["average_seconds"], 0)
+        self.assertEqual(estimate["precision"], "heuristic")
 
 
 if __name__ == "__main__":

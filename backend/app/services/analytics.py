@@ -236,23 +236,164 @@ def estimate_operation_seconds(
             "sample_count": 0,
             "precision": "none",
         }
-    sample_count = sum(max(0, int(row.get("sample_count") or 0)) for row in selected)
-    if sample_count <= 0:
+    sample_count = 0
+    total_seconds = 0.0
+    for row in selected:
+        try:
+            row_count = max(0, int(row.get("sample_count") or 0))
+            row_average = max(0.0, float(row.get("average_seconds") or 0.0))
+            row_total = max(0.0, float(row.get("total_seconds") or (row_average * row_count)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        sample_count += row_count
+        total_seconds += row_total
+    if sample_count <= 0 or total_seconds <= 0:
         return {
             "average_seconds": None,
             "sample_count": 0,
             "precision": "none",
         }
-    total_seconds = sum(
-        max(0.0, float(row.get("total_seconds") or (
-            float(row.get("average_seconds") or 0) * max(0, int(row.get("sample_count") or 0))
-        )))
-        for row in selected
-    )
     return {
         "average_seconds": round(total_seconds / sample_count, 3),
         "sample_count": sample_count,
         "precision": precision,
+    }
+
+
+def merge_estimation_buckets(
+    saved_buckets: list[dict[str, Any]] | None,
+    observed_buckets: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Combine saved aggregate telemetry with durations derived from stage journals."""
+    combined: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+    def add(row: dict[str, Any]) -> None:
+        if not isinstance(row, dict):
+            return
+        operation = str(row.get("operation") or "").strip()[:48]
+        media_type = str(row.get("media_type") or "unknown").lower()[:20]
+        size_bucket = str(row.get("size_bucket") or "unknown")[:32]
+        duration_bucket = str(row.get("duration_bucket") or "not_applicable")[:32]
+        try:
+            count = max(0, int(row.get("sample_count") or 0))
+            average = max(0.0, float(row.get("average_seconds") or 0.0))
+            total = max(0.0, float(row.get("total_seconds") or (average * count)))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not operation or count <= 0 or total <= 0:
+            return
+        key = (operation, media_type, size_bucket, duration_bucket)
+        item = combined.setdefault(key, {
+            "operation": operation,
+            "media_type": media_type,
+            "size_bucket": size_bucket,
+            "duration_bucket": duration_bucket,
+            "sample_count": 0,
+            "total_seconds": 0.0,
+        })
+        item["sample_count"] += count
+        item["total_seconds"] += total
+
+    for item in saved_buckets or []:
+        add(item)
+    for item in observed_buckets or []:
+        add(item)
+
+    output = []
+    for item in combined.values():
+        count = int(item["sample_count"])
+        total = float(item["total_seconds"])
+        item["average_seconds"] = round(total / count, 3)
+        item["total_seconds"] = round(total, 3)
+        output.append(item)
+    return sorted(
+        output,
+        key=lambda item: (
+            item["operation"], item["media_type"],
+            item["size_bucket"], item["duration_bucket"],
+        ),
+    )
+
+
+def fallback_operation_seconds(
+    operation: str,
+    media_type: str,
+    size_bytes: int | float | None,
+    media_duration_seconds: int | float | None = None,
+) -> dict[str, Any]:
+    """Conservative mathematical ETA when no matching local timing sample exists.
+
+    The estimate scales with file size and, for audio/video, media duration. It is
+    explicitly a heuristic; saved telemetry or durable stage-journal samples take
+    precedence whenever they exist.
+    """
+    operation_key = str(operation or "").strip().lower()
+    try:
+        stage = int(operation_key.removeprefix("stage_"))
+    except (TypeError, ValueError):
+        stage = 0
+
+    try:
+        size_mb = max(0.0, min(2048.0, float(size_bytes or 0) / (1024.0 ** 2)))
+    except (TypeError, ValueError, OverflowError):
+        size_mb = 0.0
+    try:
+        duration = max(0.0, min(24.0 * 60.0 * 60.0, float(media_duration_seconds or 0.0)))
+    except (TypeError, ValueError, OverflowError):
+        duration = 0.0
+
+    kind = str(media_type or "unknown").strip().lower()
+    if kind not in {"image", "video", "audio"}:
+        kind = "unknown"
+
+    # Stage-specific CPU/GPU/I/O work baselines. These are deliberately modest
+    # priors, then adjusted by byte size and media duration.
+    if stage == 1:  # metadata and dates
+        seconds = 0.18 + size_mb * 0.002
+    elif stage == 2:  # thumbnails / acoustic preparation
+        seconds = (
+            0.35 + size_mb * 0.015 if kind == "image" else
+            0.9 + duration * 0.025 + size_mb * 0.008 if kind == "video" else
+            0.25 + duration * 0.003 + size_mb * 0.004 if kind == "audio" else
+            0.5 + size_mb * 0.01
+        )
+    elif stage == 3:  # Whisper, frame extraction and OCR
+        seconds = (
+            0.45 + size_mb * 0.012 if kind == "image" else
+            1.2 + duration * 0.08 + size_mb * 0.006 if kind == "video" else
+            0.7 + duration * 0.12 + size_mb * 0.004 if kind == "audio" else
+            0.8 + size_mb * 0.01
+        )
+    elif stage == 4:  # Ollama Vision and final summary
+        seconds = (
+            2.8 + size_mb * 0.01 if kind == "image" else
+            2.2 + duration * 0.04 + size_mb * 0.008 if kind == "video" else
+            0.25 + duration * 0.002 if kind == "audio" else
+            1.8 + size_mb * 0.01
+        )
+    elif stage == 5:  # grouping and events
+        seconds = 0.3 + size_mb * 0.001
+    elif stage == 6:  # embeddings and vector index
+        seconds = (
+            0.55 + size_mb * 0.004 if kind == "image" else
+            0.8 + duration * 0.005 + size_mb * 0.003 if kind in {"video", "audio"} else
+            0.7 + size_mb * 0.004
+        )
+    elif stage == 7:  # knowledge graph
+        seconds = 0.25 + size_mb * 0.001
+    elif stage == 8:  # SFace and face clustering
+        seconds = (
+            1.0 + size_mb * 0.004 if kind == "image" else
+            1.5 + duration * 0.02 + size_mb * 0.003 if kind == "video" else
+            0.0
+        )
+    else:
+        seconds = 0.5 + size_mb * 0.01 + duration * 0.005
+
+    return {
+        "average_seconds": round(max(0.1, min(24.0 * 60.0 * 60.0, seconds)), 3),
+        "sample_count": 0,
+        "precision": "heuristic",
     }
 
 

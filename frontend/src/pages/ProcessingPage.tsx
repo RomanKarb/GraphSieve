@@ -421,7 +421,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const summaryStages=liveSummaryData?.stages||[];
  const totalFilesForProgress=Number(liveSummaryData?.total_files??activeCatalog?.total??0);
  const totalStageUnits=totalFilesForProgress*8;
- const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.processed||0)),0);
+ const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.estimated_processed??item.processed??0)),0);
  const overallProgress=totalStageUnits>0?Math.max(0,Math.min(100,completedStageUnits/totalStageUnits*100)):0;
  const elapsedSince=(timestamp:any)=>timestamp?Math.max(0,(clockNow-Number(timestamp)*1000)/1000):null;
  const fileElapsed=elapsedSince(current.file_started_at);
@@ -603,7 +603,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     <div><small>Текущий этап · прошло</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
     <div><small>До конца файла · ETA</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По типу, размеру и длительности файла</span></div>
     <div><small>До конца этапа · ETA</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся · '+(liveStage.eta_coverage_percent??0)+'% статистики':'Нет статистики очереди этапа'}</span></div>
-    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.available?'Этапы 1–7 и параллельный Face Worker · прогноз по локальной статистике':Number(etaSummary.blocked_files||0)>0?String(etaSummary.blocked_files)+' файлов требуют повтора или проверки': 'Накоплено '+etaCoverage+'% выборок для прогноза всего конвейера'):'Включи локальную аналитику для расчёта ETA'}</span></div>
+    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.source_label||'Прогноз по скорости обработки')+(etaSummary.analytics_collection_enabled?' · сбор статистики включён':' · без сбора телеметрии')+(Number(etaSummary.blocked_files||0)>0?' · '+Number(etaSummary.blocked_files)+' файлов с ошибками исключены из ETA':''):'Математическая оценка по типу, размеру и длительности файла'}</span></div>
    </div>
 
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
@@ -775,7 +775,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
         </div>
         <div className="progress-track" style={{marginTop:9}}><i style={{width:`${stage.progress}%`}}/></div>
         <div style={{display:'flex',flexWrap:'wrap',gap:12,marginTop:8,fontSize:12,color:'var(--muted, #94a3b8)'}}>
-         <span>Обработано: <b>{stage.processed}</b></span>
+         <span>Обработано подтверждённо: <b>{stage.processed}</b></span>
+         {Number(stage.inferred)>0&&<span>По текущему/старому статусу: <b>{stage.inferred}</b></span>}
          <span>Осталось: <b>{stage.remaining}</b></span>
          <span>В очереди: <b>{stage.queued}</b></span>
          <span>В работе: <b>{stage.processing}</b></span>
