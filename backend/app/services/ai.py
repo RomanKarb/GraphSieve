@@ -340,8 +340,8 @@ def safe_json_loads(value, default=None):
     try:
         return json.loads(text)
     except (TypeError, ValueError, json.JSONDecodeError):
-        logger.warning("Corrupt persisted JSON field skipped (chars=%s)", len(text), exc_info=True)
-        return default
+        logger.warning("Corrupt persisted JSON field sanitized as raw text (chars=%s)", len(text), exc_info=True)
+        return text[:20000] if isinstance(default, list) else default
 
 
 def fallback_media_payload(path: str | Path, context: str = "", raw: str = "", reason: str = "") -> dict:
