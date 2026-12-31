@@ -491,7 +491,22 @@ def apply_project_update(manifest: dict, log) -> dict:
         "server_version": attempted_version,
         "attempt_id": str(manifest.get("attempt_id") or ""),
     }
+    transaction_file = SERVICE_DIR / "update-transaction.json"
+
+    def persist_transaction() -> None:
+        # Persist the recovery list before touching each installed destination.
+        write_json(backup_dir / "snapshot.json", snapshot)
+        write_json(transaction_file, {
+            "operation": "interrupted_update",
+            "version": attempted_version,
+            "attempt_id": snapshot.get("attempt_id") or "",
+            "old_manager_pid": os.getpid(),
+            "snapshot": snapshot,
+            "updated_at": utc_now(),
+        })
+
     try:
+        persist_transaction()
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
         max_archive_bytes = 1024 * 1024 * 1024
@@ -521,6 +536,7 @@ def apply_project_update(manifest: dict, log) -> dict:
         if dist_target.is_dir():
             shutil.copytree(dist_target, backup_dir / "frontend-dist")
             snapshot["dist_backed_up"] = True
+            persist_transaction()
         protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
         for current, dirs, files in os.walk(source_root):
             current_path = Path(current)
@@ -542,10 +558,19 @@ def apply_project_update(manifest: dict, log) -> dict:
                     snapshot["backed_up"].append(rel)
                 else:
                     snapshot["created"].append(rel)
-                shutil.copy2(src, dst)
+                persist_transaction()
 
-        # Keep rollback metadata on disk before dependency installation can fail.
-        write_json(backup_dir / "snapshot.json", snapshot)
+                # Each destination is replaced atomically. A power loss cannot leave
+                # a half-written Python module or updater helper on disk.
+                temporary_destination = dst.with_name(f".gs-update-{os.getpid()}-{time.time_ns()}.tmp")
+                try:
+                    shutil.copy2(src, temporary_destination)
+                    temporary_destination.replace(dst)
+                finally:
+                    temporary_destination.unlink(missing_ok=True)
+
+        # The complete file list is durable before package installers can mutate environments.
+        persist_transaction()
         python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if python.is_file():
             requirements = ROOT / "backend" / "requirements.txt"
@@ -563,7 +588,7 @@ def apply_project_update(manifest: dict, log) -> dict:
                 snapshot["python_freeze_file"] = str(freeze_file)
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
-                write_json(backup_dir / "snapshot.json", snapshot)
+                persist_transaction()
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
                 _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                             cwd=ROOT / "backend", log=log, timeout=1800)
@@ -572,7 +597,7 @@ def apply_project_update(manifest: dict, log) -> dict:
             raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
         log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
         snapshot["frontend_dependencies_touched"] = True
-        write_json(backup_dir / "snapshot.json", snapshot)
+        persist_transaction()
         _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                     cwd=FRONTEND, log=log, timeout=1800)
         log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
@@ -592,6 +617,7 @@ def apply_project_update(manifest: dict, log) -> dict:
             # DNS/TLS/download/ZIP errors happen before touching installed files.
             # Do not replace a valid last-known-good backup with an empty snapshot.
             shutil.rmtree(backup_dir, ignore_errors=True)
+            transaction_file.unlink(missing_ok=True)
             raise
         try:
             restore_project_update(snapshot, log)
@@ -606,6 +632,7 @@ def apply_project_update(manifest: dict, log) -> dict:
                 status="rolled_back",
                 log=log,
             )
+            transaction_file.unlink(missing_ok=True)
         except Exception as rollback_error:
             log.write(f"[{utc_now()}] CRITICAL: update rollback failed; backup retained at {backup_dir}: {rollback_error!r}\n")
             log.flush()
