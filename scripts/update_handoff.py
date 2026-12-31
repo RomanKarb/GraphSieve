@@ -629,13 +629,52 @@ def write_update_result(service_dir: Path, payload: dict, log) -> bool:
         temporary.unlink(missing_ok=True)
 
 
-def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
+def show_notification(
+    root: Path,
+    service_dir: Path,
+    version: str,
+    attempt_id: str,
+    log,
+) -> None:
+    """Show the successful-update toast only through the global notification switch."""
     if os.name != "nt":
         return
+
+    try:
+        backend_path = str((root / "backend").resolve())
+        if backend_path not in sys.path:
+            sys.path.insert(0, backend_path)
+        os.environ["ROSH_PROJECT_ROOT"] = str(root.resolve())
+        os.environ.setdefault("ROSH_SERVICE_DIR", str(service_dir.resolve()))
+        from app.services.system_notifications import (
+            get_notification_settings,
+            notify_update_completed,
+        )
+        if not get_notification_settings().get("enabled", False):
+            log_line(log, "Windows update notification skipped: global Windows notifications are disabled")
+            return
+
+        notification_status = notify_update_completed(version, attempt_id)
+        if notification_status == "shown":
+            log_line(log, f"Native Windows update notification submitted successfully for version {version}.")
+            return
+        if notification_status in {"duplicate", "disabled"}:
+            log_line(log, f"Windows update notification skipped: status={notification_status}")
+            return
+        log_line(
+            log,
+            f"Primary Windows update toast failed (status={notification_status}); trying the PowerShell toast fallback.",
+        )
+    except Exception as exc:
+        # Fail closed: if the master preference cannot be read, never bypass it
+        # through a secondary notification mechanism.
+        log_line(log, f"Windows update notification skipped: could not read global preference: {exc!r}")
+        return
+
     script = root / "scripts" / "update-notification.ps1"
     powershell = shutil.which("powershell.exe") or shutil.which("powershell")
     if not script.is_file() or not powershell:
-        log_line(log, "Windows notification skipped: PowerShell or notification script is missing")
+        log_line(log, "Windows notification fallback skipped: PowerShell or notification script is missing")
         return
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
@@ -646,7 +685,7 @@ def show_notification(root: Path, service_dir: Path, version: str, log) -> None:
             cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=flags, timeout=30, check=False,
         )
-        log_line(log, f"Windows notification script exit code={result.returncode}")
+        log_line(log, f"Windows notification fallback script exit code={result.returncode}")
     except Exception as exc:
         log_line(log, f"Windows notification could not be displayed: {exc!r}")
 
@@ -878,7 +917,7 @@ def main() -> int:
                     shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                     (service_dir / "update-transaction.json").unlink(missing_ok=True)
                     handoff_file.unlink(missing_ok=True)
-                    show_notification(root, service_dir, version, log)
+                    show_notification(root, service_dir, version, attempt_id, log)
                     return 0
 
             if proc is not None:
