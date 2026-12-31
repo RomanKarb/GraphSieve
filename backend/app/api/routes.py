@@ -28,7 +28,8 @@ from app.services.modules import module_registry
 from app.services.backups import backup_service
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
-    estimate_operation_seconds,
+    estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
+    file_size_bucket, media_duration_bucket,
 )
 from app.services.system_notifications import get_notification_settings, save_notification_settings
 from app.workers.hash_worker import hash_worker
@@ -3593,6 +3594,7 @@ def processing_stage_summary(
         if index == 8:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+        inferred_completed = 0
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
         for media, job in rows:
@@ -3605,12 +3607,29 @@ def processing_stage_summary(
                 resume_index = int(stage_key.split(":", 1)[1]) if stage_key.startswith("resume:") and stage_key.split(":", 1)[1].isdigit() else 0
                 if resume_index:
                     status = "unverified" if index < resume_index else "pending"
+            elif job and job.status == "processing":
+                # Older databases may have no per-stage journal rows. The live
+                # worker's stage is still a reliable lower bound: earlier stages
+                # were passed, this one is running, and later stages remain pending.
+                active_index = _STAGE_INDEX_BY_KEY.get(str(job.stage or "")) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+                if active_index:
+                    if index < active_index:
+                        status = "unverified"
+                        inferred_completed += 1
+                    elif index == active_index:
+                        status = "processing"
+                    else:
+                        status = "pending"
                 else:
-                    status = "pending"
-            elif job and job.status in {"completed", "processing", "error"}:
-                # The legacy Job.stage column is overwritten with "error" or
-                # "retry_wait" on failures; it cannot tell which pipeline step
-                # actually failed. Only a durable ProcessingStageRecord is proof.
+                    status = "unverified"
+            elif job and job.status == "completed":
+                # A completed legacy job is useful progress evidence even when
+                # its old installation did not persist stage-level records.
+                status = "unverified"
+                inferred_completed += 1
+            elif job and job.status == "error":
+                # Do not guess which stage failed when the old worker overwrote
+                # Job.stage with the generic "error" value.
                 status = "unverified"
             counts[status] += 1
             if status in {"pending", "processing"}:
@@ -3669,14 +3688,16 @@ def processing_stage_summary(
             "complete": stage_eta_missing == 0,
         }
         processed = counts["completed"] + counts["skipped"]
+        estimated_processed = min(total, processed + inferred_completed)
         remaining = counts["pending"] + counts["processing"] + counts["failed"] + counts["unverified"]
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
-            "processed": processed, "verified": processed, "unverified": counts["unverified"],
+            "processed": processed, "estimated_processed": estimated_processed,
+            "inferred": inferred_completed, "verified": processed, "unverified": counts["unverified"],
             "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
-            "progress": round(processed * 100 / total) if total else 100,
+            "progress": round(estimated_processed * 100 / total) if total else 100,
             "eta_seconds": round(stage_eta_seconds, 1) if eta_stage_estimated else (0.0 if not eta_media else None),
             "eta_sample_count": stage_eta_samples,
             "eta_estimated_files": stage_eta_estimated,
