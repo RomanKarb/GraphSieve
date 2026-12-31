@@ -15,7 +15,7 @@ from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
-from app.services.analytics import record_operation_in_session
+from app.services.analytics import record_operation, record_operation_in_session
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -813,11 +813,24 @@ class Processor(ProcessingPipelineMixin):
                             "catalog_id": grouping_scope,
                             "stage_started_at": time.time(),
                         }
+                        album_started = time.perf_counter()
                         grouping_result = await self._create_ai_groups_from_vectors(
                             catalog_id=grouping_scope,
                             force=force_scope,
                         )
+                        album_elapsed = max(0.0, time.perf_counter() - album_started)
                         result_status = str(grouping_result.get("status") or "failed")
+                        album_file_count = max(0, int(grouping_result.get("files") or 0))
+                        # Stage 9 is one catalog-wide operation, not a per-file stage.
+                        # Encode catalog size as 1 KiB per media item so historical
+                        # samples are matched by archive size without storing catalog IDs.
+                        if result_status in {"completed", "empty"} and album_file_count >= 15 and album_elapsed >= 0.5:
+                            record_operation(
+                                "stage_9",
+                                "catalog",
+                                album_file_count * 1024,
+                                album_elapsed,
+                            )
                         batch_results.append({
                             "catalog_id": grouping_scope,
                             "status": result_status,
