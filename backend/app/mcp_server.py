@@ -8,7 +8,6 @@ KùzuDB services. Mutating and system tools are opt-in through MCP settings.
 from __future__ import annotations
 
 import asyncio
-import base64
 import functools
 import ipaddress
 import json
@@ -22,8 +21,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
-from mcp.server.fastmcp import FastMCP
-from PIL import Image
+from mcp.server.fastmcp import FastMCP, Image as MCPImage
+from PIL import Image as PILImage
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
@@ -43,6 +42,7 @@ from app.db.models import (
     TranscriptSegment,
 )
 from app.services.ai import OllamaService
+from app.services.content_access import _has_adult_marker
 from app.services.mcp_core import (
     KNOWN_TOOLS,
     TOOL_GROUPS,
@@ -190,6 +190,16 @@ def _result_payload(media: MediaFile, score: float, query: str) -> dict[str, Any
         "match_source": source,
         "score": round(max(0.0, min(1.0, float(score))), 4),
     }
+
+
+
+def _qdrant_privacy_filter(config: dict[str, Any]):
+    """Create a server-side Qdrant filter for media marked NSFW in the canonical index payload."""
+    if not config.get("hide_nsfw", True):
+        return None
+    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+    return Filter(must=[FieldCondition(key="is_nsfw", match=MatchValue(value=False))])
 
 
 def _embedding_value(point: Any) -> list[float] | None:
@@ -380,7 +390,14 @@ async def search_media(
     if selected_mode in {"hybrid", "text"}:
         try:
             vector = await OllamaService().embed(clean_query[:4000])
-            points = await asyncio.to_thread(processor.vectors.search, vector, 180)
+            vector_filter = _qdrant_privacy_filter(config)
+            points = await asyncio.to_thread(
+                processor.vectors.search,
+                vector,
+                180,
+                query_filter=vector_filter,
+                include_legacy=False,
+            )
             for point in points:
                 if str(point.id).isdigit():
                     scores[int(point.id)]["semantic"] = max(0.0, min(1.0, float(getattr(point, "score", 0) or 0)))
@@ -391,7 +408,12 @@ async def search_media(
         try:
             from app.services.siglip import siglip_encoder
             vector = await asyncio.to_thread(siglip_encoder.text_vector, clean_query)
-            points = await asyncio.to_thread(processor.vectors.search_visual, vector, 180)
+            points = await asyncio.to_thread(
+                processor.vectors.search_visual,
+                vector,
+                180,
+                query_filter=_qdrant_privacy_filter(config),
+            )
             for point in points:
                 if str(point.id).isdigit():
                     scores[int(point.id)]["visual"] = max(0.0, min(1.0, float(getattr(point, "score", 0) or 0)))
@@ -436,14 +458,25 @@ async def find_similar_media(media_id: int, limit: int = 10) -> list[dict[str, A
     if text_points:
         vector = _embedding_value(text_points[0])
         if vector:
-            points = await asyncio.to_thread(processor.vectors.search, vector, take * 4)
+            points = await asyncio.to_thread(
+                processor.vectors.search,
+                vector,
+                take * 4,
+                query_filter=_qdrant_privacy_filter(config),
+                include_legacy=False,
+            )
             for point in points:
                 if str(point.id).isdigit() and int(point.id) != int(media_id):
                     scores[int(point.id)] = max(scores.get(int(point.id), 0.0), float(getattr(point, "score", 0) or 0) * 0.85)
     if visual_points:
         vector = _embedding_value(visual_points[0])
         if vector:
-            points = await asyncio.to_thread(processor.vectors.search_visual, vector, take * 4)
+            points = await asyncio.to_thread(
+                processor.vectors.search_visual,
+                vector,
+                take * 4,
+                query_filter=_qdrant_privacy_filter(config),
+            )
             for point in points:
                 if str(point.id).isdigit() and int(point.id) != int(media_id):
                     scores[int(point.id)] = max(scores.get(int(point.id), 0.0), float(getattr(point, "score", 0) or 0))
@@ -520,11 +553,14 @@ def get_media_details(media_id: int) -> dict[str, Any]:
             .where(FaceRegion.file_id == media.id)
             .order_by(FaceRegion.face_index, FaceRegion.id)
         ).all()
-        groups = db.execute(
+        group_statement = (
             select(Group.id, Group.name, Group.description)
             .join(GroupFile, GroupFile.group_id == Group.id)
             .where(GroupFile.file_id == media.id)
-        ).all()
+        )
+        if config.get("hide_nsfw", True):
+            group_statement = group_statement.where(Group.is_adult.is_(False))
+        groups = db.execute(group_statement).all()
         events = db.execute(
             select(Event.id, Event.name, Event.date_start, Event.date_end)
             .join(MediaEvent, MediaEvent.event_id == Event.id)
@@ -603,12 +639,14 @@ def get_library_stats() -> dict[str, Any]:
         total = db.scalar(select(func.count()).select_from(visible.subquery())) or 0
         photos = db.scalar(select(func.count()).select_from(visible.where(MediaFile.media_type == "image").subquery())) or 0
         videos = db.scalar(select(func.count()).select_from(visible.where(MediaFile.media_type == "video").subquery())) or 0
+        visible_ids = select(MediaFile.id).where(media_query(config).whereclause)
         catalogs = db.scalars(select(Catalog).order_by(Catalog.name)).all()
         folders = [
             {"id": catalog.id, "name": catalog.name, "path": catalog.path}
-            for catalog in catalogs if is_path_allowed(catalog.path, config)
+            for catalog in catalogs
+            if is_path_allowed(catalog.path, config)
+            and not (config.get("hide_nsfw", True) and _has_adult_marker(catalog.path, catalog.name))
         ]
-        visible_ids = select(MediaFile.id).where(media_query(config).whereclause)
         event_count = db.scalar(
             select(func.count(func.distinct(MediaEvent.event_id)))
             .where(MediaEvent.file_id.in_(visible_ids))
@@ -621,7 +659,11 @@ def get_library_stats() -> dict[str, Any]:
             counter.update(tag.casefold() for tag in _tags(raw))
         queue = {
             str(status): int(count)
-            for status, count in db.execute(select(Job.status, func.count(Job.id)).group_by(Job.status)).all()
+            for status, count in db.execute(
+                select(Job.status, func.count(Job.id))
+                .where(Job.file_id.in_(visible_ids))
+                .group_by(Job.status)
+            ).all()
         }
         processing = {
             "running": bool(processor.running),
@@ -646,10 +688,10 @@ def get_library_stats() -> dict[str, Any]:
 
 @mcp.tool()
 @mcp_guard("read_media_preview")
-def read_media_preview(media_id: int) -> dict[str, Any]:
+def read_media_preview(media_id: int) -> MCPImage:
     """Create a compact JPEG preview (max 768 px, quality 85) for a selected photo/video frame.
 
-    Returns base64 JPEG bytes and the original media ID. Original source files are never modified.
+    Returns a native MCP image content block with JPEG data. Original source files are never modified.
     """
     config = get_mcp_config()
     with SessionLocal() as db:
@@ -671,7 +713,7 @@ def read_media_preview(media_id: int) -> dict[str, Any]:
             if not ok or frame is None:
                 raise RuntimeError("Не удалось извлечь кадр для превью.")
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            image = Image.fromarray(rgb)
+            image = PILImage.fromarray(rgb)
         finally:
             capture.release()
     else:
@@ -679,17 +721,15 @@ def read_media_preview(media_id: int) -> dict[str, Any]:
         image = open_media_image(source_path, "vision")
     buffer = BytesIO()
     try:
-        image.thumbnail((768, 768), Image.Resampling.LANCZOS)
-        image.convert("RGB").save(buffer, format="JPEG", quality=85, optimize=True)
+        image.thumbnail((768, 768), PILImage.Resampling.LANCZOS)
+        rgb_image = image.convert("RGB")
+        try:
+            rgb_image.save(buffer, format="JPEG", quality=85, optimize=True)
+        finally:
+            rgb_image.close()
     finally:
         image.close()
-    return {
-        "media_id": int(media_id),
-        "mime_type": "image/jpeg",
-        "width": image.width,
-        "height": image.height,
-        "base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
-    }
+    return MCPImage(data=buffer.getvalue(), format="jpeg")
 
 
 @mcp.tool()
@@ -709,6 +749,20 @@ def explore_graph_connections(entity_or_media_id: str, depth: int = 2) -> dict[s
     config = get_mcp_config()
     with SessionLocal() as db:
         seed = _require_visible_media(db, media_id, config)
+        person_ids = db.scalars(
+            select(FaceProfile.id)
+            .join(FaceRegion, FaceRegion.profile_id == FaceProfile.id)
+            .where(FaceRegion.file_id == media_id, FaceProfile.name != "")
+            .distinct()
+        ).all()
+        group_statement = (
+            select(Group.id)
+            .join(GroupFile, GroupFile.group_id == Group.id)
+            .where(GroupFile.file_id == media_id)
+        )
+        if config.get("hide_nsfw", True):
+            group_statement = group_statement.where(Group.is_adult.is_(False))
+        group_ids = db.scalars(group_statement).all()
     graph = processor.graph
     if not graph.conn:
         raise RuntimeError(f"KùzuDB недоступна: {graph.error or 'соединение не установлено'}")
@@ -716,18 +770,32 @@ def explore_graph_connections(entity_or_media_id: str, depth: int = 2) -> dict[s
         "topics": "MATCH (m:Media {id:$id})-[:ABOUT]->(n:Topic) RETURN n.name LIMIT 100",
         "catalogs": "MATCH (m:Media {id:$id})-[:IN_CATALOG]->(n:CatalogNode) RETURN n.name, n.path LIMIT 20",
         "events": "MATCH (m:Media {id:$id})-[:IN_EVENT]->(n:EventNode) RETURN n.id, n.name, n.date LIMIT 50",
-        "groups": "MATCH (m:Media {id:$id})-[:IN_GROUP]->(n:GroupNode) RETURN n.id, n.name LIMIT 50",
-        "people": "MATCH (m:Media {id:$id})-[:APPEARS_IN]->(n:PersonNode) RETURN n.id, n.name LIMIT 100",
+        "groups": "MATCH (m:Media {id:$id})-[:IN_GROUP]->(n:GroupNode) WHERE n.id IN $group_ids RETURN n.id, n.name LIMIT 50",
+        "people": "MATCH (m:Media {id:$id})-[:APPEARS_IN]->(n:PersonNode) WHERE n.id IN $person_ids RETURN n.id, n.name LIMIT 100",
         "places": "MATCH (m:Media {id:$id})-[:AT_PLACE]->(n:PlaceNode) RETURN n.id, n.lat, n.lon LIMIT 30",
         "locations": "MATCH (m:Media {id:$id})-[:AT_LOCATION]->(n:LocationNode) RETURN n.id, n.country, n.region, n.city, n.label LIMIT 30",
         "objects": "MATCH (m:Media {id:$id})-[:DEPICTS]->(n:ObjectNode) RETURN n.name LIMIT 100",
     }
     connections: dict[str, list[Any]] = {}
     for key, query in node_queries.items():
-        result = graph._execute(query, {"id": str(media_id)})
+        parameters: dict[str, Any] = {"id": str(media_id)}
+        if key == "people":
+            parameters["person_ids"] = [str(value) for value in person_ids]
+        elif key == "groups":
+            parameters["group_ids"] = [str(value) for value in group_ids]
+        if key == "people" and not person_ids or key == "groups" and not group_ids:
+            connections[key] = []
+            continue
+        result = graph._execute(query, parameters)
         rows = []
         while result.has_next():
-            rows.append(result.get_next())
+            row = result.get_next()
+            if key == "catalogs" and (
+                not is_path_allowed(str(row[1] or ""), config)
+                or (config.get("hide_nsfw", True) and _has_adult_marker(str(row[1] or ""), str(row[0] or "")))
+            ):
+                continue
+            rows.append(row)
         connections[key] = [list(row) for row in rows]
     related_ids = graph.related_media([media_id], limit=120)
     if level > 1 and related_ids:
@@ -996,7 +1064,7 @@ def manage_person_cluster(
 
 @mcp.tool()
 @mcp_guard("trigger_processing", is_write=True)
-def trigger_processing(path_or_media_ids: str | list[int], stage: str = "all") -> dict[str, Any]:
+async def trigger_processing(path_or_media_ids: str | list[int], stage: str = "all") -> dict[str, Any]:
     """Queue indexed files or an indexed folder in GraphSieve's durable processing pipeline.
 
     stage='all' restarts from the first stage. A numeric 1..7 or an existing pipeline
@@ -1057,7 +1125,7 @@ def trigger_processing(path_or_media_ids: str | list[int], stage: str = "all") -
             if media is None or not is_path_allowed(media.path, config):
                 continue
             existing = db.scalar(
-                select(Job).where(Job.file_id == media_id, Job.status.in_(("queued", "running")))
+                select(Job).where(Job.file_id == media_id, Job.status.in_(("queued", "processing", "running")))
                 .order_by(Job.id.desc())
             )
             if existing:
@@ -1071,6 +1139,7 @@ def trigger_processing(path_or_media_ids: str | list[int], stage: str = "all") -
             media.error = ""
             queued += 1
         db.commit()
+    processor.bind_loop(asyncio.get_running_loop())
     processor.start()
     return {"queued": queued, "matched": len(media_ids), "stage": stage_value, "worker_running": bool(processor.running)}
 
