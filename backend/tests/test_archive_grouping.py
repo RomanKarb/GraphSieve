@@ -65,9 +65,9 @@ class ArchiveGroupingRevisionTests(unittest.TestCase):
     def test_two_relevant_keywords_are_enough_to_be_considered(self):
         score, supported, hits = score_group_evidence(
             ["мжд", "путешествие", "поезд"],
-            "поездка мжд",
+            "путешествие мжд",
             "",
-            "путешествие",
+            "",
         )
         self.assertEqual(hits, 2)
         self.assertTrue(supported)
