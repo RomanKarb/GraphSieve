@@ -140,6 +140,26 @@ def _is_graphsieve_process(pid: int, script_name: str, root: Path) -> bool:
         return False
 
 
+def _project_process_pids(script_name: str, root: Path) -> set[int]:
+    """Enumerate every process from this checkout; PID files can represent only one instance."""
+    try:
+        import psutil
+    except ImportError:
+        return set()
+    found: set[int] = set()
+    try:
+        for process in psutil.process_iter(["pid"]):
+            try:
+                pid = int(process.info.get("pid") or 0)
+                if pid > 0 and _is_graphsieve_process(pid, script_name, root):
+                    found.add(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
+                continue
+    except Exception:
+        return found
+    return found
+
+
 def _kill_process_tree(pid: int, log, timeout: int = 15) -> None:
     if pid <= 0 or not process_alive(pid):
         return
@@ -172,19 +192,29 @@ def stop_update_supervision(service_dir: Path, original_process, log) -> None:
     except (OSError, ValueError, TypeError):
         watchdog_pid = 0
 
-    if watchdog_pid > 0 and watchdog_pid != os.getpid():
-        if not _is_graphsieve_process(watchdog_pid, "watchdog.py", PROJECT_ROOT):
-            log_line(log, f"ignoring stale/non-GraphSieve watchdog PID marker: {watchdog_pid}")
-        else:
-            deadline = time.monotonic() + 12.0
-            while time.monotonic() < deadline and process_alive(watchdog_pid):
-                time.sleep(0.25)
-            if process_alive(watchdog_pid):
-                _kill_process_tree(watchdog_pid, log)
-                wait_for_exit(watchdog_pid, timeout=8.0)
+    # Old releases wrote only the most recently started watchdog PID. Several
+    # orphaned watchdogs can therefore coexist; enumerate all of them and let the
+    # shared stop marker drain every instance before taskkill is considered.
+    watchdog_pids = _project_process_pids("watchdog.py", PROJECT_ROOT)
+    if watchdog_pid > 0 and watchdog_pid != os.getpid() and _is_graphsieve_process(
+        watchdog_pid, "watchdog.py", PROJECT_ROOT
+    ):
+        watchdog_pids.add(watchdog_pid)
+    watchdog_pids.discard(os.getpid())
+    for pid in sorted(watchdog_pids):
+        log_line(log, f"requesting graceful stop for watchdog pid={pid}")
+    deadline = time.monotonic() + 8.0
+    while watchdog_pids and time.monotonic() < deadline:
+        watchdog_pids = {pid for pid in watchdog_pids if process_alive(pid)}
+        if watchdog_pids:
+            time.sleep(0.25)
+    for pid in sorted(watchdog_pids):
+        _kill_process_tree(pid, log, timeout=8)
+        wait_for_exit(pid, timeout=4.0)
     watchdog_pid_file.unlink(missing_ok=True)
 
     pids: set[int] = set()
+    pids.update(_project_process_pids("service.py", PROJECT_ROOT))
     for path in (service_dir / "manager.pid", service_dir / "state.json"):
         try:
             if path.name == "manager.pid":
