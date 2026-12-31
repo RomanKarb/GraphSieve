@@ -33,6 +33,7 @@ function Show-UpdateRecoveryError {
         $transaction = Get-Content -LiteralPath (Join-Path $ServiceDir 'update-transaction.json') -Raw | ConvertFrom-Json
         if ($transaction.version) { $attemptedVersion = [string]$transaction.version }
         if ($transaction.snapshot.server_version) { $serverVersion = [string]$transaction.snapshot.server_version }
+        if ($transaction.snapshot.backup_dir) { $backupPath = [string]$transaction.snapshot.backup_dir }
     } catch {}
     try {
         $recovery = Get-Content -LiteralPath (Join-Path $backupPath 'recovery.json') -Raw | ConvertFrom-Json
@@ -263,8 +264,8 @@ $pendingHandoffs = @(
     (Join-Path $serviceDir 'update-transaction.json')
 ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
 if ($pendingHandoffs.Count -gt 0 -and $startupManagerAlive) {
-    Write-Host 'GraphSieve уже выполняет обновление или откат. Не запускаю параллельное восстановление.' -ForegroundColor Yellow
-    exit 0
+    Write-Host 'GraphSieve уже выполняет обновление или откат. Не запускаю параллельное восстановление; открою работающую админку.' -ForegroundColor Yellow
+    $pendingHandoffs = @()
 }
 if ($pendingHandoffs.Count -gt 0) {
     # If the manager died, stop the independent watchdog before touching files.
