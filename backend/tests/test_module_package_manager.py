@@ -144,10 +144,6 @@ class PytorchCudaStackTests(unittest.TestCase):
         self.assertIn('torchaudio.__version__', source)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 
 
 
@@ -161,3 +157,7 @@ class SigLIPModuleDependencyTests(unittest.TestCase):
         self.assertIn('protobuf>=4.25.3,<7', meta['packages'])
         self.assertIn('sentencepiece>=0.2.0,<1', modules.PIP_ALLOWLIST)
         self.assertIn('protobuf>=4.25.3,<7', modules.PIP_ALLOWLIST)
+
+
+if __name__ == '__main__':
+    unittest.main()
