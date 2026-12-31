@@ -1,9 +1,9 @@
 {
-  "version": "0.15.38",
+  "version": "0.15.39",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-31T17:25:49.273Z",
-  "release_notes": "Исправлена работа с кэшем GitHub: запрос version.json выполняется через Contents API с уникальным cache-buster и декодированием base64; ручная проверка, установка и фоновый монитор используют один источник. Загрузка ZIP-архива также получает уникальный cache-buster, чтобы updater не скачивал старый snapshot ветки main. Включает исправления watchdog, безопасной передачи управления updater и восстановления зависших транзакций.",
+  "published_at": "2026-12-31T17:28:13.108Z",
+  "release_notes": "Тестовый релиз для проверки встроенного обновления с GraphSieve 0.15.38. Код обновляющей системы не меняется относительно проверенной 0.15.38: Contents API запрашивается с уникальным cache-buster, содержимое base64 декодируется, ZIP-архив также загружается с cache-buster. Установка тестирует handoff, health-check, watchdog и завершение прогресса без вечного цикла.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
