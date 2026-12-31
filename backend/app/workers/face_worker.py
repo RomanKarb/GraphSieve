@@ -1244,6 +1244,30 @@ class FaceWorker:
 
     def _pending_regions(self):
         with SessionLocal() as db:
+            # SFace has its own queue, so it must obey the same catalog barrier
+            # as YuNet. Otherwise stale detections could vectorize during stages 1–7.
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            latest_jobs = (
+                select(func.max(Job.id).label("job_id"))
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            active_jobs_query = (
+                select(Job.id)
+                .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+                .where(
+                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            )
+            scope_filter = catalog_path_filter(db, active_catalog_id)
+            if scope_filter is not None:
+                active_jobs_query = active_jobs_query.where(scope_filter)
+            if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
+                return []
+
             # Stage 3 may persist raw YuNet detections, but stage 8 must not
             # vectorize them until the file has completed the graph stage.
             rows = db.scalars(
