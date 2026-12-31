@@ -2361,7 +2361,7 @@ def duplicates(
                 MediaFile.is_hidden.is_(False),
             )
             .order_by(MediaFile.id)
-            .limit(10000)
+            .limit(10001)
         ).all()
         pairs,series_truncated=series_candidate_pairs(burst_rows,window_seconds=180,max_files=10000)
         candidate_ids=sorted({value for left,right,_delta in pairs for value in (left,right)})
@@ -5101,6 +5101,10 @@ async def search_by_file(
     hash_threshold=hamming_threshold_from_sensitivity(sensitivity)
     visual_threshold=visual_threshold_from_sensitivity(sensitivity)
     warnings=[]
+    if use_siglip and media_type in ('image','video') and not settings.enable_siglip:
+        warnings.append('SigLIP выключен в Настройки → Модули; визуальный поиск по эмбеддингу пропущен.')
+    if use_phash and media_type=='audio':
+        warnings.append('pHash применим к фото/кадрам видео; для аудио этот сигнал не используется.')
     analysis={
         'filename':filename,
         'media_type':media_type,
@@ -5315,6 +5319,8 @@ async def search_by_file(
 
         if analyze_audio_ai and media_type in ('video','audio'):
             try:
+                if not processor._whisper_is_enabled():
+                    warnings.append('Whisper отключён или не установлен; транскрипция пропущена.')
                 analysis['transcript']=await processor._transcribe(str(source_path))
             except Exception as exc:
                 warnings.append('Whisper: '+str(exc)[:300])
