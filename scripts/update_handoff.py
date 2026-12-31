@@ -371,18 +371,31 @@ def start_manager(root: Path, service_dir: Path, log):
     )
 
 
-def wait_for_ready(proc: subprocess.Popen, state_file: Path, timeout: float = 120.0) -> bool:
+def wait_for_ready(
+    proc: subprocess.Popen,
+    state_file: Path,
+    timeout: float = 120.0,
+    stable_seconds: float = 8.0,
+) -> bool:
+    """Require the new supervisor to stay healthy, not merely publish one ready state."""
     deadline = time.monotonic() + timeout
+    ready_since: float | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return False
         try:
             state = json.loads(state_file.read_text(encoding="utf-8"))
-            if state.get("running") and int(state.get("manager_pid", 0)) == proc.pid:
-                return True
+            ready = bool(state.get("running")) and int(state.get("manager_pid", 0)) == proc.pid
         except Exception:
-            pass
-        time.sleep(1.0)
+            ready = False
+        if ready:
+            if ready_since is None:
+                ready_since = time.monotonic()
+            elif time.monotonic() - ready_since >= max(0.0, stable_seconds):
+                return True
+        else:
+            ready_since = None
+        time.sleep(0.5)
     return False
 
 
