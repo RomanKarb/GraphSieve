@@ -1419,7 +1419,7 @@ function ModulesSettings({notify,currentUser}:any){
       <button className="primary-btn" onClick={downloadFaceModels} disabled={!canManageModels||faceModelsBusy||faceModels?.download?.status==='downloading'}>{faceModelsBusy?'Загрузка моделей…':faceModels?.ready?'Загрузить повторно / проверить':'Загрузить YuNet + AdaFace · 261 MB'}</button>
       <button className="subtle-btn" onClick={verifyFaceModels} disabled={!canManageModels||faceModelsVerifyBusy||faceModelsBusy}>{faceModelsVerifyBusy?'Проверяю SHA-256…':'Перепроверить SHA-256'}</button>
      </div>
-     <small className="module-hint">{canManageModels?'Вес AdaFace — чистый backbone safetensors (~261 MB), без 600k-классовой головы и optimizer state. PyTorch backend выбирается через менеджер модулей GraphSieve.':'Для загрузки и проверки моделей нужны права администратора.'}</small>
+     <small className="module-hint">{canManageModels?'Скачивается только backbone safetensors (~261 MB); тренировочная голова и optimizer state не создаются и не используются. PyTorch backend выбирается через менеджер модулей GraphSieve.':'Для загрузки и проверки моделей нужны права администратора.'}</small>
     </article>
     <article className="module-card panel module-runtime-card">
      <div className="module-head">
