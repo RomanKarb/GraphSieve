@@ -27,6 +27,9 @@ VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
+# Uploaded-file queries and the background pipeline must never use one Whisper instance concurrently.
+_WHISPER_TRANSCRIBE_LOCK = asyncio.Lock()
+
 
 def _safe_metadata_value(value, depth=0):
     """Make EXIF/container metadata JSON-safe, bounded and free of unserializable objects."""
@@ -3789,6 +3792,10 @@ class ProcessingPipelineMixin:
                 logger.debug("Could not remove non-empty temporary frame directory %s", frame_dir, exc_info=True)
 
     async def _transcribe(self,path):
+        async with _WHISPER_TRANSCRIBE_LOCK:
+            return await self._transcribe_locked(path)
+
+    async def _transcribe_locked(self,path):
         engine = "Whisper"
         try:
             from app.services.modules import module_registry
