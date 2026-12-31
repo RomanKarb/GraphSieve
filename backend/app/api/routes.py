@@ -3620,7 +3620,8 @@ def processing_stage_summary(
     if face_disabled:
         face_done = face_processing = face_errors = face_pending = 0
     # Terminally failed files remain visible in the separate errors counter.
-    face_processed = face_done + face_errors + face_skipped
+    face_attempted = face_done + face_errors + face_skipped
+    face_processed = face_done + face_skipped
     non_visual_skipped = max(0, total - face_total)
     stage8_state = (
         "skipped" if face_disabled or face_total == 0 else
@@ -3644,7 +3645,7 @@ def processing_stage_summary(
         "completed": face_done, "skipped": face_skipped + non_visual_skipped,
         "processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
-        "remaining": max(0, face_total - face_processed),
+        "remaining": max(0, face_total - face_attempted),
         "queued": face_pending, "processing": face_processing, "errors": face_errors,
         "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
