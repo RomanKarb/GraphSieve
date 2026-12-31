@@ -86,6 +86,26 @@ class CachedUpdateManifestTests(unittest.TestCase):
             self.assertEqual(result["available_update"]["version"], "0.14.22")
 
 
+class UpdateInstallingBroadcastTests(unittest.TestCase):
+    def test_manual_and_automatic_sources_broadcast_the_same_lifecycle_payload(self):
+        manifest = {"version": "0.14.26", "release_notes": "Release notes"}
+        for source in ("manual", "automatic"):
+            with self.subTest(source=source), patch(
+                "app.services.realtime.hub.publish", new_callable=AsyncMock
+            ) as publish:
+                asyncio.run(routes._broadcast_update_installing(
+                    "0.14.26", manifest, f"attempt-{source}", source
+                ))
+                publish.assert_awaited_once()
+                event = publish.await_args.args[0]
+                self.assertEqual(event["type"], "update.installing")
+                self.assertEqual(event["version"], "0.14.26")
+                self.assertEqual(event["attempt_id"], f"attempt-{source}")
+                self.assertEqual(event["source"], source)
+                self.assertEqual(event["release_notes"], "Release notes")
+                self.assertEqual(event["retain_key"], "system.update.lifecycle")
+
+
 class ApplyUpdateGuardTests(unittest.TestCase):
     def _apply(self, tmp, manifest):
         root = Path(tmp) / "project"
