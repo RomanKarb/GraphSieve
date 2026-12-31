@@ -326,11 +326,6 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
             committed_attempted = str(stable_recovery.get("attempted_version") or attempted_version)
             committed_server = str(stable_recovery.get("server_version") or "")
             completed_at = datetime.now(timezone.utc).isoformat()
-            if handoff_file.is_file():
-                archived_handoff = service_dir / f"{handoff_file.stem}.committed-{time.time_ns()}.json"
-                handoff_file.replace(archived_handoff)
-            for name in ("update-transaction.json", "update.request", "update.json", "rollback.request"):
-                (service_dir / name).unlink(missing_ok=True)
             write_update_result(service_dir, {
                 "status": committed_status,
                 "version": committed_attempted if committed_status == "rolled_back" else current_version,
@@ -348,6 +343,11 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
                 ),
                 "completed_at": completed_at,
             }, log)
+            if handoff_file.is_file():
+                archived_handoff = service_dir / f"{handoff_file.stem}.committed-{time.time_ns()}.json"
+                handoff_file.replace(archived_handoff)
+            for name in ("update-transaction.json", "update.request", "update.json", "rollback.request"):
+                (service_dir / name).unlink(missing_ok=True)
             log_line(log, f"stale handoff marker archived without rollback; installed={current_version}; status={committed_status}")
             return 0
 
