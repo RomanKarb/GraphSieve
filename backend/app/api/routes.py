@@ -3452,11 +3452,27 @@ _STAGE_INDEX_BY_KEY = {
 }
 
 
-def _archive_album_stage_projection(db: Session, catalog_id: int | None, total_files: int) -> dict[str, Any]:
+def _archive_album_stage_projection(
+    db: Session,
+    catalog_id: int | None,
+    total_files: int,
+    actor: User | None = None,
+) -> dict[str, Any]:
     """Project durable per-scope album state as the catalog-wide ninth progress stage."""
-    scopes = archive_grouping_catalog_scopes(db, catalog_id)
-    if not scopes:
-        scopes = [None]
+    if catalog_id is None and actor is not None and actor.role != "owner":
+        # Aggregate only catalogs the caller may already see. Do not expose
+        # progress/errors for protected catalogs through a library-wide summary.
+        visible_catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        scopes = sorted({
+            scope
+            for catalog in visible_catalogs
+            if not _has_adult_marker(catalog.path, catalog.name)
+            for scope in archive_grouping_catalog_scopes(db, int(catalog.id))
+        }, key=lambda value: int(value or 0))
+    else:
+        scopes = archive_grouping_catalog_scopes(db, catalog_id)
+    if not scopes and catalog_id is not None:
+        scopes = [catalog_id]
     states = []
     for scope_id in scopes:
         state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
@@ -4440,7 +4456,7 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
-    stage_output.append(_archive_album_stage_projection(db, catalog_id, total))
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
     current = processor.current or {}
     return {
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
