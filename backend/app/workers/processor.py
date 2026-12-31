@@ -146,7 +146,7 @@ class Processor(ProcessingPipelineMixin):
             errors = int(snapshot["errors"])
             title = "Анализ завершён" if errors == 0 else "Анализ завершён с ошибками"
             message = (
-                f"{snapshot['catalog_name']} · 8/8 этапов · "
+                f"{snapshot['catalog_name']} · 8/9 этапов · "
                 f"задач: {snapshot['total_jobs']} · ошибок: {errors}"
             )
             from app.services.system_notifications import notify_analysis_completed
@@ -536,7 +536,7 @@ class Processor(ProcessingPipelineMixin):
                 self.current = {
                     "stage": "worker_recovery_wait",
                     "stage_index": 0,
-                    "stage_total": 8,
+                    "stage_total": 9,
                     "stage_label": "Восстановление очереди после непредвиденной ошибки воркера",
                     "error": str(worker_error)[:2000],
                 }
@@ -559,7 +559,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "self_healing",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 8,
+                        "stage_total": 9,
                         "progress": 0,
                         "stage_label": stage_barrier.get("stage_label") or "ИИ-восстановление ошибок",
                         "catalog_id": active_catalog_id,
@@ -580,7 +580,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "self_healing",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 8,
+                        "stage_total": 9,
                         "stage_label": stage_barrier.get("stage_label") or "Ожидание восстановления",
                         "catalog_id": active_catalog_id,
                         "failed_files": stage_barrier.get("failed_files") or [],
@@ -593,7 +593,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "stage_blocked",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
-                        "stage_total": 8,
+                        "stage_total": 9,
                         "progress": 0,
                         "stage_label": stage_barrier.get("stage_label") or "Этап заблокирован после трёх попыток",
                         "catalog_id": active_catalog_id,
@@ -623,7 +623,7 @@ class Processor(ProcessingPipelineMixin):
                             self.current = {
                                 "stage": "waiting_for_hashes",
                                 "stage_index": 1,
-                                "stage_total": 8,
+                                "stage_total": 9,
                                 "stage_label": "Подготовка файлов · приоритетное хеширование",
                                 "hash_pending": int(hash_counts.get("pending", 0)),
                                 "hash_processing": int(hash_counts.get("processing", 0)),
@@ -715,12 +715,12 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_8_wait",
                             "stage_index": 8,
-                            "stage_total": 8,
+                            "stage_total": 9,
                             "progress": round(
                                 (stage8_pending["completed"] + stage8_pending["errors"])
                                 * 100 / max(1, stage8_pending["total"])
                             ),
-                            "stage_label": "Этап 8/8 · YuNet + SFace + Vision: кластеризация и проверка лиц",
+                            "stage_label": "Этап 8/9 · YuNet + SFace + Vision: кластеризация и проверка лиц",
                             "catalog_id": stage8_pending["catalog_id"],
                             "face_pending": stage8_pending["pending"],
                             "face_processing": stage8_pending["processing"],
@@ -870,7 +870,7 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {
                         "stage": "stage_barrier_wait",
                         "stage_index": int(stage_barrier["stage_index"]),
-                        "stage_total": 8,
+                        "stage_total": 9,
                         "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/8",
                         "catalog_id": active_catalog_id,
                     }
@@ -904,7 +904,7 @@ class Processor(ProcessingPipelineMixin):
 
                 model_stage_required = stage_target >= 4
                 if has_pending_ai and model_stage_required and self.ollama_blocked_reason and loop_now < self.ollama_retry_at:
-                    self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 8,
+                    self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 9,
                                     "stage_label": "Ожидание восстановления Ollama",
                                     "warning": self.ollama_blocked_reason,
                                     "catalog_id": active_catalog_id}
@@ -925,7 +925,7 @@ class Processor(ProcessingPipelineMixin):
                         self.ollama_blocked_reason = str(exc)[:1000]
                         self.ollama_retry_at = asyncio.get_running_loop().time() + 60.0
                         self.ollama_preflight_at = self.ollama_retry_at
-                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 8,
+                        self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 9,
                                         "stage_label": "Ollama недоступна — AI-очередь приостановлена",
                                         "warning": self.ollama_blocked_reason,
                                         "catalog_id": active_catalog_id}
@@ -943,7 +943,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "waiting_for_resources",
                             "stage_index": stage_target,
-                            "stage_total": 8,
+                            "stage_total": 9,
                             "progress": 0,
                             "resources": resource_state,
                             "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/8",
@@ -1046,7 +1046,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_barrier_wait" if waiting_for_active else "stage_queue_wait",
                             "stage_index": next_index,
-                            "stage_total": 8,
+                            "stage_total": 9,
                             "progress": 0,
                             "stage_label": (
                                 f"Этап {next_index}/8 · ожидание завершения текущих файлов"
@@ -1059,7 +1059,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "catalog_completed",
                             "stage_index": 7,
-                            "stage_total": 8,
+                            "stage_total": 9,
                             "progress": 100,
                             "stage_label": "AI-конвейер каталога завершён",
                             "catalog_id": queued_catalog_id,
@@ -1236,7 +1236,7 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {
                             "stage": "stage_error_continue",
                             "stage_index": stage_index,
-                            "stage_total": 8,
+                            "stage_total": 9,
                             "progress": 0,
                             "stage_label": (
                                 f"Этап {stage_index}/8: файл помечен ошибочным · продолжаю остальные файлы "
