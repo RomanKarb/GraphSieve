@@ -55,10 +55,13 @@ def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
     seen: set[str] = set()
     for raw in arguments:
         value = str(raw or "").strip()
-        if not value:
-            continue
         if expect_value:
             expect_value = False
+            # Empty "%V" can be emitted for a background verb; do not let
+            # the next switch or unrelated argument become its replacement.
+            if not value:
+                continue
+        elif not value:
             continue
         elif value.casefold() in {"--path", "--folder", "--selection", "--explorer-path", "--service-dir"}:
             expect_value = True
