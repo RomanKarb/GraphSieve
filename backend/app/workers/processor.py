@@ -685,6 +685,15 @@ class Processor(ProcessingPipelineMixin):
                             or face_progress["processing"]
                             or face_runtime_status.get("stage8_active")
                         ):
+                            with SessionLocal() as stage8_timing_db:
+                                stage8_started_at = stage8_timing_db.scalar(
+                                    select(func.min(ProcessingStageRecord.started_at)).where(
+                                        ProcessingStageRecord.file_id.in_(face_file_ids),
+                                        ProcessingStageRecord.stage_index == 8,
+                                        ProcessingStageRecord.started_at.is_not(None),
+                                        ProcessingStageRecord.status.in_(("pending", "processing")),
+                                    )
+                                )
                             stage8_pending = {
                                 "catalog_id": grouping_scope,
                                 "total": face_progress["total"],
@@ -693,6 +702,7 @@ class Processor(ProcessingPipelineMixin):
                                 "completed": face_progress["completed"],
                                 "detected": face_progress["detected"],
                                 "errors": face_progress["errors"],
+                                "stage_started_at": stage8_started_at.timestamp() if stage8_started_at else time.time(),
                             }
                             break
 
@@ -716,6 +726,7 @@ class Processor(ProcessingPipelineMixin):
                             "face_processing": stage8_pending["processing"],
                             "face_detected": stage8_pending["detected"],
                             "face_errors": stage8_pending["errors"],
+                            "stage_started_at": stage8_pending["stage_started_at"],
                         }
                         await asyncio.sleep(1.0)
                         continue
