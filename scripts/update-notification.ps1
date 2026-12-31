@@ -2,6 +2,7 @@
     [string]$Version = 'новая версия',
     [string]$ProjectRoot = '',
     [string]$LogPath = '',
+    [string]$PreferencesPath = '',
     [switch]$NoBootstrap
 )
 
@@ -14,6 +15,9 @@ $ProjectRoot = [System.IO.Path]::GetFullPath($ProjectRoot)
 if ([string]::IsNullOrWhiteSpace($LogPath)) {
     $LogPath = Join-Path $ProjectRoot '.runtime\service\notification.log'
 }
+if ([string]::IsNullOrWhiteSpace($PreferencesPath)) {
+    $PreferencesPath = Join-Path $ProjectRoot 'backend\data\system_notifications.json'
+}
 
 function Write-NotificationLog {
     param([string]$Message)
@@ -25,6 +29,26 @@ function Write-NotificationLog {
         $line = '[{0}] {1}{2}' -f [DateTime]::UtcNow.ToString('o'), $Message, [Environment]::NewLine
         [System.IO.File]::AppendAllText($LogPath, $line, [System.Text.Encoding]::UTF8)
     } catch { }
+}
+
+function Test-GraphSieveNotificationsEnabled {
+    if (-not (Test-Path -LiteralPath $PreferencesPath -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $preferences = Get-Content -LiteralPath $PreferencesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $preferences.enabled) {
+            return [bool]$preferences.enabled
+        }
+        # Compatibility with notification preferences written before the global switch.
+        if ($null -ne $preferences.analysis_complete) {
+            return [bool]$preferences.analysis_complete
+        }
+        return $false
+    } catch {
+        Write-NotificationLog ("Windows notification preference could not be read: " + $_.Exception.Message)
+        return $false
+    }
 }
 
 function Register-GraphSieveToastIdentity {
@@ -197,6 +221,10 @@ if (-not $NoBootstrap) {
 }
 
 if ($identityReady -and $bootstrapSucceeded) {
+    if (-not (Test-GraphSieveNotificationsEnabled)) {
+        Write-NotificationLog 'Toast suppressed because global Windows notifications are disabled.'
+        exit 0
+    }
     try {
         Show-GraphSieveToast
         Write-NotificationLog "Native Windows toast submitted successfully for version $Version (AUMID=$Aumid)."
