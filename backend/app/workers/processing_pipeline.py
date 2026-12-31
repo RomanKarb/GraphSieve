@@ -2232,6 +2232,10 @@ class ProcessingPipelineMixin:
                             clean_description,
                             clean_note,
                             clean_tags,
+                            hashlib.sha256(str(old_description or "").encode("utf-8", errors="replace")).hexdigest(),
+                            hashlib.sha256(str(note or "").encode("utf-8", errors="replace")).hexdigest(),
+                            hashlib.sha256(str(raw_ocr or "").encode("utf-8", errors="replace")).hexdigest(),
+                            hashlib.sha256(str(raw_transcript or "").encode("utf-8", errors="replace")).hexdigest(),
                             ocr_excerpt,
                             transcript_excerpt,
                         ],
@@ -2498,7 +2502,7 @@ class ProcessingPipelineMixin:
                             "id": int(group.id),
                             "name": plan["name"],
                             "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
-                            "file_ids": plan["matches"],
+                            "file_ids": plan["matches"] if settings.auto_fill_groups else [],
                         })
 
                 if state:
