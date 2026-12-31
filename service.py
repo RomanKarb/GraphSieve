@@ -44,6 +44,14 @@ def _console_interpreter(python: Path, *, windows: bool | None = None) -> Path:
     return candidate if candidate.is_file() else python
 
 
+def manager_instance_lock_path() -> Path:
+    """Use one lock per Windows user so separate project folders cannot run two copies."""
+    if os.name == "nt":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return local_app_data / "GraphSieve" / "manager.lock"
+    return SERVICE_DIR / "manager.lock"
+
+
 def acquire_single_instance_lock(path: Path):
     """Hold an OS file lock for the supervisor lifetime; stale lock files are harmless."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -510,7 +518,7 @@ _MANAGER_INSTANCE_LOCK = None
 def serve() -> int:
     global _MANAGER_INSTANCE_LOCK
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
-    _MANAGER_INSTANCE_LOCK = acquire_single_instance_lock(SERVICE_DIR / "manager.lock")
+    _MANAGER_INSTANCE_LOCK = acquire_single_instance_lock(manager_instance_lock_path())
     if _MANAGER_INSTANCE_LOCK is None:
         try:
             with (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1) as duplicate_log:
