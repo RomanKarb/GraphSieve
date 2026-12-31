@@ -55,7 +55,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const [ollamaDurations,setOllamaDurations]=useState<number[]>([]);
  const [ollamaNow,setOllamaNow]=useState(Date.now());
  const ollamaMediaIdRef=useRef<number|string|null>(null);
- const ollamaCurrentFileKeyRef=useRef('');
  const ollamaStartedRef=useRef<number|null>(null);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
@@ -326,17 +325,6 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  // Per-catalog processing status is refreshed by /processing/catalogs and is
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
- const currentFileKey=String(current.media_id??current.file_id??current.path??current.name??current.job_id??'');
- useEffect(()=>{
-  if(!currentFileKey)return;
-  if(ollamaCurrentFileKeyRef.current&&ollamaCurrentFileKeyRef.current!==currentFileKey){
-   // Keep the full-output dialog open across file changes.
-   // Only the user closing it (X or backdrop click) may dismiss it.
-   setOllamaTail('');
-   setOllamaFullOutput('');
-  }
-  ollamaCurrentFileKeyRef.current=currentFileKey;
- },[currentFileKey]);
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===Number(current.catalog_id))||catalogs.find((c:any)=>c.is_current)||null;
  const liveStage=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
   ?(liveStageSummary.data?.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
