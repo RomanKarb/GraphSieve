@@ -212,23 +212,38 @@ class FaceWorker:
                     MediaFile.media_type.in_(("image", "video")),
                 )
             ).all()
+            batch_media_ids = [int(media.id) for media in media_rows]
             existing_jobs = {
                 int(job.file_id): job
                 for job in db.scalars(
-                    select(FaceScanJob).where(FaceScanJob.file_id.in_([media.id for media in media_rows]))
+                    select(FaceScanJob).where(FaceScanJob.file_id.in_(batch_media_ids))
                 ).all()
             }
+            unvectorized_ids = set(db.scalars(
+                select(FaceRegion.file_id).where(
+                    FaceRegion.file_id.in_(batch_media_ids),
+                    FaceRegion.status == "detected",
+                ).distinct()
+            ).all())
             for media in media_rows:
                 job = existing_jobs.get(int(media.id))
                 if job is None:
                     db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
                     queued += 1
+                    needs_stage8 = True
                 elif job.status == "cancelled":
                     job.status = "pending"
                     job.attempts = 0
                     job.error = ""
                     job.updated_at = datetime.utcnow()
                     queued += 1
+                    needs_stage8 = True
+                else:
+                    needs_stage8 = job.status in {"pending", "processing"} or int(media.id) in unvectorized_ids
+                if needs_stage8:
+                    media.status = "processing"
+                    media.stage = "face_detection"
+                    media.progress = max(88, int(media.progress or 0))
         db.commit()
         if queued:
             self.wake()
