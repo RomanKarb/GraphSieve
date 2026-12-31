@@ -28,6 +28,11 @@ def _state_path() -> Path:
     return path
 
 
+def notification_preferences_path() -> Path:
+    """Expose the resolved preference file to the updater's PowerShell fallback."""
+    return _preferences_path()
+
+
 def get_notification_settings() -> dict[str, bool]:
     """Return one master switch for every GraphSieve Windows toast.
 
