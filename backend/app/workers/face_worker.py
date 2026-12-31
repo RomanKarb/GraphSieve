@@ -1618,7 +1618,7 @@ class FaceWorker:
                 scored = []
                 for profile_id, (profile, centroid) in anchor_centroids.items():
                     similarity = float(np.dot(vector, centroid))
-                    threshold = 0.48 if profile.manual_name else 0.52
+                    threshold = MANUAL_PROFILE_THRESHOLD if (profile.manual_name or profile_id in verified_profile_ids) else AUTOMATIC_PROFILE_THRESHOLD
                     scored.append((similarity, threshold, profile_id))
                 scored.sort(reverse=True)
                 if scored:
@@ -1657,7 +1657,7 @@ class FaceWorker:
                             n_clusters=None,
                             metric="cosine",
                             linkage="average",
-                            distance_threshold=0.48,
+                            distance_threshold=1.0 - AUTOMATIC_PROFILE_THRESHOLD,
                         ).fit_predict(matrix)
                     except ImportError:
                         # Dependency-free fallback for minimal/offline installs.
@@ -1671,7 +1671,7 @@ class FaceWorker:
                                 score = float(np.dot(vector, group["centroid"]))
                                 if score > best_score:
                                     best, best_score = group, score
-                            if best is not None and best_score >= 0.52:
+                            if best is not None and best_score >= AUTOMATIC_PROFILE_THRESHOLD:
                                 best["members"].append(row)
                                 avg = np.mean([all_vectors_by_id[int(member.id)] for member in best["members"]], axis=0)
                                 best["centroid"] = avg / max(float(np.linalg.norm(avg)), 1e-12)
@@ -1790,17 +1790,26 @@ class FaceWorker:
             if not changed_profile_ids:
                 return
 
+            verified_profile_ids = select(FaceRegion.profile_id).where(
+                FaceRegion.profile_id.is_not(None),
+                FaceRegion.is_verified.is_(True),
+            ).distinct()
+            # A profile with any user-confirmed region is a hard anchor and is
+            # never sent to the automatic VLM merge path.
+            unlocked_profiles = FaceProfile.id.not_in(verified_profile_ids)
             changed_profiles = db.scalars(
                 select(FaceProfile).where(
                     FaceProfile.id.in_(changed_profile_ids),
                     FaceProfile.manual_name.is_(False),
                     FaceProfile.centroid.is_not(None),
+                    unlocked_profiles,
                 )
             ).all()
             all_profiles = db.scalars(
                 select(FaceProfile).where(
                     FaceProfile.manual_name.is_(False),
                     FaceProfile.centroid.is_not(None),
+                    unlocked_profiles,
                 ).order_by(FaceProfile.id)
             ).all()
             profiles_by_id = {int(profile.id): profile for profile in all_profiles}
