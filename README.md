@@ -276,3 +276,10 @@ External Windows tools (Ollama, FFmpeg, Tesseract) can be installed/removed thro
 Audio engines exposed by the manager: Faster-Whisper (default), WhisperX, Vosk (requires a downloaded language model directory), and whisper.cpp (requires `whisper-cli` plus a compatible `ggml-*.bin` model under `.runtime/models`). sherpa-onnx is shown as a future integration and is not selectable yet.
 
 Theme preference supports dark/light/system. Accent color is applied through shared CSS variables. Custom themes and locale preferences are stored locally in the browser.
+
+
+## Спонсоры и участники проекта
+
+<!-- CREDITS:START -->
+<!-- CREDITS:END -->
+
