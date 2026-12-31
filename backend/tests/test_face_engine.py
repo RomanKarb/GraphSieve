@@ -14,6 +14,7 @@ from app.services.face_engine import (
     feature_to_blob,
     normalized_feature,
     ensure_face_models,
+    align_face_112,
 )
 
 
@@ -31,8 +32,18 @@ class FaceEngineUnitTests(unittest.TestCase):
     def test_empty_or_wrong_size_embedding_is_rejected(self):
         with self.assertRaises(ValueError):
             normalized_feature(np.zeros(256, dtype=np.float32))
+        self.assertIsNone(feature_from_blob(np.zeros(128, dtype=np.float32).tobytes()))
         self.assertIsNone(feature_from_blob(np.zeros(64, dtype=np.float32).tobytes()))
         self.assertIsNone(feature_from_blob(b""))
+
+    def test_yunet_five_landmarks_align_to_112_square(self):
+        image = np.zeros((160, 160, 3), dtype=np.uint8)
+        landmarks = [
+            45.0, 50.0, 75.0, 50.0, 60.0, 68.0,
+            48.0, 82.0, 72.0, 82.0,
+        ]
+        aligned = align_face_112(image, landmarks)
+        self.assertEqual(aligned.shape, (112, 112, 3))
 
     def test_iou_matches_overlapping_boxes(self):
         existing = SimpleNamespace(x=10, y=10, width=100, height=100)
