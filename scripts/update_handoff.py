@@ -113,7 +113,7 @@ def resolve_update_start_time(payload: dict, service_dir: Path, log) -> float | 
         stopped_at: dict[str, float] = {}
         try:
             for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                match = re.search(r"^\\[([^\\]]+)\\].*stopping (frontend|backend) pid=\\d+", line)
+                match = re.search(r"^\[([^\]]+)\].*stopping (frontend|backend) pid=\d+", line)
                 if not match:
                     continue
                 try:
