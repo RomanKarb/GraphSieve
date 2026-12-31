@@ -128,8 +128,11 @@ def get_analytics_settings(refresh_hardware: bool = False) -> dict[str, Any]:
             "collect_hardware": bool(row.collect_hardware),
             "upload_enabled": False,
             "upload_available": False,
-            "hardware": json.loads(row.hardware_profile or "{}"),
-            "hardware_updated_at": row.hardware_updated_at.isoformat() if row.hardware_updated_at else None,
+            "hardware": (
+                json.loads(row.hardware_profile or "{}")
+                if row.enabled and row.collect_hardware else {}
+            ),
+            "hardware_updated_at": row.hardware_updated_at.isoformat() if row.hardware_updated_at and row.enabled and row.collect_hardware else None,
         }
 
 
@@ -146,6 +149,10 @@ def save_analytics_settings(payload: dict[str, Any]) -> dict[str, Any]:
             row.hardware_profile = json.dumps(profile, ensure_ascii=False)
             row.hardware_key = _hardware_key(profile)
             row.hardware_updated_at = datetime.utcnow()
+        elif not row.collect_hardware:
+            row.hardware_profile = "{}"
+            row.hardware_key = "local"
+            row.hardware_updated_at = None
         row.updated_at = datetime.utcnow()
         db.commit()
     return get_analytics_settings()
@@ -226,7 +233,9 @@ def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
         settings_row = _get_or_create_settings(db)
         rows = db.scalars(
-            select(ProcessingAnalyticsBucket).order_by(
+            select(ProcessingAnalyticsBucket).where(
+                ProcessingAnalyticsBucket.hardware_key == (settings_row.hardware_key or "local")
+            ).order_by(
                 ProcessingAnalyticsBucket.operation,
                 ProcessingAnalyticsBucket.media_type,
                 ProcessingAnalyticsBucket.size_bucket,
@@ -250,5 +259,5 @@ def analytics_summary() -> dict[str, Any]:
             "sample_count": sum(item["sample_count"] for item in buckets),
             "bucket_count": len(buckets),
             "buckets": buckets,
-            "hardware": json.loads(settings_row.hardware_profile or "{}") if settings_row.collect_hardware else {},
+            "hardware": json.loads(settings_row.hardware_profile or "{}") if settings_row.enabled and settings_row.collect_hardware else {},
         }
