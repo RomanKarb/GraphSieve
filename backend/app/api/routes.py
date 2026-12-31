@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
-from app.services.archive_grouping import archive_grouping_scope_key
+from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -2365,12 +2365,7 @@ def request_ai_group_regeneration(
     else:
         scope_label = "Вся библиотека"
 
-    if catalog_id is not None:
-        grouping_scopes = [int(catalog_id)]
-    else:
-        grouping_scopes = db.scalars(
-            select(Catalog.id).where(Catalog.enabled.is_(True)).order_by(Catalog.id)
-        ).all() or [None]
+    grouping_scopes = archive_grouping_catalog_scopes(db, catalog_id)
 
     scope_keys = []
     for grouping_scope in grouping_scopes:
