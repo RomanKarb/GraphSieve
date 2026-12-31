@@ -60,7 +60,7 @@ def read_mcp_settings(request: Request) -> dict[str, Any]:
     python_executable = str(preferred_python if preferred_python.is_file() else Path(sys.executable).resolve())
 
     with SessionLocal() as db:
-        catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.name)).all()
+        catalogs = db.scalars(select(Catalog).order_by(Catalog.name)).all()
         folders = [
             {"id": int(catalog.id), "name": catalog.name, "path": str(Path(catalog.path).resolve())}
             for catalog in catalogs
