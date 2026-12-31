@@ -44,9 +44,10 @@ def _console_interpreter(python: Path, *, windows: bool | None = None) -> Path:
     return candidate if candidate.is_file() else python
 
 
-def manager_instance_lock_path() -> Path:
+def manager_instance_lock_path(*, windows: bool | None = None) -> Path:
     """Use one lock per Windows user so separate project folders cannot run two copies."""
-    if os.name == "nt":
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if use_windows_rules:
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         return local_app_data / "GraphSieve" / "manager.lock"
     return SERVICE_DIR / "manager.lock"
