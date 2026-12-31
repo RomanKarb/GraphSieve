@@ -5,6 +5,7 @@ from pathlib import Path
 from app.services.archive_grouping import (
     archive_grouping_catalog_scopes,
     archive_grouping_growth_threshold,
+    macro_cluster_vectors,
     contains_grouping_phrase,
     score_group_evidence,
     should_regenerate_archive_groups,
@@ -93,6 +94,31 @@ class ArchiveGroupingRevisionTests(unittest.TestCase):
         self.assertEqual(hits, 0)
         self.assertFalse(supported)
 
+    def test_macro_cluster_size_is_archive_relative_and_tails_are_thresholded(self):
+        import numpy as np
+
+        # A compact 2D fixture keeps the test fast while exercising the same
+        # vector-count formula used for 16k–100k archives.
+        vectors = np.vstack([
+            np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (100, 1)),
+            np.tile(np.array([[0.8, 0.6]], dtype=np.float32), (10, 1)),
+            np.tile(np.array([[-1.0, 0.0]], dtype=np.float32), (10, 1)),
+        ])
+        result = macro_cluster_vectors(vectors, max_clusters=5, tail_similarity=0.72, seed=7)
+        self.assertEqual(result["min_cluster_size"], max(15, int(len(vectors) * 0.005)))
+        self.assertTrue(all(len(cluster) >= result["min_cluster_size"] for cluster in result["clusters"]))
+        self.assertLessEqual(len(result["clusters"]), 5)
+        self.assertEqual(result["algorithm"], "spherical-kmeans")
+
+    def test_macro_cluster_minimum_is_eighty_for_sixteen_thousand_vectors(self):
+        import numpy as np
+
+        vectors = np.tile(np.array([[1.0, 0.0]], dtype=np.float32), (16000, 1))
+        result = macro_cluster_vectors(vectors, max_clusters=45, tail_similarity=0.72)
+        self.assertEqual(result["min_cluster_size"], 80)
+        self.assertTrue(result["clusters"])
+        self.assertGreaterEqual(len(result["clusters"][0]), 80)
+
 class ArchiveGroupingArchitectureTests(unittest.TestCase):
     def test_stage_five_file_processor_has_no_archive_llm_dispatch(self):
         source = (
@@ -105,7 +131,8 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
         next_method = source.index("    def _apply_folder_group_membership", process_start)
         per_file_pipeline = source[process_start:next_method]
         self.assertNotIn("_create_ai_groups(", per_file_pipeline)
-        self.assertIn("_apply_rule_groups(db,media,all_text,tags)", per_file_pipeline)
+        self.assertNotIn("_create_ai_groups_from_vectors(", per_file_pipeline)
+        self.assertNotIn("_apply_rule_groups(db,media,all_text,tags)", per_file_pipeline)
         self.assertIn("_apply_folder_group_membership(db, media)", per_file_pipeline)
 
     def test_batch_generator_reads_ocr_and_transcript(self):
@@ -115,7 +142,7 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
             / "workers"
             / "processing_pipeline.py"
         ).read_text(encoding="utf-8")
-        start = source.index("    async def _create_ai_groups(")
+        start = source.index("    async def _create_ai_groups_from_vectors(")
         end = source.index("    def _apply_rule_groups", start)
         batch = source[start:end]
         self.assertIn("MediaFile.ocr_text", batch)
@@ -130,15 +157,18 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
             / "workers"
             / "processing_pipeline.py"
         ).read_text(encoding="utf-8")
-        start = source.index("    async def _create_ai_groups(")
+        start = source.index("    async def _create_ai_groups_from_vectors(")
         end = source.index("    def _apply_rule_groups", start)
         batch = source[start:end]
         self.assertLess(
             batch.index("state.last_signature = signature"),
             batch.index("raw = await self.ai.generate("),
         )
-        self.assertIn('"num_ctx": 4096', batch)
-        self.assertIn('"num_predict": 760', batch)
+        self.assertIn('"num_ctx": 8192', batch)
+        self.assertIn('"num_predict": 1500', batch)
+        self.assertIn("macro_cluster_vectors", batch)
+        self.assertIn("BELONGS_TO_ALBUM", batch)
+        self.assertIn("batch_size = 500", batch)
         self.assertIn("thinking_override=False", batch)
         self.assertIn("keep_alive=-1", batch)
 
