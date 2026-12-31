@@ -585,10 +585,18 @@ class FaceWorker:
                             stage_records_by_job[latest_job_id] = new_record
                         else:
                             stage_record.stage_key = "face_ai"
-                            stage_record.status = "pending"
-                            stage_record.started_at = stage_record.started_at or datetime.utcnow()
-                            stage_record.completed_at = None
-                            stage_record.message = "Повторный запуск полного анализа лиц после этапа 7."
+                            if stage_record.status not in {"pending", "processing"}:
+                                # Re-open only a genuinely inactive journal row.
+                                # Processor polls enqueue_file_ids repeatedly while
+                                # stage 8 runs; never downgrade an active row to pending.
+                                stage_record.status = "pending"
+                                stage_record.started_at = datetime.utcnow()
+                                stage_record.completed_at = None
+                                stage_record.message = "Повторный запуск полного анализа лиц после этапа 7."
+                            elif stage_record.status == "pending":
+                                stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                                stage_record.completed_at = None
+                                stage_record.message = stage_record.message or "Ожидает полного анализа и группировки лиц."
         db.commit()
         if work_pending:
             self.wake()
