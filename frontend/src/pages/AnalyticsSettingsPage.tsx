@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, BarChart3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
+import { Activity, BarChart3, Clock3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 
 type AnalyticsPrefs = {
