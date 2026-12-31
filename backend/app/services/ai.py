@@ -274,7 +274,10 @@ def _regex_recover_payload(text: str) -> dict:
     for field in ("tags", "objects"):
         match = re.search(rf'["\']{field}["\']\s*:\s*(\[[^]]*?\]|["\'][^"\']*["\'])', text, re.IGNORECASE | re.DOTALL)
         if match:
-            recovered[field] = ensure_list_of_str(match.group(1).strip("[] \t\r\n\"'"), max_items=24)
+            raw_items = match.group(1).strip("[] \t\r\n\"'")
+            # Malformed model arrays often contain unescaped or mismatched quotes.
+            raw_items = re.sub(r"""(?<!\\)["']""", "", raw_items)
+            recovered[field] = ensure_list_of_str(raw_items, max_items=24)
     bool_match = re.search(r'["\']adult_content["\']\s*:\s*(true|false|1|0|yes|no|да|нет)', text, re.IGNORECASE)
     if bool_match:
         recovered["adult_content"] = ensure_bool(bool_match.group(1))
