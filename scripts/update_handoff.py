@@ -694,12 +694,8 @@ def restore_last_good_handoff(
         "last_rollback_attempt_id": rollback_attempt_id,
     })
     write_json_atomic(state_path, update_state)
-    # The restored supervisor owns manager.pid now; never delete its live PID marker.
-    for name in ("rollback.request", "rollback-handoff.json"):
-        try:
-            (service_dir / name).unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Keep the transaction marker until the result is durable. A reboot in this
+    # small window must retry the idempotent restore instead of showing "installing".
     write_update_result(service_dir, {
         "status": "restored",
         "version": restored_version,
@@ -712,6 +708,11 @@ def restore_last_good_handoff(
         "message": f"По запросу владельца восстановлена рабочая версия {restored_version}. База данных, каталоги и оригиналы медиа не изменялись.",
         "completed_at": stamp(),
     }, log)
+    for name in ("rollback.request", "rollback-handoff.json"):
+        try:
+            (service_dir / name).unlink(missing_ok=True)
+        except OSError:
+            pass
     handoff_file.unlink(missing_ok=True)
     log_line(log, f"user-approved rollback completed; restored supervisor pid={restored.pid}; last-known-good retained")
     return 0
