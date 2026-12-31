@@ -52,6 +52,23 @@ class UploadedFileSimilarityTests(unittest.TestCase):
         groups, _candidates, _truncated = perceptual_duplicate_groups(rows, threshold=4)
         self.assertEqual(groups, [])
 
+    def test_lsh_finds_pairs_at_the_full_sixteen_bit_threshold(self):
+        # Flip one bit in each of 16 disjoint partitions while keeping the
+        # seventeenth partition unchanged. Both pHash and dHash are 16 bits apart.
+        changed_bits = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 55, 58]
+        value = sum(1 << bit for bit in changed_bits)
+        left = "0000000000000000" + "0000000000000000"
+        right = f"{value:016x}{value:016x}"
+        rows = [
+            SimpleNamespace(id=1, media_type="image", perceptual_hash=left),
+            SimpleNamespace(id=2, media_type="image", perceptual_hash=right),
+        ]
+        groups, candidates, truncated = perceptual_duplicate_groups(rows, threshold=16)
+        self.assertEqual(candidates, 1)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertFalse(truncated)
+
     def test_series_candidates_require_same_folder_and_three_minute_window(self):
         timestamp = datetime(2026, 12, 31, 12, 0)
         rows = [
