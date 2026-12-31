@@ -1139,6 +1139,29 @@ class GraphStore:
         with self.transaction():
             self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": ids})
 
+    def delete_group_links_batch(self, group_ids, *, batch_size=500):
+        """Remove AI-album graph nodes and their edges in bounded Kùzu transactions."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        ids = sorted({str(value) for value in (group_ids or []) if str(value or "").strip()})
+        size = max(250, min(500, int(batch_size or 500)))
+        deleted = 0
+        for offset in range(0, len(ids), size):
+            batch = ids[offset:offset + size]
+            with self.transaction():
+                self._execute(
+                    "MATCH (m:Media)-[r:IN_GROUP]->(g:GroupNode) WHERE g.id IN $ids DELETE r",
+                    {"ids": batch},
+                )
+                self._execute(
+                    "MATCH (m:Media)-[r:BELONGS_TO_ALBUM]->(a:AlbumNode) WHERE a.id IN $ids DELETE r",
+                    {"ids": batch},
+                )
+                self._execute("MATCH (g:GroupNode) WHERE g.id IN $ids DELETE g", {"ids": batch})
+                self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": batch})
+            deleted += len(batch)
+        return deleted
+
     @_serialized_graph_write
     def delete_group_links(self, group_id):
         if not self.conn:
