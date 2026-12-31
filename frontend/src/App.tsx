@@ -137,8 +137,22 @@ function AppShell(){
       const value=event.detail||null;
       if(value?.type==='update.installing'){
         if(!user||!['owner','admin'].includes(user.role))return;
-        const next={status:'installing',version:value.version||'',message:value.source==='rollback'?'Восстанавливаю выбранную рабочую версию…':'Установка обновления. Проверяю запуск служб…',attemptId:value.attempt_id||''};
-        setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+        const eventAttempt=String(value.attempt_id||'');
+        // A retained "installing" event may belong to a run that already ended.
+        // Confirm it against the durable updater state before showing the overlay.
+        void api.updateSettings().then((state:any)=>{
+          const progress=state?.update_progress;
+          if(!progress||String(progress.attempt_id||'')!==eventAttempt||!['installing','rolling_back'].includes(String(progress.status||'')))return;
+          const next={
+            status:'installing',
+            version:progress.version||value.version||'',
+            message:progress.message||(value.source==='rollback'?'Восстанавливаю выбранную рабочую версию…':'Подготовка обновления…'),
+            attemptId:eventAttempt,
+            progress,
+            statusWs:state.update_status_ws||null,
+          };
+          setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+        }).catch(()=>{});
         return;
       }
       if(value?.type==='update.server_rollback_detected'){
@@ -207,8 +221,16 @@ function AppShell(){
         window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}));
       }
       const last=value.last_update;
-      if(last?.status==='installing'||last?.status==='rolling_back'){
-        const next={status:'installing',version:last.version||'',message:last.message||'Установка обновления. Ожидаю проверки служб…',attemptId:last.attempt_id||''};
+      const progress=value.update_progress;
+      if(progress&&['installing','rolling_back'].includes(String(progress.status||''))){
+        const next={
+          status:'installing',
+          version:progress.version||last?.version||'',
+          message:progress.message||last?.message||'Установка обновления…',
+          attemptId:progress.attempt_id||last?.attempt_id||'',
+          progress,
+          statusWs:value.update_status_ws||null,
+        };
         setUpdateFlow(next);updateFlowRef.current=next;
       }else if(last?.status==='completed'&&String(value.current_version)===String(last.installed_version||last.version)){
         const completedAt=last?.completed_at?Date.parse(last.completed_at):0;
@@ -229,22 +251,45 @@ function AppShell(){
       try{
         const value=await api.updateSettings();
         if(!active)return;
-        const result=value?.last_update;
         const expectedAttempt=updateFlowRef.current.attemptId;
+        const progress=value?.update_progress;
+        const result=value?.last_update;
+        const progressAttempt=String(progress?.attempt_id||'');
+        const resultAttempt=String(result?.attempt_id||'');
         if(expectedAttempt==='pending'){
-          // Wait until the API returns the new attempt ID; never consume an older result.
-        }else if(result?.attempt_id&&expectedAttempt&&result.attempt_id!==expectedAttempt){
-          // A result from a different update attempt must not dismiss this overlay.
-        }else if(result?.status==='completed'){
-          if(String(value.current_version)===String(result.installed_version||result.version))showUpdateCompleted(result);
-          else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но установленная версия не совпадает с версией релиза.'});
-          return;
-        }else if(result?.status==='restored'){
-          showUpdateRestored(result);
-          return;
-        }else if(result?.status==='rolled_back'||result?.status==='failed'){
-          showUpdateFailure(result);
-          return;
+          // The POST response will provide the attempt ID; never consume an older run.
+        }else if(
+          (progressAttempt&&expectedAttempt&&progressAttempt!==expectedAttempt)
+          ||(resultAttempt&&expectedAttempt&&resultAttempt!==expectedAttempt)
+        ){
+          // An event from another attempt cannot dismiss this update overlay.
+        }else{
+          if(progress&&progressAttempt&&progressAttempt===expectedAttempt&&['installing','rolling_back'].includes(String(progress.status||''))){
+            const current=updateFlowRef.current;
+            const next={...current,progress,statusWs:value.update_status_ws||current.statusWs||null,message:progress.message||current.message};
+            setUpdateFlow(next);updateFlowRef.current=next;
+          }
+          if(result?.status==='completed'){
+            if(String(value.current_version)===String(result.installed_version||result.version))showUpdateCompleted(result);
+            else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но установленная версия не совпадает с версией релиза.'});
+            return;
+          }else if(result?.status==='restored'){
+            showUpdateRestored(result);
+            return;
+          }else if(result?.status==='rolled_back'||result?.status==='failed'){
+            showUpdateFailure(result);
+            return;
+          }else if(progressAttempt===expectedAttempt&&progress?.status==='failed'){
+            showUpdateFailure({
+              ...progress,
+              version:progress.version||updateFlowRef.current.version,
+              installed_version:progress.installed_version||value.current_version,
+              attempted_version:progress.version||updateFlowRef.current.version,
+              message:progress.message||'Updater сообщил об ошибке.',
+              rollback_completed:progress.rollback_completed===true,
+            });
+            return;
+          }
         }
       }catch{}
       if(active)timer=window.setTimeout(poll,1200);
@@ -280,11 +325,18 @@ function AppShell(){
   const startUpdate=async(manifest:any=null)=>{
     if(!user||!['owner','admin'].includes(user.role))return;
     const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
-    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…',attemptId:'pending'};
+    const next={status:'installing',version,message:'Готовлю обновление и отдельный канал прогресса…',attemptId:'pending',progress:null,statusWs:null};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
       const result=await api.applyUpdate();
-      const accepted={...next,version:result.version||version,attemptId:result.attempt_id||'',message:'Обновление принято. Ожидаю завершения установки и проверки запуска…'};
+      const accepted={
+        ...next,
+        version:result.version||version,
+        attemptId:result.attempt_id||'',
+        message:result.message||'Обновление принято. Ожидаю запуска updater…',
+        progress:result.update_progress||null,
+        statusWs:result.update_status_ws||null,
+      };
       setUpdateFlow(accepted);updateFlowRef.current=accepted;
     }catch(e:any){
       const failed={status:'failed',version,message:e.message||'Не удалось запустить обновление.',attemptId:''};
@@ -410,7 +462,12 @@ function AppShell(){
   if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
   if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
   if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
-  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onReturn={async()=>{
+  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onProgress={(progress:any)=>{
+    const current=updateFlowRef.current;
+    if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
+    const next={...current,progress,message:progress?.message||current.message};
+    setUpdateFlow(next);updateFlowRef.current=next;
+  }} onReturn={async()=>{
     if(updateFlow.status==='failed'&&updateFlow.attemptId){
       try{await api.dismissUpdateDiagnostics(updateFlow.attemptId)}catch{}
     }
@@ -505,7 +562,66 @@ function ServerRollbackPrompt({offer,onDismiss,onRestore}:any){
 }
 
 
-function UpdateFlowScreen({flow,onReturn}:any){
+function UpdateFlowScreen({flow,onReturn,onProgress}:any){
+  const [progress,setProgress]=useState<any>(flow.progress||null);
+  const [socketConnected,setSocketConnected]=useState(false);
+  const [clockNow,setClockNow]=useState(Date.now());
+  const socketConfig=flow.statusWs||null;
+  useEffect(()=>setProgress(flow.progress||null),[flow.progress]);
+  useEffect(()=>{
+    if(flow.status!=='installing'||!socketConfig?.port||!socketConfig?.token){
+      setSocketConnected(false);
+      return;
+    }
+    let disposed=false;
+    let socket:WebSocket|null=null;
+    let reconnectTimer:number|undefined;
+    let delay=700;
+    const connect=()=>{
+      if(disposed)return;
+      const scheme=window.location.protocol==='https:'?'wss:':'ws:';
+      const host=window.location.hostname;
+      const url=`${scheme}//${host}:${Number(socketConfig.port)}${socketConfig.path||'/ws'}?token=${encodeURIComponent(String(socketConfig.token))}`;
+      try{
+        socket=new WebSocket(url);
+        socket.onopen=()=>{delay=700;setSocketConnected(true)};
+        socket.onmessage=event=>{
+          try{
+            const value=JSON.parse(event.data);
+            if(flow.attemptId&&value?.attempt_id!==flow.attemptId)return;
+            setProgress(value);
+            onProgress?.(value);
+          }catch{}
+        };
+        socket.onclose=()=>{
+          setSocketConnected(false);
+          if(!disposed){
+            reconnectTimer=window.setTimeout(connect,delay);
+            delay=Math.min(8000,Math.round(delay*1.6));
+          }
+        };
+        socket.onerror=()=>{try{socket?.close()}catch{}};
+      }catch{
+        setSocketConnected(false);
+        if(!disposed){
+          reconnectTimer=window.setTimeout(connect,delay);
+          delay=Math.min(8000,Math.round(delay*1.6));
+        }
+      }
+    };
+    connect();
+    return()=>{
+      disposed=true;
+      if(reconnectTimer!==undefined)window.clearTimeout(reconnectTimer);
+      try{socket?.close()}catch{}
+      setSocketConnected(false);
+    };
+  },[flow.status,flow.attemptId,socketConfig?.port,socketConfig?.token,socketConfig?.path]);
+  useEffect(()=>{
+    if(flow.status!=='installing')return;
+    const timer=window.setInterval(()=>setClockNow(Date.now()),1000);
+    return()=>window.clearInterval(timer);
+  },[flow.status]);
   const complete=flow.status==='complete'||flow.status==='recovered';
   const failed=flow.status==='failed';
   const versionRows=[
@@ -514,6 +630,20 @@ function UpdateFlowScreen({flow,onReturn}:any){
     ['Пытались установить',flow.attemptedVersion||flow.version||'—'],
     ['Версия GitHub',flow.serverVersion||'—'],
   ];
+  const progressPercent=(
+    progress?.progress_determinate&&progress?.progress_percent!=null
+      ?Math.max(0,Math.min(100,Number(progress.progress_percent)))
+      :null
+  );
+  const progressUpdatedAt=progress?.updated_at?Date.parse(progress.updated_at):0;
+  const progressAgeSeconds=progressUpdatedAt>0?Math.max(0,(clockNow-progressUpdatedAt)/1000):null;
+  const startedAt=progress?.started_at?Date.parse(progress.started_at):0;
+  const elapsedSeconds=startedAt>0?Math.max(0,Math.floor((clockNow-startedAt)/1000)):null;
+  const elapsedLabel=elapsedSeconds==null?'':elapsedSeconds<60
+    ?`Прошло ${elapsedSeconds} с`
+    :`Прошло ${Math.floor(elapsedSeconds/60)} мин ${elapsedSeconds%60} с`;
+  const phaseLabel=String(progress?.phase_label||'Ожидаю запуск updater…');
+  const progressDetail=String(progress?.detail||'');
   const remedies=flow.rollbackCompleted?[
     'Предыдущие файлы GraphSieve автоматически восстановлены и проверены.',
     'Не удаляй .runtime/updates: там хранится последняя рабочая резервная копия.',
@@ -546,10 +676,34 @@ function UpdateFlowScreen({flow,onReturn}:any){
           {flow.rollbackBackup&&<p><b>Резервная копия:</b> <code>{flow.rollbackBackup}</code></p>}
         </div>
       </>}
+      {flow.status==='installing'&&<>
+        <div style={{marginTop:18,textAlign:'left',display:'grid',gap:7}}>
+          <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
+            <b>{phaseLabel}</b>
+            <strong style={{fontVariantNumeric:'tabular-nums'}}>{progressPercent==null?'Выполняется':progressPercent+'%'}</strong>
+          </div>
+          <div className="update-fullscreen-progress" style={{height:9,overflow:'hidden',borderRadius:99,background:'rgba(148,163,184,.18)'}}>
+            <i style={{
+              display:'block',
+              height:'100%',
+              width:progressPercent==null?'28%':progressPercent+'%',
+              borderRadius:99,
+              transition:'width .35s ease',
+              animation:progressPercent==null?'update-progress-indeterminate 1.4s ease-in-out infinite':'none',
+            }}/>
+          </div>
+          <div style={{display:'flex',justifyContent:'space-between',gap:12,flexWrap:'wrap'}}>
+            <small style={{opacity:.75}}>{elapsedLabel}</small>
+            <small style={{opacity:.75}}>{socketConnected?'WebSocket менеджера подключён':'Ожидаю канал менеджера · API-проверка резервирует состояние'}</small>
+          </div>
+          {progressDetail&&<small style={{opacity:.8,overflowWrap:'anywhere'}}>{progressDetail}</small>}
+          {progressAgeSeconds!=null&&progressAgeSeconds>15&&<small style={{color:'#f59e0b'}}>Нет новых сообщений {Math.floor(progressAgeSeconds)} с. Проверяю состояние updater’а, а не считаю установку завершённой.</small>}
+        </div>
+      </>}
       {complete&&<small className="update-fullscreen-countdown">Страница обновится через 3 секунды…</small>}
       {failed&&<button className="primary-btn" onClick={onReturn}>Вернуться в приложение</button>}
-      {flow.status==='installing'&&<div className="update-fullscreen-progress"><i/></div>}
-      <small className="update-fullscreen-foot">{complete?'Состояние и версия сохранены. Резервная копия остаётся доступной.':failed?'Диагностика останется доступной до подтверждения.':'Ожидание остановки старых служб и проверки восстановленной версии…'}</small>
+      <style>{'@keyframes update-progress-indeterminate{0%{transform:translateX(-130%)}100%{transform:translateX(470%)}}'}</style>
+      <small className="update-fullscreen-foot">{complete?'Состояние и версия сохранены. Резервная копия остаётся доступной.':failed?'Диагностика останется доступной до подтверждения.':'Процент не подменяется оценкой: точный прогресс показывается только там, где updater знает объём работ.'}</small>
     </div>
   </div>;
 }
