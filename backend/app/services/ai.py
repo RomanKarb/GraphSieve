@@ -1309,7 +1309,11 @@ class OllamaService:
                 # Ollama may return a parseable prefix while still reporting that
                 # generation hit its token limit. Retry once to avoid accepting
                 # a response that was truncated after a misleading valid prefix.
-                if meaningful and (last_done_reason != "length" or is_retry):
+                parse_quality = ensure_str(result.get("_parse_quality"), default="complete")
+                if meaningful and (
+                    (parse_quality not in {"partial", "regex", "empty"} and last_done_reason != "length")
+                    or is_retry
+                ):
                     return result
 
                 if not meaningful:
