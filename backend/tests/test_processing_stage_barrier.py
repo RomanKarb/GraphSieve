@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
-from app.workers.processor import Processor
+from app.workers.processor import Processor, self_heal_failure_ratio, self_heal_is_allowed
 from app.workers.processing_pipeline import _STAGE_PROGRESS
 
 
@@ -10,6 +10,20 @@ class ProcessingStageBarrierTests(unittest.TestCase):
     @staticmethod
     def _record(status):
         return SimpleNamespace(status=status)
+
+    def test_self_healing_allows_exactly_half_of_the_catalog_to_fail(self):
+        self.assertAlmostEqual(self_heal_failure_ratio(2, 4), 0.5)
+        self.assertTrue(self_heal_is_allowed(2, 4))
+        self.assertTrue(self_heal_is_allowed(1, 2))
+
+    def test_self_healing_blocks_any_failure_ratio_above_half(self):
+        self.assertAlmostEqual(self_heal_failure_ratio(3, 5), 0.6)
+        self.assertFalse(self_heal_is_allowed(3, 5))
+        self.assertFalse(self_heal_is_allowed(0, 100))
+
+    def test_self_healing_handles_empty_denominator_without_division_error(self):
+        self.assertEqual(self_heal_failure_ratio(1, 0), 1.0)
+        self.assertFalse(self_heal_is_allowed(1, 0))
 
     def test_resume_stage_requires_verified_prior_stages(self):
         job = SimpleNamespace(id=12, stage="resume:4")
