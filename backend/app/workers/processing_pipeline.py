@@ -11,6 +11,10 @@ from app.services.audio_analysis import analyze_audio
 from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
 from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
 from app.services.multimodal import parse_transcript_segments
+from app.services.ai import (
+    normalize_llm_payload, ensure_str, ensure_list_of_str, ensure_bool,
+    ensure_float, safe_json_loads, fallback_media_payload,
+)
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
@@ -270,6 +274,46 @@ class ProcessingPipelineMixin:
             if current is None or int(record.stage_index) > int(current.stage_index):
                 failed_by_job[int(record.job_id)] = record
 
+        # Vision may deliberately return a durable partial result instead of
+        # raising. Once every file has reached stage 5+, batch those partials
+        # behind the same catalog-wide 50% circuit breaker before stage 5 starts.
+        partial_stage4_files = []
+        if target is not None and target >= 5:
+            partial_query = (
+                select(Job)
+                .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+                .join(MediaFile, Job.file_id == MediaFile.id)
+                .where(
+                    Job.status.in_(("queued", "processing")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.analysis_quality == "partial",
+                )
+            )
+            if scope is not None:
+                partial_query = partial_query.where(scope)
+            partial_jobs = db.scalars(partial_query.order_by(Job.id)).all()
+            partial_job_ids = [int(job.id) for job in partial_jobs]
+            partial_records = db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id.in_(partial_job_ids),
+                ProcessingStageRecord.stage_index == 4,
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+                ProcessingStageRecord.repair_attempts < 1,
+            )).all() if partial_job_ids else []
+            partial_record_ids = {int(record.job_id) for record in partial_records}
+            for partial_job in partial_jobs:
+                if int(partial_job.id) not in partial_record_ids:
+                    continue
+                partial_media = db.get(MediaFile, partial_job.file_id)
+                if partial_media:
+                    partial_stage4_files.append({
+                        "job_id": int(partial_job.id),
+                        "file_id": int(partial_job.file_id),
+                        "name": partial_media.name,
+                        "attempts": 0,
+                        "error": str(partial_media.analysis_error or "Vision/audio analysis returned partial metadata.")[:1200],
+                        "partial": True,
+                    })
+
         failures_by_stage = {}
         job_by_id = {int(job.id): job for job in failed_jobs}
         for job in failed_jobs:
@@ -312,23 +356,37 @@ class ProcessingPipelineMixin:
                 )
                 return self._catalog_stage_barrier(db, catalog_id)
 
-            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
-                exhausted = [
-                    {"job_id": int(job.id), "file_id": int(job.file_id),
-                     "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
-                     "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
-                     "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
-                    for job, record in candidates
-                ]
-                return {
-                    "blocked": True,
-                    "stage_index": failed_stage,
-                    "queued_ids": [],
-                    "processing_ids": [],
-                    "stage_by_job": stages,
-                    "failed_files": exhausted,
-                    "stage_label": f"Этап {failed_stage}/7 заблокирован: {len(exhausted)} файл(ов) не прошли 3 попытки",
-                }
+            exhausted = [
+                {"job_id": int(job.id), "file_id": int(job.file_id),
+                 "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                 "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                 "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
+                for job, record in candidates
+            ]
+            if failed_stage == 4 and partial_stage4_files:
+                known_file_ids = {int(item["file_id"]) for item in exhausted}
+                exhausted.extend(item for item in partial_stage4_files if int(item["file_id"]) not in known_file_ids)
+            return {
+                "blocked": True,
+                "stage_index": failed_stage,
+                "queued_ids": [],
+                "processing_ids": [],
+                "stage_by_job": stages,
+                "failed_files": exhausted,
+                "stage_label": f"Этап {failed_stage}/7: {len(exhausted)} файл(ов) исчерпали 3 попытки; запускаю recovery guard",
+            }
+
+        if partial_stage4_files:
+            return {
+                "blocked": True,
+                "partial_recovery": True,
+                "stage_index": 4,
+                "queued_ids": [],
+                "processing_ids": [],
+                "stage_by_job": stages,
+                "failed_files": partial_stage4_files,
+                "stage_label": f"Этап 4/7: {len(partial_stage4_files)} частичных результатов ожидают пакетного Chat-восстановления",
+            }
 
         if not jobs:
             return None
@@ -589,12 +647,27 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
+                faces = []
                 if settings.enable_face_detection:
-                    faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
-                    if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
-                else:
-                    faces = []
+                    try:
+                        faces, face_status, face_message = await asyncio.to_thread(
+                            detect_faces_detailed, path, media_id=file_id, frame_time=None
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Face detection failed for still image; OCR and AI analysis will continue: media_id=%s file=%s",
+                            file_id, name,
+                        )
+                        faces = []
+                    else:
+                        if face_status != "completed":
+                            logger.warning(
+                                "Face detection skipped for still image; continuing with OCR and AI: media_id=%s reason=%s",
+                                file_id, face_message,
+                            )
+                            faces = []
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -609,7 +682,14 @@ class ProcessingPipelineMixin:
                                 confidence=float(block.get("confidence") or 0),
                             ))
                         if settings.enable_face_detection:
-                            persist_face_detections(evidence_db, file_id, faces)
+                            try:
+                                with evidence_db.begin_nested():
+                                    persist_face_detections(evidence_db, file_id, faces)
+                            except Exception:
+                                logger.exception(
+                                    "Optional face-detection persistence failed; preserving OCR and media evidence: media_id=%s",
+                                    file_id,
+                                )
                         evidence_db.commit()
                 await self._pause_checkpoint()
             else:
@@ -635,8 +715,8 @@ class ProcessingPipelineMixin:
                 if not ocr:
                     ocr=str(result.get('visible_text') or '')
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":safe_json_loads(media.objects, []),
+                        "tags":safe_json_loads(media.tags, []), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":ocr, "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -680,8 +760,19 @@ class ProcessingPipelineMixin:
                                     stage_label=whisper_label)
                 try:
                     transcript = await self._transcribe(path)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    transcript = ""
+                    logger.warning(
+                        "Whisper skipped for media_id=%s file=%s; continuing without speech transcript: %s",
+                        file_id, name, ensure_str(exc, max_length=1000), exc_info=True,
+                    )
                 finally:
-                    await asyncio.to_thread(self._release_whisper_model)
+                    try:
+                        await asyncio.to_thread(self._release_whisper_model)
+                    except Exception:
+                        logger.exception("Could not release Whisper model after media_id=%s", file_id)
                 whisper_result_label = (
                     "Whisper завершён — речь распознана"
                     if transcript else
@@ -718,8 +809,8 @@ class ProcessingPipelineMixin:
                 thumbnail=result.pop('thumbnail','') or thumbnail
                 ocr=result.pop('ocr_text','')
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":safe_json_loads(media.objects, []),
+                        "tags":safe_json_loads(media.tags, []), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"),
                         "visible_text":media.ocr_text or "", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -732,6 +823,8 @@ class ProcessingPipelineMixin:
         elif ext in AUDIO:
             thumbnail = media.thumbnail or ""
             ocr = media.ocr_text or ""
+            audio_analysis_error = ""
+            transcription_error = ""
             try:
                 audio_features = json.loads(media.audio_features or "{}")
                 if not isinstance(audio_features, dict):
@@ -749,7 +842,25 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         self._stage(stage_db,job_id,stage_media,'audio_analysis',16,
                                     stage_label="Акустический анализ центрального 30-секундного фрагмента")
-                audio_features = await asyncio.to_thread(analyze_audio, path, float(meta.get('duration') or 0))
+                try:
+                    audio_features = await asyncio.to_thread(
+                        analyze_audio, path, ensure_float(meta.get("duration"), 0.0, 0.0, 10_000_000.0)
+                    )
+                    if not isinstance(audio_features, dict):
+                        audio_features = {}
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    audio_analysis_error = ensure_str(exc, max_length=1500)
+                    audio_features = {
+                        "voice_present": False, "tags": [], "audio_type": "аудио",
+                        "mood": "", "bpm": 0.0, "energy": 0.0, "rms": 0.0,
+                        "spectral_centroid": 0.0, "key": "", "scale": "",
+                    }
+                    logger.exception(
+                        "Acoustic analysis failed; indexing audio metadata and any transcript without features: media_id=%s file=%s",
+                        file_id, name,
+                    )
                 with SessionLocal() as feature_db:
                     feature_media=feature_db.get(MediaFile,file_id)
                     if feature_media:
@@ -781,11 +892,23 @@ class ProcessingPipelineMixin:
                         )
                         self._stage(stage_db,job_id,stage_media,'transcription',28,stage_label=label)
                 transcript = ""
+                transcription_error = ""
                 if audio_features.get('voice_present') and self._whisper_is_enabled():
                     try:
                         transcript = await self._transcribe(path)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        transcription_error = ensure_str(exc, max_length=1200)
+                        logger.exception(
+                            "Whisper failed for audio media; continue with metadata and acoustic features: media_id=%s file=%s",
+                            file_id, name,
+                        )
                     finally:
-                        await asyncio.to_thread(self._release_whisper_model)
+                        try:
+                            await asyncio.to_thread(self._release_whisper_model)
+                        except Exception:
+                            logger.exception("Could not release Whisper model after media_id=%s", file_id)
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -833,7 +956,8 @@ class ProcessingPipelineMixin:
                     f"Метаданные: {metadata_text}\nАкустические признаки: {feature_text}\n"
                     f"Расшифровка Whisper: {(transcript or 'не получена')[:9000]}"
                 )
-                summary = {}
+                summary = {"_parse_quality": "partial"}
+                raw_summary = ""
                 try:
                     raw_summary = await self.ai.generate(
                         prompt,
@@ -846,27 +970,45 @@ class ProcessingPipelineMixin:
                     if isinstance(parsed, dict):
                         summary = parsed
                     self.ai.trace("-> JSON сводки аудио распарсен успешно", media_id=file_id, file_name=name)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as summary_error:
+                    summary = {
+                        "_parse_quality": "partial",
+                        "_analysis_error": ensure_str(summary_error, max_length=1500),
+                    }
                     logger.exception("Audio LLM summary skipped for %s: %s", name, summary_error)
-                tags = summary.get('tags') if isinstance(summary.get('tags'),list) else []
-                combined_tags = tags + (audio_features.get('tags') or [])
-                tags = list(dict.fromkeys([str(tag).strip()[:80] for tag in combined_tags if str(tag).strip()]))[:24]
-                genre = str(summary.get('genre') or meta.get('genre') or '').strip()[:255]
-                mood = str(summary.get('mood') or audio_features.get('mood') or '').strip()[:255]
-                audio_type = str(summary.get('audio_type') or audio_features.get('audio_type') or 'аудио').strip()[:80]
-                description = str(summary.get('description') or (
+                summary = normalize_llm_payload(summary)
+                tags = ensure_list_of_str(summary.get('tags'))
+                combined_tags = tags + ensure_list_of_str(audio_features.get('tags'))
+                tags = ensure_list_of_str(combined_tags, max_items=24, item_limit=80)
+                genre = ensure_str(summary.get('genre') or meta.get('genre'), max_length=255)
+                mood = ensure_str(summary.get('mood') or audio_features.get('mood'), max_length=255)
+                audio_type = ensure_str(summary.get('audio_type') or audio_features.get('audio_type') or 'аудио', max_length=80)
+                description = ensure_str(summary.get('description'), default=(
                     f"{audio_type}. {genre + '. ' if genre else ''}{mood + '.' if mood else ''}"
-                )).strip()
+                ), max_length=12000)
                 result = {
                     "description": description, "objects": [], "tags": tags,
                     "scene": mood, "media_type": audio_type,
                     "visible_text": "", "adult_content": False,
                     "adult_confidence": 0.0, "adult_reason": "",
                     "genre": genre, "mood": mood,
+                    "_parse_quality": ensure_str(summary.get("_parse_quality"), default="complete"),
+                    "_raw_response": ensure_str(raw_summary, max_length=20000),
+                    "_analysis_error": ensure_str(
+                        summary.get("_analysis_error")
+                        or ("; ".join(error for error in (audio_analysis_error, transcription_error) if error))
+                        or (
+                            "Аудиосводка неполная; сохранены метаданные/акустические признаки."
+                            if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} else ""
+                        ),
+                        max_length=3000,
+                    ),
                 }
             else:
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
-                        "tags":json.loads(media.tags or "[]"), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
+                result={"description":media.description or "", "objects":safe_json_loads(media.objects, []),
+                        "tags":safe_json_loads(media.tags, []), "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "media_type":media.ai_media_type or media.audio_type or "аудио",
                         "visible_text":"", "adult_content":bool(media.is_adult),
                         "adult_confidence":float(media.adult_confidence or 0),
@@ -875,7 +1017,15 @@ class ProcessingPipelineMixin:
         else:
             raise ValueError(f'Неподдерживаемый тип файла: {ext}')
 
-        description=(result.get('description') or '').strip()
+        raw_vision_response = ensure_str(result.pop("_raw_response", ""), max_length=20000) if isinstance(result, dict) else ""
+        analysis_error = ensure_str(result.pop("_analysis_error", ""), max_length=2000) if isinstance(result, dict) else ""
+        result = normalize_llm_payload(result)
+        result["_raw_response"] = raw_vision_response
+        result["_analysis_error"] = analysis_error
+        analysis_quality = ensure_str(result.get("_parse_quality"), default="complete")
+        description = ensure_str(result.get("description"), max_length=12000)
+        tags = ensure_list_of_str(result.get("tags"), max_items=32, item_limit=100)
+        objects = ensure_list_of_str(result.get("objects"), max_items=24, item_limit=160)
         audio_context_text = ""
         if ext in AUDIO:
             audio_context_text = " ".join(filter(None,[
@@ -883,8 +1033,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        semantic_note = str(result.get('semantic_note') or '').strip()
-        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
+        all_text="\\n".join(x for x in [description, semantic_note, ensure_str(ocr), ensure_str(transcript), audio_context_text, ensure_str(context), " ".join(tags)] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
         if start_stage <= 4 and end_stage >= 4:
@@ -896,18 +1046,25 @@ class ProcessingPipelineMixin:
                 media.description=description
                 media.transcript=transcript
                 media.ocr_text=ocr
-                media.tags=json.dumps(result.get('tags') or [],ensure_ascii=False)
-                media.objects=json.dumps(result.get('objects') or [],ensure_ascii=False)
-                media.scene=result.get('scene') or ''
-                media.semantic_note=str(result.get('semantic_note') or '').strip()[:500]
-                media.ai_media_type=str(result.get('media_type') or media.ai_media_type or ('аудио' if ext in AUDIO else 'видеозапись' if ext in VIDEO else 'фото'))[:80]
+                media.tags=json.dumps(tags,ensure_ascii=False)
+                media.objects=json.dumps(objects,ensure_ascii=False)
+                media.scene=ensure_str(result.get("scene"), max_length=255)
+                media.semantic_note=semantic_note
+                media.analysis_quality = "partial" if analysis_quality in {"partial", "regex", "empty"} or analysis_error else "complete"
+                media.ai_raw_response = ensure_str(raw_vision_response, max_length=20000)
+                media.analysis_error = ensure_str(analysis_error, max_length=4000)
+                media.ai_media_type=ensure_str(result.get("media_type") or media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                 if ext in AUDIO:
-                    media.audio_type=str(result.get('media_type') or media.audio_type or '')[:80]
-                    media.audio_genre=str(result.get('genre') or media.audio_genre or '')[:255]
-                    media.audio_mood=str(result.get('mood') or media.audio_mood or '')[:255]
+                    media.audio_type=ensure_str(result.get("media_type") or media.audio_type, max_length=80)
+                    media.audio_genre=ensure_str(result.get("genre") or media.audio_genre, max_length=255)
+                    media.audio_mood=ensure_str(result.get("mood") or media.audio_mood, max_length=255)
                 media.thumbnail=thumbnail
-                adult_confidence = max(0.0, min(1.0, float(result.get('adult_confidence') or 0.0)))
-                adult_flag = bool(media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get('adult_content') and adult_confidence >= float(settings.adult_classification_threshold))
+                adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, 0.0, 1.0)
+                adult_flag = bool(
+                    media.adult_source != "reviewed" and settings.auto_classify_adult
+                    and ensure_bool(result.get("adult_content"), False)
+                    and adult_confidence >= ensure_float(settings.adult_classification_threshold, 0.86, 0.0, 1.0)
+                )
                 adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
                 path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
                 if path_hint:
@@ -916,13 +1073,13 @@ class ProcessingPipelineMixin:
                     media.is_adult = True
                     media.adult_classification = 'confirmed'
                     media.adult_confidence = 1.0 if path_hint else adult_confidence
-                    media.adult_reason = ('Обнаружен маркер 18+ в пути каталога.' if path_hint else str(result.get('adult_reason') or 'Автоматическая локальная классификация AI.'))[:1000]
+                    media.adult_reason = "Обнаружен маркер 18+ в пути каталога." if path_hint else ensure_str(result.get("adult_reason") or "Автоматическая локальная классификация AI.", max_length=1000)
                     media.adult_source = 'folder' if path_hint else 'ai'
-                elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
+                elif media.adult_source != "reviewed" and settings.auto_classify_adult and ensure_bool(result.get("adult_content"), False):
                     media.is_adult = True
                     media.adult_classification = "suspected"
                     media.adult_confidence = adult_confidence
-                    media.adult_reason = str(result.get("adult_reason") or "Нужна ручная проверка.")[:1000]
+                    media.adult_reason = ensure_str(result.get("adult_reason") or "Нужна ручная проверка.", max_length=1000)
                     media.adult_source = "ai_suspected"
                 db.commit()
             self.ai.trace(
@@ -937,8 +1094,8 @@ class ProcessingPipelineMixin:
         else:
             with SessionLocal() as db:
                 media=db.get(MediaFile,file_id)
-                tags=json.loads(media.tags or "[]")
-                result={"description":media.description or "", "objects":json.loads(media.objects or "[]"),
+                tags=ensure_list_of_str(safe_json_loads(media.tags, []))
+                result={"description":media.description or "", "objects":safe_json_loads(media.objects, []),
                         "tags":tags, "scene":media.scene or "", "semantic_note":media.semantic_note or "",
                         "visible_text":media.ocr_text or "",
                         "adult_content":bool(media.is_adult), "adult_confidence":float(media.adult_confidence or 0),
@@ -954,8 +1111,8 @@ class ProcessingPipelineMixin:
                 result.get('genre') or meta.get('genre') or "", result.get('mood') or "",
                 str(audio_features.get('bpm') or ""), str(audio_features.get('audio_type') or ""),
             ]))
-        semantic_note = str(result.get('semantic_note') or '').strip()
-        all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(result.get('tags') or [])] if x)
+        semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
+        all_text="\\n".join(x for x in [description, semantic_note, ensure_str(ocr), ensure_str(transcript), audio_context_text, ensure_str(context), " ".join(tags)] if x)
         self._check_stop_boundary()
         await self._pause_checkpoint()
 
@@ -1425,42 +1582,49 @@ class ProcessingPipelineMixin:
                         "is_final": True,
                     },
                 )
-                data = self.ai.parse_json(raw, strict=True)
+                data = self.ai.parse_json(raw, strict=False)
                 suggestions = data.get("groups") if isinstance(data, dict) else None
+                if isinstance(suggestions, dict):
+                    suggestions = suggestions.get("groups") or suggestions.get("items") or [suggestions]
+                if isinstance(suggestions, str):
+                    parsed_suggestions = safe_json_loads(suggestions, None)
+                    suggestions = parsed_suggestions if isinstance(parsed_suggestions, list) else []
                 if not isinstance(suggestions, list):
-                    raise ValueError("LLM вернула JSON без массива groups.")
+                    logger.warning("Archive group response had no usable groups array; keeping normal indexing path: media_id=%s", file_id)
+                    return
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.exception(
-                    "Archive semantic group generation failed: media_id=%s archive_files=%s signature=%s",
+                    "Archive semantic group generation failed; optional group creation skipped without failing media indexing: media_id=%s archive_files=%s signature=%s",
                     file_id, total, signature,
                 )
-                raise RuntimeError(f"Этап 5/7: генерация смысловых групп архива не завершена: {exc}") from exc
+                return
 
             plans = []
             for item in suggestions[:max_groups]:
+                if isinstance(item, str):
+                    item = {"name": item}
                 if not isinstance(item, dict):
                     continue
-                name = " ".join(str(item.get("name") or "").split())[:120]
-                group_description = " ".join(str(item.get("description") or "").split())[:1200]
+                name = ensure_str(item.get("name") or item.get("title") or item.get("category"), max_length=120)
+                group_description = ensure_str(item.get("description") or item.get("summary"), max_length=1200)
                 if not name or not group_description:
                     continue
                 if any(marker in (name + " " + group_description).casefold() for marker in adult_markers):
                     continue
-                keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
+                keywords = ensure_list_of_str(item.get("keywords") or item.get("tags"), max_items=16, item_limit=80)
                 normalized_keywords = []
                 seen_keywords = set()
                 for keyword in keywords:
-                    value = " ".join(str(keyword or "").casefold().split())[:80]
+                    value = ensure_str(keyword).casefold()[:80]
                     if len(value) < 3 or value in seen_keywords:
                         continue
                     seen_keywords.add(value)
                     normalized_keywords.append(value)
                 if len(normalized_keywords) < 2:
                     continue
-                try:
-                    threshold = max(0.25, min(0.75, float(item.get("threshold", 0.45))))
-                except (TypeError, ValueError):
-                    threshold = 0.45
+                threshold = ensure_float(item.get("threshold"), 0.45, 0.25, 0.75)
 
                 group_terms = [name.casefold(), *normalized_keywords]
                 matches = []
@@ -1481,6 +1645,13 @@ class ProcessingPipelineMixin:
                         "threshold": threshold,
                         "matches": matches,
                     })
+
+            if not plans:
+                logger.warning(
+                    "No archive semantic groups passed the evidence coverage checks; existing groups will remain untouched: media_id=%s",
+                    file_id,
+                )
+                return
 
             # Never remove the last good generated groups until the replacement
             # generation and coverage checks have completed successfully.
@@ -1580,6 +1751,12 @@ class ProcessingPipelineMixin:
             except OSError:
                 logger.debug("Could not remove stale video frame %s", old, exc_info=True)
         frames=[]
+        thumb=""
+        ocr_context=ensure_str(existing_ocr, max_length=20000)
+        raw_summary=""
+        raw_vision_frames=[]
+        frame_analysis_errors=[]
+        descriptions=[]
         try:
             await self._pause_checkpoint()
             frames=await asyncio.to_thread(
@@ -1637,23 +1814,44 @@ class ProcessingPipelineMixin:
             if settings.enable_face_detection and not skip_ocr:
                 video_faces = []
                 for frame_path, stamp in unique:
-                    detected, face_status, face_message = await asyncio.to_thread(
-                        detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
-                    )
+                    try:
+                        detected, face_status, face_message = await asyncio.to_thread(
+                            detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception(
+                            "Face detector failed for one video frame; continuing: media_id=%s timestamp=%s",
+                            file_id, stamp,
+                        )
+                        continue
                     if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц в видео не выполнено: {face_message}")
+                        logger.warning(
+                            "Face detection skipped for one video frame: media_id=%s timestamp=%s reason=%s",
+                            file_id, stamp, face_message, exc_info=True,
+                        )
+                        continue
                     video_faces.extend(detected)
-                with SessionLocal() as face_db:
-                    persist_face_detections(face_db, file_id, video_faces)
-                    face_db.commit()
+                try:
+                    with SessionLocal() as face_db:
+                        persist_face_detections(face_db, file_id, video_faces)
+                        face_db.commit()
+                except Exception:
+                    logger.exception("Could not persist optional video face results; retaining other evidence: media_id=%s", file_id)
 
             # Generate the same 512px WebP gallery poster used by still images.
-            thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
-            with SessionLocal() as preview_db:
-                preview_media=preview_db.get(MediaFile,file_id)
-                if preview_media:
-                    preview_media.thumbnail=thumb
-                    preview_db.commit()
+            try:
+                thumb = create_media_thumbnail(unique[0][0], file_id, max_side=640, quality=82)
+            except Exception:
+                logger.exception("Video thumbnail generation failed; preserving extracted frames: media_id=%s", file_id)
+                thumb = ""
+            if thumb:
+                with SessionLocal() as preview_db:
+                    preview_media=preview_db.get(MediaFile,file_id)
+                    if preview_media:
+                        preview_media.thumbnail=thumb
+                        preview_db.commit()
 
             # OCR comes before Vision. On a stage-4 retry, reuse the durable OCR
             # evidence instead of paying to recognize every video frame again.
@@ -1662,33 +1860,45 @@ class ProcessingPipelineMixin:
                 ocr_context=existing_ocr or ""
                 final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
-                if settings.enable_ocr and not self._ocr_is_enabled():
-                    raise RuntimeError(
-                        "Этап 3/7 остановлен: OCR включён в настройках, но модуль Tesseract отключён или недоступен."
+                ocr_enabled = self._ocr_is_enabled()
+                if settings.enable_ocr and not ocr_enabled:
+                    logger.warning(
+                        "Video OCR is configured but its runtime module is unavailable; continuing with Vision/Whisper: media_id=%s",
+                        file_id,
                     )
                 if job_id is not None:
                     with SessionLocal() as stage_db:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media:
-                            label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
+                            label="OCR — распознавание текста в кадрах" if ocr_enabled else ("Кадры извлечены; OCR пропущен — модуль недоступен" if settings.enable_ocr else "Кадры извлечены; OCR отключён")
                             self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
                 ocr_failures=[]
-                if self._ocr_is_enabled():
+                if ocr_enabled:
                     for frame_path,stamp in unique:
                         await self._pause_checkpoint()
-                        frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
+                        try:
+                            frame_text,ocr_status,ocr_message=await asyncio.to_thread(extract_ocr_detailed,frame_path)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            frame_text, ocr_status, ocr_message = "", "error", ensure_str(exc, max_length=500)
+                            logger.exception("OCR failed for one video frame; continuing: media_id=%s timestamp=%s", file_id, stamp)
                         await self._pause_checkpoint()
                         if ocr_status in {"error","unavailable"}:
                             ocr_failures.append(ocr_message)
                         elif frame_text:
                             ocr_parts.append(f"[{int(stamp)}s] {frame_text}")
                     final_ocr_label = (
-                        f"OCR ошибка — {ocr_failures[0][:300]}" if ocr_failures
+                        f"OCR завершён частично — пропущен кадр: {ocr_failures[0][:240]}" if ocr_failures and ocr_parts
+                        else f"OCR завершён без текста; ошибки кадров: {ocr_failures[0][:240]}" if ocr_failures
                         else "Кадры извлечены; OCR завершён, текст распознан" if ocr_parts
                         else "Кадры извлечены; OCR завершён, текст не обнаружен"
                     )
                 else:
-                    final_ocr_label = "Кадры извлечены; OCR отключён"
+                    final_ocr_label = (
+                        "Кадры извлечены; OCR пропущен — модуль недоступен"
+                        if settings.enable_ocr else "Кадры извлечены; OCR отключён"
+                    )
                 ocr_context='\n'.join(ocr_parts)
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
@@ -1702,9 +1912,9 @@ class ProcessingPipelineMixin:
                         stage_media=stage_db.get(MediaFile,file_id)
                         if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',40,stage_label=final_ocr_label)
                 if ocr_failures:
-                    raise RuntimeError(
-                        "Этап 3/7 остановлен: OCR завершился с ошибкой хотя бы на одном кадре: "
-                        + "; ".join(ocr_failures[:3])
+                    logger.warning(
+                        "OCR completed with per-frame skips; successful evidence retained: media_id=%s failures=%s",
+                        file_id, ocr_failures[:5],
                     )
 
             if not run_vision:
@@ -1762,36 +1972,44 @@ class ProcessingPipelineMixin:
                     "-> Vision вернула результат кадра",
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
-                visual_text=(description.get('description') or '').strip()
+                raw_frame_response = ensure_str((description or {}).get("_raw_response"), max_length=6000)
+                if raw_frame_response:
+                    raw_vision_frames.append(f"[{int(stamp)}s] {raw_frame_response}")
+                frame_error = ensure_str((description or {}).get("_analysis_error"), max_length=1000)
+                if frame_error:
+                    frame_analysis_errors.append(f"[{int(stamp)}s] {frame_error}")
+                visual_text=ensure_str((description or {}).get("description"), max_length=4000)
                 if visual_text:
                     descriptions.append(f"[{int(stamp)}s] {visual_text}")
                 await self._pause_checkpoint()
 
             if not descriptions:
-                raise RuntimeError("Ollama Vision не вернула описание ни одного кадра. Проверь адрес Ollama и назначенную Vision-модель.")
+                logger.warning(
+                    "No Vision frame descriptions; using metadata/OCR/Whisper only: media_id=%s file=%s",
+                    file_id, Path(path).name,
+                )
+                descriptions = [f"[Видео] {Path(path).name}; описание кадров недоступно."]
 
-            # The final text-model pass now has the complete evidence set:
-            # timestamps, speech, on-screen OCR and per-frame visual descriptions.
             if job_id is not None:
                 with SessionLocal() as stage_db:
-                    stage_media=stage_db.get(MediaFile,file_id)
+                    stage_media = stage_db.get(MediaFile, file_id)
                     if stage_media:
-                        self._stage(stage_db,job_id,stage_media,'summarization',60)
-            prompt=(
+                        self._stage(stage_db, job_id, stage_media, "summarization", 60)
+
+            prompt = (
                 "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
                 "description (3–5 содержательных предложений о действии и развитии сцены), "
                 "tags (6–12 точных поисковых тегов), objects (до 8 названий без координат), "
                 "scene, semantic_note (одна короткая фраза о теме/событии), "
-                "adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
-                "adult_confidence (0..1), adult_reason. Не считай купальники, обычную одежду и медицинские/художественные изображения 18+. "
+                "adult_content (boolean), adult_confidence (число 0..1), adult_reason. "
                 "Не выдумывай место, личности или события. Отмечай неопределённость.\n"
-                + context
+                + ensure_str(context, max_length=2000)
                 + "\nКадры с таймкодами:\n" + "\n".join(descriptions[:15])
-                + "\nРечь Whisper с таймкодами:\n" + (transcript[:4000] or "[транскрипция не получена]")
-                + "\nТекст OCR с таймкодами:\n" + (ocr_context[:3000] or "[текст на кадрах не обнаружен]")
+                + "\nРечь Whisper с таймкодами:\n" + (ensure_str(transcript, max_length=4000) or "[транскрипция не получена]")
+                + "\nТекст OCR с таймкодами:\n" + (ensure_str(ocr_context, max_length=3000) or "[текст на кадрах не обнаружен]")
             )
             await self._pause_checkpoint()
-            summary_stream_context = {
+            summary_context = {
                 "media_id": file_id,
                 "file_name": Path(path).name,
                 "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
@@ -1803,72 +2021,112 @@ class ProcessingPipelineMixin:
                 "repeat_penalty": 1.25,
                 "repeat_last_n": 128,
             }
+            raw_summary = ""
             try:
-                raw = await self.ai.generate(
+                raw_summary = await self.ai.generate(
                     prompt,
                     thinking_role="vision",
                     options=summary_options,
                     response_format="json",
-                    stream_context=summary_stream_context,
+                    stream_context=summary_context,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception(
-                    "Video summary generation failed: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
-                    file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
-                )
-                raise
-            await self._pause_checkpoint()
-
-            retry_compact = summary_stream_context.get("done_reason") == "length"
-            summary = None
-            try:
-                summary = self.ai.parse_json(raw, strict=True)
-            except Exception:
-                retry_compact = True
-                logger.warning(
-                    "Video summary JSON was incomplete; scheduling one compact retry: media_id=%s file=%s done_reason=%s",
-                    file_id, Path(path).name, summary_stream_context.get("done_reason"),
-                    exc_info=True,
+                    "Video summary generation failed; salvage from existing evidence: media_id=%s file=%s frames=%s",
+                    file_id, Path(path).name, len(descriptions),
                 )
 
-            if retry_compact:
+            summary = normalize_llm_payload(self.ai.parse_json(raw_summary, strict=False))
+            retry_needed = (
+                summary_context.get("done_reason") == "length"
+                or ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"}
+            )
+            if retry_needed:
                 compact_prompt = (
                     prompt
                     + "\n\nПредыдущий ответ оборвался или не образовал полный JSON. Ответь максимально кратко: "
-                    "ровно 2 коротких предложения в description, не более 4 объектов (только названия), "
-                    "3–5 тегов и одна короткая semantic_note. Не повторяй объекты и не добавляй координаты. "
+                    "ровно 2 коротких предложения в description, не более 4 объектов, 3–5 тегов "
+                    "и одна короткая semantic_note. Не повторяй объекты и не добавляй координаты. "
                     "Верни только завершённый валидный JSON."
                 )
                 retry_context = {
                     "media_id": file_id,
                     "file_name": Path(path).name,
-                    "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
+                    "is_final": summary_context["is_final"],
                 }
                 try:
-                    retry_options = {**summary_options, "num_predict": 1200}
                     retry_raw = await self.ai.generate(
                         compact_prompt,
                         thinking_role="vision",
                         thinking_override=False,
-                        options=retry_options,
+                        options={**summary_options, "num_predict": 1200},
                         response_format="json",
                         stream_context=retry_context,
                     )
-                    summary = self.ai.parse_json(retry_raw, strict=True)
-                except Exception as exc:
+                    retried = normalize_llm_payload(self.ai.parse_json(retry_raw, strict=False))
+                    if ensure_str(retried.get("description")) or retried.get("tags"):
+                        summary = retried
+                    else:
+                        logger.warning("Compact video summary contained no useful fields: media_id=%s", file_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     logger.exception(
-                        "Video compact summary retry failed: media_id=%s file=%s retry_done_reason=%s",
-                        file_id, Path(path).name, retry_context.get("done_reason"),
+                        "Video compact summary retry failed; retain frame evidence: media_id=%s file=%s",
+                        file_id, Path(path).name,
                     )
-                    raise RuntimeError(
-                        f"Сводка видео не завершена после одной компактной попытки: {exc}"
-                    ) from exc
-            self.ai.trace("-> JSON сводки видео распарсен успешно", media_id=file_id, file_name=Path(path).name)
-            summary['transcript']=transcript
-            summary['thumbnail']=thumb
-            summary['ocr_text']=ocr_context
-            summary['scene_frames']=[int(stamp) for _,stamp in unique]
+
+            if not ensure_str(summary.get("description")):
+                summary = normalize_llm_payload({
+                    **summary,
+                    "description": " ".join(descriptions[:6]) or f"Видеофайл {Path(path).name}.",
+                    "tags": ensure_list_of_str([Path(path).stem, Path(path).parent.name]),
+                    "_parse_quality": "partial",
+                })
+            combined_raw = "\\n\\n".join([*raw_vision_frames, ensure_str(raw_summary)]).strip()
+            summary["_raw_response"] = ensure_str(combined_raw, max_length=20000)
+            summary_error = ensure_str(summary.get("_analysis_error"), max_length=2000)
+            if frame_analysis_errors:
+                summary_error = "Ошибки частичного анализа кадров: " + " | ".join(frame_analysis_errors[:5])
+                summary["_parse_quality"] = "partial"
+            if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} and not summary_error:
+                summary_error = "Итоговая сводка видео восстановлена из частичных данных."
+            summary["_analysis_error"] = summary_error
+            summary["transcript"] = ensure_str(transcript, max_length=20000)
+            summary["thumbnail"] = ensure_str(thumb, max_length=4096)
+            summary["ocr_text"] = ensure_str(ocr_context, max_length=20000)
+            summary["scene_frames"] = [int(stamp) for _, stamp in unique]
             return summary
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "Unexpected video analysis failure isolated; returning partial evidence: media_id=%s file=%s",
+                file_id, Path(path).name,
+            )
+            fallback = fallback_media_payload(
+                path,
+                ensure_str(context) + " " + " ".join(ensure_str(item) for item in descriptions[:5]),
+                raw_summary,
+                ensure_str(exc, max_length=2000),
+            )
+            combined_raw = "\\n\\n".join([*raw_vision_frames, ensure_str(raw_summary)]).strip()
+            fallback["_raw_response"] = ensure_str(combined_raw, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(
+                ensure_str(exc, max_length=1500) + (
+                    " | " + " | ".join(frame_analysis_errors[:5]) if frame_analysis_errors else ""
+                ),
+                max_length=3000,
+            )
+            fallback["transcript"] = ensure_str(transcript, max_length=20000)
+            fallback["thumbnail"] = ensure_str(thumb, max_length=4096)
+            fallback["ocr_text"] = ensure_str(ocr_context, max_length=20000)
+            fallback["scene_frames"] = [int(stamp) for _, stamp in unique] if "unique" in locals() else []
+            return fallback
+
         finally:
             # Temporary frame files are disposable. Do not retain hundreds of
             # extracted images when a user resets or a model call fails.
