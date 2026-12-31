@@ -754,6 +754,14 @@ class Processor(ProcessingPipelineMixin):
                             "stage": "waiting_for_resources",
                             "stage_index": 9,
                             "stage_total": 9,
+                            "job_id": None,
+                            "file_id": None,
+                            "path": "",
+                            "name": "",
+                            "file_started_at": None,
+                            "media_type": "",
+                            "size_bytes": 0,
+                            "media_duration_seconds": 0,
                             "progress": 0,
                             "resources": resource_state,
                             "stage_label": "Ожидание ресурсов перед финальной генерацией ИИ-альбомов",
@@ -791,6 +799,14 @@ class Processor(ProcessingPipelineMixin):
                             "stage": "archive_grouping_batch",
                             "stage_index": 9,
                             "stage_total": 9,
+                            "job_id": None,
+                            "file_id": None,
+                            "path": "",
+                            "name": "",
+                            "file_started_at": None,
+                            "media_type": "",
+                            "size_bytes": 0,
+                            "media_duration_seconds": 0,
                             "progress": 0,
                             "stage_label": f"Этап 9/9 · ИИ-альбомы после Qdrant, Kùzu и лиц · {grouping_label}",
                             "catalog_id": grouping_scope,
@@ -840,6 +856,23 @@ class Processor(ProcessingPipelineMixin):
                             state.error = "Автоматическое создание ИИ-альбомов отключено в настройках."
                             disabled_db.commit()
                     self._last_archive_grouping_gate = gate_key
+                    self.current = {
+                        **(self.current or {}),
+                        "stage": "album_stage_skipped",
+                        "stage_index": 9,
+                        "stage_total": 9,
+                        "job_id": None,
+                        "file_id": None,
+                        "path": "",
+                        "name": "",
+                        "file_started_at": None,
+                        "media_type": "",
+                        "size_bytes": 0,
+                        "media_duration_seconds": 0,
+                        "progress": 100,
+                        "stage_label": "Этап 9/9 · создание ИИ-альбомов отключено",
+                        "catalog_id": active_catalog_id,
+                    }
 
                 if stage_barrier is None and not stage9_failed:
                     # Preserve a terminal album-stage failure across worker loop
