@@ -3013,7 +3013,10 @@ def groups(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
             "auto_enabled":g.auto_enabled,"threshold":g.threshold,"count":visible_count,
             "is_adult":bool(g.is_adult or any(token in (g.name + " " + g.description + " " + g.rules).casefold() for token in ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых"))),"adult_locked":state=='locked',"adult_access_mode":g.adult_access_mode,
             "is_auto_generated":bool(g.is_auto_generated),
-            "is_album":bool(g.is_auto_generated and (g.auto_created_from or "").startswith(("ai-album:", "ai-archive:"))),
+            "is_album":bool(g.is_auto_generated and (
+                (g.auto_created_from or "").startswith(("ai-album:", "ai-archive:"))
+                or g.auto_created_from == "ai"
+            )),
             "is_user_modified":bool(g.is_user_modified),"is_pinned":bool(g.is_pinned)})
     return items
 
