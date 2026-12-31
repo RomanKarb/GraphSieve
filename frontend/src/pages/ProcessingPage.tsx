@@ -442,56 +442,16 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  };
  const fileElapsed=elapsedSince(current.file_started_at);
  const stageElapsed=elapsedSince(current.stage_started_at);
- const currentSizeBucket=(()=>{
-  const size=Math.max(0,Number(current.size_bytes||0));
-  const ranges:[number,string][]=[
-   [10*1024,'0–10 KB'],[50*1024,'10–50 KB'],[100*1024,'50–100 KB'],[200*1024,'100–200 KB'],
-   [500*1024,'200–500 KB'],[1024*1024,'500 KB–1 MB'],[5*1024**2,'1–5 MB'],
-   [20*1024**2,'5–20 MB'],[100*1024**2,'20–100 MB'],
-  ];
-  return ranges.find(([upper])=>size<upper)?.[1]||'100 MB+';
- })();
- const currentDurationBucket=(()=>{
-  const duration=Math.max(0,Number(current.media_duration_seconds||0));
-  if(duration<=30)return '0–30 с';
-  if(duration<=120)return '30–120 с';
-  if(duration<=300)return '2–5 мин';
-  if(duration<=900)return '5–15 мин';
-  if(duration<=3600)return '15–60 мин';
-  return '1 ч+';
- })();
- const averageForOperation=(operation:string)=>{
-  const allRows=(analyticsData?.buckets||[]).filter((item:any)=>item.operation===operation&&(!current.media_type||item.media_type===current.media_type));
-  const exactRows=allRows.filter((item:any)=>item.size_bucket===currentSizeBucket&&(
-   !['audio','video'].includes(String(current.media_type||''))||item.duration_bucket===currentDurationBucket
-  ));
-  const rows=exactRows.length?exactRows:allRows;
-  const count=rows.reduce((sum:number,item:any)=>sum+Number(item.sample_count||0),0);
-  return count>0?rows.reduce((sum:number,item:any)=>sum+Number(item.average_seconds||0)*Number(item.sample_count||0),0)/count:null;
- };
- const stageAverage=(index:number)=>averageForOperation('stage_'+index);
  const etaSummary=liveSummaryData?.eta;
- const activeStageAverage=currentStageIndex>0?stageAverage(currentStageIndex):null;
- const localStageRemainingEstimate=activeStageAverage!==null&&liveStage
-  ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
-  :null;
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
-  :localStageRemainingEstimate;
- const faceStageSkipped=(summaryStages||[]).some((item:any)=>Number(item.index)===8&&item.state==='skipped')
-  ||!['image','video'].includes(String(current.media_type||''));
- const futureStageIndexes=Array.from(
-  {length:Math.max(0,9-currentStageIndex)},
-  (_,offset)=>currentStageIndex+offset+1,
- ).filter(index=>index!==8||!faceStageSkipped);
- const futureStageAverages=futureStageIndexes.map(index=>stageAverage(index));
- const localCurrentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value): value is number => value!==null)
-  ?Math.max(0,activeStageAverage-stageElapsed)+futureStageAverages.reduce((sum:number,value:number)=>sum+value,0)
   :null;
  const currentFileRemainingEstimate=etaSummary?.current_file_complete&&etaSummary?.current_file_seconds!=null
   ?Number(etaSummary.current_file_seconds)
-  :localCurrentFileRemainingEstimate;
- const catalogRemainingEstimate=etaSummary?.available&&etaSummary?.catalog_seconds!=null
+  :null;
+ const stageEtaOverrun=Boolean(liveStage?.eta_overrun);
+ const currentFileEtaOverrun=Boolean(etaSummary?.current_file_overrun);
+ const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
   ?Number(etaSummary.catalog_seconds)
   :null;
  const etaCoverage=Number(etaSummary?.coverage_percent||0);
@@ -626,9 +586,36 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    <div className="processing-live-grid">
     <div><small>Текущий файл · прошло</small><b>{fileElapsed===null?'—':formatDuration(fileElapsed)}</b><span>{current.name||current.path||'Ожидание файла'}</span></div>
     <div><small>Текущий этап · прошло</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
-    <div><small>До конца файла · ETA</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По типу, размеру и длительности файла</span></div>
-    <div><small>До конца этапа · ETA</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся · '+(liveStage.eta_coverage_percent??0)+'% статистики':'Нет статистики очереди этапа'}</span></div>
-    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.source_label||'Прогноз по скорости обработки')+(etaSummary.analytics_collection_enabled?' · сбор статистики включён':' · без сбора телеметрии')+(Number(etaSummary.blocked_files||0)>0?' · '+Number(etaSummary.blocked_files)+' файлов с ошибками исключены из ETA':''):'Математическая оценка по типу, размеру и длительности файла'}</span></div>
+    <div>
+     <small>До конца файла · ETA</small>
+     <b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b>
+     <span>
+      {currentFileEtaOverrun?'Текущий этап дольше исторического среднего. ':''}
+      {etaSummary?.current_file_complete
+       ?'Остаток персональных этапов этого файла'+(Number(etaSummary.current_file_precision_samples||0)>0?' · '+Number(etaSummary.current_file_precision_samples)+' этапов по реальным замерам':'')+(Number(etaSummary.current_file_mathematical_fallback_stages||0)>0?' · '+Number(etaSummary.current_file_mathematical_fallback_stages)+' по модели':'')
+       :'Для текущего файла пока недостаточно данных'}
+     </span>
+    </div>
+    <div>
+     <small>До конца этапа · ETA</small>
+     <b>{stageEtaOverrun&&stageRemainingEstimate!==null?'Прогноз превышен':formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b>
+     <span>
+      {liveStage
+       ?String(liveStage.remaining)+' файлов остаётся · '+String(liveStage.eta_estimated_files||0)+' в оценке · '+String(liveStage.eta_coverage_percent??0)+'% реальных замеров'+(Number(liveStage.eta_blocked_files||0)>0?' · '+Number(liveStage.eta_blocked_files)+' заблокировано ошибками':'')
+       :'Нет статистики очереди этапа'}
+     </span>
+    </div>
+    <div>
+     <small>До завершения всего каталога · ETA</small>
+     <b>{formatDuration(catalogRemainingEstimate!==null&&Number.isFinite(catalogRemainingEstimate)?catalogRemainingEstimate:null)}</b>
+     <span>
+      {etaSummary?.catalog_eta_complete
+       ?(etaSummary.source_label||'Последовательный прогноз: этапы 1–7 → лица → ИИ-альбомы')+(etaSummary.analytics_collection_enabled?' · сбор статистики включён':' · без сбора телеметрии')
+       :'Полный срок пока неизвестен'+(etaSummary?.catalog_partial_seconds!=null?' · известная часть не менее '+formatDuration(Number(etaSummary.catalog_partial_seconds)):'')+(Array.isArray(etaSummary?.catalog_eta_missing_stages)&&etaSummary.catalog_eta_missing_stages.length?' · нет измерений: '+etaSummary.catalog_eta_missing_stages.join(', '):'')
+      }
+      {Number(etaSummary?.blocked_files||0)>0?' · '+Number(etaSummary.blocked_files)+' файлов с ошибками исключены из ETA':''}
+     </span>
+    </div>
    </div>
 
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
