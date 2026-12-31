@@ -1016,15 +1016,22 @@ function ChatPage({notify}:any){const [message,setMessage]=useState('');const [h
 
 function DuplicatesPage({notify,currentUser}:any){
  const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';
- const [data,setData]=useState<any>({groups:[],total_groups:0});
+ const [data,setData]=useState<any>({groups:[],total_groups:0,counts:{},truncated:{}});
  const [busy,setBusy]=useState(false);
  const [mediaId,setMediaId]=useState('');
  const [visual,setVisual]=useState<any>(null);
  const [visualBusy,setVisualBusy]=useState(false);
  const [sensitivity,setSensitivity]=useState(55);
- const sensitivityLabel=sensitivity<34?'Строгие дубликаты':sensitivity<70?'Баланс · дубли и ракурсы':'Похожие ракурсы / серии';
- const load=()=>{setBusy(true);api.duplicates().then(setData).catch((e:any)=>notify(e.message)).finally(()=>setBusy(false))};
- useEffect(()=>{load()},[]);
+ const [modes,setModes]=useState({sha256:true,phash:false,series:false});
+ const sensitivityLabel=sensitivity<34?'Строгий поиск':sensitivity<70?'Сбалансированный поиск':'Чувствительный поиск';
+ const load=async(nextPage=1,nextModes=modes)=>{
+  if(!Object.values(nextModes).some(Boolean)){notify('Включи хотя бы один режим поиска.');return}
+  setBusy(true);
+  try{setData(await api.duplicates(nextPage,{sha256:nextModes.sha256,phash:nextModes.phash,series:nextModes.series,sensitivity}))}
+  catch(e:any){notify(e.message)}
+  finally{setBusy(false)}
+ };
+ useEffect(()=>{load(1,{sha256:true,phash:false,series:false})},[]);
  const findVisual=async()=>{
   const id=Number(mediaId);
   if(!Number.isInteger(id)||id<=0){notify('Введи корректный ID фотографии из библиотеки.');return}
@@ -1033,42 +1040,43 @@ function DuplicatesPage({notify,currentUser}:any){
   catch(e:any){notify(e.message);setVisual(null)}
   finally{setVisualBusy(false)}
  };
+ const toggleMode=(key:'sha256'|'phash'|'series',value:boolean)=>setModes(current=>({...current,[key]:value}));
+ const groupTitle=(group:any)=>group.label||(group.kind==='sha256'?'Точные дубликаты · SHA-256':group.kind==='phash'?'Похожие фото по pHash/dHash':'Серия · SigLIP + EXIF');
  return <>
-  <div className="hint-box"><Copy size={17}/><span>Точные дубликаты по SHA-256 и похожие кадры — разные категории. Визуальный поиск комбинирует SigLIP, векторы лиц, pHash+dHash и время съёмки. Ничего не удаляется и не объединяется автоматически.</span></div>
-  <div className="section-row"><div><h3>Визуально похожие фотографии</h3><p>Найди почти одинаковые снимки, портреты с другим ракурсом и серии кадров.</p></div></div>
-  <div className="panel" style={{padding:18}}>
-   <div className="inline-actions">
-    <input type="number" min="1" value={mediaId} onChange={e=>setMediaId(e.target.value)} placeholder="ID фотографии"/>
-    <button className="primary-btn" onClick={findVisual} disabled={visualBusy||!mediaId}>{visualBusy?'Ищу…':'Найти похожие'}</button>
-    {canManage&&<button className="subtle-btn" onClick={async()=>{try{const r=await api.buildPerceptualHashes();notify(r.message)}catch(e:any){notify(e.message)}}}>Обновить pHash + dHash</button>}
+  <div className="hint-box"><Copy size={17}/><span>Выбирай и комбинируй режимы. Побайтовые копии, почти одинаковые изображения и серийные кадры показываются раздельно. Файлы не удаляются автоматически.</span></div>
+  <div className="section-row"><div><h3>Режимы поиска дубликатов</h3><p>Запусти один режим или несколько одновременно.</p></div></div>
+  <div className="panel duplicate-mode-panel">
+   <label className="duplicate-mode-option">
+    <input type="checkbox" checked={modes.sha256} onChange={e=>toggleMode('sha256',e.target.checked)}/>
+    <span><b>Точные дубликаты (SHA-256)</b><small>Побайтово одинаковые файлы, даже если у них разные имена.</small></span>
+   </label>
+   <label className="duplicate-mode-option">
+    <input type="checkbox" checked={modes.phash} onChange={e=>toggleMode('phash',e.target.checked)}/>
+    <span><b>Похожие фото по pHash</b><small>Пережатие, изменение размера и небольшие визуальные изменения. Используются pHash + dHash.</small></span>
+   </label>
+   <label className="duplicate-mode-option">
+    <input type="checkbox" checked={modes.series} onChange={e=>toggleMode('series',e.target.checked)}/>
+    <span><b>Серии и близкие ракурсы (SigLIP + EXIF)</b><small>Кадры в одной папке с разницей до 3 минут, подтверждённые визуальным сходством.</small></span>
+   </label>
+   <div className="duplicate-sensitivity">
+    <div><b>Чувствительность pHash / SigLIP</b><strong>{sensitivityLabel}</strong></div>
+    <input type="range" min="0" max="100" step="5" value={sensitivity} onChange={e=>setSensitivity(Number(e.target.value))} aria-label="Чувствительность поиска дубликатов"/>
+    <div className="duplicate-sensitivity-labels"><span>Строго · меньше ложных срабатываний</span><span>Чувствительно · больше похожих кадров</span></div>
+    <small>pHash/dHash: до {4+Math.round(sensitivity*.12)} бит среднего расстояния Хэмминга · SigLIP: от {Math.round((.94-sensitivity*.0015)*100)}% сходства.</small>
    </div>
-   <div style={{marginTop:16,maxWidth:560}}>
-    <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center',flexWrap:'wrap'}}>
-     <label htmlFor="duplicate-sensitivity"><b>Чувствительность поиска</b></label>
-     <b>{sensitivityLabel}</b>
-    </div>
-    <input id="duplicate-sensitivity" type="range" min="0" max="100" step="5" value={sensitivity} onChange={e=>setSensitivity(Number(e.target.value))} style={{width:'100%',marginTop:8}} aria-label="Чувствительность поиска похожих фотографий"/>
-    <div style={{display:'flex',justifyContent:'space-between',fontSize:11,opacity:.72}}><span>Строго · меньше ложных совпадений</span><span>Серии · больше похожих ракурсов</span></div>
-   </div>
-   <small style={{display:'block',marginTop:12}}>Поиск показывает до 10 ближайших кадров. При высокой чувствительности допускается большее расстояние pHash/dHash и более низкий порог SigLIP. Для старых фото можно перестроить оба хеша без повторного AI-анализа.</small>
-   {visual&&<>
-    <div className="section-row"><div><h3>Результаты для {visual.source?.name||`файла #${mediaId}`}</h3><p>{visual.matches?.length||0} похожих материалов · кандидатов: {visual.candidate_count} · порог SigLIP: {Math.round((visual.visual_threshold||0)*100)}%</p></div></div>
-    <div className="media-grid">
-     {(visual.matches||[]).map((match:any)=><a className="media-card search-result-card" href={match.media.content_url} target="_blank" rel="noreferrer" key={match.media.id}>
-      <div className="media-thumb">{match.media.thumbnail_url?<img src={match.media.thumbnail_url}/>:<ImageIcon/>}</div>
-      <div className="media-meta">
-       <b>{match.media.name}</b>
-       <small>{match.media.path}</small>
-       <small><strong>{Math.round((match.similarity||0)*100)}% схожести · {match.label||'Визуально похоже'}</strong></small>
-       <small>{match.visual_similarity>0?`SigLIP ${Math.round(match.visual_similarity*100)}%`:''}{match.face_similarity>0?` · лицо ${Math.round(match.face_similarity*100)}%`:''}{match.distance!=null?` · pHash/dHash ${match.distance}/64`:''}{match.time_delta_seconds!=null?` · ${Math.round(match.time_delta_seconds)} сек.`:''}</small>
-      </div>
-     </a>)}
-    </div>
-    {!visual.matches?.length&&<p>Похожих изображений не найдено. Проверь, завершены ли хеширование и визуальная индексация исходного файла.</p>}
-   </>}
+   <div className="inline-actions"><button className="primary-btn" onClick={()=>load(1)} disabled={busy||!Object.values(modes).some(Boolean)}>{busy?'Ищу группы…':'Найти дубликаты'}</button><button className="subtle-btn" onClick={()=>load(1)} disabled={busy}>Обновить</button>{canManage&&modes.phash&&<button className="subtle-btn" onClick={async()=>{try{const r=await api.buildPerceptualHashes();notify(r.message)}catch(e:any){notify(e.message)}}}>Построить pHash + dHash для старых фото</button>}</div>
   </div>
-  <div className="section-row"><div><h3>Одинаковое содержимое</h3><p>{data.total_groups||0} групп точных дубликатов</p></div><button className="subtle-btn" onClick={load} disabled={busy}><RefreshCw size={15}/> Обновить</button></div>
-  {data.groups?.length?data.groups.map((group:any)=><section className="panel duplicate-group" key={group.sha256}><div className="duplicate-head"><b>{group.count} одинаковых файла</b><small>SHA-256 · {group.sha256}</small></div><div className="duplicate-items">{group.items.map((f:any)=><a href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><span className="duplicate-thumb">{f.thumbnail_url?<img src={f.thumbnail_url}/>:<ImageIcon size={20}/>}</span><span><b>{f.name}</b><small>{f.path}</small><small>{f.size?formatBytes(f.size):'—'} · ID {f.id}{f.duplicate_of?` · копия файла #${f.duplicate_of}`:' · оригинальная запись'}</small></span></a>)}</div></section>):<Empty icon={Copy} title={busy?'Проверяю…':'Дубликаты не найдены'} desc="После анализа файлов система автоматически сравнит их SHA-256."/>}
+  <div className="section-row"><div><h3>Поиск похожих по файлу из библиотеки</h3><p>Для быстрого поиска укажи ID исходной фотографии.</p></div></div>
+  <div className="panel" style={{padding:18}}>
+   <div className="inline-actions"><input type="number" min="1" value={mediaId} onChange={e=>setMediaId(e.target.value)} placeholder="ID фотографии"/><button className="primary-btn" onClick={findVisual} disabled={visualBusy||!mediaId}>{visualBusy?'Ищу…':'Найти похожие'}</button></div>
+   {visual&&<><div className="section-row"><div><h3>Результаты для {visual.source?.name||('файла #'+mediaId)}</h3><p>{visual.matches?.length||0} ближайших кадров · кандидатов: {visual.candidate_count}</p></div></div><div className="media-grid">{(visual.matches||[]).map((match:any)=><a className="media-card search-result-card" href={match.media.content_url} target="_blank" rel="noreferrer" key={match.media.id}><div className="media-thumb">{match.media.thumbnail_url?<img src={match.media.thumbnail_url}/>:<ImageIcon/>}</div><div className="media-meta"><b>{match.media.name}</b><small>{match.media.path}</small><small><strong>{Math.round((match.similarity||0)*100)}% схожести · {match.label||'Визуально похоже'}</strong></small><small>{match.visual_similarity>0?('SigLIP '+Math.round(match.visual_similarity*100)+'%'):''}{match.face_similarity>0?(' · лицо '+Math.round(match.face_similarity*100)+'%'):''}{match.distance!=null?(' · pHash/dHash '+match.distance+'/64'):''}</small></div></a>)}</div>{!visual.matches?.length&&<p>Похожих материалов не найдено.</p>}</>}
+  </div>
+  <div className="section-row"><div><h3>Найденные группы</h3><p>{busy?'Обрабатываю архив…':(data.total_groups||0)+' групп · SHA-256: '+(data.counts?.sha256||0)+' · pHash: '+(data.counts?.phash||0)+' · Серии: '+(data.counts?.series||0)}</p></div><small>{data.thresholds?.siglip_cosine?('SigLIP ≥ '+Math.round(data.thresholds.siglip_cosine*100)+'%'):''}</small></div>
+  {data.groups?.length?data.groups.map((group:any)=><section className="panel duplicate-group" key={group.key||group.sha256}>
+   <div className="duplicate-head"><span><b>{groupTitle(group)}</b><small>{group.kind==='sha256'?'SHA-256 · '+group.sha256:(group.similarity_percent||0)+'% среднее сходство · '+(group.kind==='phash'?'pHash/dHash':'SigLIP + EXIF')}</small></span><b>{group.count} файла</b></div>
+   <div className="duplicate-items">{group.items.map((f:any)=><a href={f.content_url} target="_blank" rel="noreferrer" key={f.id}><span className="duplicate-thumb">{f.thumbnail_url?<img src={f.thumbnail_url}/>:<ImageIcon size={20}/>}</span><span><b>{f.name}</b><small>{f.path}</small><small>{f.size?formatBytes(f.size):'—'} · ID {f.id}{f.duplicate_of?(' · копия файла #'+f.duplicate_of):''}</small></span></a>)}</div>
+  </section>):<Empty icon={Copy} title={busy?'Проверяю архив…':'Группы не найдены'} desc="Включи нужные режимы и запусти поиск. Для pHash и серий требуется готовая индексация соответствующих сигналов."/>}
+  {(data.truncated?.phash||data.truncated?.series)&&<div className="hint-box">Поиск ограничил объём сравнения для защиты от квадратичной нагрузки. {data.truncated.phash?'pHash: часть кандидатов пропущена. ':''}{data.truncated.series?'Серии: просмотрена ограниченная выборка архива.':''}</div>}
  </>;
 }
 
