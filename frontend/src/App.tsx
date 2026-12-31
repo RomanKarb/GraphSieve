@@ -399,8 +399,8 @@ function AppShell(){
   if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
   if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
   if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onReturn={async()=>{
-    if(updateFlow.status==='failed'){
-      try{await api.dismissUpdateDiagnostics(updateFlow.attemptId||'')}catch{}
+    if(updateFlow.status==='failed'&&updateFlow.attemptId){
+      try{await api.dismissUpdateDiagnostics(updateFlow.attemptId)}catch{}
     }
     const idle={status:'idle',version:'',message:'',attemptId:''};
     setUpdateFlow(idle);updateFlowRef.current=idle;
