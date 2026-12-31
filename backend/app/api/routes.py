@@ -320,14 +320,12 @@ def _context_menu_status() -> dict:
         import winreg
         current_roots = _context_menu_roots()[:3]
         installed = 0
-        commands = []
         for root in current_roots:
             try:
                 with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + r"\command") as key:
                     command, _ = winreg.QueryValueEx(key, None)
                     if command:
                         installed += 1
-                        commands.append(command)
             except OSError:
                 pass
         legacy_present = False
