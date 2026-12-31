@@ -70,54 +70,6 @@ const COLORS: Record<string, string> = {
 const idOf = (value: string | GraphNode | undefined) =>
   typeof value === 'string' ? value : value?.id || '';
 
-function createCollisionForce() {
-  let nodes: GraphNode[] = [];
-  const force = () => {
-    // A small spatial hash keeps collision resolution close to O(n) on large graphs.
-    const cellSize = 46;
-    const buckets = new Map<string, GraphNode[]>();
-    const cell = (value: number) => Math.floor(value / cellSize);
-    for (const node of nodes) {
-      if (node.x == null || node.y == null) continue;
-      const cx = cell(node.x);
-      const cy = cell(node.y);
-      for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          const bucket = buckets.get(`${cx + dx}:${cy + dy}`) || [];
-          for (const other of bucket) {
-            if (other.x == null || other.y == null) continue;
-            const minDistance = (Number(node.size_value || 7) + Number(other.size_value || 7)) * 1.15 + 8;
-            let vx = (node.x || 0) - (other.x || 0);
-            let vy = (node.y || 0) - (other.y || 0);
-            let distance = Math.sqrt(vx * vx + vy * vy);
-            if (distance >= minDistance) continue;
-            if (distance < 0.01) {
-              vx = (Math.random() - 0.5) * 0.1;
-              vy = (Math.random() - 0.5) * 0.1;
-              distance = Math.sqrt(vx * vx + vy * vy) || 0.01;
-            }
-            const push = (minDistance - distance) / distance * 0.18;
-            if (node.fx == null) {
-              (node as any).vx = Number((node as any).vx || 0) + vx * push;
-              (node as any).vy = Number((node as any).vy || 0) + vy * push;
-            }
-            if (other.fx == null) {
-              (other as any).vx = Number((other as any).vx || 0) - vx * push;
-              (other as any).vy = Number((other as any).vy || 0) - vy * push;
-            }
-          }
-        }
-      }
-      const key = `${cx}:${cy}`;
-      const bucket = buckets.get(key) || [];
-      bucket.push(node);
-      buckets.set(key, bucket);
-    }
-  };
-  (force as any).initialize = (items: GraphNode[]) => { nodes = items || []; };
-  return force;
-}
-
 export function Graph({ askConfirm }: any) {
   const fgRef = useRef<any>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -267,7 +219,7 @@ export function Graph({ askConfirm }: any) {
     graph.d3Force('link')
       ?.distance((link: GraphLink) => link.kind === 'similar' ? 82 : 112)
       .strength((link: GraphLink) => link.kind === 'similar' ? 0.12 : 0.42);
-    graph.d3Force('collide', createCollisionForce());
+    graph.d3Force('collide', forceCollide((node: GraphNode) => Number(node.size_value || 7) + 8).strength(0.88).iterations(2));
     graph.d3ReheatSimulation();
   }, [graphData]);
 
