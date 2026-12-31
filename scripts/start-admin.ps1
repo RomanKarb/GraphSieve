@@ -23,6 +23,7 @@ function Show-UpdateRecoveryError {
     $installedVersion = 'unknown'
     $attemptedVersion = 'unknown'
     $serverVersion = 'unknown'
+    $previousVersion = 'unknown'
     $backupPath = Join-Path $ProjectRoot '.runtime\updates\last-known-good'
     try {
         $manifest = Get-Content -LiteralPath (Join-Path $ProjectRoot 'version.json') -Raw | ConvertFrom-Json
@@ -37,7 +38,7 @@ function Show-UpdateRecoveryError {
         $recovery = Get-Content -LiteralPath (Join-Path $backupPath 'recovery.json') -Raw | ConvertFrom-Json
         if ($recovery.attempted_version) { $attemptedVersion = [string]$recovery.attempted_version }
         if ($recovery.server_version) { $serverVersion = [string]$recovery.server_version }
-        if ($recovery.previous_version) { $backupPath = [string]$recovery.snapshot }
+        if ($recovery.previous_version) { $previousVersion = [string]$recovery.previous_version }
     } catch {}
     $logPath = Join-Path $ServiceDir 'service.log'
     $logTail = @()
@@ -49,6 +50,7 @@ function Show-UpdateRecoveryError {
         ('Установленная версия: ' + $installedVersion)
         ('Пытались установить: ' + $attemptedVersion)
         ('Версия GitHub: ' + $serverVersion)
+        ('Предыдущая рабочая версия: ' + $previousVersion)
         ('Резервная копия: ' + $backupPath)
         ''
         'Последние строки журнала:'
