@@ -313,16 +313,78 @@ class FaceWorker:
                     FaceRegion.status == "detected",
                 ).distinct()
             ).all())
+            latest_job_rows = db.execute(
+                select(Job.file_id, func.max(Job.id))
+                .where(Job.file_id.in_(batch_media_ids))
+                .group_by(Job.file_id)
+            ).all()
+            latest_job_id_by_media = {
+                int(file_id): int(job_id) for file_id, job_id in latest_job_rows if job_id
+            }
+            stage_records_by_job = {}
+            if latest_job_id_by_media:
+                stage_records_by_job = {
+                    int(record.job_id): record
+                    for record in db.scalars(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id.in_(list(latest_job_id_by_media.values())),
+                        ProcessingStageRecord.stage_index == 8,
+                    )).all()
+                }
+
+            legacy_media_ids = []
+            for media in media_rows:
+                media_id = int(media.id)
+                scan_job = existing_jobs.get(media_id)
+                latest_job_id = latest_job_id_by_media.get(media_id)
+                stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
+                if (
+                    scan_job is not None
+                    and scan_job.status == "completed"
+                    and (stage_record is None or stage_record.status != "completed")
+                ):
+                    legacy_media_ids.append(media_id)
+
+            # Migrate legacy completed detections in one query per batch, not
+            # one query per file. Manual/verified profiles remain untouched.
+            affected_profile_ids = set()
+            if legacy_media_ids:
+                automatic_profiles = select(FaceProfile.id).where(
+                    FaceProfile.manual_name.is_(False)
+                )
+                legacy_regions = db.scalars(select(FaceRegion).where(
+                    FaceRegion.file_id.in_(legacy_media_ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.is_verified.is_(False),
+                    or_(
+                        FaceRegion.profile_id.in_(automatic_profiles),
+                        FaceRegion.profile_id.is_(None),
+                    ),
+                )).all()
+                for region in legacy_regions:
+                    if region.profile_id:
+                        affected_profile_ids.add(int(region.profile_id))
+                    region.profile_id = None
+                    region.status = "detected"
+                    region.is_single = True
+                    region.error = ""
+                for profile_id in affected_profile_ids:
+                    profile = db.get(FaceProfile, profile_id)
+                    if profile is None or profile.manual_name:
+                        continue
+                    remaining = db.scalar(select(FaceRegion.id).where(
+                        FaceRegion.profile_id == profile_id,
+                        FaceRegion.status == "clustered",
+                    ).limit(1))
+                    if remaining is None:
+                        db.delete(profile)
+                    else:
+                        recompute_profile_centroid(db, profile)
+
             for media in media_rows:
                 media_id = int(media.id)
                 job = existing_jobs.get(media_id)
-                latest_job_id = db.scalar(
-                    select(func.max(Job.id)).where(Job.file_id == media.id)
-                )
-                stage_record = db.scalar(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id == latest_job_id,
-                    ProcessingStageRecord.stage_index == 8,
-                )) if latest_job_id else None
+                latest_job_id = latest_job_id_by_media.get(media_id)
+                stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
                 stage8_not_completed = (
                     stage_record is None or stage_record.status != "completed"
                 )
@@ -341,47 +403,6 @@ class FaceWorker:
                     job.updated_at = datetime.utcnow()
                     queued += 1
 
-                # Older releases completed YuNet/SFace before the Vision review
-                # was introduced. Re-use their detections: uncluster only
-                # unverified automatic profiles and let the existing SFace crops
-                # pass through the current stage-eight review, without rerunning
-                # YuNet over every already-scanned image/video.
-                if stage8_not_completed and job.status == "completed":
-                    automatic_profiles = select(FaceProfile.id).where(
-                        FaceProfile.manual_name.is_(False)
-                    )
-                    legacy_regions = db.scalars(select(FaceRegion).where(
-                        FaceRegion.file_id == media.id,
-                        FaceRegion.status == "clustered",
-                        FaceRegion.is_verified.is_(False),
-                        or_(
-                            FaceRegion.profile_id.in_(automatic_profiles),
-                            FaceRegion.profile_id.is_(None),
-                        ),
-                    )).all()
-                    affected_profiles = {
-                        int(region.profile_id)
-                        for region in legacy_regions
-                        if region.profile_id is not None
-                    }
-                    for region in legacy_regions:
-                        region.profile_id = None
-                        region.status = "detected"
-                        region.is_single = True
-                        region.error = ""
-                    for profile_id in affected_profiles:
-                        profile = db.get(FaceProfile, profile_id)
-                        if profile is None or profile.manual_name:
-                            continue
-                        remaining = db.scalar(select(FaceRegion.id).where(
-                            FaceRegion.profile_id == profile_id,
-                            FaceRegion.status == "clustered",
-                        ).limit(1))
-                        if remaining is None:
-                            db.delete(profile)
-                        else:
-                            recompute_profile_centroid(db, profile)
-
                 needs_stage8 = (
                     stage8_not_completed
                     or job.status in {"pending", "processing"}
@@ -394,14 +415,16 @@ class FaceWorker:
                     media.progress = max(88, int(media.progress or 0))
                     if latest_job_id:
                         if stage_record is None:
-                            db.add(ProcessingStageRecord(
+                            new_record = ProcessingStageRecord(
                                 job_id=latest_job_id,
                                 file_id=media.id,
                                 stage_index=8,
                                 stage_key="face_ai",
                                 status="pending",
                                 message="Ожидает полного анализа и группировки лиц.",
-                            ))
+                            )
+                            db.add(new_record)
+                            stage_records_by_job[latest_job_id] = new_record
                         else:
                             stage_record.stage_key = "face_ai"
                             stage_record.status = "pending"
