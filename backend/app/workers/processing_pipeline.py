@@ -120,7 +120,7 @@ _STAGE_PROGRESS = {
     "ocr": (3, "OCR — распознавание текста"),
     "visual_analysis": (4, "Ollama Vision — визуальный анализ"),
     "summarization": (4, "Ollama — итоговая сводка"),
-    "grouping": (5, "Правила и тематические группы"),
+    "grouping": (5, "События и локальные связи"),
     "embedding": (6, "Embeddings и семантический индекс"),
     "graph": (7, "Граф связей"),
     "completed": (8, "Завершено"),
