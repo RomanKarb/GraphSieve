@@ -53,10 +53,23 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const [ollamaFullOpen,setOllamaFullOpen]=useState(false);
  const [ollamaFullOutput,setOllamaFullOutput]=useState('');
  const [ollamaDurations,setOllamaDurations]=useState<number[]>([]);
+ const [analyticsData,setAnalyticsData]=useState<any>({buckets:[],enabled:false});
+ const [clockNow,setClockNow]=useState(Date.now());
  const [ollamaNow,setOllamaNow]=useState(Date.now());
  const ollamaMediaIdRef=useRef<number|string|null>(null);
  const ollamaStartedRef=useRef<number|null>(null);
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
+ useEffect(()=>{
+  const timer=window.setInterval(()=>setClockNow(Date.now()),1000);
+  return()=>window.clearInterval(timer);
+ },[]);
+ useEffect(()=>{
+  let active=true;
+  const refreshAnalytics=()=>api.analyticsSummary().then((value:any)=>{if(active)setAnalyticsData(value||{buckets:[],enabled:false})}).catch(()=>{});
+  void refreshAnalytics();
+  const timer=window.setInterval(refreshAnalytics,15000);
+  return()=>{active=false;window.clearInterval(timer)};
+ },[]);
  useEffect(()=>{
   const onOllamaEvent=(event:Event)=>{
    try{
@@ -342,7 +355,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
- const hashCardVisible=!!(hash.running||stageIsHash||hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0);
+ const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hashQueueFailed>0||hash.current?.path||hash.current?.file_id);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
@@ -355,6 +368,31 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const stageIsCatalogCompleted=current.stage==='catalog_completed';
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const currentProgress=stageIsBlocked?0:Math.max(0,Math.min(100,Number(current.progress||0)));
+
+ const summaryStages=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
+  ?(liveStageSummary.data?.stages||[])
+  :(stageSummary?.stages||[]);
+ const totalFilesForProgress=Number(liveStageSummary?.data?.total_files??activeCatalog?.total??0);
+ const totalStageUnits=totalFilesForProgress*8;
+ const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.processed||0)),0);
+ const overallProgress=totalStageUnits>0?Math.max(0,Math.min(100,completedStageUnits/totalStageUnits*100)):0;
+ const elapsedSince=(timestamp:any)=>timestamp?Math.max(0,(clockNow-Number(timestamp)*1000)/1000):null;
+ const fileElapsed=elapsedSince(current.file_started_at);
+ const stageElapsed=elapsedSince(current.stage_started_at);
+ const averageForOperation=(operation:string)=>{
+  const rows=(analyticsData?.buckets||[]).filter((item:any)=>item.operation===operation&&(!current.media_type||item.media_type===current.media_type));
+  const count=rows.reduce((sum:number,item:any)=>sum+Number(item.sample_count||0),0);
+  return count>0?rows.reduce((sum:number,item:any)=>sum+Number(item.average_seconds||0)*Number(item.sample_count||0),0)/count:null;
+ };
+ const stageAverage=(index:number)=>averageForOperation('stage_'+index);
+ const activeStageAverage=currentStageIndex>0?stageAverage(currentStageIndex):null;
+ const stageRemainingEstimate=activeStageAverage!==null&&liveStage
+  ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
+  :null;
+ const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null
+  ?Math.max(0,activeStageAverage-stageElapsed)+Array.from({length:Math.max(0,8-currentStageIndex)},(_,offset)=>stageAverage(currentStageIndex+offset+1)).reduce((sum:number,value:any)=>value===null?NaN:sum+value,0)
+  :null;
+ const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/8 остановлен`
   : stageIsFailureContinue
