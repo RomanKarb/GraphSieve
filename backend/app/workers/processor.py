@@ -817,7 +817,12 @@ class Processor(ProcessingPipelineMixin):
                     self._last_archive_grouping_gate = gate_key
                     logger.info("Stage-9 AI album generation completed: %s", batch_results)
 
-                elif stage_barrier is None and not settings.auto_create_groups and not force_grouping:
+                elif (
+                    stage_barrier is None
+                    and not settings.auto_create_groups
+                    and not force_grouping
+                    and self._last_archive_grouping_gate != gate_key
+                ):
                     for grouping_scope in grouping_scopes:
                         with SessionLocal() as disabled_db:
                             state = disabled_db.get(
