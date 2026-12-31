@@ -2673,137 +2673,193 @@ class ProcessingPipelineMixin:
             db.commit()
 
     async def _apply_semantic_groups_catalog(self, catalog_id=None) -> dict:
-        """Assign all existing catalog embeddings to current semantic groups in one local cosine pass."""
+        """Assign stored catalog embeddings to semantic groups in bounded Qdrant batches."""
         if not settings.auto_fill_groups or not getattr(self.vectors, "client", None):
             return {"matched": 0, "files": 0, "groups": 0}
 
+        import math
         from app.db.models import Group, GroupFile
+        from app.services.archive_grouping import archive_grouping_scope_key
+
+        scope_key = archive_grouping_scope_key(catalog_id)
+        scope_marker = f"ai-archive:{scope_key}:"
         with SessionLocal() as db:
             media_query = select(MediaFile.id).where(
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
                 MediaFile.is_adult.is_(False),
+                MediaFile.status == "completed",
                 or_(MediaFile.description != "", MediaFile.semantic_note != "", MediaFile.tags != "[]"),
             )
             scope_filter = catalog_path_filter(db, catalog_id)
             if scope_filter is not None:
                 media_query = media_query.where(scope_filter)
             file_ids = [int(value) for value in db.scalars(media_query.order_by(MediaFile.id)).all()]
-            group_rows = db.scalars(
-                select(Group).where(Group.kind == "semantic", Group.auto_enabled.is_(True))
-            ).all()
+
+            group_query = select(Group).where(
+                Group.kind == "semantic",
+                Group.auto_enabled.is_(True),
+                Group.is_adult.is_(False),
+                or_(
+                    Group.is_auto_generated.is_(False),
+                    Group.auto_created_from.like(f"{scope_marker}%"),
+                ),
+            )
+            group_rows = db.scalars(group_query).all()
             groups = [{
                 "id": int(group.id),
                 "name": ensure_str(group.name, max_length=120),
                 "description": ensure_str(group.description, max_length=1200),
                 "rules": ensure_str(group.rules, max_length=2000),
                 "threshold": ensure_float(group.threshold, 0.38, minimum=0.25, maximum=0.85),
-                "is_adult": bool(group.is_adult),
-            } for group in group_rows if not group.is_adult]
+            } for group in group_rows if ensure_str(group.name)]
 
         if not file_ids or not groups:
             return {"matched": 0, "files": len(file_ids), "groups": len(groups)}
 
-        points = self.vectors.retrieve_vectors(file_ids, batch_size=256)
-        if not points:
-            return {"matched": 0, "files": len(file_ids), "groups": len(groups)}
-
-        import math
         group_vectors = {}
         for group in groups:
             prompt = (
                 f"{group['name']}. {group['description']}. "
                 f"Ключевые слова и правила: {group['rules']}."
             )
-            key = (settings.embedding_model, group["id"], group["name"], group["description"], group["rules"])
+            key = (
+                settings.embedding_model,
+                group["id"],
+                group["name"],
+                group["description"],
+                group["rules"],
+            )
             if key not in self._group_vectors:
-                self._group_vectors[key] = await self.ai.embed(prompt)
-            vector = self._group_vectors[key]
-            norm = math.sqrt(sum(float(value) * float(value) for value in vector))
-            if norm > 1e-12:
-                group_vectors[group["id"]] = ([float(value) / norm for value in vector], group)
-
-        point_vectors = {}
-        payloads = {}
-        for point in points:
-            try:
-                file_id = int(point.id)
-            except (TypeError, ValueError):
-                continue
-            vector = getattr(point, "vector", None)
-            if isinstance(vector, dict):
-                vector = next(iter(vector.values()), None)
+                try:
+                    self._group_vectors[key] = await self.ai.embed(prompt)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Could not embed semantic group %s", group["id"])
+                    continue
+            vector = self._group_vectors.get(key)
             if not isinstance(vector, (list, tuple)) or not vector:
                 continue
             values = [float(value) for value in vector]
             norm = math.sqrt(sum(value * value for value in values))
-            if norm <= 1e-12:
-                continue
-            point_vectors[file_id] = [value / norm for value in values]
-            payloads[file_id] = dict(getattr(point, "payload", None) or {})
+            if norm > 1e-12:
+                group_vectors[group["id"]] = ([value / norm for value in values], group)
 
-        matched_pairs = []
-        existing_pairs = set()
-        ids_with_vectors = sorted(point_vectors)
-        with SessionLocal() as db:
-            for offset in range(0, len(ids_with_vectors), 500):
-                batch = ids_with_vectors[offset:offset + 500]
+        if not group_vectors:
+            return {"matched": 0, "files": 0, "groups": 0}
+
+        matched_total = 0
+        files_with_vectors = 0
+        group_ids = list(group_vectors)
+        for offset in range(0, len(file_ids), 256):
+            batch_ids = file_ids[offset:offset + 256]
+            points = self.vectors.retrieve_vectors(batch_ids, batch_size=256)
+            if not points:
+                continue
+
+            point_vectors = {}
+            payloads = {}
+            for point in points:
+                try:
+                    file_id = int(point.id)
+                except (TypeError, ValueError):
+                    continue
+                vector = getattr(point, "vector", None)
+                if isinstance(vector, dict):
+                    vector = next(iter(vector.values()), None)
+                if not isinstance(vector, (list, tuple)) or not vector:
+                    continue
+                values = [float(value) for value in vector]
+                norm = math.sqrt(sum(value * value for value in values))
+                if norm <= 1e-12:
+                    continue
+                point_vectors[file_id] = [value / norm for value in values]
+                payloads[file_id] = dict(getattr(point, "payload", None) or {})
+
+            if not point_vectors:
+                continue
+            files_with_vectors += len(point_vectors)
+            existing_pairs = set()
+            batch_file_ids = list(point_vectors)
+            with SessionLocal() as db:
                 existing_pairs.update(
                     (int(file_id), int(group_id))
                     for file_id, group_id in db.execute(
                         select(GroupFile.file_id, GroupFile.group_id).where(
-                            GroupFile.file_id.in_(batch),
-                            GroupFile.group_id.in_([item["id"] for item in groups]),
+                            GroupFile.file_id.in_(batch_file_ids),
+                            GroupFile.group_id.in_(group_ids),
                         )
                     ).all()
                 )
-            for file_id, vector in point_vectors.items():
-                for group_id, (group_vector, group) in group_vectors.items():
-                    if len(vector) != len(group_vector):
-                        continue
-                    score = sum(left * right for left, right in zip(vector, group_vector))
-                    pair = (file_id, group_id)
-                    if score < group["threshold"] or pair in existing_pairs:
-                        continue
-                    db.add(GroupFile(group_id=group_id, file_id=file_id, source="semantic"))
-                    existing_pairs.add(pair)
-                    matched_pairs.append((file_id, group_id, group["name"]))
-            db.commit()
 
-        links_by_file = {}
-        for file_id, group_id, group_name in matched_pairs:
-            links_by_file.setdefault(file_id, []).append({
-                "id": str(group_id), "name": group_name, "kind": "semantic",
-            })
-            try:
-                self.graph.add_group_link(str(file_id), str(group_id), group_name)
-            except Exception:
-                logger.debug(
-                    "Post-stage-8 semantic group graph link failed: group=%s media=%s",
-                    group_id, file_id, exc_info=True,
-                )
-        for file_id, additions in links_by_file.items():
-            current = payloads.get(file_id, {})
-            old_groups = current.get("groups")
-            if not isinstance(old_groups, list):
-                old_groups = []
-            by_id = {
-                str(item.get("id")): dict(item)
-                for item in old_groups if isinstance(item, dict) and item.get("id") is not None
-            }
-            for item in additions:
-                by_id[item["id"]] = item
-            merged = list(by_id.values())
-            try:
-                self.vectors.update_payload(file_id, {
-                    "groups": merged,
-                    "group_names": [item.get("name", "") for item in merged],
-                    "ai_groups": [item.get("name", "") for item in merged if item.get("kind") == "semantic"],
+                matched_pairs = []
+                for file_id, vector in point_vectors.items():
+                    for group_id, (group_vector, group) in group_vectors.items():
+                        if len(vector) != len(group_vector):
+                            continue
+                        score = sum(left * right for left, right in zip(vector, group_vector))
+                        pair = (file_id, group_id)
+                        if score < group["threshold"] or pair in existing_pairs:
+                            continue
+                        db.add(GroupFile(group_id=group_id, file_id=file_id, source="semantic"))
+                        existing_pairs.add(pair)
+                        matched_pairs.append((file_id, group_id, group["name"]))
+                db.commit()
+
+            additions_by_file = {}
+            for file_id, group_id, group_name in matched_pairs:
+                additions_by_file.setdefault(file_id, []).append({
+                    "id": str(group_id),
+                    "name": group_name,
+                    "kind": "semantic",
                 })
-            except Exception:
-                logger.debug("Post-stage-8 semantic group Qdrant payload update failed: media=%s", file_id, exc_info=True)
+                try:
+                    self.graph.add_group_link(str(file_id), str(group_id), group_name)
+                except Exception:
+                    logger.debug(
+                        "Post-stage-8 semantic group graph link failed: group=%s media=%s",
+                        group_id,
+                        file_id,
+                        exc_info=True,
+                    )
 
-        return {"matched": len(matched_pairs), "files": len(point_vectors), "groups": len(group_vectors)}
+            for file_id, additions in additions_by_file.items():
+                old_groups = payloads.get(file_id, {}).get("groups")
+                if not isinstance(old_groups, list):
+                    old_groups = []
+                by_id = {
+                    str(item.get("id")): dict(item)
+                    for item in old_groups
+                    if isinstance(item, dict) and item.get("id") is not None
+                }
+                for item in additions:
+                    by_id[item["id"]] = item
+                merged = list(by_id.values())
+                try:
+                    self.vectors.update_payload(file_id, {
+                        "groups": merged,
+                        "group_names": [item.get("name", "") for item in merged],
+                        "ai_groups": [
+                            item.get("name", "")
+                            for item in merged
+                            if item.get("kind") == "semantic"
+                        ],
+                    })
+                except Exception:
+                    logger.debug(
+                        "Post-stage-8 semantic group Qdrant payload update failed: media=%s",
+                        file_id,
+                        exc_info=True,
+                    )
+
+            matched_total += len(matched_pairs)
+
+        return {
+            "matched": matched_total,
+            "files": files_with_vectors,
+            "groups": len(group_vectors),
+        }
 
     async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True,end_stage=7):
         """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
