@@ -372,8 +372,11 @@ class FaceWorker:
                 if (
                     scan_job is not None
                     and scan_job.status == "completed"
-                    and (stage_record is None or stage_record.status != "completed")
+                    and (stage_record is None or stage_record.status not in {"completed", "failed"})
                 ):
+                    # Only migrate legacy successful YuNet runs whose stage-8
+                    # history is missing/incomplete. A durable failure is terminal
+                    # and must never be converted back into pending face regions.
                     legacy_media_ids.append(media_id)
 
             # Migrate legacy completed detections in one query per batch, not
@@ -708,25 +711,34 @@ class FaceWorker:
         self.running = True
         logger.info("[SYSTEM_EVENT] Stage 8 face-worker started.")
         try:
-            recovery = await asyncio.to_thread(self._recover_interrupted_scan_jobs)
-            if recovery["recovered"] or recovery["failed"]:
-                logger.warning(
-                    "[SYSTEM_EVENT] Stage 8 startup recovery: requeued=%s failed=%s.",
-                    recovery["recovered"], recovery["failed"],
-                )
-            if settings.enable_face_detection:
-                model_status = await asyncio.to_thread(face_models_status)
-                if not model_status.get("ready"):
-                    missing = [
-                        str(item.get("filename") or key)
-                        for key, item in (model_status.get("models") or {}).items()
-                        if not item.get("installed")
-                    ]
+            try:
+                recovery = await asyncio.to_thread(self._recover_interrupted_scan_jobs)
+                if recovery["recovered"] or recovery["failed"]:
                     logger.warning(
-                        "Stage 8 model preflight: YuNet/SFace weights are not verified; "
-                        "the worker will attempt the managed local download. Missing: %s",
-                        ", ".join(missing) or "unknown",
+                        "[SYSTEM_EVENT] Stage 8 startup recovery: requeued=%s failed=%s.",
+                        recovery["recovered"], recovery["failed"],
                     )
+            except Exception:
+                logger.exception("Stage 8 startup recovery failed; the worker will still enter its recovery loop.")
+
+            if settings.enable_face_detection:
+                try:
+                    model_status = await asyncio.to_thread(face_models_status)
+                    if model_status.get("ready"):
+                        logger.info("[SYSTEM_EVENT] YuNet/SFace model files are verified and ready.")
+                    else:
+                        missing = [
+                            str(item.get("filename") or key)
+                            for key, item in (model_status.get("models") or {}).items()
+                            if not item.get("installed")
+                        ]
+                        logger.warning(
+                            "Stage 8 model preflight: YuNet/SFace weights are not verified; "
+                            "the worker will attempt the managed local download. Missing: %s",
+                            ", ".join(missing) or "unknown",
+                        )
+                except Exception:
+                    logger.exception("Stage 8 model preflight failed; the worker will still process and record the per-file error.")
             while not self._stop:
                 try:
                     if self.paused or not settings.enable_face_detection:
