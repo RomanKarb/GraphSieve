@@ -2099,11 +2099,6 @@ class FaceWorker:
                     "thumbnail": str(region.thumbnail_path or ""),
                 })
 
-            centroids = {}
-            for profile in all_profiles:
-                vector = _normalized_centroid(profile)
-                if vector is not None:
-                    centroids[int(profile.id)] = vector
 
         data_root = resolve_data_path(settings.data_dir)
 
