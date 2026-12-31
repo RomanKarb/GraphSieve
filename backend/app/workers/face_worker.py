@@ -19,6 +19,7 @@ from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
+from app.services.face_stage import is_face_media_type, resolve_face_stage_status
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
     MANUAL_PROFILE_THRESHOLD,
@@ -526,15 +527,6 @@ class FaceWorker:
                     )
                 ) or 0)
 
-        scan_processing_ids = {file_id for file_id, state in scan_states.items() if state == "processing"}
-        scan_error_ids = {file_id for file_id, state in scan_states.items() if state == "error"}
-        scan_pending_ids = {file_id for file_id, state in scan_states.items() if state == "pending"}
-        scan_completed_ids = {file_id for file_id, state in scan_states.items() if state == "completed"}
-        missing_ids = set(ids) - set(scan_states)
-        errors_ids = scan_error_ids | error_file_ids
-        for file_id, error in scan_errors.items():
-            error_details.setdefault(file_id, error)
-
         # A detected face is not automatically an active file: only IDs in the
         # current SFace/Vision batch are "processing". The rest stay queued.
         active = self.current or {}
@@ -546,13 +538,22 @@ class FaceWorker:
         if active_file_id is not None and str(active_file_id).isdigit():
             active_vector_ids.add(int(active_file_id))
         active_vector_ids.intersection_update(set(ids))
-        processing_ids = scan_processing_ids | active_vector_ids
-        pending_ids = (
-            missing_ids
-            | scan_pending_ids
-            | (detected_file_ids - active_vector_ids)
-        ) - errors_ids
-        completed_ids = scan_completed_ids - detected_file_ids - errors_ids
+
+        statuses = {
+            file_id: resolve_face_stage_status(
+                scan_states.get(file_id),
+                has_detected_faces=file_id in detected_file_ids,
+                has_region_error=file_id in error_file_ids,
+                active_batch=file_id in active_vector_ids,
+            )
+            for file_id in ids
+        }
+        errors_ids = {file_id for file_id, state in statuses.items() if state == "failed"}
+        processing_ids = {file_id for file_id, state in statuses.items() if state == "processing"}
+        pending_ids = {file_id for file_id, state in statuses.items() if state == "pending"}
+        completed_ids = {file_id for file_id, state in statuses.items() if state == "completed"}
+        for file_id, error in scan_errors.items():
+            error_details.setdefault(file_id, error)
         return {
             "total": len(ids),
             "completed": len(completed_ids),
