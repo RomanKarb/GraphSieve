@@ -201,7 +201,7 @@ def ensure_yunet_model(
     if allow_download is None:
         allow_download = os.environ.get("CI", "").lower() not in {"1", "true", "yes"}
     if not allow_download:
-        raise RuntimeError("Модель YuNet не установлена; в CI/offline-режиме загрузка отключена.")
+        raise RuntimeError("Модель YuNet не установлена; CI/offline-режим запрещает загрузку весов.")
     with _model_lock:
         _model_progress.update({"status": "downloading", "progress": 0, "phase": "preparing", "current_model": "yunet", "downloaded_bytes": 0, "error": ""})
         try:
@@ -477,9 +477,17 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
             region.landmarks = detection["landmarks"]
             region.thumbnail_path = detection["thumbnail_path"]
             region.aligned_path = detection["aligned_path"]
-            region.aligned_crop = detection.get("aligned_crop")
+            new_aligned_crop = detection.get("aligned_crop")
+            crop_changed = bool(new_aligned_crop and new_aligned_crop != region.aligned_crop)
+            region.aligned_crop = new_aligned_crop
             region.detector_version = detection["detector_version"]
-            if not region.profile_id:
+            if crop_changed:
+                # Geometry/alignment changed: rebuild the 512D vector, but keep
+                # profile ownership and is_verified as a user anchor.
+                region.feature = None
+                region.feature_dim = 0
+                region.status = "detected"
+            elif not region.profile_id:
                 region.status = "detected"
             accepted_count += 1
         else:
