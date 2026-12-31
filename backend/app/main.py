@@ -17,7 +17,7 @@ from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
-from app.api.routes import router, _service_dir, _write_update_result, _UPDATE_APPLY_LOCK, _broadcast_update_installing
+from app.api.routes import router, _service_dir, _write_update_result, _UPDATE_APPLY_LOCK, _broadcast_update_installing, _reserve_update_status_channel, write_update_progress
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.api.mcp_routes import router as mcp_router
 from app.mcp_server import mcp as mcp_instance, sse_app as mcp_sse_app, streamable_http_app as mcp_streamable_http_app
@@ -466,6 +466,7 @@ async def _queue_automatic_update(manifest: dict, installed_version: str) -> boo
             return False
         attempt_id = f"{manifest['version']}-{time.time_ns()}"
         latest = str(manifest["version"])
+        status_ws = _reserve_update_status_channel()
         prepared = {
             **manifest,
             "attempt_id": attempt_id,
@@ -489,6 +490,21 @@ async def _queue_automatic_update(manifest: dict, installed_version: str) -> boo
             "rollback_pending": False,
             "rollback_offer": None,
         })
+        write_update_progress(service_dir, {
+            "attempt_id": attempt_id,
+            "status": "installing",
+            "version": latest,
+            "installed_version": installed_version,
+            "previous_version": installed_version,
+            "server_version": latest,
+            "phase": "queued",
+            "phase_label": "Подготовка автоматического обновления",
+            "message": "Обновление запланировано. Подключаю общий канал прогресса для всех устройств…",
+            "progress_percent": 1,
+            "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "status_ws_port": status_ws["port"],
+            "status_ws_token": status_ws["token"],
+        })
         _write_update_result({
             "status": "installing",
             "version": latest,
@@ -500,7 +516,9 @@ async def _queue_automatic_update(manifest: dict, installed_version: str) -> boo
             "started_at": time.time(),
             "message": f"Автоматическое обновление {installed_version} → {latest} принято к установке.",
         })
-        await _broadcast_update_installing(latest, prepared, attempt_id, "automatic")
+        await _broadcast_update_installing(
+            latest, prepared, attempt_id, "automatic", update_status_ws=status_ws
+        )
         try:
             with request_marker.open("x", encoding="ascii") as marker:
                 marker.write("requested\\n")
@@ -515,6 +533,13 @@ async def _queue_automatic_update(manifest: dict, installed_version: str) -> boo
                 "attempt_id": attempt_id,
                 "message": "Обновление уже было запрошено другим процессом.",
                 "completed_at": time.time(),
+            })
+            write_update_progress(service_dir, {
+                "attempt_id": attempt_id,
+                "status": "failed",
+                "phase": "request_rejected",
+                "phase_label": "Обновление не запущено",
+                "message": "Другой процесс уже запросил обновление.",
             })
             return False
         try:
