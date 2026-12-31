@@ -51,6 +51,25 @@ _backend_handler.setFormatter(logging.Formatter(
 ))
 _app_logger.addHandler(_backend_handler)
 
+# Capture warnings/errors from non-GraphSieve libraries (Uvicorn, asyncio,
+# SQLAlchemy and Python warnings) in the same backend log. App loggers are
+# intentionally non-propagating, so their records are not duplicated here.
+_root_logger = logging.getLogger()
+_root_logger.setLevel(min(_root_logger.level or logging.WARNING, logging.WARNING))
+for _handler in list(_root_logger.handlers):
+    if getattr(_handler, "_graphsieve_root_log_handler", False):
+        _root_logger.removeHandler(_handler)
+        _handler.close()
+_root_backend_handler = logging.FileHandler(_backend_log_path, mode="a", encoding="utf-8", delay=True)
+_root_backend_handler._graphsieve_root_log_handler = True
+_root_backend_handler.setLevel(logging.WARNING)
+_root_backend_handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+))
+_root_logger.addHandler(_root_backend_handler)
+logging.captureWarnings(True)
+
 DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 (DATA_DIR / 'thumbnails').mkdir(parents=True, exist_ok=True)
@@ -333,6 +352,7 @@ async def _publish_initialization(phase: str, title: str, detail: str, progress:
 @app.on_event('startup')
 async def startup():
     global update_monitor_task
+    _app_logger.info("[SYSTEM_EVENT] GraphSieve backend startup; data_dir=%s; service_dir=%s", DATA_DIR, _service_dir())
     hub.bind(asyncio.get_running_loop())
     await _publish_initialization("starting", "Запуск GraphSieve", "Подготавливаю локальный медиа-сервер…", 3)
     processor.bind_loop(asyncio.get_running_loop())
