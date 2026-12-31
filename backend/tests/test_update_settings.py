@@ -162,5 +162,85 @@ class ApplyUpdateGuardTests(unittest.TestCase):
             self.assertTrue((service / "update.request").exists())
 
 
+
+
+class UpdateProgressReconciliationTests(unittest.TestCase):
+    def _stale_progress(self, attempt_id="attempt-42"):
+        from datetime import datetime, timedelta, timezone
+        return {
+            "attempt_id": attempt_id,
+            "status": "rolling_back",
+            "phase": "rollback_health_check",
+            "phase_label": "Проверка отката",
+            "message": "Старый процесс отката",
+            "progress_percent": 98,
+            "updated_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        }
+
+    def test_abandoned_update_is_finalized_and_backup_path_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            service = root / ".runtime" / "service"
+            backup = root / ".runtime" / "updates" / "rollback-42"
+            service.mkdir(parents=True)
+            backup.mkdir(parents=True)
+            (root / "version.json").write_text(json.dumps({"version": "0.14.27"}), encoding="utf-8")
+            (service / "update-handoff.json").write_text(json.dumps({
+                "version": "0.15.33",
+                "attempt_id": "attempt-42",
+                "snapshot": {"previous_version": "0.14.27", "backup_dir": str(backup)},
+            }), encoding="utf-8")
+            progress = self._stale_progress()
+            with (
+                patch.object(routes, "_project_root", return_value=root),
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "_update_handoff_process_alive", return_value=False),
+                patch.object(routes, "_update_error_log", return_value=[]),
+            ):
+                finalized, result = routes._reconcile_orphaned_update_progress(progress, "0.14.27")
+
+            self.assertEqual(finalized["status"], "failed")
+            self.assertEqual(finalized["phase"], "orphaned_update")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_id"], "attempt-42")
+            self.assertEqual(result["rollback_backup"], str(backup))
+            stored_result = json.loads((service / "update-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored_result["status"], "failed")
+            stored_state = json.loads((service / "update-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored_state["last_attempt_id"], "attempt-42")
+            self.assertEqual(stored_state["last_update_status"], "failed")
+
+    def test_live_handoff_keeps_progress_active(self):
+        progress = self._stale_progress()
+        with (
+            patch.object(routes, "_service_dir", return_value=Path("unused")),
+            patch.object(routes, "_update_handoff_process_alive", return_value=True),
+        ):
+            returned, result = routes._reconcile_orphaned_update_progress(progress, "0.14.27")
+        self.assertEqual(returned["status"], "rolling_back")
+        self.assertIsNone(result)
+
+    def test_existing_terminal_result_wins_over_stale_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Path(tmp) / "service"
+            service.mkdir()
+            (service / "update-result.json").write_text(json.dumps({
+                "status": "rolled_back",
+                "attempt_id": "attempt-42",
+                "version": "0.15.33",
+                "installed_version": "0.14.27",
+                "message": "Откат успешно завершён",
+            }), encoding="utf-8")
+            with (
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "_update_handoff_process_alive", return_value=False),
+            ):
+                finalized, result = routes._reconcile_orphaned_update_progress(
+                    self._stale_progress(), "0.14.27"
+                )
+            self.assertEqual(finalized["status"], "rolled_back")
+            self.assertEqual(result["status"], "rolled_back")
+
+
 if __name__ == "__main__":
     unittest.main()
