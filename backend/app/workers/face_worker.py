@@ -799,50 +799,53 @@ class FaceWorker:
                 .order_by(FaceRegion.id)
                 .limit(BATCH_SIZE)
             ).all()
-            # Existing YuNet detections may be ready for SFace even though their
-            # FaceScanJob is already completed. Mark their durable stage record
-            # as processing before releasing the DB session.
-            for media_id in {int(row.file_id) for row in rows}:
-                latest_job_id = db.scalar(
-                    select(func.max(Job.id)).where(Job.file_id == media_id)
-                )
-                if not latest_job_id:
-                    continue
-                stage_record = db.scalar(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id == latest_job_id,
-                    ProcessingStageRecord.stage_index == 8,
-                ))
-                if stage_record:
-                    stage_record.stage_key = "face_ai"
-                    stage_record.status = "processing"
-                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
-                    stage_record.completed_at = None
-                    stage_record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
-            result = []
-            for row in rows:
-                media = db.get(MediaFile, row.file_id)
-                latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == row.file_id))
-                stage_record = db.scalar(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id == latest_job_id,
-                    ProcessingStageRecord.stage_index == 8,
-                )) if latest_job_id else None
-                stage_one = db.scalar(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id == latest_job_id,
-                    ProcessingStageRecord.stage_index == 1,
-                )) if latest_job_id else None
-                result.append({
-                    "id": row.id,
-                    "file_id": int(row.file_id),
-                    "name": media.name if media else "",
-                    "path": media.path if media else "",
-                    "media_type": media.media_type if media else "image",
-                    "size_bytes": int(media.size or 0) if media else 0,
-                    "duration": float(media.duration or 0) if media else 0,
-                    "file_started_at": stage_one.started_at.timestamp() if stage_one and stage_one.started_at else None,
-                    "stage_started_at": stage_record.started_at.timestamp() if stage_record and stage_record.started_at else None,
-                })
-            if rows:
-                db.commit()
+            if not rows:
+                return []
+
+            media_ids = sorted({int(row.file_id) for row in rows})
+            latest_jobs = db.execute(
+                select(Job.file_id, func.max(Job.id))
+                .where(Job.file_id.in_(media_ids))
+                .group_by(Job.file_id)
+            ).all()
+            job_id_by_media = {int(media_id): int(job_id) for media_id, job_id in latest_jobs}
+            latest_job_ids = list(job_id_by_media.values())
+            stage_records = db.scalars(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id.in_(latest_job_ids),
+                ProcessingStageRecord.stage_index == 8,
+            )).all() if latest_job_ids else []
+            stage_by_job = {int(record.job_id): record for record in stage_records}
+
+            # Update the stage journal in a batch rather than doing per-face queries.
+            for record in stage_records:
+                record.stage_key = "face_ai"
+                record.status = "processing"
+                record.started_at = record.started_at or datetime.utcnow()
+                record.completed_at = None
+                record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
+
+            # The dashboard needs timing details for only the first active file in
+            # this vectorization batch. All region IDs remain available to SFace.
+            first_file_id = int(rows[0].file_id)
+            first_media = db.get(MediaFile, first_file_id)
+            first_job_id = job_id_by_media.get(first_file_id)
+            first_stage = stage_by_job.get(first_job_id) if first_job_id else None
+            first_stage_one = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == first_job_id,
+                ProcessingStageRecord.stage_index == 1,
+            )) if first_job_id else None
+
+            result = [{"id": row.id, "file_id": int(row.file_id)} for row in rows]
+            result[0].update({
+                "name": first_media.name if first_media else "",
+                "path": first_media.path if first_media else "",
+                "media_type": first_media.media_type if first_media else "image",
+                "size_bytes": int(first_media.size or 0) if first_media else 0,
+                "duration": float(first_media.duration or 0) if first_media else 0,
+                "file_started_at": first_stage_one.started_at.timestamp() if first_stage_one and first_stage_one.started_at else None,
+                "stage_started_at": first_stage.started_at.timestamp() if first_stage and first_stage.started_at else None,
+            })
+            db.commit()
             return result
 
     def _vectorize_and_cluster(self, region_ids: list[int]):
