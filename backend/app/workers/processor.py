@@ -836,6 +836,22 @@ class Processor(ProcessingPipelineMixin):
                             disabled_db.commit()
                     self._last_archive_grouping_gate = gate_key
 
+                if stage_barrier is None and not stage9_failed:
+                    # Preserve a terminal album-stage failure across worker loop
+                    # iterations. The one-shot gate prevents repeated Ollama calls,
+                    # but must never turn a failed final stage into a false success.
+                    with SessionLocal() as failed_album_db:
+                        for grouping_scope in grouping_scopes:
+                            failed_state = failed_album_db.get(
+                                ArchiveGroupingState,
+                                archive_grouping_scope_key(grouping_scope),
+                            )
+                            if failed_state and str(failed_state.status or "") == "failed":
+                                stage9_failed.append({
+                                    "catalog_id": grouping_scope,
+                                    "error": str(failed_state.error or "Генерация ИИ-альбомов завершилась ошибкой."),
+                                })
+
                 if stage_barrier is None:
                     if stage9_failed:
                         self.current = {
