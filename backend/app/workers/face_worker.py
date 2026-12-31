@@ -824,8 +824,11 @@ class FaceWorker:
                 if int(profile.id) in profiles_by_id
             ]
 
+            # Review only crops produced/vectorized in this worker batch. Do not
+            # materialize every FaceRegion in a 100k-media archive just to choose samples.
             sample_rows = db.scalars(
                 select(FaceRegion).where(
+                    FaceRegion.id.in_(ids),
                     FaceRegion.profile_id.in_(list(profiles_by_id)),
                     FaceRegion.status == "clustered",
                     FaceRegion.aligned_path.is_not(None),
@@ -1031,7 +1034,8 @@ class FaceWorker:
                         FaceRegion.status == "clustered",
                         FaceRegion.aligned_path.is_not(None),
                         FaceRegion.is_verified.is_(False),
-                    ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc())
+                    ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+                    .limit(8)
                 ).all()
                 left_samples = [row for row in rows if int(row.profile_id or 0) == left_id][:2]
                 right_samples = [row for row in rows if int(row.profile_id or 0) == right_id][:2]
