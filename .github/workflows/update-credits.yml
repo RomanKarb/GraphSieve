@@ -1,0 +1,32 @@
+name: Update README Credits
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'credits.json'
+
+permissions:
+  contents: write
+
+jobs:
+  update-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate credits block
+        run: python .github/scripts/update_credits.py
+
+      - name: Commit updated README
+        run: |
+          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add README.md
+          git diff --quiet && git diff --staged --quiet || git commit -m "docs: update sponsors and team in README"
+          git push
