@@ -4431,7 +4431,26 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         except Exception:
             pass
 
-    # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and Qdrant all vote.
+    # Cross-modal retrieval: the multilingual text tower searches the visual Qdrant
+    # collection in parallel with text embeddings and lexical candidates.
+    visual_scores={}
+    visual_error=""
+    visual_enabled=False
+    if settings.enable_siglip and search_mode != "strict":
+        try:
+            from app.services.siglip import siglip_encoder
+            visual_query_vector=await asyncio.to_thread(siglip_encoder.text_vector,core[:512])
+            visual_points=processor.vectors.search_visual(visual_query_vector,limit=240)
+            visual_scores={
+                int(point.id):float(getattr(point,'score',0) or 0)
+                for point in visual_points
+                if str(point.id).isdigit()
+            }
+            visual_enabled=True
+        except Exception as exc:
+            visual_error=f"{type(exc).__name__}: {exc}"
+
+    # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and both vector spaces vote.
     score_map={}
     def add_ranked(rows,weight=1.0):
         for index,item in enumerate(rows):
@@ -4464,6 +4483,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     add_ranked(fts_rows_by_source["vision"],source_weights["vision"])
     add_ranked([item.id for item in vision_rows],source_weights["vision"] * 0.6)
     add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),source_weights["vision"])
+    add_ranked(sorted(visual_scores,key=visual_scores.get,reverse=True),1.25)
     graph_entity_ids=[]
     if search_mode != "strict":
         graph_entity_ids=processor.graph.search_media_by_entities(
@@ -4479,6 +4499,8 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     candidate_ids=set(score_map)
     if vector_scores:
         candidate_ids.update(vector_scores)
+    if visual_scores:
+        candidate_ids.update(visual_scores)
     if candidate_ids:
         rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
         found.update({f.id:f for f in rows})
@@ -4525,6 +4547,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         if state=='safe':
             row['graph_related']=media_item.id in graph_set
             row['semantic_score']=round(vector_scores.get(media_item.id,0.0),4)
+            row['visual_score']=round(visual_scores.get(media_item.id,0.0),4)
             segment=best_segments.get(media_item.id)
             if segment:
                 row['seek_to']=float(segment.start_seconds)
@@ -4539,6 +4562,8 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     return {
         "items":payload,"query":q,"query_core":core,
         "semantic_enabled":bool(vector_scores),"fts_enabled":_fts_has_results(fts_rows_by_source),
+        "visual_enabled":visual_enabled,"visual_count":len(visual_scores),
+        "visual_error":visual_error,
         "lexical_count":len(lexical),"vector_count":len(vector_scores),
         "graph_count":len(graph_ids),"transcript_count":len(best_segments),
         "search_tuning":{"mode":search_mode,"score_threshold":score_threshold,"weights":source_weights},
@@ -5081,6 +5106,18 @@ def create_backup(payload: dict):
 @router.get('/modules')
 def modules_status():
     return module_registry.scan()
+
+@router.get('/modules/siglip/status')
+def siglip_module_status(actor:User=Depends(require_user)):
+    from app.services.siglip import siglip_encoder
+    scan=module_registry.scan()
+    module=next((item for item in scan.get('modules',[]) if item.get('id')=='siglip'),{})
+    return {'module':module,'encoder':siglip_encoder.status(),'installation':module_registry.install_state.get('siglip',{})}
+
+@router.post('/modules/siglip/check', dependencies=[Depends(require_admin)])
+async def siglip_module_check():
+    from app.services.siglip import siglip_encoder
+    return await asyncio.to_thread(siglip_encoder.diagnose)
 
 @router.post('/modules/scan', dependencies=[Depends(require_admin)])
 def modules_scan():
