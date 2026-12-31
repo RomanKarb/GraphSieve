@@ -821,6 +821,34 @@ class LLMNormalizationAndRecoveryTests(unittest.TestCase):
         self.assertEqual(parsed["tags"], ["диалог", "люди"])
         self.assertIn(parsed["_parse_quality"], {"repaired", "regex", "partial"})
 
+    async def test_chat_recovery_uses_selected_chat_model_without_thinking(self):
+        service = object.__new__(OllamaService)
+        service.generate = AsyncMock(return_value=(
+            '{"description":"Вечерняя улица с автомобилями.",'
+            '"tags":["улица","вечер","автомобили"],"objects":["автомобиль"],'
+            '"adult_content":false,"adult_confidence":0}'
+        ))
+        with patch.object(settings, "chat_model", "qwen2.5:7b-repair"):
+            result = await service.repair_media_with_chat(
+                metadata={
+                    "file_id": 7,
+                    "file_name": "street.jpg",
+                    "path": "/archive/Trips/street.jpg",
+                    "folder": "Trips",
+                    "ocr_text": "STOP",
+                    "transcript": "",
+                },
+                raw_response='{"description":',
+                error="broken JSON",
+                fallback_description="Файл street.jpg из Trips.",
+            )
+        kwargs = service.generate.await_args.kwargs
+        self.assertEqual(service.generate.await_args.args[1], "qwen2.5:7b-repair")
+        self.assertFalse(kwargs["thinking_override"])
+        self.assertEqual(kwargs["options"]["num_ctx"], 8192)
+        self.assertTrue(result["_recovered_by_chat"])
+        self.assertEqual(result["description"], "Вечерняя улица с автомобилями.")
+
     def test_parser_degrades_plain_text_without_raising(self):
         parsed = OllamaService.parse_json("Уличная фотография с автомобилем и людьми.")
         self.assertIn("автомобилем", parsed["description"])
