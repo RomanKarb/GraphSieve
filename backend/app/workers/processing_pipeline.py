@@ -1675,9 +1675,18 @@ class ProcessingPipelineMixin:
             if settings.enable_face_detection and not skip_ocr:
                 video_faces = []
                 for frame_path, stamp in unique:
-                    detected, face_status, face_message = await asyncio.to_thread(
-                        detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
-                    )
+                    try:
+                        detected, face_status, face_message = await asyncio.to_thread(
+                            detect_faces_detailed, frame_path, media_id=file_id, frame_time=float(stamp)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception(
+                            "Face detector failed for one video frame; continuing: media_id=%s timestamp=%s",
+                            file_id, stamp,
+                        )
+                        continue
                     if face_status != "completed":
                         logger.warning(
                             "Face detection skipped for one video frame: media_id=%s timestamp=%s reason=%s",
@@ -1685,9 +1694,12 @@ class ProcessingPipelineMixin:
                         )
                         continue
                     video_faces.extend(detected)
-                with SessionLocal() as face_db:
-                    persist_face_detections(face_db, file_id, video_faces)
-                    face_db.commit()
+                try:
+                    with SessionLocal() as face_db:
+                        persist_face_detections(face_db, file_id, video_faces)
+                        face_db.commit()
+                except Exception:
+                    logger.exception("Could not persist optional video face results; retaining other evidence: media_id=%s", file_id)
 
             # Generate the same 512px WebP gallery poster used by still images.
             try:
@@ -1709,9 +1721,11 @@ class ProcessingPipelineMixin:
                 ocr_context=existing_ocr or ""
                 final_ocr_label="OCR сохранён на предыдущем запуске"
             else:
-                if settings.enable_ocr and not self._ocr_is_enabled():
-                    raise RuntimeError(
-                        "Этап 3/7 остановлен: OCR включён в настройках, но модуль Tesseract отключён или недоступен."
+                ocr_enabled = self._ocr_is_enabled()
+                if settings.enable_ocr and not ocr_enabled:
+                    logger.warning(
+                        "Video OCR is configured but its runtime module is unavailable; continuing with Vision/Whisper: media_id=%s",
+                        file_id,
                     )
                 if job_id is not None:
                     with SessionLocal() as stage_db:
@@ -1720,7 +1734,7 @@ class ProcessingPipelineMixin:
                             label="OCR — распознавание текста в кадрах" if self._ocr_is_enabled() else "Кадры извлечены; OCR отключён"
                             self._stage(stage_db,job_id,stage_media,'ocr',38,stage_label=label)
                 ocr_failures=[]
-                if self._ocr_is_enabled():
+                if ocr_enabled:
                     for frame_path,stamp in unique:
                         await self._pause_checkpoint()
                         try:
@@ -1742,7 +1756,10 @@ class ProcessingPipelineMixin:
                         else "Кадры извлечены; OCR завершён, текст не обнаружен"
                     )
                 else:
-                    final_ocr_label = "Кадры извлечены; OCR отключён"
+                    final_ocr_label = (
+                        "Кадры извлечены; OCR пропущен — модуль недоступен"
+                        if settings.enable_ocr else "Кадры извлечены; OCR отключён"
+                    )
                 ocr_context='\n'.join(ocr_parts)
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
