@@ -441,7 +441,13 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             self.assertEqual(marker["status"], "rolled_back")
             self.assertEqual(marker["installed_version"], "0.14.25")
             self.assertEqual(len(list(service_dir.glob("rollback-repair.recovered-*.json"))), 1)
-            self.assertTrue(backup.is_dir())
+            last_good = updates_dir / "last-known-good"
+            self.assertTrue(last_good.is_dir())
+            self.assertFalse(backup.exists())
+            recovery = json.loads((last_good / "recovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(recovery["status"], "rolled_back")
+            self.assertEqual(recovery["installed_version"], "0.14.25")
+            self.assertEqual(recovery["attempt_id"], "legacy-attempt")
 
 
     def test_manual_repair_refuses_to_touch_files_while_backend_is_orphaned(self):
