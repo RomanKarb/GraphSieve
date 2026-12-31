@@ -675,7 +675,7 @@ class OllamaService:
         }
         requested_thinking = (
             False
-            if thinking_role in {"vision", "grouping"}
+            if thinking_role in {"vision", "grouping", "summarization"}
             else (
                 bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
                 if thinking_override is None else bool(thinking_override)
@@ -688,7 +688,7 @@ class OllamaService:
         if thinking_role == "vision":
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
-        if thinking_role in {"vision", "grouping"}:
+        if thinking_role in {"vision", "grouping", "summarization"}:
             keep_alive = -1
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
@@ -946,6 +946,9 @@ class OllamaService:
                     elif thinking_role == "grouping":
                         default_tokens = 760
                         max_tokens = 800
+                    elif thinking_role == "summarization":
+                        default_tokens = 700
+                        max_tokens = 800
                     else:
                         default_tokens = 512
                         max_tokens = 4096
@@ -978,6 +981,13 @@ class OllamaService:
                             "/no_think\n"
                             "Пиши названия, описания и ключевые слова групп строго на русском языке. "
                             "Верни только валидный JSON без пояснений."
+                        )
+                    elif thinking_role == "summarization":
+                        system_prompt = (
+                            "/no_think"
+                            "Составляй итоговую сводку строго на русском языке. "
+                            "Не добавляй сведения, которых нет во входных материалах. "
+                            "Верни только формат ответа, который запрошен в задании."
                         )
                     elif not thinking:
                         system_prompt = "/no_think"
