@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Shared, deterministic rules for the separate facial-analysis stage."""
+
+FACE_MEDIA_TYPES = frozenset({"image", "video"})
+
+
+def is_face_media_type(media_type: object) -> bool:
+    """Stage 8 only accepts still images and video; audio never enters its queue."""
+    return str(media_type or "").strip().lower() in FACE_MEDIA_TYPES
+
+
+def resolve_face_stage_status(
+    scan_status: object,
+    *,
+    has_detected_faces: bool = False,
+    has_region_error: bool = False,
+    active_batch: bool = False,
+) -> str:
+    """Resolve the user-visible file state, prioritizing errors and the live batch."""
+    state = str(scan_status or "").strip().lower()
+    if state == "error" or has_region_error:
+        return "failed"
+    if state == "processing" or active_batch:
+        return "processing"
+    if has_detected_faces:
+        # YuNet finished, but SFace has not picked this file up yet.
+        return "pending"
+    if state == "completed":
+        return "completed"
+    return "pending"
