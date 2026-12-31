@@ -155,12 +155,13 @@ def perceptual_duplicate_groups(
         if size[root] > 1:
             components[root].append(index)
 
+    scores_by_root: dict[int, list[float]] = defaultdict(list)
+    for (left, right), score in scores.items():
+        scores_by_root[find(left)].append(score)
+
     groups = []
-    for members in components.values():
-        pair_scores = [
-            score for (left, right), score in scores.items()
-            if left in members and right in members
-        ]
+    for root, members in components.items():
+        pair_scores = scores_by_root.get(root, [])
         if not pair_scores:
             continue
         media_items = [rows[index][0] for index in members]
