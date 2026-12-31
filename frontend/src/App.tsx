@@ -572,7 +572,7 @@ function SearchPage({query,setQuery}:any){
   const [options,setOptions]=useState({visualAi:true,audioAi:true,siglip:true,phash:false});
   const fileInputRef=useRef<HTMLInputElement|null>(null);
   const sampleType=sample?(sample.type.startsWith('image/')?'image':sample.type.startsWith('video/')?'video':sample.type.startsWith('audio/')?'audio':/\.(jpe?g|png|webp|bmp|gif|tiff?|heic|cr2|cr3|nef|arw|dng|orf|rw2|raf|pef|srw)$/i.test(sample.name)?'image':/\.(mp4|mov|mkv|avi|webm|m4v|3gp|mts|m2ts)$/i.test(sample.name)?'video':/\.(mp3|wav|flac|ogg|opus|m4a|aac|wma|aiff)$/i.test(sample.name)?'audio':'unknown'):null;
-  const chooseSample=(file?:File|null)=>{if(!file)return;setSample(file);setFileResults([]);setFileAnalysis(null);setFileNotice('');};
+  const chooseSample=(file?:File|null)=>{if(!file)return;setSample(file);setFileResults([]);setFileAnalysis(null);setFileNotice('');if(fileInputRef.current)fileInputRef.current.value='';};
   const run=async()=>{if(query.trim().length<2)return;setBusy(true);setNotice('');try{const r=await api.search(query);setItems(r.items||[]);setSemantic(!!r.semantic_enabled||!!r.visual_enabled);setVisualCount(Number(r.visual_count||0));setNotice(r.visual_error?String('SigLIP недоступен: '+r.visual_error):String(r.message||''))}catch(e:any){setItems([]);setNotice(String(e?.message||'Не удалось выполнить поиск.'))}finally{setBusy(false)}};
   const runFile=async()=>{
     if(!sample){setFileNotice('Сначала выбери фото, видео или аудио.');return}
