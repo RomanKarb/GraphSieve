@@ -229,6 +229,24 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     handoff_file = service_dir / "update-handoff.json"
 
     # Never overwrite files while the supervisor or its watchdog is still running.
+
+    # A previous supervisor may have exited while leaving one child orphaned.
+    # Refuse to restore over files that an old backend or Node process may still use.
+    try:
+        runtime_state = json.loads((service_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        runtime_state = {}
+    for field, process_name in (("backend_pid", "backend"), ("frontend_pid", "frontend")):
+        try:
+            child_pid = int(runtime_state.get(field) or 0)
+        except (TypeError, ValueError):
+            child_pid = 0
+        if child_pid > 0 and process_alive(child_pid):
+            raise RuntimeError(
+                f"Старый процесс {process_name} (PID {child_pid}) ещё работает. "
+                "Полностью закрой GraphSieve и повтори команду."
+            )
+
     for pid_name in ("manager.pid", "watchdog.pid"):
         pid_file = service_dir / pid_name
         if pid_file.is_file():
