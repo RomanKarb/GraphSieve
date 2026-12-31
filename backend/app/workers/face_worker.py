@@ -60,6 +60,7 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
 
 
 def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
+    """Rebuild a 512D weighted profile centroid and its unique-frame passerby flag."""
     regions = db.scalars(
         select(FaceRegion).where(
             FaceRegion.profile_id == profile.id,
@@ -75,6 +76,7 @@ def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
     if not weighted:
         profile.centroid = None
         profile.is_single = True
+        profile.is_single_passerby = True
         profile.updated_at = datetime.utcnow()
         return None
     average = np.average(
@@ -85,10 +87,16 @@ def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
     norm = float(np.linalg.norm(average))
     centroid = (average / norm).astype(np.float32) if norm > 1e-12 else None
     profile.centroid = centroid.tobytes() if centroid is not None else None
-    _face_count, media_count = _profile_count(db, profile.id)
-    profile.is_single = media_count <= 1
+    unique_frames = {
+        (int(region.file_id), -1 if region.frame_time is None else int(round(float(region.frame_time) * 1000)))
+        for region in regions
+    }
+    is_passerby = len(unique_frames) == 1
+    profile.is_single_passerby = is_passerby
+    profile.is_single = is_passerby
     for region in regions:
-        region.is_single = profile.is_single
+        region.is_single = is_passerby
+        region.is_single_passerby = is_passerby
     profile.updated_at = datetime.utcnow()
     return centroid
 
@@ -1448,116 +1456,301 @@ class FaceWorker:
             return self._vectorize_and_cluster_locked(region_ids)
 
     def _vectorize_and_cluster_locked(self, region_ids: list[int]):
+        """Vectorize the current batch, then deterministically re-cluster the entire face archive."""
+        from app.services.face_adaface import extract_embeddings
+
+        requested_ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        if not requested_ids:
+            return []
         vectors: dict[int, np.ndarray] = {}
         errors: dict[int, str] = {}
         with SessionLocal() as db:
-            rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(region_ids))).all()
-            snapshots = [(row.id, row.aligned_path, row.feature) for row in rows]
+            rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(requested_ids))).all()
+            snapshots = [
+                (int(row.id), row.aligned_crop, row.aligned_path, row.feature)
+                for row in rows
+            ]
 
-        for region_id, aligned_path, stored_feature in snapshots:
-            if stored_feature:
-                vector = feature_from_blob(stored_feature)
-                if vector is not None:
-                    vectors[region_id] = vector
-                    continue
+        pending_ids = []
+        pending_crops = []
+        for region_id, crop_blob, aligned_path, stored_feature in snapshots:
+            cached = feature_from_blob(stored_feature)
+            if cached is not None:
+                vectors[region_id] = cached
+                continue
             try:
-                if not aligned_path:
-                    raise RuntimeError("Не найден выровненный кроп лица.")
-                full_path = resolve_data_path(settings.data_dir) / Path(aligned_path)
-                vectors[region_id] = extract_embedding(full_path)
+                crop = crop_blob
+                if not crop:
+                    if not aligned_path:
+                        raise RuntimeError("Не найден кэш выровненного кропа лица 112×112.")
+                    crop_path = (resolve_data_path(settings.data_dir) / Path(aligned_path)).resolve()
+                    data_root = resolve_data_path(settings.data_dir).resolve()
+                    crop_path.relative_to(data_root)
+                    if not crop_path.is_file():
+                        raise RuntimeError("Файл-кэш выровненного лица отсутствует.")
+                    crop = crop_path.read_bytes()
+                pending_ids.append(region_id)
+                pending_crops.append(crop)
             except Exception as exc:
                 errors[region_id] = str(exc)
 
+        # Batch inference is preferred; a corrupt crop is isolated and does not
+        # fail otherwise healthy regions in the same worker batch.
+        for offset in range(0, len(pending_crops), 32):
+            crop_batch = pending_crops[offset:offset + 32]
+            id_batch = pending_ids[offset:offset + 32]
+            try:
+                batch_vectors = extract_embeddings(crop_batch)
+                for region_id, vector in zip(id_batch, batch_vectors):
+                    vectors[region_id] = vector
+            except Exception as batch_error:
+                logger.warning("AdaFace batch decode/inference failed; isolating individual crops: %s", batch_error)
+                for region_id, crop in zip(id_batch, crop_batch):
+                    try:
+                        vectors[region_id] = extract_embeddings([crop])[0]
+                    except Exception as exc:
+                        errors[region_id] = str(exc)
+
         with SessionLocal() as db:
-            rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(region_ids))).all()
-            by_id = {row.id: row for row in rows}
+            rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(requested_ids))).all()
+            by_id = {int(row.id): row for row in rows}
             for region_id, vector in vectors.items():
                 row = by_id.get(region_id)
-                if row and row.status == "detected":
+                if row:
                     row.feature = feature_to_blob(vector)
+                    row.feature_dim = 512
+                    row.error = ""
             for region_id, error in errors.items():
                 row = by_id.get(region_id)
                 if row:
                     row.status = "error"
                     row.error = error[:1000]
-            db.flush()
+            db.commit()
 
-            candidates = [
-                (by_id[region_id], vectors[region_id])
-                for region_id in vectors
-                if region_id in by_id and by_id[region_id].status == "detected"
-            ]
-            if not candidates:
+        self._set_stage8_phase("clustering", "Глобальная кластеризация HDBSCAN", 0)
+
+        with SessionLocal() as db:
+            # Include every valid embedding from every completed/partial scan.
+            # Old 128D SFace blobs are rejected by feature_from_blob and lazily rebuilt.
+            all_rows = db.scalars(
+                select(FaceRegion).where(
+                    FaceRegion.status.in_(("detected", "clustered")),
+                    FaceRegion.feature.is_not(None),
+                ).order_by(FaceRegion.id)
+            ).all()
+            valid_rows = []
+            valid_vectors = []
+            for row in all_rows:
+                vector = feature_from_blob(row.feature)
+                if vector is None:
+                    if row.status == "clustered":
+                        row.status = "detected"
+                    continue
+                row.feature_dim = 512
+                valid_rows.append(row)
+                valid_vectors.append(vector)
+
+            if not valid_rows:
                 db.commit()
                 return []
 
             profiles = db.scalars(select(FaceProfile).order_by(FaceProfile.id)).all()
-            profile_centroids = {}
-            for profile in profiles:
-                centroid = _normalized_centroid(profile)
-                if centroid is None:
-                    centroid = recompute_profile_centroid(db, profile)
-                if centroid is not None:
-                    profile_centroids[profile.id] = (profile, centroid)
+            profiles_by_id = {int(profile.id): profile for profile in profiles}
+            verified_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceRegion.profile_id).where(
+                        FaceRegion.profile_id.is_not(None),
+                        FaceRegion.is_verified.is_(True),
+                    ).distinct()
+                ).all()
+            }
+            anchor_profile_ids = {
+                profile_id for profile_id, profile in profiles_by_id.items()
+                if profile.manual_name or profile_id in verified_profile_ids
+            }
 
-            unmatched = []
-            for region, vector in candidates:
+            # User-confirmed regions and every region in a renamed profile are
+            # immutable anchors. New observations may join them, but clustering
+            # never moves or renames the anchor examples themselves.
+            anchor_rows = [
+                row for row in valid_rows
+                if row.is_verified or int(row.profile_id or 0) in anchor_profile_ids
+            ]
+            movable_rows = [
+                row for row in valid_rows
+                if not row.is_verified and int(row.profile_id or 0) not in anchor_profile_ids
+            ]
+            all_vectors_by_id = {
+                int(row.id): vector for row, vector in zip(valid_rows, valid_vectors)
+            }
+
+            anchor_centroids = {}
+            for profile_id in sorted(anchor_profile_ids):
+                profile = profiles_by_id.get(profile_id)
+                if profile is None:
+                    continue
+                centroid = recompute_profile_centroid(db, profile)
+                if centroid is not None:
+                    anchor_centroids[profile_id] = (profile, centroid)
+
+            # Attach high-confidence candidates to locked people first. Ambiguous
+            # cases stay in the global density pass instead of being forced.
+            unassigned_rows = []
+            changed_profile_ids = set(anchor_profile_ids)
+            for row in movable_rows:
+                vector = all_vectors_by_id[int(row.id)]
                 scored = []
-                for profile_id, (profile, centroid) in profile_centroids.items():
-                    try:
-                        score = cosine_similarity(vector, centroid)
-                    except Exception:
-                        score = float(np.dot(vector, centroid))
-                    threshold = MANUAL_PROFILE_THRESHOLD if profile.manual_name else AUTOMATIC_PROFILE_THRESHOLD
-                    scored.append((score, threshold, profile_id))
+                for profile_id, (profile, centroid) in anchor_centroids.items():
+                    similarity = float(np.dot(vector, centroid))
+                    threshold = 0.48 if profile.manual_name else 0.52
+                    scored.append((similarity, threshold, profile_id))
                 scored.sort(reverse=True)
                 if scored:
                     best_score, threshold, best_id = scored[0]
                     margin = best_score - (scored[1][0] if len(scored) > 1 else -1.0)
-                    if best_score >= threshold and margin >= 0.025:
-                        region.profile_id = best_id
-                        region.status = "clustered"
-                        region.is_single = False
-                        region.error = ""
+                    if best_score >= threshold and margin >= 0.035:
+                        row.profile_id = best_id
+                        row.status = "clustered"
+                        row.error = ""
+                        changed_profile_ids.add(best_id)
                         continue
-                unmatched.append((region, vector))
+                unassigned_rows.append(row)
 
-            # Batch-level density grouping: compare each pending face with the
-            # running centroid of newly formed groups. This is equivalent to a
-            # conservative online cosine-DBSCAN pass and avoids a new profile
-            # for every frame of the same person in a short batch.
-            new_clusters: list[dict] = []
-            for region, vector in unmatched:
-                best_cluster = None
-                best_score = -1.0
-                for cluster in new_clusters:
-                    score = float(np.dot(vector, cluster["centroid"]))
-                    if score > best_score:
-                        best_score, best_cluster = score, cluster
-                if best_cluster is not None and best_score >= AUTOMATIC_PROFILE_THRESHOLD:
-                    best_cluster["members"].append((region, vector))
-                    all_vectors = [item[1] for item in best_cluster["members"]]
-                    centroid = np.mean(np.stack(all_vectors), axis=0)
-                    best_cluster["centroid"] = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+            self._set_stage8_phase("clustering", "Глобальная кластеризация всех 512D-векторов", 35)
+            clusters: list[list[FaceRegion]] = []
+            if len(unassigned_rows) == 1:
+                clusters = [unassigned_rows]
+            elif len(unassigned_rows) > 1:
+                matrix = np.stack([all_vectors_by_id[int(row.id)] for row in unassigned_rows]).astype(np.float32)
+                labels = None
+                try:
+                    import hdbscan
+                    clusterer = hdbscan.HDBSCAN(
+                        min_cluster_size=2,
+                        min_samples=1,
+                        metric="euclidean",
+                        cluster_selection_method="eom",
+                        approx_min_span_tree=True,
+                        core_dist_n_jobs=1,
+                    )
+                    labels = clusterer.fit_predict(matrix)
+                except ImportError:
+                    try:
+                        from sklearn.cluster import AgglomerativeClustering
+                        labels = AgglomerativeClustering(
+                            n_clusters=None,
+                            metric="cosine",
+                            linkage="average",
+                            distance_threshold=0.48,
+                        ).fit_predict(matrix)
+                    except ImportError:
+                        # Dependency-free fallback for minimal/offline installs.
+                        # It is conservative and deterministic; HDBSCAN is used when
+                        # the optional advanced dependency is installed.
+                        groups: list[dict] = []
+                        for row, vector in zip(unassigned_rows, matrix):
+                            best = None
+                            best_score = -1.0
+                            for group in groups:
+                                score = float(np.dot(vector, group["centroid"]))
+                                if score > best_score:
+                                    best, best_score = group, score
+                            if best is not None and best_score >= 0.52:
+                                best["members"].append(row)
+                                avg = np.mean([all_vectors_by_id[int(member.id)] for member in best["members"]], axis=0)
+                                best["centroid"] = avg / max(float(np.linalg.norm(avg)), 1e-12)
+                            else:
+                                groups.append({"members": [row], "centroid": vector})
+                        clusters = [group["members"] for group in groups]
+                if labels is not None:
+                    grouped_labels: dict[int, list[FaceRegion]] = {}
+                    for row, label in zip(unassigned_rows, labels):
+                        label = int(label)
+                        if label < 0:
+                            # HDBSCAN noise is retained as individual people;
+                            # singleton observations are not silently discarded.
+                            clusters.append([row])
+                        else:
+                            grouped_labels.setdefault(label, []).append(row)
+                    clusters.extend(grouped_labels.values())
+
+            # Reuse automatic profile IDs by maximum prior membership overlap.
+            # This keeps card identity stable across idempotent global rebuilds.
+            old_members: dict[int, set[int]] = {}
+            for row in valid_rows:
+                old_profile_id = int(row.profile_id or 0)
+                if old_profile_id and old_profile_id not in anchor_profile_ids:
+                    old_members.setdefault(old_profile_id, set()).add(int(row.id))
+            reusable_profiles = {
+                profile_id: profile for profile_id, profile in profiles_by_id.items()
+                if profile_id not in anchor_profile_ids and not profile.manual_name
+            }
+            used_profile_ids = set()
+            clusters.sort(key=lambda group: min(int(row.id) for row in group))
+            total_clusters = max(1, len(clusters))
+            for cluster_index, members in enumerate(clusters):
+                member_ids = {int(row.id) for row in members}
+                overlap_candidates = [
+                    (len(member_ids & prior_ids), profile_id)
+                    for profile_id, prior_ids in old_members.items()
+                    if profile_id in reusable_profiles and profile_id not in used_profile_ids
+                ]
+                overlap_candidates.sort(key=lambda item: (-item[0], item[1]))
+                if overlap_candidates and overlap_candidates[0][0] > 0:
+                    profile_id = overlap_candidates[0][1]
+                    profile = reusable_profiles[profile_id]
                 else:
-                    new_clusters.append({"members": [(region, vector)], "centroid": vector})
+                    profile = create_face_profile(db)
+                    profile_id = int(profile.id)
+                    reusable_profiles[profile_id] = profile
+                used_profile_ids.add(profile_id)
+                changed_profile_ids.add(profile_id)
+                for row in members:
+                    row.profile_id = profile_id
+                    row.status = "clustered"
+                    row.error = ""
+                    row.is_single = len(members) == 1
+                    row.is_single_passerby = len(members) == 1
+                self._set_stage8_phase(
+                    "profile_assembly",
+                    "Сборка и стабилизация профилей людей",
+                    35 + int(55 * (cluster_index + 1) / total_clusters),
+                )
 
-            for cluster in new_clusters:
-                profile = create_face_profile(db)
-                for region, _vector in cluster["members"]:
-                    region.profile_id = profile.id
-                    region.status = "clustered"
-                    region.is_single = False
-                    region.error = ""
-                recompute_profile_centroid(db, profile)
-
-            changed_ids = {region.profile_id for region, _vector in candidates if region.profile_id}
-            for profile_id in changed_ids:
+            # Anchors remain assigned to their original profile. Recompute all
+            # touched centroids and exact unique-frame passerby state in one commit.
+            touched_ids = set(changed_profile_ids)
+            for profile_id in sorted(touched_ids):
                 profile = db.get(FaceProfile, profile_id)
-                if profile:
+                if profile is not None:
                     recompute_profile_centroid(db, profile)
+
+            # Delete only empty automatic profiles. Renamed profiles are retained
+            # even if temporarily empty (e.g. while legacy crops are being re-embedded).
+            for profile_id, profile in list(profiles_by_id.items()):
+                if profile.manual_name or profile_id in anchor_profile_ids:
+                    continue
+                remaining = db.scalar(
+                    select(FaceRegion.id).where(
+                        FaceRegion.profile_id == profile_id,
+                        FaceRegion.status == "clustered",
+                    ).limit(1)
+                )
+                if remaining is None:
+                    db.delete(profile)
+
             db.commit()
-            return sorted(int(value) for value in changed_ids)
+            self._set_stage8_phase("profile_assembly", "Профили обновлены", 100)
+            return sorted(touched_ids)
+
+    def _set_stage8_phase(self, phase: str, label: str, progress: int) -> None:
+        current = self.current or {}
+        self.current = {
+            **current,
+            "phase": phase,
+            "phase_label": label,
+            "phase_progress": max(0, min(100, int(progress))),
+        }
 
     async def _review_faces_with_vision(self, region_ids: list[int]) -> None:
         """Validate real-face crops and reconcile only borderline automatic profile pairs."""
