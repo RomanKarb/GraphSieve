@@ -645,6 +645,26 @@ export function Processing({status,notify,askConfirm,Empty}:any){
       <AlertCircle size={16}/>
       <div><b>{stageSummary.current.stage_label||'Ошибка Ollama'}</b><div style={{marginTop:4,overflowWrap:'anywhere'}}>{stageSummary.current.warning}</div></div>
      </div>}
+     {(()=>{
+      const faceStage=(stageSummary?.stages||[]).find((item:any)=>Number(item.index)===8);
+      if(!faceStage||faceStage.state==='skipped')return null;
+      const download=faceStage.model_download||{};
+      return <div className="hint-box" style={{marginBottom:14,alignItems:'flex-start',border:'1px solid rgba(232,121,50,.28)'}}>
+       <Activity size={16}/>
+       <div style={{minWidth:0}}>
+        <b>Face Worker · YuNet / SFace / Vision</b>
+        <div style={{display:'flex',gap:12,flexWrap:'wrap',marginTop:5,fontSize:11}}>
+         <span>Worker: <b>{faceStage.worker_running?'работает':'не запущен'}</b></span>
+         <span>Модели: <b>{faceStage.models_ready?'проверены':'не подтверждены'}</b></span>
+         {download.status==='downloading'&&<span>Загрузка моделей: <b>{download.progress??0}%</b></span>}
+         {download.status==='error'&&<span>Загрузка: <b>ошибка</b></span>}
+        </div>
+        {!!faceStage.worker_error&&<div style={{marginTop:6,overflowWrap:'anywhere',color:'var(--danger,#ef4444)'}}><b>Последняя ошибка worker:</b> {faceStage.worker_error}</div>}
+        {!!download.error&&<div style={{marginTop:5,overflowWrap:'anywhere'}}><b>Модели:</b> {download.error}</div>}
+        {faceStage.current?.stage_label&&<div style={{marginTop:5,color:'var(--muted)'}}>Сейчас: {faceStage.current.stage_label} · {faceStage.current.name||faceStage.current.path||'текущая операция'}</div>}
+       </div>
+      </div>;
+     })()}
      <div className="hint-box" style={{marginBottom:14}}>
       <b>{stageSummary?.total_files??'—'}</b>
       <span>Файлов в выбранном каталоге · сводка обновляется каждые 5 секунд.</span>
