@@ -129,8 +129,8 @@ def resolve_update_start_time(payload: dict, service_dir: Path, log) -> float | 
         except OSError as exc:
             log_line(log, f"could not inspect old supervisor shutdown log for timer origin: {exc!r}")
 
-        log_line(log, "old supervisor did not leave a complete frontend/backend shutdown pair; using update acceptance timestamp")
-        return marker_started_at
+        log_line(log, "old supervisor shutdown pair is unavailable; omitting duration rather than recording an inaccurate sample")
+        return None
 
     log_line(log, "update timer origin unavailable in handoff payload and durable status marker")
     return None
