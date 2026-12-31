@@ -390,26 +390,28 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
         </div>
       )}
 
-      <div className="faces-model-panel">
-        <div className="faces-model-icon"><ShieldCheck size={19} /></div>
-        <div className="faces-model-copy">
-          <b>{modelsReady ? 'Модели распознавания готовы' : 'Нужны локальные модели YuNet и SFace'}</b>
-          <small>{modelsReady
-            ? 'YuNet обнаруживает лица, SFace строит векторы внешности. Модели хранятся локально.'
-            : 'Загружаются один раз в директорию данных GraphSieve. Файлы проверяются по размеру и SHA-256.'}</small>
-          {!modelsReady && modelStatus?.download?.status === 'downloading' && (
-            <div className="faces-model-progress">
-              <i style={{ width: (modelStatus.download.progress || 0) + '%' }} />
-            </div>
+      {!modelsReady && (
+        <div className="faces-model-panel">
+          <div className="faces-model-icon"><ShieldCheck size={19} /></div>
+          <div className="faces-model-copy">
+            <b>{modelsReady ? 'Модели распознавания готовы' : 'Нужны локальные модели YuNet и SFace'}</b>
+            <small>{modelsReady
+              ? 'YuNet обнаруживает лица, SFace строит векторы внешности. Модели хранятся локально.'
+              : 'Загружаются один раз в директорию данных GraphSieve. Файлы проверяются по размеру и SHA-256.'}</small>
+            {!modelsReady && modelStatus?.download?.status === 'downloading' && (
+              <div className="faces-model-progress">
+                <i style={{ width: (modelStatus.download.progress || 0) + '%' }} />
+              </div>
+            )}
+          </div>
+          {!modelsReady && (
+            <button className="subtle-btn" onClick={downloadModels} disabled={busy || faceAnalysisActive}>
+              {busy ? <Loader2 className="spin" size={15} /> : <Download size={15} />}
+              {modelStatus?.download?.status === 'downloading' ? (String(modelStatus.download.progress || 0) + '%') : 'Загрузить модели'}
+            </button>
           )}
         </div>
-        {!modelsReady && (
-          <button className="subtle-btn" onClick={downloadModels} disabled={busy || faceAnalysisActive}>
-            {busy ? <Loader2 className="spin" size={15} /> : <Download size={15} />}
-            {modelStatus?.download?.status === 'downloading' ? (String(modelStatus.download.progress || 0) + '%') : 'Загрузить модели'}
-          </button>
-        )}
-      </div>
+      )}
 
       <div className="faces-stage-status">
         <div className="faces-stage-icon"><Users size={17} /></div>
