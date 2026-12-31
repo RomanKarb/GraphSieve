@@ -279,6 +279,10 @@ function AppShell(){
           statusWs:value.update_status_ws||null,
         };
         setUpdateFlow(next);updateFlowRef.current=next;
+      }else if(value?.last_update?.status==='completed'&&isCurrentTabUpdate(value.last_update)){
+        showUpdateCompleted(value.last_update);
+      }else if(value?.last_update?.status==='restored'&&isCurrentTabUpdate(value.last_update)){
+        showUpdateRestored(value.last_update);
       }else if((value?.last_update?.status==='rolled_back'||value?.last_update?.status==='failed')&&!value.last_update.diagnostics_acknowledged_at){
         showUpdateFailure(value.last_update);
       }
