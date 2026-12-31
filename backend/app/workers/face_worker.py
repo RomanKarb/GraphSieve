@@ -1089,6 +1089,22 @@ class FaceWorker:
             )).all() if latest_job_ids else []
             stage_by_job = {int(record.job_id): record for record in stage_records}
 
+            # A terminally failed file is not eligible for background retries.
+            # Its residual detected regions stay queued only after an explicit retry
+            # resets stage-8 journal state to pending.
+            failed_media_ids = {
+                media_id for media_id, job_id in job_id_by_media.items()
+                if stage_by_job.get(job_id) is not None
+                and stage_by_job[job_id].status == "failed"
+            }
+            rows = [row for row in rows if int(row.file_id) not in failed_media_ids]
+            if not rows:
+                return []
+            media_ids = sorted({int(row.file_id) for row in rows})
+            active_job_ids = {job_id_by_media[media_id] for media_id in media_ids if media_id in job_id_by_media}
+            stage_records = [record for record in stage_records if int(record.job_id) in active_job_ids]
+            stage_by_job = {int(record.job_id): record for record in stage_records}
+
             # Update the stage journal in a batch rather than doing per-face queries.
             for record in stage_records:
                 record.stage_key = "face_ai"
