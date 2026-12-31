@@ -176,6 +176,23 @@ class FaceWorker:
                     select(FaceRegion.status, func.count(FaceRegion.id)).group_by(FaceRegion.status)
                 ).all()
             }
+            stage8_scan_counts = {
+                str(state): int(count)
+                for state, count in db.execute(
+                    select(FaceScanJob.status, func.count(FaceScanJob.id))
+                    .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+                    .where(MediaFile.stage == "face_detection")
+                    .group_by(FaceScanJob.status)
+                ).all()
+            }
+            stage8_region_errors = int(db.scalar(
+                select(func.count(FaceRegion.id))
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "error",
+                    MediaFile.stage == "face_detection",
+                )
+            ) or 0)
         models = face_models_status()
         pending_scan = scan_counts.get("pending", 0) + scan_counts.get("processing", 0)
         pending_vector = region_counts.get("detected", 0)
@@ -200,14 +217,15 @@ class FaceWorker:
                     ~MediaFile.id.in_(select(FaceScanJob.file_id)),
                 )
             ) or 0)
+        stage8_pending_scan = stage8_scan_counts.get("pending", 0) + stage8_scan_counts.get("processing", 0)
         stage8_active = bool(
             self.current
-            or pending_scan
+            or stage8_pending_scan
             or stage8_vector_pending
         )
-        stage8_failed = bool(scan_counts.get("error", 0) or region_counts.get("error", 0))
+        stage8_failed = bool(stage8_scan_counts.get("error", 0) or stage8_region_errors)
         stage8_complete = bool(
-            scan_counts.get("completed", 0)
+            stage8_scan_counts.get("completed", 0)
             and not stage8_active
             and not stage8_unqueued
             and not stage8_failed
@@ -407,6 +425,26 @@ class FaceWorker:
                 job.attempts = 0
                 job.error = ""
                 job.updated_at = datetime.utcnow()
+            media.status = "processing"
+            media.stage = "face_detection"
+            media.progress = max(88, int(media.progress or 0))
+            latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            if latest_job_id:
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record is None:
+                    db.add(ProcessingStageRecord(
+                        job_id=latest_job_id, file_id=media.id, stage_index=8,
+                        stage_key="face_ai", status="pending",
+                        message="Ручной повторный запуск полного анализа лиц.",
+                    ))
+                else:
+                    stage_record.status = "pending"
+                    stage_record.started_at = None
+                    stage_record.completed_at = None
+                    stage_record.message = "Ручной повторный запуск полного анализа лиц."
             queued += 1
         db.commit()
         self.wake()
@@ -486,7 +524,16 @@ class FaceWorker:
     def _take_next_scan(self):
         with SessionLocal() as db:
             job = db.scalar(
-                select(FaceScanJob).where(FaceScanJob.status == "pending").order_by(FaceScanJob.id).limit(1)
+                select(FaceScanJob)
+            .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+            .where(
+                FaceScanJob.status == "pending",
+                MediaFile.stage == "face_detection",
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            )
+            .order_by(FaceScanJob.id)
+            .limit(1)
             )
             if not job:
                 return None
