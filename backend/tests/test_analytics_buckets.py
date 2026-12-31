@@ -104,9 +104,14 @@ def test_eta_falls_back_to_media_type_then_operation_average():
     assert media_type_fallback["sample_count"] == 3
     assert media_type_fallback["average_seconds"] == 46.667
 
+    # Never borrow a video/image timing sample for an audio file. A missing
+    # matching-media sample remains unknown instead of returning a misleading ETA.
     operation_fallback = estimate_operation_seconds(buckets, "stage_3", "audio", 3 * 1024**2, 15)
-    assert operation_fallback["precision"] == "operation"
-    assert operation_fallback["average_seconds"] == 37.5
+    assert operation_fallback == {
+        "average_seconds": None,
+        "sample_count": 0,
+        "precision": "none",
+    }
 
 
 def test_eta_without_any_samples_is_unknown_not_zero():
