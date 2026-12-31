@@ -18,6 +18,18 @@ import sys
 import time
 from pathlib import Path
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from update_recovery import (
+    project_version,
+    promote_last_good_snapshot,
+    read_json as read_recovery_json,
+    tail_log as update_log_tail,
+    write_json_atomic,
+)
+
 
 def stamp() -> str:
     from datetime import datetime, timezone
@@ -449,10 +461,15 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
 def write_update_result(service_dir: Path, payload: dict, log) -> None:
     result_path = service_dir / "update-result.json"
     try:
-        temporary = result_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        value = dict(payload)
+        if value.get("status") in {"failed", "rolled_back"} and not value.get("error_log"):
+            service_lines = update_log_tail(service_dir / "service.log", 100)
+            backend_lines = update_log_tail(service_dir / "backend.log", 50)
+            value["error_log"] = service_lines + (["--- backend.log ---"] + backend_lines if backend_lines else [])
+        temporary = result_path.with_name(result_path.name + f".{time.time_ns()}.tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(result_path)
-        log_line(log, f"update result persisted: status={payload.get('status')} version={payload.get('version')}")
+        log_line(log, f"update result persisted: status={value.get('status')} version={value.get('version')}")
     except Exception as exc:
         log_line(log, f"could not persist update result marker: {exc!r}")
 
@@ -515,6 +532,77 @@ def legacy_bootstrap(root: Path, service_dir: Path, old_pid: int, log) -> int:
     raise RuntimeError("Updated supervisor did not become healthy after the legacy bootstrap retries.")
 
 
+
+def restore_last_good_handoff(
+    root: Path,
+    service_dir: Path,
+    handoff_file: Path,
+    payload: dict,
+    log,
+) -> int:
+    """Perform a user-confirmed server-rollback restore, preserving the backup."""
+    snapshot = payload.get("snapshot")
+    recovery = payload.get("recovery")
+    if not isinstance(snapshot, dict) or not isinstance(recovery, dict):
+        raise RuntimeError("В rollback-handoff.json отсутствуют данные резервной копии.")
+    old_pid = int(payload.get("old_manager_pid") or 0)
+    target_version = str(recovery.get("previous_version") or "")
+    current_version = str(recovery.get("installed_version") or "")
+    updates_root = (root / ".runtime" / "updates").resolve()
+    backup_dir = Path(str(snapshot.get("backup_dir") or "")).resolve()
+    stable_dir = (updates_root / "last-known-good").resolve()
+    if backup_dir != stable_dir or updates_root not in backup_dir.parents:
+        raise RuntimeError("Откат разрешён только из активной резервной копии last-known-good.")
+    if str(payload.get("version") or "") != target_version:
+        raise RuntimeError("Целевая версия не совпадает с метаданными резервной копии.")
+    log_line(log, f"user accepted safe server rollback: local={current_version}; server={recovery.get('server_version')}; restore={target_version}")
+    if not wait_for_exit(old_pid):
+        raise RuntimeError(f"Supervisor PID {old_pid} не завершился за 90 секунд; файлы не изменены.")
+    state_file = service_dir / "state.json"
+    restore_snapshot(snapshot, root, log)
+    restored_version = project_version(root)
+    if restored_version != target_version:
+        raise RuntimeError(f"После восстановления version.json содержит {restored_version}, ожидалась {target_version}.")
+    log_line(log, f"restored application files and dependencies for version {restored_version}; starting supervisor")
+    restored = start_manager(root, service_dir, log)
+    if not wait_for_ready(restored, state_file):
+        kill_tree(restored, log)
+        raise RuntimeError("Предыдущая версия восстановлена на диске, но её службы не прошли проверку запуска. Резервная копия сохранена.")
+    state_path = service_dir / "update-state.json"
+    update_state = read_recovery_json(state_path, {})
+    if not isinstance(update_state, dict):
+        update_state = {}
+    update_state.update({
+        "installed_version": restored_version,
+        "server_version": str(recovery.get("server_version") or ""),
+        "last_checked_server_version": str(recovery.get("server_version") or ""),
+        "rollback_offer": None,
+        "last_update_status": "restored",
+        "last_rollback_at": stamp(),
+        "last_rollback_attempt_id": str(recovery.get("attempt_id") or ""),
+    })
+    write_json_atomic(state_path, update_state)
+    for name in ("rollback.request", "rollback-handoff.json", "manager.pid", "watchdog.pid"):
+        try:
+            (service_dir / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    write_update_result(service_dir, {
+        "status": "restored",
+        "version": restored_version,
+        "installed_version": restored_version,
+        "previous_version": restored_version,
+        "attempted_version": str(recovery.get("attempted_version") or current_version),
+        "server_version": str(recovery.get("server_version") or ""),
+        "attempt_id": str(recovery.get("attempt_id") or ""),
+        "message": f"По запросу владельца восстановлена рабочая версия {restored_version}. База данных, каталоги и оригиналы медиа не изменялись.",
+        "completed_at": stamp(),
+    }, log)
+    handoff_file.unlink(missing_ok=True)
+    log_line(log, f"user-approved rollback completed; restored supervisor pid={restored.pid}; last-known-good retained")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project-root", required=True)
@@ -548,9 +636,14 @@ def main() -> int:
             attempt_id = str(payload.get("attempt_id") or "")
             update_started_at = resolve_update_start_time(payload, service_dir, log)
             old_pid = int(payload["old_manager_pid"])
-            expected_handoff = (service_dir / "update-handoff.json").resolve()
-            if handoff_file != expected_handoff:
+            expected_handoffs = {
+                (service_dir / "update-handoff.json").resolve(),
+                (service_dir / "rollback-handoff.json").resolve(),
+            }
+            if handoff_file not in expected_handoffs:
                 raise RuntimeError("Unexpected update handoff state-file location.")
+            if payload.get("operation") == "restore_last_good":
+                return restore_last_good_handoff(root, service_dir, handoff_file, payload, log)
             if old_pid <= 0:
                 raise RuntimeError("Invalid old supervisor PID in handoff state.")
             backup_dir = Path(snapshot["backup_dir"]).resolve()
@@ -581,21 +674,42 @@ def main() -> int:
                     log_line(log, f"could not verify installed version.json: {version_error!r}")
 
             if updated_ready and proc is not None:
-                duration_seconds = update_duration_seconds(update_started_at)
-                record_update_analytics(root, version, attempt_id, duration_seconds, log)
-                shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
-                handoff_file.unlink(missing_ok=True)
-                log_line(log, f"updated supervisor is healthy pid={proc.pid}; rollback snapshot committed")
-                write_update_result(service_dir, {
-                    "status": "completed",
-                    "version": version,
-                    "attempt_id": attempt_id,
-                    "duration_seconds": duration_seconds,
-                    "message": "Система GraphSieve успешно обновлена: backend и frontend прошли HTTP-проверки.",
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }, log)
-                show_notification(root, service_dir, version, log)
-                return 0
+                previous_version = str(snapshot.get("previous_version") or "unknown")
+                server_version = str(snapshot.get("server_version") or version)
+                try:
+                    promote_last_good_snapshot(
+                        snapshot, root, service_dir,
+                        previous_version=previous_version,
+                        installed_version=version,
+                        attempted_version=version,
+                        server_version=server_version,
+                        attempt_id=attempt_id,
+                        status="completed",
+                        log=log,
+                    )
+                except Exception as backup_error:
+                    updated_ready = False
+                    log_line(log, f"could not commit mandatory last-known-good backup; update will be rolled back: {backup_error!r}")
+                if updated_ready:
+                    duration_seconds = update_duration_seconds(update_started_at)
+                    record_update_analytics(root, version, attempt_id, duration_seconds, log)
+                    shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                    handoff_file.unlink(missing_ok=True)
+                    log_line(log, f"updated supervisor is healthy pid={proc.pid}; last-known-good previous version={previous_version}")
+                    write_update_result(service_dir, {
+                        "status": "completed",
+                        "version": version,
+                        "installed_version": version,
+                        "previous_version": previous_version,
+                        "attempted_version": version,
+                        "server_version": server_version,
+                        "attempt_id": attempt_id,
+                        "duration_seconds": duration_seconds,
+                        "message": f"Система GraphSieve успешно обновлена до {version}. Предыдущая рабочая версия {previous_version} сохранена для отката.",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }, log)
+                    show_notification(root, service_dir, version, log)
+                    return 0
 
             if proc is not None:
                 log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping and rolling back")
@@ -604,14 +718,30 @@ def main() -> int:
             log_line(log, "starting restored previous supervisor")
             restored = start_manager(root, service_dir, log)
             if wait_for_ready(restored, state_file):
+                previous_version = str(snapshot.get("previous_version") or project_version(root))
+                server_version = str(snapshot.get("server_version") or version)
+                promote_last_good_snapshot(
+                    snapshot, root, service_dir,
+                    previous_version=previous_version,
+                    installed_version=project_version(root),
+                    attempted_version=version,
+                    server_version=server_version,
+                    attempt_id=attempt_id,
+                    status="rolled_back",
+                    log=log,
+                )
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 handoff_file.unlink(missing_ok=True)
-                log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; rollback snapshot committed")
+                log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; recovery snapshot retained")
                 write_update_result(service_dir, {
                     "status": "rolled_back",
                     "version": version,
+                    "installed_version": project_version(root),
+                    "previous_version": previous_version,
+                    "attempted_version": version,
+                    "server_version": server_version,
                     "attempt_id": attempt_id,
-                    "message": "Новую версию не удалось запустить. Восстановлена предыдущая версия GraphSieve.",
+                    "message": f"Установка {version} не прошла проверку. Восстановлена и сохранена рабочая версия {previous_version}.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
                 return 2
@@ -627,10 +757,68 @@ def main() -> int:
             return 3
         except Exception as exc:
             log_line(log, f"CRITICAL handoff error: {exc!r}")
-            if update_context:
+            rollback_attempted = False
+            if update_context and isinstance(locals().get("snapshot"), dict):
+                snapshot = locals()["snapshot"]
+                old_pid = int(locals().get("old_pid") or 0)
+                proc = locals().get("proc")
+                try:
+                    if old_pid > 0 and not wait_for_exit(old_pid, timeout=1.0):
+                        raise RuntimeError("Старый supervisor ещё работает; автоматическое восстановление не будет перезаписывать используемые файлы.")
+                    if proc is not None and proc.poll() is None:
+                        kill_tree(proc, log)
+                    restore_snapshot(snapshot, root, log)
+                    previous_version = str(snapshot.get("previous_version") or project_version(root))
+                    promote_last_good_snapshot(
+                        snapshot, root, service_dir,
+                        previous_version=previous_version,
+                        installed_version=project_version(root),
+                        attempted_version=version,
+                        server_version=str(snapshot.get("server_version") or version),
+                        attempt_id=attempt_id,
+                        status="rolled_back",
+                        log=log,
+                    )
+                    restored = start_manager(root, service_dir, log)
+                    if wait_for_ready(restored, service_dir / "state.json"):
+                        handoff_file.unlink(missing_ok=True)
+                        write_update_result(service_dir, {
+                            "status": "rolled_back",
+                            "version": version,
+                            "installed_version": project_version(root),
+                            "previous_version": previous_version,
+                            "attempted_version": version,
+                            "server_version": str(snapshot.get("server_version") or version),
+                            "attempt_id": attempt_id,
+                            "message": f"Ошибка передачи обновления: {exc!r}. Предыдущая рабочая версия {previous_version} восстановлена.",
+                            "completed_at": datetime.now(timezone.utc).isoformat(),
+                        }, log)
+                        log_line(log, "handoff exception recovered by restoring and relaunching the previous version")
+                        rollback_attempted = True
+                        return 2
+                    kill_tree(restored, log)
+                    raise RuntimeError("Предыдущая версия восстановлена на диске, но службы не прошли проверку запуска.")
+                except Exception as rollback_error:
+                    log_line(log, f"CRITICAL: automatic rollback after handoff exception failed: {rollback_error!r}")
+                    write_update_result(service_dir, {
+                        "status": "failed",
+                        "version": version,
+                        "installed_version": project_version(root),
+                        "previous_version": str(snapshot.get("previous_version") or "unknown"),
+                        "attempted_version": version,
+                        "server_version": str(snapshot.get("server_version") or version),
+                        "attempt_id": attempt_id,
+                        "message": f"Ошибка handoff: {exc!r}. Автоматический откат не завершён: {rollback_error!r}. Резервная копия сохранена.",
+                        "rollback_backup": snapshot.get("backup_dir"),
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }, log)
+                    return 3
+            if update_context and not rollback_attempted:
                 write_update_result(service_dir, {
                     "status": "failed",
                     "version": version,
+                    "attempted_version": version,
+                    "installed_version": project_version(root),
                     "attempt_id": attempt_id,
                     "message": str(exc)[:1000],
                     "completed_at": datetime.now(timezone.utc).isoformat(),
