@@ -2287,7 +2287,7 @@ class ProcessingPipelineMixin:
                 )
                 if not should_run:
                     if reason == "growth_below_threshold":
-                        required = max(10, math.ceil(int(state.last_media_count or 0) * 0.15))
+                        required = max(1, min(10, math.ceil(int(state.last_media_count or 0) * 0.15)))
                         state.status = "waiting_growth"
                         state.error = (
                             f"Нужно ещё {max(0, required - (total - int(state.last_media_count or 0)))} "
