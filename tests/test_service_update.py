@@ -573,6 +573,69 @@ class StopAllLegacyWatchdogsTests(unittest.TestCase):
 
 
 class WatchdogAwareHandoffReadinessTests(unittest.TestCase):
+    def test_manager_health_snapshot_accepts_fresh_verified_stack_when_running_flag_is_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            state_file = service_dir / "state.json"
+            state_file.write_text(json.dumps({
+                "running": False,
+                "stopping": False,
+                "updating": False,
+                "manager_pid": 5678,
+                "api_port": 8000,
+                "client_port": 7261,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            (service_dir / "manager.pid").write_text("5678", encoding="ascii")
+
+            with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                 mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=True), \
+                 mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True):
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+
+            self.assertTrue(snapshot["ready"])
+            self.assertFalse(snapshot["state_running"])
+            self.assertFalse(snapshot["state_stopping"])
+            self.assertFalse(snapshot["state_updating"])
+
+    def test_manager_health_snapshot_rejects_explicit_stop_or_update_transition(self):
+        for flag in ("stopping", "updating"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                service_dir = Path(tmp)
+                state_file = service_dir / "state.json"
+                state = {
+                    "running": True,
+                    "stopping": False,
+                    "updating": False,
+                    "manager_pid": 5678,
+                    "api_port": 8000,
+                    "client_port": 7261,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                state[flag] = True
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                (service_dir / "manager.pid").write_text("5678", encoding="ascii")
+                with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                     mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=True), \
+                     mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True):
+                    snapshot = update_handoff.manager_health_snapshot(state_file)
+                self.assertFalse(snapshot["ready"])
+                self.assertTrue(snapshot["state_"+flag])
+
+    def test_manager_start_cleans_old_supervision_before_spawning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service_dir = root / ".runtime" / "service"
+            service_dir.mkdir(parents=True)
+            events = []
+            fake_process = mock.Mock(pid=7654)
+            with mock.patch.object(update_handoff, "stop_update_supervision", side_effect=lambda *_: events.append("cleanup")), \
+                 mock.patch.object(update_handoff, "start_manager", side_effect=lambda *_: (events.append("start"), fake_process)[1]):
+                result = update_handoff.start_manager_after_supervision_cleanup(root, service_dir, StringIO())
+            self.assertIs(result, fake_process)
+            self.assertEqual(events, ["cleanup", "start"])
+
+
     def test_manager_health_snapshot_accepts_current_pid_restarted_by_watchdog(self):
         with tempfile.TemporaryDirectory() as tmp:
             service_dir = Path(tmp)
