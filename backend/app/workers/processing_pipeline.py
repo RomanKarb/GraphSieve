@@ -551,7 +551,7 @@ class ProcessingPipelineMixin:
                     "failed_files": exhausted,
                     "failure_ratio": failure_ratio,
                     "stage_label": (
-                        f"Этап {failed_stage}/7 заблокирован: Chat-модель не смогла восстановить "
+                        f"Этап {failed_stage}/8 заблокирован: Chat-модель не смогла восстановить "
                         f"{len(exhausted)} файл(ов) после трёх попыток."
                     ),
                 }
@@ -1297,11 +1297,11 @@ class ProcessingPipelineMixin:
                     if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
                 await self._pause_checkpoint()
                 if ocr_status in {"error", "unavailable"}:
-                    raise RuntimeError(f"Этап 3/7 остановлен: {ocr_message}")
+                    raise RuntimeError(f"Этап 3/8 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
                     faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
                     if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/7 остановлен: обнаружение лиц не выполнено: {face_message}")
+                        raise RuntimeError(f"Этап 3/8 остановлен: обнаружение лиц не выполнено: {face_message}")
                 else:
                     faces = []
                 with SessionLocal() as evidence_db:
@@ -1872,7 +1872,7 @@ class ProcessingPipelineMixin:
                             stage_db, job_id, stage_media, 'embedding', 78,
                             stage_label=f"Embeddings ошибка — {str(exc)[:300]}"
                         )
-                raise RuntimeError(f"Этап 6/7 не выполнен: семантический индекс не создан: {exc}") from exc
+                raise RuntimeError(f"Этап 6/8 не выполнен: семантический индекс не создан: {exc}") from exc
         if end_stage == 6:
             self._finish_stage_slice(file_id, job_id, 6)
             return
@@ -1974,6 +1974,27 @@ class ProcessingPipelineMixin:
             completed_media=complete_db.get(MediaFile,file_id)
             completed_job=complete_db.get(Job,job_id)
             if completed_media and completed_job:
+                graph_record = complete_db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index == 7,
+                ))
+                if graph_record is None:
+                    graph_record = ProcessingStageRecord(
+                        job_id=job_id,
+                        file_id=file_id,
+                        stage_index=7,
+                        stage_key="graph",
+                        status="completed",
+                        message="Граф связей и связи каталога сохранены.",
+                        started_at=datetime.utcnow(),
+                        completed_at=datetime.utcnow(),
+                    )
+                    complete_db.add(graph_record)
+                else:
+                    graph_record.stage_key = "graph"
+                    graph_record.status = "completed"
+                    graph_record.message = graph_record.message or "Граф связей и связи каталога сохранены."
+                    graph_record.completed_at = datetime.utcnow()
                 # Stage 7 has finished, but image/video files stay visibly in
                 # processing until the separate stage-8 YuNet/SFace queue completes.
                 needs_face_stage = bool(
@@ -3082,8 +3103,8 @@ class ProcessingPipelineMixin:
                 + context
                 + "\nКадры с таймкодами:\n" + "\n".join(descriptions[:15])
                 + "\nРечь Whisper с таймкодами:\n" + (transcript[:4000] or "[транскрипция не получена]")
-                + "\nТекст OCR с таймкодами:\n" + (ocr_context[:3000] or "[текст на кадрах не обнаружен]")
-            )
+                + "\nТекст OCR с таймкодами:\n" + (ocr_context[:1800] or "[текст на кадрах не обнаружен]")
+            )[:6800]
             await self._pause_checkpoint()
             summary_stream_context = {
                 "media_id": file_id,
