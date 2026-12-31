@@ -3322,6 +3322,55 @@ def processing_stage_jobs(
     }
 
 
+def _reset_face_stage_for_media(db: Session, media: MediaFile, job_id: int) -> None:
+    """Reset only automatic face clusters; preserve manually named/verified people."""
+    if media.media_type not in {"image", "video"} or not settings.enable_face_detection:
+        return
+    scan = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
+    if scan is None:
+        db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
+    else:
+        scan.status = "pending"
+        scan.attempts = 0
+        scan.error = ""
+        scan.updated_at = datetime.utcnow()
+
+    automatic_profiles = select(FaceProfile.id).where(FaceProfile.manual_name.is_(False))
+    automatic_regions = db.scalars(select(FaceRegion).where(
+        FaceRegion.file_id == media.id,
+        FaceRegion.is_verified.is_(False),
+        or_(
+            FaceRegion.profile_id.in_(automatic_profiles),
+            FaceRegion.status == "error",
+        ),
+    )).all()
+    for region in automatic_regions:
+        region.profile_id = None
+        region.status = "detected"
+        region.is_single = True
+        region.error = ""
+
+    stage_record = db.scalar(select(ProcessingStageRecord).where(
+        ProcessingStageRecord.job_id == job_id,
+        ProcessingStageRecord.stage_index == 8,
+    ))
+    if stage_record is None:
+        db.add(ProcessingStageRecord(
+            job_id=job_id,
+            file_id=media.id,
+            stage_index=8,
+            stage_key="face_ai",
+            status="pending",
+            message="Этап 8 сброшен; запустится после повторного завершения этапа 7.",
+        ))
+    else:
+        stage_record.stage_key = "face_ai"
+        stage_record.status = "pending"
+        stage_record.started_at = None
+        stage_record.completed_at = None
+        stage_record.message = "Этап 8 сброшен; запустится после повторного завершения этапа 7."
+
+
 @router.post('/processing/catalogs/{catalog_id}/restart-from-stage')
 def restart_catalog_from_stage(
     catalog_id: int,
@@ -3358,26 +3407,13 @@ def restart_catalog_from_stage(
         queued = 0
         media_ids = [int(media.id) for media in media_rows]
         for media in media_rows:
-            scan = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
-            if scan is None:
-                db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
-            else:
-                scan.status = "pending"
-                scan.attempts = 0
-                scan.error = ""
-                scan.updated_at = datetime.utcnow()
+            latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
             media.status = "processing"
             media.stage = "face_detection"
             media.progress = 88
+            if latest_job_id:
+                _reset_face_stage_for_media(db, media, int(latest_job_id))
             queued += 1
-        if media_ids:
-            failed_regions = db.scalars(select(FaceRegion).where(
-                FaceRegion.file_id.in_(media_ids),
-                FaceRegion.status == "error",
-            )).all()
-            for region in failed_regions:
-                region.status = "detected"
-                region.error = ""
         db.commit()
         face_worker.wake()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
@@ -3461,9 +3497,18 @@ def restart_catalog_from_stage(
                     stage_key="legacy_unverified", status="unverified",
                     message="Этап пропущен при продолжении; результат сохранён, но не проверен."
                 ))
+        if media.media_type in {"image", "video"}:
+            _reset_face_stage_for_media(db, media, int(job.id))
         queued += 1
 
+    if stage_index <= 6:
+        grouping_state = db.get(ArchiveGroupingState, archive_grouping_scope_key(catalog_id))
+        if grouping_state:
+            grouping_state.force_requested = True
+
     db.commit()
+    if stage_index <= 6:
+        processor._last_archive_grouping_gate = None
     processing_scope.set_active_catalog_id(catalog_id)
     hash_worker.resume()
     hash_worker.wake()
