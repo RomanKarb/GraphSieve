@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import socket
 from datetime import datetime, timezone
 import subprocess
 import sys
@@ -737,6 +738,14 @@ def _parse_utc_timestamp(value: str | None) -> float | None:
         return None
 
 
+def _loopback_tcp_ok(port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def _loopback_http_ok(url: str, timeout: float = 3.0) -> bool:
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -794,9 +803,20 @@ def manager_health_snapshot(state_file: Path) -> dict:
     except (TypeError, ValueError, OverflowError):
         api_port, client_port = 8000, 7261
 
-    api_ok = _loopback_http_ok(f"http://127.0.0.1:{api_port}/api/auth/status")
-    frontend_ok = _loopback_http_ok(f"http://127.0.0.1:{client_port}/")
     state_running = bool(state.get("running"))
+    api_http_ok = _loopback_http_ok(f"http://127.0.0.1:{api_port}/healthz", timeout=3.0)
+    try:
+        backend_pid = int(state.get("backend_pid") or 0)
+    except (TypeError, ValueError, OverflowError):
+        backend_pid = 0
+    backend_alive = backend_pid > 0 and process_alive(backend_pid)
+    api_socket_ok = _loopback_tcp_ok(api_port)
+    # Once the supervisor publishes running=true, it has already passed its own
+    # startup gate. Under heavy local AI load an HTTP probe can time out even
+    # while Uvicorn is alive and listening, so accept the verified backend PID
+    # plus its bound loopback port as a safe fallback.
+    api_ok = api_http_ok or (state_running and backend_alive and api_socket_ok)
+    frontend_ok = _loopback_http_ok(f"http://127.0.0.1:{client_port}/")
     state_stopping = bool(state.get("stopping"))
     state_updating = bool(state.get("updating"))
     # During Windows handoff the state file can briefly carry running=false while
@@ -815,7 +835,8 @@ def manager_health_snapshot(state_file: Path) -> dict:
         f"manager_pid={manager_pid} manager_alive={manager_alive} manager.pid={pid_file_value} "
         f"state_age={state_age:.1f}s manager_identity={manager_identity} "
         f"state_running={state_running} state_stopping={state_stopping} state_updating={state_updating} "
-        f"api={'OK' if api_ok else 'DOWN'} frontend={'OK' if frontend_ok else 'DOWN'}"
+        f"api={'HTTP' if api_http_ok else 'TCP+PID' if (state_running and backend_alive and api_socket_ok) else 'DOWN'} "
+        f"frontend={'OK' if frontend_ok else 'DOWN'}"
     )
     snapshot.update({
         "ready": ready,
@@ -828,6 +849,9 @@ def manager_health_snapshot(state_file: Path) -> dict:
         "state_age_seconds": round(state_age, 1) if math.isfinite(state_age) else None,
         "manager_alive": manager_alive,
         "api_ok": api_ok,
+        "api_http_ok": api_http_ok,
+        "api_socket_ok": api_socket_ok,
+        "backend_alive": backend_alive,
         "frontend_ok": frontend_ok,
         "detail": detail,
     })
