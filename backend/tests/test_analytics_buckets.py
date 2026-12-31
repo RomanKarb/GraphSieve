@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import Base
-from app.db.models import AnalyticsSettings, SystemUpdateAnalytics
+from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket, SystemUpdateAnalytics
 from app.services import analytics as analytics_service
 
 from app.services.analytics import (
@@ -18,6 +18,8 @@ from app.services.analytics import (
     file_size_bucket,
     media_duration_bucket,
     merge_estimation_buckets,
+    reset_analytics_data,
+    stage_sample_is_after_reset,
 )
 
 
@@ -251,3 +253,69 @@ def test_successful_update_analytics_respects_performance_opt_out():
             assert db.scalars(select(SystemUpdateAnalytics)).all() == []
     finally:
         engine.dispose()
+
+def test_analytics_reset_clears_timing_rows_but_preserves_preferences_and_hardware():
+    engine, session_factory = _isolated_analytics_session()
+    try:
+        hardware = '{"cpu":"Test CPU","ram_gb":32}'
+        with session_factory() as db:
+            db.add(AnalyticsSettings(
+                id=1,
+                enabled=True,
+                collect_performance=True,
+                collect_hardware=True,
+                upload_enabled=False,
+                hardware_profile=hardware,
+                hardware_key="test-hardware",
+            ))
+            db.add(ProcessingAnalyticsBucket(
+                operation="stage_4",
+                media_type="image",
+                size_bucket="1–5 MB",
+                duration_bucket="not_applicable",
+                hardware_key="test-hardware",
+                sample_count=4,
+                total_seconds=40.0,
+                min_seconds=5.0,
+                max_seconds=15.0,
+            ))
+            db.add(SystemUpdateAnalytics(
+                attempt_id="successful-update-1",
+                version="0.14.31",
+                duration_seconds=30.0,
+            ))
+            db.commit()
+
+        with patch.object(analytics_service, "SessionLocal", session_factory):
+            result = reset_analytics_data()
+
+        assert result["reset"] is True
+        assert result["processing_samples_cleared"] == 1
+        assert result["update_records_cleared"] == 1
+        assert result["performance_reset_at"]
+        with session_factory() as db:
+            settings_row = db.get(AnalyticsSettings, 1)
+            assert settings_row.enabled is True
+            assert settings_row.collect_performance is True
+            assert settings_row.collect_hardware is True
+            assert settings_row.upload_enabled is False
+            assert settings_row.hardware_profile == hardware
+            assert settings_row.hardware_key == "test-hardware"
+            assert settings_row.performance_reset_at is not None
+            assert db.scalars(select(ProcessingAnalyticsBucket)).all() == []
+            assert db.scalars(select(SystemUpdateAnalytics)).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_stage_journal_eta_samples_must_start_and_finish_after_reset():
+    reset_at = datetime(2026, 12, 31, 12, 0, 0)
+    before_reset = reset_at - timedelta(seconds=10)
+    after_reset = reset_at + timedelta(seconds=10)
+
+    assert not stage_sample_is_after_reset(before_reset, after_reset, reset_at)
+    assert not stage_sample_is_after_reset(after_reset, before_reset, reset_at)
+    assert stage_sample_is_after_reset(after_reset, after_reset + timedelta(seconds=5), reset_at)
+    assert stage_sample_is_after_reset(before_reset, after_reset, None)
+    assert not stage_sample_is_after_reset(None, after_reset, reset_at)
+
