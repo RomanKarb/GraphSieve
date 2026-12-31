@@ -4343,7 +4343,7 @@ def _processing_stage_summary_impl(
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
-        "models_ready": bool(face_status.get("models", {}).get("ready")),
+        "models_ready": bool(face_status.get("ready")),
         "model_download": face_status.get("models", {}).get("download", {}),
         "worker_running": bool(face_status.get("running")),
         "worker_error": str(face_status.get("last_error") or "")[:1600],
