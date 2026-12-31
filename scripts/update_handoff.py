@@ -756,6 +756,7 @@ def main() -> int:
                     duration_seconds = update_duration_seconds(update_started_at)
                     record_update_analytics(root, version, attempt_id, duration_seconds, log)
                     shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                    (service_dir / "update-transaction.json").unlink(missing_ok=True)
                     handoff_file.unlink(missing_ok=True)
                     log_line(log, f"updated supervisor is healthy pid={proc.pid}; last-known-good previous version={previous_version}")
                     write_update_result(service_dir, {
@@ -793,6 +794,7 @@ def main() -> int:
                     log=log,
                 )
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
+                (service_dir / "update-transaction.json").unlink(missing_ok=True)
                 handoff_file.unlink(missing_ok=True)
                 log_line(log, f"previous supervisor restored and healthy pid={restored.pid}; recovery snapshot retained")
                 write_update_result(service_dir, {
@@ -849,6 +851,7 @@ def main() -> int:
                     )
                     restored = start_manager(root, service_dir, log)
                     if wait_for_ready(restored, service_dir / "state.json"):
+                        (service_dir / "update-transaction.json").unlink(missing_ok=True)
                         handoff_file.unlink(missing_ok=True)
                         write_update_result(service_dir, {
                             "status": "rolled_back",
