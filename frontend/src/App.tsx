@@ -1310,7 +1310,13 @@ function ModulesSettings({notify,currentUser}:any){
  ];
  const load=async(deep=false)=>{setBusy(deep?'scan':'');try{const r=deep?await api.scanModules():await api.modules();setData(r);const siglipModule=(r.modules||[]).find((m:any)=>m.id==='siglip');setSiglipStatus({module:siglipModule||{},encoder:siglipModule?.siglip_status||{}});const savedLogs=Object.entries(r.installations||{}).flatMap(([id,state]:any)=>(state.logs||[]).map((line:string)=>`[${id}] ${line}`));if(savedLogs.length)setInstallLogs(savedLogs.slice(-250));setUrl(r.ollama_url||'http://127.0.0.1:11434');setEngine(r.audio_engine||'faster_whisper');setPaths(Object.fromEntries((r.modules||[]).map((m:any)=>[m.id,m.path||''])));if(!r.modules?.length)notify('Сервер вернул пустой список модулей. Проверь API и журнал сервера.')}catch(e:any){notify('Не удалось получить статусы модулей: '+e.message)}finally{setBusy('')}};
  useEffect(()=>{load(false);api.modelConfig().then(setModelCfg).catch(()=>{});const onEvent=(event:any)=>{const e=event.detail||{};if(e.type==='module.install.log')setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.line}`]);if(e.type==='module.install.progress')setData((v:any)=>({...v,installations:{...(v.installations||{}),[e.module_id]:e.installation}}));if(e.type==='module.install.done'){setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.ok?'Установка завершена':'Ошибка установки'}`]);if(e.ok)load()}};window.addEventListener('rosh:module-event',onEvent);return()=>window.removeEventListener('rosh:module-event',onEvent)},[]);
- useEffect(()=>{api.faceModels().then(setFaceModels).catch(()=>{})},[]);
+ useEffect(()=>{
+   let active=true;
+   const refreshFaceModelRuntime=()=>api.faceModels().then((value:any)=>{if(active)setFaceModels(value)}).catch(()=>{});
+   void refreshFaceModelRuntime();
+   const timer=window.setInterval(refreshFaceModelRuntime,3500);
+   return()=>{active=false;window.clearInterval(timer)};
+  },[]);
  useEffect(()=>{
   let active=true;
   const poll=()=>api.visualIndexStatus().then((value:any)=>{if(active)setSiglipIndex(value)}).catch(()=>{});
