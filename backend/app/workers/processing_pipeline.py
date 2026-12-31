@@ -476,6 +476,39 @@ class ProcessingPipelineMixin:
             if target is not None and failed_stage >= target:
                 continue
             candidates = failures_by_stage[failed_stage]
+            exhausted = [
+                {
+                    "job_id": int(job.id),
+                    "file_id": int(job.file_id),
+                    "stage_index": failed_stage,
+                    "name": ensure_str(db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                    "path": ensure_str(db.get(MediaFile, job.file_id).path if db.get(MediaFile, job.file_id) else ""),
+                    "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                    "error": ensure_str(record.message if record is not None else job.error or "Ошибка этапа", max_length=4000),
+                }
+                for job, record in candidates
+            ]
+
+            # Detect a systemic stage outage BEFORE retrying. Otherwise a single
+            # programming/dependency failure can make the whole catalog churn
+            # through three identical passes before the mass-failure guard runs.
+            failure_ratio = len(candidates) / float(total_files)
+            if failure_ratio > 0.5:
+                return {
+                    "blocked": True,
+                    "mass_failure": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": exhausted,
+                    "failure_ratio": failure_ratio,
+                    "stage_label": (
+                        f"Массовый сбой этапа {failed_stage}/8: {len(candidates)} из {total_files} файлов "
+                        f"({failure_ratio:.0%}). Повторный проход остановлен, чтобы не запускать те же ошибки по кругу."
+                    ),
+                }
+
             retry_candidates = [
                 (job, record) for job, record in candidates
                 if record is not None and int(record.attempts or 0) < 3
@@ -502,38 +535,6 @@ class ProcessingPipelineMixin:
                     failed_stage, len(retry_candidates),
                 )
                 return self._catalog_stage_barrier(db, catalog_id)
-
-            exhausted = [
-                {
-                    "job_id": int(job.id),
-                    "file_id": int(job.file_id),
-                    "stage_index": failed_stage,
-                    "name": ensure_str(db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
-                    "path": ensure_str(db.get(MediaFile, job.file_id).path if db.get(MediaFile, job.file_id) else ""),
-                    "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
-                    "error": ensure_str(record.message if record is not None else job.error or "Ошибка этапа", max_length=4000),
-                }
-                for job, record in candidates
-            ]
-
-            # A large failure ratio is a service/storage outage, not bad media.
-            # Do not amplify it by sending hundreds of redundant Chat requests.
-            failure_ratio = len(failed_jobs) / float(total_files)
-            if failure_ratio > 0.5:
-                return {
-                    "blocked": True,
-                    "mass_failure": True,
-                    "stage_index": failed_stage,
-                    "queued_ids": [],
-                    "processing_ids": [],
-                    "stage_by_job": stages,
-                    "failed_files": exhausted,
-                    "failure_ratio": failure_ratio,
-                    "stage_label": (
-                        f"Массовый сбой этапа {failed_stage}/8: {len(failed_jobs)} из {total_files} файлов "
-                        f"({failure_ratio:.0%}). ИИ-восстановление отключено, чтобы не перегружать неработающий сервис."
-                    ),
-                }
 
             pending_recovery = []
             recovery_running = []
