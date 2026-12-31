@@ -304,5 +304,74 @@ class FrozenDependencyRollbackTests(unittest.TestCase):
             self.assertEqual(args[-2:], ["-r", str(freeze_file)])
 
 
+class UpdateTimingAndRepairTests(unittest.TestCase):
+    def test_elapsed_time_is_bounded_and_rounded(self):
+        self.assertEqual(update_handoff.update_duration_seconds(100.0, 105.6789), 5.679)
+        self.assertIsNone(update_handoff.update_duration_seconds(110.0, 105.0))
+        self.assertIsNone(update_handoff.update_duration_seconds("invalid", 115.0))
+        self.assertIsNone(update_handoff.update_duration_seconds(0.0, 8 * 24 * 60 * 60))
+
+    def test_manual_repair_restores_snapshot_and_clears_stale_update_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            service_dir = root / ".runtime" / "service"
+            backup = root / ".runtime" / "updates" / "rollback-test"
+            service_dir.mkdir(parents=True)
+            backup.mkdir(parents=True)
+            (root / "version.json").write_text(json.dumps({"version": "0.14.25"}), encoding="utf-8")
+            handoff = {
+                "version": "0.14.26",
+                "attempt_id": "repair-attempt",
+                "old_manager_pid": 0,
+                "snapshot": {
+                    "backup_dir": str(backup),
+                    "created": [],
+                    "backed_up": [],
+                    "dist_backed_up": False,
+                    "python_dependencies_touched": False,
+                    "frontend_dependencies_touched": False,
+                },
+            }
+            (service_dir / "update-handoff.json").write_text(json.dumps(handoff), encoding="utf-8")
+            (service_dir / "update.request").write_text("requested\n", encoding="ascii")
+            (service_dir / "update.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.object(update_handoff, "restore_snapshot") as restore:
+                result = update_handoff.repair_rollback_snapshot(root, service_dir, StringIO())
+
+            self.assertEqual(result, 0)
+            restore.assert_called_once()
+            self.assertFalse((service_dir / "update.request").exists())
+            self.assertFalse((service_dir / "update.json").exists())
+            self.assertFalse((service_dir / "update-handoff.json").exists())
+            archived = list(service_dir.glob("update-handoff.recovered-*.json"))
+            self.assertEqual(len(archived), 1)
+            marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(marker["status"], "rolled_back")
+            self.assertEqual(marker["installed_version"], "0.14.25")
+            self.assertEqual(marker["version"], "0.14.26")
+            self.assertTrue(backup.is_dir())
+
+    def test_manual_repair_refuses_to_touch_files_while_manager_is_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            service_dir = root / ".runtime" / "service"
+            backup = root / ".runtime" / "updates" / "rollback-test"
+            service_dir.mkdir(parents=True)
+            backup.mkdir(parents=True)
+            (service_dir / "manager.pid").write_text(str(os.getpid()), encoding="ascii")
+            (service_dir / "update-handoff.json").write_text(json.dumps({
+                "version": "0.14.26",
+                "old_manager_pid": 0,
+                "snapshot": {"backup_dir": str(backup)},
+            }), encoding="utf-8")
+
+            with mock.patch.object(update_handoff, "restore_snapshot") as restore:
+                with self.assertRaises(RuntimeError):
+                    update_handoff.repair_rollback_snapshot(root, service_dir, StringIO())
+            restore.assert_not_called()
+            self.assertTrue((service_dir / "update-handoff.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
