@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Regression tests for stale and duplicate GraphSieve update manifests."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from app.api import routes
+
+
+class _ManifestResponse:
+    def __init__(self, manifest):
+        self.payload = json.dumps(manifest).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+class UpdateVersionComparisonTests(unittest.TestCase):
+    def test_version_tuple_compares_numeric_components(self):
+        self.assertGreater(routes._update_version_tuple("0.14.21"), routes._update_version_tuple("0.14.9"))
+        self.assertEqual(routes._update_version_tuple("0.14"), routes._update_version_tuple("0.14.0"))
+
+    def test_malformed_version_is_rejected(self):
+        with self.assertRaises(ValueError):
+            routes._update_version_tuple("latest")
+
+
+class CachedUpdateManifestTests(unittest.TestCase):
+    def test_get_settings_deletes_manifest_when_same_or_older_version_is_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            data = Path(tmp) / "data"
+            service = Path(tmp) / "service"
+            root.mkdir()
+            data.mkdir()
+            service.mkdir()
+            (root / "version.json").write_text(json.dumps({"version": "0.14.21"}), encoding="utf-8")
+            manifest_path = data / "update_available.json"
+            manifest_path.write_text(json.dumps({"version": "0.14.21", "release_notes": "stale"}), encoding="utf-8")
+
+            with (
+                patch.object(routes, "_project_root", return_value=root),
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "resolve_data_path", return_value=data),
+                patch.object(routes, "_update_preferences", return_value={"enabled": True, "mode": "ask"}),
+            ):
+                result = routes.get_update_settings()
+
+            self.assertIsNone(result["available_update"])
+            self.assertFalse(manifest_path.exists())
+            self.assertEqual(result["current_version"], "0.14.21")
+
+    def test_get_settings_only_exposes_a_strictly_newer_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            data = Path(tmp) / "data"
+            service = Path(tmp) / "service"
+            root.mkdir()
+            data.mkdir()
+            service.mkdir()
+            (root / "version.json").write_text(json.dumps({"version": "0.14.21"}), encoding="utf-8")
+            (data / "update_available.json").write_text(
+                json.dumps({"version": "0.14.22", "release_notes": "next"}),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.object(routes, "_project_root", return_value=root),
+                patch.object(routes, "_service_dir", return_value=service),
+                patch.object(routes, "resolve_data_path", return_value=data),
+                patch.object(routes, "_update_preferences", return_value={"enabled": True, "mode": "ask"}),
+            ):
+                result = routes.get_update_settings()
+
+            self.assertEqual(result["available_update"]["version"], "0.14.22")
+
+
+class ApplyUpdateGuardTests(unittest.TestCase):
+    def _apply(self, tmp, manifest):
+        root = Path(tmp) / "project"
+        service = Path(tmp) / "service"
+        root.mkdir(exist_ok=True)
+        service.mkdir(exist_ok=True)
+        (root / "version.json").write_text(json.dumps({"version": "0.14.21"}), encoding="utf-8")
+        with (
+            patch.object(routes, "_read_service_state", return_value={"manager_alive": True}),
+            patch.object(routes, "_project_root", return_value=root),
+            patch.object(routes, "_service_dir", return_value=service),
+            patch("urllib.request.urlopen", return_value=_ManifestResponse(manifest)),
+        ):
+            return routes.apply_available_update(), service
+
+    def test_cannot_install_the_version_already_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(HTTPException) as caught:
+                self._apply(tmp, {"version": "0.14.21", "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"})
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertFalse((Path(tmp) / "service" / "update.request").exists())
+
+    def test_duplicate_update_request_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Path(tmp) / "service"
+            service.mkdir()
+            (service / "update.request").write_text("requested\n", encoding="ascii")
+            with self.assertRaises(HTTPException) as caught:
+                self._apply(tmp, {"version": "0.14.22", "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"})
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertEqual((service / "update.request").read_text(encoding="ascii"), "requested\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
