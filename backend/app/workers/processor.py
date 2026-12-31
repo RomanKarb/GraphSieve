@@ -217,6 +217,8 @@ class Processor(ProcessingPipelineMixin):
             return {"scheduled": False, "reason": "Нет файлов для восстановления."}
 
         stage_index = max(1, min(7, int(barrier.get("stage_index") or 1)))
+        strict_block = bool(getattr(settings, "block_analysis_on_stage_errors", True))
+        non_strict_finalized = 0
         file_ids = [int(item.get("file_id") or 0) for item in failed_files if int(item.get("file_id") or 0) > 0]
         if not file_ids:
             return {"scheduled": False, "reason": "В журнале этапа отсутствуют идентификаторы сбойных файлов."}
@@ -280,10 +282,26 @@ class Processor(ProcessingPipelineMixin):
                 record = record_by_file.get(file_id)
                 if record is None:
                     continue
-                if int(record.repair_attempts or 0) >= 1:
-                    continue
                 job = db.scalar(select(Job).where(Job.id == int(item.get("job_id") or 0)))
                 media = db.get(MediaFile, file_id)
+                if int(record.repair_attempts or 0) >= 1:
+                    if not strict_block and job and media:
+                        record.status = "skipped"
+                        record.message = (ensure_str(record.message, max_length=12000) + "\nChat repair was already used; accepted durable partial metadata because strict blocking is disabled.")[-16000:]
+                        record.completed_at = datetime.utcnow()
+                        job.status = "completed"
+                        job.stage = "completed_partial"
+                        job.error = ""
+                        job.lease_until = None
+                        job.retry_after = None
+                        media.status = "completed"
+                        media.stage = "completed_partial"
+                        media.error = ""
+                        media.progress = 100
+                        media.analysis_quality = "partial"
+                        non_strict_finalized += 1
+                        db.commit()
+                    continue
                 if not job or not media:
                     record.repair_attempts = 1
                     record.message = (ensure_str(record.message, max_length=12000) + "\nSelf-healing skipped: job/media row is missing.")[-16000:]
@@ -319,20 +337,21 @@ class Processor(ProcessingPipelineMixin):
 
         if not candidates:
             return {
-                "scheduled": False,
-                "reason": "Chat-восстановление уже использовано для этих файлов; строгая блокировка сохраняется.",
+                "scheduled": non_strict_finalized > 0,
+                "reason": (
+                    f"Вне строгого режима завершено с частичными данными: {non_strict_finalized} файл(ов)."
+                    if non_strict_finalized
+                    else "Chat-восстановление уже использовано; строгая блокировка сохраняется."
+                ),
             }
 
         logger.warning(
             "Starting bounded Chat self-healing: stage=%s files=%s/%s ratio=%.1f%% model=%s",
             stage_index, len(candidates), denominator, failure_ratio * 100,
-            getattr(__import__("app.core.config", fromlist=["settings"]).settings, "chat_model", "")
-            or getattr(__import__("app.core.config", fromlist=["settings"]).settings, "text_model", ""),
+            getattr(settings, "chat_model", "") or getattr(settings, "text_model", ""),
         )
         recovered_count = 0
         failed_recovery_count = 0
-        strict_block = bool(getattr(settings, "block_analysis_on_stage_errors", True))
-
         for candidate in candidates:
             try:
                 payload = await asyncio.wait_for(
