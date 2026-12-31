@@ -2688,6 +2688,15 @@ class ProcessingPipelineMixin:
                 if catalog_id is not None and catalog is None:
                     return {"status": "missing_catalog", "groups": 0, "files": 0}
                 catalog_label = ensure_str(catalog.name if catalog else "Вся библиотека", "Вся библиотека", 255)
+                completed_stage6_file_ids = (
+                    select(ProcessingStageRecord.file_id)
+                    .join(Job, ProcessingStageRecord.job_id == Job.id)
+                    .where(
+                        ProcessingStageRecord.stage_index == 6,
+                        ProcessingStageRecord.status.in_(("completed", "skipped")),
+                        Job.status.in_(("queued", "processing", "completed")),
+                    )
+                )
                 query = select(
                     MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.description,
                     MediaFile.semantic_note, MediaFile.tags, MediaFile.ocr_text,
@@ -2696,6 +2705,10 @@ class ProcessingPipelineMixin:
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                     MediaFile.is_adult.is_(False),
+                    or_(
+                        MediaFile.status == "completed",
+                        MediaFile.id.in_(completed_stage6_file_ids),
+                    ),
                     or_(
                         MediaFile.description != "",
                         MediaFile.semantic_note != "",
