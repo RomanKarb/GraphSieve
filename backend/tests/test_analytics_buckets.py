@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from app.services.analytics import (
     _enable_untouched_legacy_default,
     estimate_operation_seconds,
+    fallback_operation_seconds,
     file_size_bucket,
     media_duration_bucket,
+    merge_estimation_buckets,
 )
 
 
@@ -143,3 +145,47 @@ def test_explicit_legacy_analytics_opt_out_is_preserved():
     )
     _enable_untouched_legacy_default(opted_out)
     assert opted_out.enabled is False
+
+
+def test_saved_analytics_and_stage_journal_samples_are_combined_by_weight():
+    merged = merge_estimation_buckets(
+        [{
+            "operation": "stage_4",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 2,
+            "average_seconds": 10.0,
+            "total_seconds": 20.0,
+        }],
+        [{
+            "operation": "stage_4",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 1,
+            "total_seconds": 5.0,
+        }],
+    )
+    estimate = estimate_operation_seconds(merged, "stage_4", "image", 3 * 1024**2)
+    assert estimate["sample_count"] == 3
+    assert estimate["average_seconds"] == 8.333
+    assert estimate["precision"] == "exact"
+
+
+def test_math_eta_fallback_is_available_without_any_analytics_rows():
+    image = fallback_operation_seconds("stage_4", "image", 2 * 1024**2)
+    large_image = fallback_operation_seconds("stage_4", "image", 20 * 1024**2)
+    video = fallback_operation_seconds("stage_3", "video", 50 * 1024**2, 600)
+
+    assert image["precision"] == "heuristic"
+    assert image["sample_count"] == 0
+    assert image["average_seconds"] > 0
+    assert large_image["average_seconds"] > image["average_seconds"]
+    assert video["average_seconds"] > 0
+
+
+def test_math_eta_fallback_returns_a_safe_value_for_malformed_media_metadata():
+    prediction = fallback_operation_seconds("stage_8", "image", "not-a-size", "unknown")
+    assert prediction["average_seconds"] > 0
+    assert prediction["precision"] == "heuristic"
