@@ -4734,9 +4734,6 @@ def _processing_stage_summary_impl(
                 "reason": "Финальный этап завершился ошибкой и требует повторного запуска.",
             })
             continue
-        if album_status == "disabled" and not album_force:
-            album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
-            continue
         if (not upstream_has_work and album_status in {"completed", "empty", "cached"}):
             album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
             continue
