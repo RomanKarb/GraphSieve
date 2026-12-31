@@ -344,7 +344,7 @@ def media_dict(f, adult_state: str = "safe"):
         timeline_date=f.created_at
         if timeline_date is not None: timeline_source='imported_at'
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
-        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
+        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"analysis_quality":getattr(f,"analysis_quality","complete"),"analysis_error":getattr(f,"analysis_error",""),"transcript":f.transcript,
         "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
         "nsfw_nudenet_score":float(getattr(f,"nsfw_nudenet_score",0) or 0),
         "nsfw_llm_score":float(getattr(f,"nsfw_llm_score",0) or 0),

@@ -5,7 +5,9 @@ import json
 import unittest
 
 from app.workers.processor import Processor
-from app.workers.processing_pipeline import _STAGE_PROGRESS, _metadata_json
+from app.workers.processing_pipeline import (
+    _STAGE_PROGRESS, _metadata_json, _is_partial_analysis_recovery_candidate,
+)
 
 
 class SourceMetadataSerializationTests(unittest.TestCase):
@@ -39,6 +41,19 @@ class ProcessingStageBarrierTests(unittest.TestCase):
     @staticmethod
     def _record(status):
         return SimpleNamespace(status=status)
+
+    def test_partial_stage_four_result_waits_for_catalog_barrier_then_enters_recovery(self):
+        media = SimpleNamespace(analysis_quality="partial")
+        record = SimpleNamespace(stage_index=4, status="completed", recovery_status="pending")
+        self.assertTrue(_is_partial_analysis_recovery_candidate(media, record, 5))
+        self.assertTrue(_is_partial_analysis_recovery_candidate(media, record, 7))
+        self.assertFalse(_is_partial_analysis_recovery_candidate(media, record, 4))
+
+    def test_complete_or_already_recovered_results_are_not_requeued(self):
+        record = SimpleNamespace(stage_index=4, status="completed", recovery_status="pending")
+        self.assertFalse(_is_partial_analysis_recovery_candidate(SimpleNamespace(analysis_quality="complete"), record, 5))
+        self.assertFalse(_is_partial_analysis_recovery_candidate(SimpleNamespace(analysis_quality="partial"), SimpleNamespace(stage_index=4, status="completed", recovery_status="recovered"), 5))
+        self.assertFalse(_is_partial_analysis_recovery_candidate(SimpleNamespace(analysis_quality="partial"), SimpleNamespace(stage_index=4, status="failed", recovery_status="pending"), 5))
 
     def test_resume_stage_requires_verified_prior_stages(self):
         job = SimpleNamespace(id=12, stage="resume:4")

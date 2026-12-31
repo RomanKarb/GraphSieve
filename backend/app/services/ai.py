@@ -1400,6 +1400,7 @@ class OllamaService:
             salvage["_parse_level"] = ensure_str(salvage.get("_parse_level"), "vision_fallback")
             salvage["_raw_response"] = ensure_str(last_raw, max_length=24000)
             salvage["_warning"] = ensure_str(message, max_length=1200)
+            salvage["_analysis_error"] = ensure_str(message, max_length=2000)
             return salvage
 
         except asyncio.CancelledError:

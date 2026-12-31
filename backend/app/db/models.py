@@ -95,6 +95,7 @@ class MediaFile(Base):
     scene: Mapped[str] = mapped_column(String(255), default="")
     semantic_note: Mapped[str] = mapped_column(Text, default="")
     analysis_quality: Mapped[str] = mapped_column(String(24), default="complete")
+    analysis_error: Mapped[str] = mapped_column(Text, default="")
     ai_raw_response: Mapped[str] = mapped_column(Text, default="")
     source_metadata: Mapped[str] = mapped_column(Text, default="{}")
     face_count: Mapped[int] = mapped_column(Integer, default=0)

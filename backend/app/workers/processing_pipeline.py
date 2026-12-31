@@ -85,6 +85,21 @@ def _metadata_json(value) -> str:
     return encoded[:24000] if len(encoded) <= 24000 else "{}"
 
 
+def _is_partial_analysis_recovery_candidate(media, record, target) -> bool:
+    """Select a partial stage-4 result for one Chat repair after the catalog reaches stage 5."""
+    try:
+        return bool(
+            target is not None
+            and int(target) >= 5
+            and ensure_str(getattr(media, "analysis_quality", "")).casefold() == "partial"
+            and int(getattr(record, "stage_index", 0) or 0) == 4
+            and ensure_str(getattr(record, "status", "")).casefold() in {"completed", "skipped"}
+            and ensure_str(getattr(record, "recovery_status", "pending") or "pending").casefold() in {"", "pending"}
+        )
+    except Exception:
+        return False
+
+
 class ProcessingYield(Exception):
     """Raised when an operator switches the active catalog at a safe checkpoint."""
 
@@ -327,6 +342,47 @@ class ProcessingPipelineMixin:
             for job in jobs
         }
         target = min(stages.values()) if stages else None
+
+        # A partial Vision/audio result is useful evidence, but must be repaired before
+        # later catalog stages consume it. Convert stage-4 partials into exhausted
+        # failures only after every active file has reached stage 5 or later; the
+        # existing durable recovery journal then guarantees one Chat attempt.
+        partials_queued_for_recovery = False
+        if target is not None and target >= 5:
+            now = datetime.utcnow()
+            for active_job in jobs:
+                job_key = int(active_job.id)
+                stage4_record = records_by_job.get(job_key, {}).get(4)
+                media = db.get(MediaFile, active_job.file_id)
+                if not _is_partial_analysis_recovery_candidate(media, stage4_record, target):
+                    continue
+                message = ensure_str(
+                    getattr(media, "analysis_error", "")
+                    or getattr(media, "error", "")
+                    or "Vision/audio analysis produced only partial metadata.",
+                    max_length=16000,
+                )
+                stage4_record.status = "failed"
+                stage4_record.attempts = max(3, int(stage4_record.attempts or 0))
+                stage4_record.message = message
+                stage4_record.completed_at = now
+                stage4_record.recovery_status = "pending"
+                stage4_record.recovery_message = "Частичный результат Vision передан в Chat-восстановление после общего прохода каталога."
+                active_job.status = "error"
+                active_job.stage = "self_heal_pending:4"
+                active_job.error = message[:4000]
+                active_job.retry_after = None
+                active_job.lease_until = None
+                active_job.worker_id = ""
+                if media:
+                    media.status = "error"
+                    media.stage = "self_heal_pending:4"
+                    media.error = message[:4000]
+                partials_queued_for_recovery = True
+
+        if partials_queued_for_recovery:
+            db.commit()
+            return self._catalog_stage_barrier(db, catalog_id)
 
         # A failed record is retried only when no queued/processing file remains in
         # that stage. This is the end-of-stage retry queue, not an inline file retry.
@@ -800,6 +856,7 @@ class ProcessingPipelineMixin:
                         media.adult_classification = "suspected"
                         media.adult_source = "ai_suspected"
                     media.analysis_quality = ensure_str(repaired.get("_quality"), "recovered", 24)
+                    media.analysis_error = ""
                     media.ai_raw_response = ensure_str(repaired.get("_raw_response"), max_length=24000)
                     media.error = ""
                     now = datetime.utcnow()
@@ -1582,6 +1639,7 @@ class ProcessingPipelineMixin:
                 media.scene=ensure_str(result.get("scene"), max_length=255)
                 media.semantic_note=semantic_note
                 media.analysis_quality=ensure_str(result.get("_quality"), "complete", 24)
+                media.analysis_error=ensure_str(result.get("_analysis_error"), max_length=4000)
                 media.ai_raw_response=ensure_str(result.get("_raw_response"), max_length=24000)
                 media.ai_media_type=ensure_str(result.get("media_type") or media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                 if ext in AUDIO:
