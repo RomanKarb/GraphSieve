@@ -108,7 +108,35 @@ def migrate_existing_database():
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
         'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
-        'processing_stage_records': {'recovery_status': "VARCHAR(24) DEFAULT 'pending'", 'recovery_message': "TEXT DEFAULT ''"},
+        'processing_stage_records': {
+            'stage_key': "VARCHAR(50) DEFAULT ''", 'status': "VARCHAR(24) DEFAULT 'pending'",
+            'message': "TEXT DEFAULT ''", 'attempts': 'INTEGER DEFAULT 0',
+            'recovery_status': "VARCHAR(24) DEFAULT 'pending'", 'recovery_message': "TEXT DEFAULT ''",
+            'started_at': 'DATETIME', 'completed_at': 'DATETIME',
+            'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+        },
+        'analytics_settings': {
+            'enabled': 'BOOLEAN DEFAULT 1', 'collect_performance': 'BOOLEAN DEFAULT 1',
+            'collect_hardware': 'BOOLEAN DEFAULT 1', 'upload_enabled': 'BOOLEAN DEFAULT 0',
+            'hardware_profile': "TEXT DEFAULT '{}'", 'hardware_key': "VARCHAR(64) DEFAULT 'local'",
+            'hardware_updated_at': 'DATETIME',
+            'created_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+            'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+        },
+        'processing_analytics_buckets': {
+            'operation': "VARCHAR(48) DEFAULT ''", 'media_type': "VARCHAR(20) DEFAULT 'unknown'",
+            'size_bucket': "VARCHAR(32) DEFAULT 'unknown'",
+            'duration_bucket': "VARCHAR(32) DEFAULT 'not_applicable'",
+            'hardware_key': "VARCHAR(64) DEFAULT 'local'",
+            'sample_count': 'INTEGER DEFAULT 0', 'total_seconds': 'FLOAT DEFAULT 0',
+            'min_seconds': 'FLOAT DEFAULT 0', 'max_seconds': 'FLOAT DEFAULT 0',
+            'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+        },
+        'face_scan_jobs': {
+            'status': "VARCHAR(20) DEFAULT 'pending'", 'attempts': 'INTEGER DEFAULT 0',
+            'error': "TEXT DEFAULT ''", 'created_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+            'updated_at': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+        },
         'hash_jobs': {'queue_ai': 'BOOLEAN DEFAULT 0', 'perceptual_only': 'BOOLEAN DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
     }
     with engine.begin() as conn:
