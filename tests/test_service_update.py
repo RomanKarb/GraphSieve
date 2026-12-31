@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import json
 import os
 import stat
@@ -351,6 +352,16 @@ class FrozenDependencyRollbackTests(unittest.TestCase):
             args = run_hidden.call_args.args[0]
             self.assertEqual(args[1:5], ["-m", "pip", "install", "--no-deps"])
             self.assertEqual(args[-2:], ["-r", str(freeze_file)])
+
+
+class UpdateStartupBudgetTests(unittest.TestCase):
+    def test_api_startup_has_time_to_finish_heavy_local_initialization(self):
+        timeout = inspect.signature(service.wait_for_stack_ready).parameters["timeout"].default
+        self.assertEqual(timeout, 180.0)
+
+    def test_handoff_waits_longer_than_supervisor_startup_budget(self):
+        timeout = inspect.signature(update_handoff.wait_for_ready).parameters["timeout"].default
+        self.assertEqual(timeout, 210.0)
 
 
 class UpdateTimingAndRepairTests(unittest.TestCase):
