@@ -530,7 +530,7 @@ def serve() -> int:
                            "--port", str(api_port), "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
             frontend_cmd = [str(node_exe), str(vite), "preview", "--host", client_bind_host, "--port", str(client_port), "--strictPort"]
             children: dict[str, subprocess.Popen] = {}
-            manager_log.write(f"[{utc_now()}] starting stack: client_host={client_bind_host} client={client_port} api_host={api_bind_host} api={api_port} lan={cfg['lan_enabled']}\n")
+            manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] starting stack: client_host={client_bind_host} client={client_port} api_host={api_bind_host} api={api_port} lan={cfg['lan_enabled']}\n")
             manager_log.flush()
             try:
                 children["backend"] = subprocess.Popen(backend_cmd, cwd=str(BACKEND), env=env,
@@ -539,7 +539,7 @@ def serve() -> int:
                     stdin=subprocess.DEVNULL, stdout=frontend_log, stderr=subprocess.STDOUT, creationflags=flags)
                 stack_ready, startup_error = wait_for_stack_ready(api_port, client_port, children)
                 if not stack_ready:
-                    manager_log.write(f"[{utc_now()}] startup health check failed: {startup_error}\n")
+                    manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] startup health check failed: {startup_error}\n")
                     manager_log.flush()
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
@@ -550,7 +550,7 @@ def serve() -> int:
                         update_version = None
                         write_json(state_file, {"running": False, "update_error": startup_error,
                                                 "updated_at": utc_now(), "recovered_previous_version": True})
-                        manager_log.write(f"[{utc_now()}] update rolled back; starting previous version\n")
+                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] update rolled back; starting previous version\n")
                         manager_log.flush()
                         continue
                     write_json(state_file, {"running": False, "error": startup_error, "updated_at": utc_now()})
@@ -582,7 +582,7 @@ def serve() -> int:
                         continue
                     write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
                                             "handoff_pid": helper_pid, "updated_at": utc_now()})
-                    manager_log.write(f"[{utc_now()}] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\n")
+                    manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] old supervisor exiting; handoff pid={helper_pid} owns relaunch and rollback\n")
                     manager_log.flush()
                     break
                 state = {
@@ -602,7 +602,7 @@ def serve() -> int:
                 while True:
                     if stop_file.exists():
                         watchdog_stop_file.write_text("intentional shutdown", encoding="ascii")
-                        manager_log.write(f"[{utc_now()}] stop request received\n")
+                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] stop [SYSTEM_EVENT] request received\n")
                         state["stopping"] = True
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
@@ -684,7 +684,7 @@ def serve() -> int:
                                 break
                             time.sleep(1.0)
                             continue
-                    manager_log.write(f"[{utc_now()}] restarting service stack\n")
+                    manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] restarting service stack\n")
                     manager_log.flush()
                     time.sleep(1.0)
                     continue
@@ -734,7 +734,7 @@ def serve() -> int:
             pass
         state.update({"running": False, "updated_at": utc_now()})
         write_json(state_file, state)
-        manager_log.write(f"[{utc_now()}] GraphSieve supervisor stopped\n")
+        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] GraphSieve supervisor stopped\n")
         manager_log.flush()
         backend_log.close(); frontend_log.close()
         manager_log.close()
