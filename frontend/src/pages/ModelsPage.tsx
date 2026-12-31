@@ -158,7 +158,7 @@ export function Models({Empty,formatBytes}:any){
      <option value={selectedName||''}>{configuredName||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
      {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(configuredName)).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
     </select>
-    {selectedModel?<span className="badge completed">✓ Модель установлена</span>:!data.connected?<span className="badge">Статус недоступен · нет соединения</span>:<button className="subtle-btn" disabled={pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
+    {selectedModel?<span className="badge completed">✓ Модель установлена</span>:!data.connected?<span className="badge">Статус недоступен · нет соединения</span>:<button className="subtle-btn" disabled={pulling||!configuredName} onClick={()=>startPull(configuredName,key)}>{pulling&&modelKey(activePull)===modelKey(configuredName)?'Проверка…':`Скачать ${configuredName}`}</button>}
    </div>;
   })}
    <label className="model-config"><span>Размер изображения для AI</span><small>768px — быстро; 1024px — стандарт; 1280px — высокое качество. Применяется к Ollama Vision, SigLIP и оценке 18+. Каждый профиль остаётся в пределах 6 ГБ VRAM.</small><select value={Number(cfg.vision_image_size||1024)} onChange={e=>updateConfig('vision_image_size',Number(e.target.value))}><option value={768}>768px · Быстро</option><option value={1024}>1024px · Стандарт</option><option value={1280}>1280px · Высокое качество</option></select></label>
