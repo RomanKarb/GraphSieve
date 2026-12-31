@@ -369,16 +369,20 @@ def healthz():
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from update_recovery import (
+    detect_server_rollback,
+    project_version as read_project_version,
+    read_json as read_update_json,
+    version_tuple as update_version_tuple,
+    write_json_atomic as write_update_json_atomic,
+)
+
 UPDATE_CHECK_URL = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
 UPDATE_CHECK_INTERVAL_SECONDS = 30 * 60
 update_monitor_task = None
-
-
-def _version_tuple(value: str) -> tuple:
-    try:
-        return tuple(int(part) for part in str(value).split(".")[:3])
-    except Exception:
-        return (0, 0, 0)
 
 
 def _read_update_preferences() -> dict:
@@ -395,17 +399,105 @@ def _read_update_preferences() -> dict:
     defaults["enabled"] = bool(defaults.get("enabled", True))
     return defaults
 
+
+def _update_state_path() -> Path:
+    service_dir = Path(os.environ.get("ROSH_SERVICE_DIR", PROJECT_ROOT / ".runtime" / "service"))
+    service_dir.mkdir(parents=True, exist_ok=True)
+    return service_dir / "update-state.json"
+
+
+def _read_update_version_state() -> dict:
+    value = read_update_json(_update_state_path(), {})
+    return value if isinstance(value, dict) else {}
+
+
+def _write_update_version_state(patch: dict) -> dict:
+    path = _update_state_path()
+    current = _read_update_version_state()
+    current.update(patch)
+    write_update_json_atomic(path, current)
+    return current
+
+
 def _fetch_release_manifest() -> dict:
     request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "GraphSieve-Updater"})
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urllib.request.urlopen(request, timeout=20) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
         raise ValueError("Некорректный version.json на GitHub.")
+    update_version_tuple(str(payload["version"]))
     return payload
 
 
+async def _queue_automatic_update(manifest: dict, installed_version: str) -> bool:
+    preferences = _read_update_preferences()
+    if not preferences["enabled"] or preferences["mode"] != "auto":
+        return False
+
+    service_dir = Path(os.environ.get("ROSH_SERVICE_DIR", PROJECT_ROOT / ".runtime" / "service"))
+    service_dir.mkdir(parents=True, exist_ok=True)
+    request_marker = service_dir / "update.request"
+    async with _UPDATE_APPLY_LOCK:
+        if request_marker.exists() or (service_dir / "rollback.request").exists():
+            return False
+        attempt_id = f"{manifest['version']}-{time.time_ns()}"
+        latest = str(manifest["version"])
+        prepared = {
+            **manifest,
+            "attempt_id": attempt_id,
+            "previous_version": installed_version,
+            "installed_version": installed_version,
+            "attempted_version": latest,
+            "server_version": latest,
+        }
+        manifest_path = service_dir / "update.json"
+        temporary_manifest = service_dir / f"update.json.{time.time_ns()}.tmp"
+        temporary_manifest.write_text(json.dumps(prepared, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_manifest.replace(manifest_path)
+        _write_update_version_state({
+            "installed_version": installed_version,
+            "previous_version": installed_version,
+            "attempted_version": latest,
+            "server_version": latest,
+            "last_checked_server_version": latest,
+            "last_attempt_id": attempt_id,
+            "last_update_status": "installing",
+            "rollback_pending": False,
+            "rollback_offer": None,
+        })
+        _write_update_result({
+            "status": "installing",
+            "version": latest,
+            "installed_version": installed_version,
+            "previous_version": installed_version,
+            "attempted_version": latest,
+            "server_version": latest,
+            "attempt_id": attempt_id,
+            "started_at": time.time(),
+            "message": f"Автоматическое обновление {installed_version} → {latest} принято к установке.",
+        })
+        await _broadcast_update_installing(latest, prepared, attempt_id, "automatic")
+        try:
+            with request_marker.open("x", encoding="ascii") as marker:
+                marker.write("requested\\n")
+        except FileExistsError:
+            _write_update_result({
+                "status": "failed",
+                "version": latest,
+                "installed_version": installed_version,
+                "previous_version": installed_version,
+                "attempted_version": latest,
+                "server_version": latest,
+                "attempt_id": attempt_id,
+                "message": "Обновление уже было запрошено другим процессом.",
+                "completed_at": time.time(),
+            })
+            return False
+        return True
+
+
 async def _update_monitor():
-    await asyncio.sleep(8)
+    """Check GitHub immediately after startup, then every 30 minutes."""
     notified_version = ""
     scheduled_version = ""
     while True:
@@ -413,56 +505,74 @@ async def _update_monitor():
             preferences = _read_update_preferences()
             if preferences["enabled"]:
                 manifest = await asyncio.to_thread(_fetch_release_manifest)
-                current = json.loads((PROJECT_ROOT / "version.json").read_text(encoding="utf-8")).get("version", app.version)
+                installed = read_project_version(PROJECT_ROOT)
                 latest = str(manifest["version"])
-                if _version_tuple(latest) > _version_tuple(current):
-                    (DATA_DIR / "update_available.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                now = datetime.now(timezone.utc).isoformat()
+                prior_state = _read_update_version_state()
+                rollback_offer = detect_server_rollback(
+                    PROJECT_ROOT,
+                    installed_version=installed,
+                    server_version=latest,
+                    dismissed_server_version=str(prior_state.get("dismissed_server_rollback_version") or ""),
+                )
+                _write_update_version_state({
+                    "installed_version": installed,
+                    "server_version": latest,
+                    "last_checked_server_version": latest,
+                    "last_checked_at": now,
+                    "rollback_offer": rollback_offer,
+                })
+
+                previous_offer = prior_state.get("rollback_offer") if isinstance(prior_state.get("rollback_offer"), dict) else None
+                if rollback_offer:
+                    offer_key = (rollback_offer.get("server_version"), rollback_offer.get("installed_version"), rollback_offer.get("restore_version"))
+                    previous_key = (previous_offer or {}).get("server_version"), (previous_offer or {}).get("installed_version"), (previous_offer or {}).get("restore_version")
+                    if offer_key != previous_key:
+                        await hub.publish({
+                            "type": "update.server_rollback_detected",
+                            "offer": rollback_offer,
+                            "retain_key": "system.update.rollback",
+                        })
+
+                if update_version_tuple(latest) > update_version_tuple(installed):
+                    cached_path = DATA_DIR / "update_available.json"
+                    cached_path.parent.mkdir(parents=True, exist_ok=True)
+                    cached_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
                     if preferences["mode"] == "auto" and latest != scheduled_version:
-                        await hub.publish({"type": "update.auto_scheduled", "version": latest,
-                                           "release_notes": manifest.get("release_notes", ""),
-                                           "restart_in_seconds": 300})
+                        await hub.publish({
+                            "type": "update.auto_scheduled",
+                            "version": latest,
+                            "release_notes": manifest.get("release_notes", ""),
+                            "restart_in_seconds": 300,
+                        })
                         await asyncio.sleep(300)
+
                         current_preferences = _read_update_preferences()
                         if current_preferences["enabled"] and current_preferences["mode"] == "auto":
-                            service_dir = Path(os.environ.get("ROSH_SERVICE_DIR", PROJECT_ROOT / ".runtime" / "service"))
-                            service_dir.mkdir(parents=True, exist_ok=True)
-                            async with _UPDATE_APPLY_LOCK:
-                                request_marker = service_dir / "update.request"
-                                if not request_marker.exists():
-                                    attempt_id = f"{latest}-{time.time_ns()}"
-                                    _write_update_result({
-                                        "status": "installing",
-                                        "version": latest,
-                                        "attempt_id": attempt_id,
-                                        "started_at": time.time(),
-                                        "message": "Автоматическое обновление принято к установке.",
-                                    })
-                                    await _broadcast_update_installing(latest, manifest, attempt_id, "automatic")
-                                    manifest_path = service_dir / "update.json"
-                                    temporary_manifest = service_dir / "update.json.tmp"
-                                    temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-                                    temporary_manifest.replace(manifest_path)
-                                    try:
-                                        with request_marker.open("x", encoding="ascii") as marker:
-                                            marker.write("requested\\n")
-                                    except FileExistsError:
-                                        _write_update_result({
-                                            "status": "failed",
-                                            "version": latest,
-                                            "attempt_id": attempt_id,
-                                            "message": "Обновление уже было запрошено другим процессом.",
-                                            "completed_at": time.time(),
-                                        })
-                                        raise
-                                    scheduled_version = latest
+                            # Re-read GitHub immediately before installing; never install
+                            # a release that was superseded or rolled back during the delay.
+                            fresh_manifest = await asyncio.to_thread(_fetch_release_manifest)
+                            fresh_latest = str(fresh_manifest["version"])
+                            current_installed = read_project_version(PROJECT_ROOT)
+                            if update_version_tuple(fresh_latest) > update_version_tuple(current_installed):
+                                if await _queue_automatic_update(fresh_manifest, current_installed):
+                                    scheduled_version = fresh_latest
                     elif preferences["mode"] == "ask" and latest != notified_version:
                         notified_version = latest
-                        await hub.publish({"type": "update.available", "version": latest,
-                                           "release_notes": manifest.get("release_notes", "")})
+                        await hub.publish({
+                            "type": "update.available",
+                            "version": latest,
+                            "release_notes": manifest.get("release_notes", ""),
+                            "retain_key": "system.update.available",
+                        })
+                else:
+                    notified_version = ""
+                    scheduled_version = ""
+                    (DATA_DIR / "update_available.json").unlink(missing_ok=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[GraphSieve] Update check failed: {exc}")
+            logger.warning("[SYSTEM_EVENT] GitHub update check failed; keeping the installed version: %s", exc, exc_info=True)
         await asyncio.sleep(UPDATE_CHECK_INTERVAL_SECONDS)
 
 async def _publish_initialization(phase: str, title: str, detail: str, progress: int, state: str = "running"):
