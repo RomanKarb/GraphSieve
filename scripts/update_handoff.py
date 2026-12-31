@@ -1275,7 +1275,7 @@ def main() -> int:
                 "Проверка новой версии не пройдена. Останавливаю watchdog и менеджер перед безопасным откатом…",
                 93,
                 status="rolling_back",
-                detail=str((locals().get("updated_ready_snapshot") or {}).get("detail") or ""),
+                detail="Новая версия не прошла стабильную проверку готовности.",
             )
             if proc is not None:
                 log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping active supervisor tree and rolling back")
@@ -1468,6 +1468,22 @@ def main() -> int:
                         "rollback_backup": snapshot.get("backup_dir"),
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                     }, log)
+                    report(
+                        "rollback_failed",
+                        "Откат не завершён",
+                        "Автоматическое восстановление не прошло. Резервная копия сохранена, службы остановлены.",
+                        None,
+                        status="failed",
+                        detail=str(rollback_error)[:1000],
+                    )
+                    write_json_atomic(service_dir / "state.json", {
+                        "running": False,
+                        "updating": False,
+                        "stopping": True,
+                        "critical": True,
+                        "error": str(rollback_error)[:1000],
+                        "updated_at": stamp(),
+                    })
                     return 3
             if update_context and not rollback_attempted:
                 write_update_result(service_dir, {
