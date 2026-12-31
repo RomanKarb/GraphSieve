@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -101,7 +102,9 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
             ["РЖД", "вокзал"],
         )
 
-        media_merge, parameters = connection.statements[0]
+        self.assertEqual(connection.statements[0][0], "BEGIN TRANSACTION")
+        self.assertEqual(connection.statements[-1][0], "COMMIT")
+        media_merge, parameters = connection.statements[1]
         self.assertIn("$id", media_merge)
         self.assertIn("$path", media_merge)
         self.assertNotIn("BALKONER", media_merge)
@@ -119,7 +122,7 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
 
             def execute(self, statement, parameters=None):
                 self.statements.append((statement, parameters))
-                if self.fail_once:
+                if self.fail_once and "MERGE (g:GroupNode" in statement:
                     self.fail_once = False
                     raise RuntimeError("Write-write conflict of updating the same row")
                 return _EmptyResult()
@@ -130,12 +133,207 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
         with patch("app.services.stores.time.sleep") as sleep:
             graph.add_group_link(41, 5, 'Группа "РЖД"')
 
-        self.assertEqual(len(connection.statements), 3)
+        self.assertEqual(
+            [statement for statement, _params in connection.statements],
+            [
+                "BEGIN TRANSACTION",
+                "MERGE (g:GroupNode {id:$id}) SET g.name=$name",
+                "ROLLBACK",
+                "BEGIN TRANSACTION",
+                "MERGE (g:GroupNode {id:$id}) SET g.name=$name",
+                "MATCH (m:Media {id:$media_id}), (g:GroupNode {id:$group_id}) MERGE (m)-[:IN_GROUP]->(g)",
+                "COMMIT",
+            ],
+        )
         sleep.assert_called_once()
         delay = sleep.call_args.args[0]
         self.assertGreaterEqual(delay, 0.05)
         self.assertLessEqual(delay, 0.15)
-        self.assertEqual(connection.statements[0][1]["name"], 'Группа "РЖД"')
+        self.assertEqual(connection.statements[1][1]["name"], 'Группа "РЖД"')
+        self.assertEqual(connection.statements[4][1]["name"], 'Группа "РЖД"')
+
+    def test_transcript_segment_uses_non_reserved_end_parameter(self):
+        graph = GraphStore()
+        connection = _FakeConnection(None)
+        graph.conn = connection
+
+        graph.add_multimodal_context(
+            41,
+            transcript_segments=[{
+                "id": "41:0",
+                "start_seconds": 1.25,
+                "end_seconds": 2.75,
+                "text": "РЖД прибывает на станцию",
+                "speaker": "speaker_1",
+            }],
+        )
+
+        segment_statement, parameters = next(
+            (statement, values)
+            for statement, values in connection.statements
+            if "TranscriptSegmentNode" in statement
+        )
+        self.assertIn("$end_sec", segment_statement)
+        self.assertNotIn("$end,", segment_statement)
+        self.assertEqual(parameters["end_sec"], 2.75)
+        self.assertNotIn("end", parameters)
+        self.assertEqual(connection.statements[0][0], "BEGIN TRANSACTION")
+        self.assertEqual(connection.statements[-1][0], "COMMIT")
+
+    def test_processed_media_retries_the_entire_atomic_graph_update(self):
+        class ConflictOnSecondWrite(_FakeConnection):
+            def __init__(self, database):
+                super().__init__(database)
+                self.failed = False
+
+            def execute(self, statement, parameters=None):
+                self.statements.append((statement, parameters))
+                if not self.failed and "MERGE (g:GroupNode" in statement:
+                    self.failed = True
+                    raise RuntimeError("Write-write conflict of updating the same row")
+                return _EmptyResult()
+
+        graph = GraphStore()
+        connection = ConflictOnSecondWrite(None)
+        graph.conn = connection
+        with patch("app.services.stores.time.sleep"):
+            graph.add_processed_media(
+                41,
+                media_fields={
+                    "path": "/media/41.jpg",
+                    "name": "41.jpg",
+                    "description": "test",
+                    "catalog_name": "Archive",
+                    "catalog_path": "/media",
+                    "tags": ["test"],
+                },
+                group_links=[(5, "Test group")],
+                multimodal_fields={
+                    "people": [],
+                    "location": {},
+                    "folder": None,
+                    "groups": [],
+                    "media_type": "image",
+                    "transcript_segments": [],
+                },
+            )
+
+        statements = [statement for statement, _parameters in connection.statements]
+        media_merges = [
+            index for index, statement in enumerate(statements)
+            if statement.startswith("MERGE (m:Media {id:$id})")
+        ]
+        group_merges = [
+            index for index, statement in enumerate(statements)
+            if statement.startswith("MERGE (g:GroupNode {id:$id})")
+        ]
+        rollback_index = statements.index("ROLLBACK")
+        commit_index = len(statements) - 1
+        self.assertEqual(statements[0], "BEGIN TRANSACTION")
+        self.assertEqual(len(media_merges), 2)
+        self.assertEqual(len(group_merges), 2)
+        self.assertLess(media_merges[0], group_merges[0])
+        self.assertLess(group_merges[0], rollback_index)
+        self.assertLess(rollback_index, media_merges[1])
+        self.assertLess(media_merges[1], group_merges[1])
+        self.assertLess(group_merges[1], commit_index)
+        self.assertEqual(statements[commit_index], "COMMIT")
+
+    def test_write_conflict_stops_after_three_attempts(self):
+        class AlwaysConflictingConnection(_FakeConnection):
+            def __init__(self, database):
+                super().__init__(database)
+                self.conflicts = 0
+
+            def execute(self, statement, parameters=None):
+                self.statements.append((statement, parameters))
+                if "MERGE (g:GroupNode" in statement:
+                    self.conflicts += 1
+                    raise RuntimeError("Write-write conflict of updating the same row")
+                return _EmptyResult()
+
+        graph = GraphStore()
+        connection = AlwaysConflictingConnection(None)
+        graph.conn = connection
+        with patch("app.services.stores.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "Write-write conflict"):
+                graph.add_group_link(41, 5, "Retries exhausted")
+
+        self.assertEqual(connection.conflicts, 3)
+        self.assertEqual(
+            [statement for statement, _params in connection.statements].count("BEGIN TRANSACTION"),
+            3,
+        )
+        self.assertEqual(
+            [statement for statement, _params in connection.statements].count("ROLLBACK"),
+            3,
+        )
+        self.assertEqual(sleep.call_count, 2)
+        for call in sleep.call_args_list:
+            self.assertGreaterEqual(call.args[0], 0.05)
+            self.assertLessEqual(call.args[0], 0.15)
+
+    def test_stage_seven_calls_one_atomic_graph_batch(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "workers"
+            / "processing_pipeline.py"
+        ).read_text(encoding="utf-8")
+        process_start = source.index("    async def process(")
+        graph_start = source.index("self.graph.add_processed_media(", process_start)
+        graph_end = source.index("except Exception as exc:", graph_start)
+        graph_block = source[graph_start:graph_end]
+        self.assertIn("media_fields={", graph_block)
+        self.assertIn("group_links=group_links", graph_block)
+        self.assertIn("multimodal_fields={", graph_block)
+        self.assertIn('"transcript_segments": transcript_segments', graph_block)
+        self.assertNotIn("with self.graph.transaction():", graph_block)
+
+
+    def test_writes_across_graph_store_instances_share_the_global_lock(self):
+        import threading
+
+        active = 0
+        max_active = 0
+        counters_lock = threading.Lock()
+
+        class ConcurrentTrackingConnection(_FakeConnection):
+            def execute(self, statement, parameters=None):
+                nonlocal active, max_active
+                if statement == "BEGIN TRANSACTION":
+                    with counters_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                time_to_hold = 0.01 if statement.startswith("MERGE") else 0
+                if time_to_hold:
+                    import time
+                    time.sleep(time_to_hold)
+                result = _EmptyResult()
+                if statement == "COMMIT" or statement == "ROLLBACK":
+                    with counters_lock:
+                        active -= 1
+                self.statements.append((statement, parameters))
+                return result
+
+        graphs = [GraphStore(), GraphStore()]
+        connections = [ConcurrentTrackingConnection(None) for _ in graphs]
+        for graph, connection in zip(graphs, connections):
+            graph.conn = connection
+
+        threads = [
+            threading.Thread(target=graph.add_group_link, args=(41 + index, 5, "Shared"))
+            for index, graph in enumerate(graphs)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(active, 0)
+
 
     def test_existing_fallback_directory_is_not_deleted_or_overwritten(self):
         with tempfile.TemporaryDirectory() as temp_dir:

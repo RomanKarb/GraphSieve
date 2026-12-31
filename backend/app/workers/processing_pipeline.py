@@ -1910,27 +1910,49 @@ class ProcessingPipelineMixin:
                 raise RuntimeError(
                     f"Kuzu GraphStore недоступен: {getattr(self.graph, 'error', '') or 'соединение не установлено'}"
                 )
-            with self.graph.transaction():
-                self.graph.add_media(str(file_id),path,name,description,catalog_name,catalog_path,tags,event_id,event_name,event_date,objects=ensure_list_of_str(result.get("objects"), max_items=12, max_length=120),taken_at=(media.taken_at.strftime('%Y-%m-%d') if media.taken_at else ''),gps_lat=media.gps_lat,gps_lon=media.gps_lon)
-                for group_id,group_name in group_links:
-                    self.graph.add_group_link(str(file_id),str(group_id),group_name)
-                self.graph.add_multimodal_context(
-                    str(file_id),
-                    people=rich_people,
-                    location=location,
-                    folder=folder,
-                    groups=rich_groups,
-                    media_type=ai_media_type,
-                    transcript_segments=transcript_segments,
-                )
-                if ext in AUDIO:
-                    with SessionLocal() as audio_db:
-                        audio_media=audio_db.get(MediaFile,file_id)
-                        if audio_media:
-                            self.graph.add_audio_context(
-                                str(file_id), artist=audio_media.audio_artist,
-                                genre=audio_media.audio_genre, mood=audio_media.audio_mood,
-                            )
+            audio_fields = None
+            if ext in AUDIO:
+                with SessionLocal() as audio_db:
+                    audio_media = audio_db.get(MediaFile, file_id)
+                    if audio_media:
+                        audio_fields = {
+                            "artist": audio_media.audio_artist,
+                            "genre": audio_media.audio_genre,
+                            "mood": audio_media.audio_mood,
+                        }
+
+            self.graph.add_processed_media(
+                str(file_id),
+                media_fields={
+                    "path": path,
+                    "name": name,
+                    "description": description,
+                    "catalog_name": catalog_name,
+                    "catalog_path": catalog_path,
+                    "tags": tags,
+                    "event_id": event_id,
+                    "event_name": event_name,
+                    "event_date": event_date,
+                    "objects": ensure_list_of_str(
+                        result.get("objects"),
+                        max_items=12,
+                        max_length=120,
+                    ),
+                    "taken_at": media.taken_at.strftime("%Y-%m-%d") if media.taken_at else "",
+                    "gps_lat": media.gps_lat,
+                    "gps_lon": media.gps_lon,
+                },
+                group_links=group_links,
+                multimodal_fields={
+                    "people": rich_people,
+                    "location": location,
+                    "folder": folder,
+                    "groups": rich_groups,
+                    "media_type": ai_media_type,
+                    "transcript_segments": transcript_segments,
+                },
+                audio_fields=audio_fields,
+            )
         except Exception as exc:
             raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
