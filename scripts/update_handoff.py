@@ -333,6 +333,13 @@ def main() -> int:
                 }, log)
                 return 2
             kill_tree(restored, log)
+            write_update_result(service_dir, {
+                "status": "failed",
+                "version": version,
+                "attempt_id": attempt_id,
+                "message": "Предыдущую версию не удалось запустить после отката. Резервная копия сохранена для ручного восстановления.",
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }, log)
             log_line(log, "CRITICAL: previous supervisor did not become healthy; rollback snapshot retained for manual recovery")
             return 3
         except Exception as exc:
