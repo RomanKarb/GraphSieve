@@ -256,7 +256,7 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             self.assertEqual(result["stages"][1]["queued"], 1)
             self.assertEqual(result["stages"][7]["state"], "skipped")
             self.assertEqual(result["stages"][8]["index"], 9)
-            self.assertEqual(result["stages"][8]["state"], "pending")
+            self.assertEqual(result["stages"][8]["state"], "skipped")
             self.assertTrue(result["eta"]["enabled"])
             self.assertIsNotNone(result["eta"]["catalog_seconds"])
             self.assertNotIn("summary_degraded", result)
