@@ -405,14 +405,33 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   return count>0?rows.reduce((sum:number,item:any)=>sum+Number(item.average_seconds||0)*Number(item.sample_count||0),0)/count:null;
  };
  const stageAverage=(index:number)=>averageForOperation('stage_'+index);
+ const etaSummary=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
+  ?liveStageSummary.data?.eta
+  :stageSummary?.eta;
  const activeStageAverage=currentStageIndex>0?stageAverage(currentStageIndex):null;
- const stageRemainingEstimate=activeStageAverage!==null&&liveStage
+ const localStageRemainingEstimate=activeStageAverage!==null&&liveStage
   ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
   :null;
- const futureStageAverages=Array.from({length:Math.max(0,8-currentStageIndex)},(_,offset)=>stageAverage(currentStageIndex+offset+1));
- const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value): value is number => value!==null)
+ const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
+  ?Number(liveStage.eta_seconds)
+  :localStageRemainingEstimate;
+ const faceStageSkipped=(summaryStages||[]).some((item:any)=>Number(item.index)===8&&item.state==='skipped')
+  ||!['image','video'].includes(String(current.media_type||''));
+ const futureStageIndexes=Array.from(
+  {length:Math.max(0,8-currentStageIndex)},
+  (_,offset)=>currentStageIndex+offset+1,
+ ).filter(index=>index!==8||!faceStageSkipped);
+ const futureStageAverages=futureStageIndexes.map(index=>stageAverage(index));
+ const localCurrentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value): value is number => value!==null)
   ?Math.max(0,activeStageAverage-stageElapsed)+futureStageAverages.reduce((sum:number,value:number)=>sum+value,0)
   :null;
+ const currentFileRemainingEstimate=etaSummary?.current_file_complete&&etaSummary?.current_file_seconds!=null
+  ?Number(etaSummary.current_file_seconds)
+  :localCurrentFileRemainingEstimate;
+ const catalogRemainingEstimate=etaSummary?.available&&etaSummary?.catalog_seconds!=null
+  ?Number(etaSummary.catalog_seconds)
+  :null;
+ const etaCoverage=Number(etaSummary?.coverage_percent||0);
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/8 остановлен`
@@ -514,10 +533,11 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    </div>
 
    <div className="processing-live-grid">
-    <div><small>Текущий файл</small><b>{fileElapsed===null?'—':formatDuration(fileElapsed)}</b><span>{current.name||current.path||'Ожидание файла'}</span></div>
-    <div><small>Текущий этап</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
-    <div><small>До конца файла · оценка</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По средним временам этапов на этом ПК</span></div>
-    <div><small>До конца этапа · оценка</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся на этапе':'Нет статистики очереди этапа'}</span></div>
+    <div><small>Текущий файл · прошло</small><b>{fileElapsed===null?'—':formatDuration(fileElapsed)}</b><span>{current.name||current.path||'Ожидание файла'}</span></div>
+    <div><small>Текущий этап · прошло</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
+    <div><small>До конца файла · ETA</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По типу, размеру и длительности файла</span></div>
+    <div><small>До конца этапа · ETA</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся · '+(liveStage.eta_coverage_percent??0)+'% статистики':'Нет статистики очереди этапа'}</span></div>
+    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.available?'Этапы 1–7 и параллельный Face Worker · прогноз по локальной статистике':'Накоплено '+etaCoverage+'% выборок для прогноза всего конвейера'):'Включи локальную аналитику для расчёта ETA'}</span></div>
    </div>
 
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
@@ -696,6 +716,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
          <span>Ошибки: <b>{stage.errors}</b></span>
          {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
          {Number(stage.unverified)>0&&<span>Не проверено (старые задачи): <b>{stage.unverified}</b></span>}
+         <span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>
         </div>
         {!!stage.error_samples?.length&&<div style={{marginTop:9,padding:9,borderRadius:8,background:'rgba(239,68,68,.08)',fontSize:11,color:'var(--muted, #94a3b8)'}}>
          {stage.error_samples.map((item:any,index:number)=><div key={index}><b>{item.file}:</b> {item.message}</div>)}
