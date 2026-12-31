@@ -323,28 +323,48 @@ class VectorStore:
 
 
 _GRAPH_WRITE_LOCK = threading.RLock()
+_GRAPH_TRANSACTION_STATE = threading.local()
+
+
 def _serialized_graph_write(method):
-    """Serialize a complete logical write; retry only transient transaction conflicts."""
+    """Run a complete logical graph write under one process-wide lock and transaction.
+
+    A retry always starts a fresh transaction. Nested graph writes reuse the
+    caller's transaction and let its outermost decorated operation own retries.
+    """
     @wraps(method)
     def wrapped(self, *args, **kwargs):
         with _GRAPH_WRITE_LOCK, self._lock:
             for attempt in range(3):
                 try:
-                    return method(self, *args, **kwargs)
+                    if self._transaction_depth() > 0:
+                        return method(self, *args, **kwargs)
+                    with self.transaction():
+                        return method(self, *args, **kwargs)
                 except Exception as exc:
                     self.error = str(exc)
                     message = str(exc).casefold()
                     transient = any(marker in message for marker in (
-                        "write-write conflict", "write write conflict", "transaction conflict",
-                        "concurrent transaction", "transaction is aborted", "write conflict",
+                        "write-write conflict",
+                        "write write conflict",
+                        "transaction conflict",
+                        "concurrent transaction",
+                        "transaction is aborted",
+                        "write conflict",
                     ))
                     if not transient or attempt >= 2:
                         raise
                     delay = random.uniform(0.05, 0.15)
                     logger.warning(
-                        "Retrying Kùzu write %s after transient conflict (attempt %s/3, %.3fs): %s",
-                        method.__name__, attempt + 2, delay, exc,
+                        "Retrying Kùzu write %s after transient conflict "
+                        "(attempt %s/3, %.3fs): %s",
+                        method.__name__,
+                        attempt + 2,
+                        delay,
+                        exc,
                     )
+                    # Keep the global lock: another in-process writer must not
+                    # race the retry while the failed transaction is discarded.
                     time.sleep(delay)
         return None
     return wrapped
@@ -372,22 +392,63 @@ class GraphStore:
         result = self._execute(query, parameters)
         return result.get_next()[0] if result.has_next() else default
 
+    def _transaction_depth(self):
+        states = getattr(_GRAPH_TRANSACTION_STATE, "states", None)
+        if not states:
+            return 0
+        state = states.get(id(self))
+        return int(state["depth"]) if state else 0
+
     @contextmanager
     def transaction(self):
-        """Keep a whole graph mutation atomic and mutually exclusive in this process."""
+        """Nest safely; only the outermost scope begins, commits or rolls back."""
         if not self.conn:
             raise RuntimeError("Kùzu is not connected")
         with _GRAPH_WRITE_LOCK, self._lock:
-            self._execute("BEGIN TRANSACTION")
+            states = getattr(_GRAPH_TRANSACTION_STATE, "states", None)
+            if states is None:
+                states = {}
+                _GRAPH_TRANSACTION_STATE.states = states
+
+            key = id(self)
+            state = states.get(key)
+            is_outermost = state is None
+            if is_outermost:
+                self._execute("BEGIN TRANSACTION")
+                state = {"depth": 0, "rollback_only": False}
+                states[key] = state
+
+            state["depth"] += 1
             try:
                 yield
-                self._execute("COMMIT")
-            except Exception:
-                try:
-                    self._execute("ROLLBACK")
-                except Exception:
-                    logger.exception("Kùzu transaction rollback failed")
+            except BaseException:
+                state["rollback_only"] = True
+                if is_outermost:
+                    try:
+                        self._execute("ROLLBACK")
+                    except Exception:
+                        logger.exception("Kùzu transaction rollback failed")
                 raise
+            else:
+                if is_outermost:
+                    if state["rollback_only"]:
+                        try:
+                            self._execute("ROLLBACK")
+                        except Exception:
+                            logger.exception("Kùzu rollback-only transaction cleanup failed")
+                        raise RuntimeError("Kùzu transaction was marked rollback-only by a nested write")
+                    try:
+                        self._execute("COMMIT")
+                    except BaseException:
+                        try:
+                            self._execute("ROLLBACK")
+                        except Exception:
+                            logger.exception("Kùzu rollback after failed commit failed")
+                        raise
+            finally:
+                state["depth"] -= 1
+                if is_outermost:
+                    states.pop(key, None)
 
     @staticmethod
     def _prepare_database_path(graph_path: Path) -> tuple[Path, str]:
@@ -561,6 +622,33 @@ class GraphStore:
             )
 
     @_serialized_graph_write
+    def add_processed_media(
+        self,
+        media_id,
+        *,
+        media_fields,
+        group_links=(),
+        multimodal_fields=None,
+        audio_fields=None,
+    ):
+        """Atomically update every graph relation for one processed media item.
+
+        This outer operation owns the transaction and retry. The smaller public
+        writers below detect the active transaction and execute without starting
+        nested retries, so a transient conflict replays the complete media update.
+        """
+        self.add_media(str(media_id), **dict(media_fields or {}))
+        for group_id, group_name in group_links or ():
+            self.add_group_link(str(media_id), str(group_id), group_name)
+        self.add_multimodal_context(
+            str(media_id),
+            **dict(multimodal_fields or {}),
+        )
+        if audio_fields:
+            self.add_audio_context(str(media_id), **dict(audio_fields))
+
+
+    @_serialized_graph_write
     def add_group_link(self, media_id, group_id, group_name):
         if not self.conn:
             return
@@ -703,11 +791,11 @@ class GraphStore:
             end_seconds = max(start_seconds, float(segment.get("end_seconds") or start_seconds))
             self._execute(
                 "MERGE (s:TranscriptSegmentNode {id:$id}) "
-                "SET s.start_seconds=$start, s.end_seconds=$end, s.text=$text, s.speaker=$speaker",
+                "SET s.start_seconds=$start_sec, s.end_seconds=$end_sec, s.text=$text, s.speaker=$speaker",
                 {
                     "id": sid,
-                    "start": start_seconds,
-                    "end": end_seconds,
+                    "start_sec": start_seconds,
+                    "end_sec": end_seconds,
                     "text": str(segment.get("text") or ""),
                     "speaker": str(segment.get("speaker") or ""),
                 },
