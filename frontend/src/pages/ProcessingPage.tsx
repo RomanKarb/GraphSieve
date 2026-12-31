@@ -379,8 +379,30 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const elapsedSince=(timestamp:any)=>timestamp?Math.max(0,(clockNow-Number(timestamp)*1000)/1000):null;
  const fileElapsed=elapsedSince(current.file_started_at);
  const stageElapsed=elapsedSince(current.stage_started_at);
+ const currentSizeBucket=(()=>{
+  const size=Math.max(0,Number(current.size_bytes||0));
+  const ranges:[[number,string]]|[number,string][]=[
+   [10*1024,'0–10 KB'],[50*1024,'10–50 KB'],[100*1024,'50–100 KB'],[200*1024,'100–200 KB'],
+   [500*1024,'200–500 KB'],[1024*1024,'500 KB–1 MB'],[5*1024**2,'1–5 MB'],
+   [20*1024**2,'5–20 MB'],[100*1024**2,'20–100 MB'],
+  ];
+  return ranges.find(([upper])=>size<upper)?.[1]||'100 MB+';
+ })();
+ const currentDurationBucket=(()=>{
+  const duration=Math.max(0,Number(current.media_duration_seconds||0));
+  if(duration<=30)return '0–30 с';
+  if(duration<=120)return '30–120 с';
+  if(duration<=300)return '2–5 мин';
+  if(duration<=900)return '5–15 мин';
+  if(duration<=3600)return '15–60 мин';
+  return '1 ч+';
+ })();
  const averageForOperation=(operation:string)=>{
-  const rows=(analyticsData?.buckets||[]).filter((item:any)=>item.operation===operation&&(!current.media_type||item.media_type===current.media_type));
+  const allRows=(analyticsData?.buckets||[]).filter((item:any)=>item.operation===operation&&(!current.media_type||item.media_type===current.media_type));
+  const exactRows=allRows.filter((item:any)=>item.size_bucket===currentSizeBucket&&(
+   !['audio','video'].includes(String(current.media_type||''))||item.duration_bucket===currentDurationBucket
+  ));
+  const rows=exactRows.length?exactRows:allRows;
   const count=rows.reduce((sum:number,item:any)=>sum+Number(item.sample_count||0),0);
   return count>0?rows.reduce((sum:number,item:any)=>sum+Number(item.average_seconds||0)*Number(item.sample_count||0),0)/count:null;
  };
@@ -389,8 +411,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
  const stageRemainingEstimate=activeStageAverage!==null&&liveStage
   ?Math.max(0,Number(liveStage.remaining||0)*activeStageAverage-(stageElapsed||0))
   :null;
- const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null
-  ?Math.max(0,activeStageAverage-stageElapsed)+Array.from({length:Math.max(0,8-currentStageIndex)},(_,offset)=>stageAverage(currentStageIndex+offset+1)).reduce((sum:number,value:any)=>value===null?NaN:sum+value,0)
+ const futureStageAverages=Array.from({length:Math.max(0,8-currentStageIndex)},(_,offset)=>stageAverage(currentStageIndex+offset+1));
+ const currentFileRemainingEstimate=activeStageAverage!==null&&stageElapsed!==null&&futureStageAverages.every((value:any)=>value!==null)
+  ?Math.max(0,activeStageAverage-stageElapsed)+futureStageAverages.reduce((sum:number,value:number)=>sum+value,0)
   :null;
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const stageTitle=stageIsBlocked
