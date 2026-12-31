@@ -18,6 +18,21 @@ class FaceStageMediaScopeTests(unittest.TestCase):
                 self.assertFalse(is_face_media_type(media_type))
 
 
+
+    def test_passerby_observation_uses_media_and_unique_frame_timestamp(self):
+        from app.services.face_stage import face_observation_key
+
+        still_a = face_observation_key(10, None)
+        still_b = face_observation_key(11, None)
+        frame_a = face_observation_key(20, 1.0001)
+        same_frame = face_observation_key(20, 1.0004)
+        later_frame = face_observation_key(20, 1.5)
+
+        self.assertEqual(still_a, (10, None))
+        self.assertNotEqual(still_a, still_b)
+        self.assertEqual(frame_a, same_frame)
+        self.assertNotEqual(frame_a, later_frame)
+
 class FaceStageRetryPolicyTests(unittest.TestCase):
     def test_only_cancelled_scan_jobs_are_automatically_requeued(self):
         self.assertTrue(should_requeue_face_scan("cancelled", "pending"))
