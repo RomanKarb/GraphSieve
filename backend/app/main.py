@@ -370,6 +370,19 @@ async def startup():
         db.commit()
     await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
+    if settings.enable_siglip and module_registry.is_enabled('siglip'):
+        try:
+            queued_visual = visual_worker.enqueue_all()
+            if queued_visual:
+                logger.info(
+                    "Queued %s missing or stale SigLIP visual embeddings at startup",
+                    queued_visual,
+                )
+        except Exception:
+            logger.warning(
+                "SigLIP visual-index startup backfill could not be queued",
+                exc_info=True,
+            )
     visual_worker.start()
     nude_worker.start()
     face_worker.start(asyncio.get_running_loop())
