@@ -1,19 +1,26 @@
 {
-  "updated_at": "2026-12-31",
-  "sponsors": [
+  "top_sponsors": [
     {
-      "name": "RoSHkam",
+      "name": "MegaSponsor",
       "avatar": "https://github.com/RomanKarb.png?size=100",
-      "link": "https://github.com/RomanKarb",
-      "tier": "Main Sponsor"
+      "link": "https://t.me",
+      "badge": "💎 Главный спонсор"
     }
   ],
   "team": [
     {
       "name": "RoSHkam",
-      "role": "Создатель проекта",
       "avatar": "https://github.com/RomanKarb.png?size=100",
-      "link": "https://github.com/RomanKarb"
+      "link": "https://github.com/RomanKarb",
+      "role": "👑 Автор и разработчик"
+    }
+  ],
+  "backers": [
+    {
+      "name": "Donater1",
+      "avatar": "https://github.com/RomanKarb.png?size=100",
+      "link": "https://github.com"
     }
   ]
 }
+
