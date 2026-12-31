@@ -3670,10 +3670,14 @@ class ProcessingPipelineMixin:
                     media_id=file_id, file_name=Path(path).name, timestamp=int(stamp),
                 )
                 try:
-                    description = await self.ai.describe_image(
-                        frame_path, context=frame_context, media_id=file_id,
-                        file_name=Path(path).name, is_final=False,
-                    )
+                    vision_frame_started = time.perf_counter()
+                    try:
+                        description = await self.ai.describe_image(
+                            frame_path, context=frame_context, media_id=file_id,
+                            file_name=Path(path).name, is_final=False,
+                        )
+                    finally:
+                        await self._record_analytics("ollama_vision", media.media_type, media.size, meta.get("duration"), vision_frame_started)
                     description = normalize_llm_payload(
                         description,
                         file_name=Path(path).name,
@@ -3743,6 +3747,7 @@ class ProcessingPipelineMixin:
                 "repeat_last_n": 128,
             }
             raw = ""
+            ollama_summary_started = time.perf_counter()
             try:
                 raw = await self.ai.generate(
                     prompt,
@@ -3761,6 +3766,8 @@ class ProcessingPipelineMixin:
                     "Video summary generation failed; deriving a summary from durable frame/OCR/Whisper evidence: media_id=%s file=%s frames=%s transcript_chars=%s ocr_chars=%s",
                     file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
                 )
+            finally:
+                await self._record_analytics("ollama_summary", media.media_type, media.size, meta.get("duration"), ollama_summary_started)
             await self._pause_checkpoint()
 
             retry_compact = summary_stream_context.get("done_reason") == "length"
@@ -3789,6 +3796,7 @@ class ProcessingPipelineMixin:
                     "file_name": Path(path).name,
                     "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
                 }
+                ollama_retry_started = time.perf_counter()
                 try:
                     retry_options = {**summary_options, "num_predict": 700}
                     retry_raw = await self.ai.generate(
@@ -3817,6 +3825,8 @@ class ProcessingPipelineMixin:
                         "Video compact summary retry failed; preserving partial evidence summary: media_id=%s file=%s retry_done_reason=%s",
                         file_id, Path(path).name, retry_context.get("done_reason"),
                     )
+                finally:
+                    await self._record_analytics("ollama_summary_retry", media.media_type, media.size, meta.get("duration"), ollama_retry_started)
 
             summary = normalize_llm_payload(
                 summary,
