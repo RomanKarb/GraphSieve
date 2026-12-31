@@ -25,6 +25,8 @@ def make_region(region_id, *, score=0.90, width=64, height=64, landmarks=None, s
         ]
     return SimpleNamespace(
         id=region_id,
+        profile_id=None,
+        is_verified=False,
         score=score,
         width=width,
         height=height,
