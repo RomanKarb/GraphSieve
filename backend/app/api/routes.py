@@ -37,6 +37,7 @@ from app.services.system_notifications import get_notification_settings, save_no
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
+from app.services.face_stage import face_observation_key
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
