@@ -33,6 +33,20 @@ def _strip_thinking_blocks(raw: str) -> str:
 
 
 
+def _stream_fragment_text(value) -> str:
+    """Preserve exact token whitespace; unlike ensure_str this must not normalize spaces."""
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        elif not isinstance(value, str):
+            value = str(value)
+        return value.replace("\x00", "")
+    except Exception:
+        return ""
+
+
 def ensure_str(value, default="", max_length=None) -> str:
     """Convert arbitrary LLM values to a bounded, readable string without raising."""
     try:
@@ -759,12 +773,8 @@ class OllamaService:
 
         async def on_fragment(fragment: str, is_thinking: bool = False):
             nonlocal first_token_at
-            # Preserve whitespace exactly: a token containing only a space is meaningful.
-            try:
-                fragment = fragment if isinstance(fragment, str) else str(fragment or "")
-                fragment = fragment.replace("\x00", "")
-            except Exception:
-                return
+            # Do not route stream tokens through ensure_str: a single space is meaningful.
+            fragment = _stream_fragment_text(fragment)
             if fragment == "":
                 return
             if first_token_at is None:
