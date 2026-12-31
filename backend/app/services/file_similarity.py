@@ -169,7 +169,7 @@ def perceptual_duplicate_groups(
         first_hash = str(getattr(media_items[0], "perceptual_hash", "") or "")
         groups.append({
             "kind": "phash",
-            "key": "phash:" + first_hash[:16],
+            "key": "phash:" + ",".join(str(item.id) for item in media_items),
             "label": "Похожие фото по pHash/dHash",
             "score": round(average, 4),
             "similarity_percent": round(average * 100),
