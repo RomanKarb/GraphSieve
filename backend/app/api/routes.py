@@ -3643,6 +3643,7 @@ def processing_stage_summary(
     face_done_file_ids = {
         file_id for file_id, status in scan_status_by_file.items()
         if status == "completed"
+        and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
         and file_id not in detected_file_ids
         and file_id not in face_error_file_ids
     }
@@ -3770,17 +3771,51 @@ def processing_stage_jobs(
         active_file_id = (face_worker.current or {}).get("file_id")
         if active_file_id is not None and str(active_file_id).isdigit():
             active_face_ids.add(int(active_file_id))
+        latest_face_jobs = (
+            select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        latest_stage8_records = (
+            select(
+                ProcessingStageRecord.file_id.label("file_id"),
+                ProcessingStageRecord.status.label("status"),
+            )
+            .join(
+                latest_face_jobs,
+                and_(
+                    latest_face_jobs.c.file_id == ProcessingStageRecord.file_id,
+                    latest_face_jobs.c.job_id == ProcessingStageRecord.job_id,
+                ),
+            )
+            .where(ProcessingStageRecord.stage_index == 8)
+            .subquery()
+        )
         active_condition = (
             MediaFile.id.in_(sorted(active_face_ids))
             if active_face_ids else MediaFile.id == -1
         )
         stage_status = case(
-            (or_(FaceScanJob.status == "error", error_files.c.file_id.is_not(None)), "failed"),
-            (FaceScanJob.status == "processing", "processing"),
-            (active_condition, "processing"),
+            (
+                or_(
+                    FaceScanJob.status == "error",
+                    error_files.c.file_id.is_not(None),
+                    latest_stage8_records.c.status == "failed",
+                ),
+                "failed",
+            ),
+            (
+                or_(
+                    FaceScanJob.status == "processing",
+                    latest_stage8_records.c.status == "processing",
+                    active_condition,
+                ),
+                "processing",
+            ),
             (
                 and_(
                     FaceScanJob.status == "completed",
+                    latest_stage8_records.c.status.in_(("completed", "skipped")),
                     detected_files.c.file_id.is_(None),
                     error_files.c.file_id.is_(None),
                 ),
@@ -3792,10 +3827,12 @@ def processing_stage_jobs(
             select(
                 MediaFile, FaceScanJob, stage_status,
                 error_files.c.message, detected_files.c.file_id,
+                latest_stage8_records.c.status,
             )
             .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
             .outerjoin(detected_files, detected_files.c.file_id == MediaFile.id)
             .outerjoin(error_files, error_files.c.file_id == MediaFile.id)
+            .outerjoin(latest_stage8_records, latest_stage8_records.c.file_id == MediaFile.id)
             .where(*media_filters)
         )
         if status_filter == "completed":
@@ -3807,7 +3844,7 @@ def processing_stage_jobs(
             query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
         ).all()
         items = []
-        for media, scan, resolved_status, region_error_message, has_detected_faces in rows:
+        for media, scan, resolved_status, region_error_message, has_detected_faces, _stage8_journal_status in rows:
             access_state = media_adult_state(db, media, actor, _current_session(request))
             if access_state == "forbidden":
                 continue
