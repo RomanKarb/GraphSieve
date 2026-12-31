@@ -281,5 +281,28 @@ Theme preference supports dark/light/system. Accent color is applied through sha
 ## Спонсоры и участники проекта
 
 <!-- CREDITS:START -->
+### 💎 Главные спонсоры
+
+<table>
+  <tr>
+    <td align="center" width="130"><a href="https://t.me"><img src="https://github.com/RomanKarb.png?size=100" width="84px;" alt="MegaSponsor"/><br /><sub><b>MegaSponsor</b></sub></a><br /><sub>💎 Главный спонсор</sub></td>
+  </tr>
+</table>
+
+### 🛠 Команда и помощники
+
+<table>
+  <tr>
+    <td align="center" width="130"><a href="https://github.com/RomanKarb"><img src="https://github.com/RomanKarb.png?size=100" width="64px;" alt="RoSHkam"/><br /><sub><b>RoSHkam</b></sub></a><br /><sub>👑 Автор и разработчик</sub></td>
+  </tr>
+</table>
+
+### ❤️ Поддержали проект
+
+<table>
+  <tr>
+    <td align="center" width="130"><a href="https://github.com"><img src="https://github.com/RomanKarb.png?size=100" width="48px;" alt="Donater1"/><br /><sub><b>Donater1</b></sub></a></td>
+  </tr>
+</table>
 <!-- CREDITS:END -->
 
