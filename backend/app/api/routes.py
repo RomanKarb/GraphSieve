@@ -5440,7 +5440,7 @@ async def search_by_file(
             denominator=sum(weights.values())
             if not denominator:
                 continue
-            similarity=sum(float(signals[key])*float(weights[key]) for key in signals)/denominator
+            similarity=1.0 if 'sha256' in signals else sum(float(signals[key])*float(weights[key]) for key in signals)/denominator
             ranked.append((identifier,similarity,details))
         ranked.sort(key=lambda item:(-item[1],-float(item[2]['signals'].get('siglip',0)),item[0]))
 
