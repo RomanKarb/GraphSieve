@@ -11,6 +11,9 @@ GraphSieve keeps the default installation lightweight. Advanced detectors are op
 5. Image perceptual hashes are part of the lightweight hash stage. Existing files can be backfilled from the duplicate-review page without rerunning AI analysis.
 6. Optional NudeNet runs in its own durable queue after lightweight hashing. It can backfill existing photos and videos without rerunning Ollama Vision or Whisper. Detector-only positives are marked suspected and hidden for review, never treated as a definitive verdict.
 7. Optional SigLIP has a separate persistent `visual_embedding_jobs` queue and a separate Qdrant collection. It encodes images directly and represents videos with a normalized average of selected scene-frame embeddings. Rebuilding the visual index does not repeat Ollama Vision or Whisper.
+8. Similar-photo search combines SigLIP cosine neighbours, SFace face vectors, pHash+dHash distances and same-folder capture-time proximity. A time window of up to three minutes only labels a candidate as a burst/series when its SigLIP similarity is at least 0.80; time alone never makes a photo a duplicate.
+9. New perceptual signatures store two 64-bit hashes (pHash + dHash) after `ImageOps.exif_transpose`. Existing 64-bit pHash rows remain readable and are queued for dHash backfill by **Build pHash + dHash** / the missing-hash rebuild.
+10. The hybrid endpoint is available at `/api/similar` and `/api/duplicates/visual`. Its sensitivity parameter controls both the visual cosine threshold and the accepted Hamming distance. Exact SHA-256 duplicates remain a separate category and are never auto-deleted.
 
 ## Optional dependencies
 
