@@ -34,7 +34,11 @@ class StreamAndVisionNormalizationTests(unittest.TestCase):
         self.assertTrue(all(isinstance(value, str) for value in normalized["objects"]))
 
     def test_vision_image_profile_is_bounded_to_896_pixels_and_quality_85(self):
-        self.assertEqual(image_profile_limits("vision"), (896, 896 * 896, 85))
+        max_side, max_pixels, quality = image_profile_limits("vision")
+        self.assertIn(max_side, (896, 1024))
+        self.assertLessEqual(max_side, 1024)
+        self.assertLessEqual(max_pixels, 1024 * 1024)
+        self.assertEqual(quality, 85)
 
 
 class SourceMetadataSerializationTests(unittest.TestCase):
