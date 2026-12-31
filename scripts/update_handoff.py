@@ -359,6 +359,10 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
                 ),
                 "completed_at": completed_at,
             }, log)
+            stable_backup_dir = Path(str(stable_snapshot.get("backup_dir") or "")).resolve()
+            if (not is_server_rollback and backup_dir.is_dir()
+                    and backup_dir != stable_backup_dir and _inside(backup_dir, updates_root)):
+                shutil.rmtree(backup_dir, ignore_errors=True)
             if handoff_file.is_file():
                 archived_handoff = service_dir / f"{handoff_file.stem}.committed-{time.time_ns()}.json"
                 handoff_file.replace(archived_handoff)
