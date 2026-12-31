@@ -3790,189 +3790,113 @@ def processing_stage_summary(
             "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
             "eta_complete": stage_eta_missing == 0,
         })
+        # Face stage is supplemental and must not break the main pipeline summary.
+    face_disabled = not bool(settings.enable_face_detection)
+    eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
+    face_total = eligible_media_total
+    face_done_file_ids = set()
+    face_error_file_ids = set()
+    region_counts = {}
+    face_status = {'current': face_worker.current or {}, 'models': {}, 'last_error': ''}
+    face_done = face_processing = face_errors = 0
+    face_pending = eligible_media_total
+    face_skipped = eligible_media_total if face_disabled else 0
+    face_processed = face_skipped
+    non_visual_skipped = max(0, total - eligible_media_total)
+    face_remaining = 0 if face_disabled else eligible_media_total
+    face_queued = 0 if face_disabled else eligible_media_total
+    stage8_state = 'skipped' if face_disabled or eligible_media_total == 0 else 'pending'
+    face_error_samples = []
+    try:
     # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
-    # including files that have not yet been added to FaceScanJob.
-    latest_stage_jobs = (
-        select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
-        .group_by(Job.file_id)
-        .subquery()
-    )
-    completed_stage7_file_ids = (
-        select(MediaFile.id)
-        .join(latest_stage_jobs, latest_stage_jobs.c.file_id == MediaFile.id)
-        .join(Job, Job.id == latest_stage_jobs.c.job_id)
-        .outerjoin(
-            ProcessingStageRecord,
-            and_(
-                ProcessingStageRecord.job_id == Job.id,
-                ProcessingStageRecord.stage_index == 7,
-            ),
+        # including files that have not yet been added to FaceScanJob.
+        latest_stage_jobs = (
+            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+            .group_by(Job.file_id)
+            .subquery()
         )
-        .where(
-            Job.status == "completed",
-            MediaFile.media_type.in_(("image", "video")),
+        completed_stage7_file_ids = (
+            select(MediaFile.id)
+            .join(latest_stage_jobs, latest_stage_jobs.c.file_id == MediaFile.id)
+            .join(Job, Job.id == latest_stage_jobs.c.job_id)
+            .outerjoin(
+                ProcessingStageRecord,
+                and_(
+                    ProcessingStageRecord.job_id == Job.id,
+                    ProcessingStageRecord.stage_index == 7,
+                ),
+            )
+            .where(
+                Job.status == "completed",
+                MediaFile.media_type.in_(("image", "video")),
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                or_(
+                    ProcessingStageRecord.status.in_(("completed", "skipped")),
+                    and_(
+                        ProcessingStageRecord.id.is_(None),
+                        MediaFile.status == "completed",
+                        MediaFile.analysis_fingerprint != "",
+                    ),
+                ),
+            )
+        )
+        face_media_filters = (
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
-            or_(
-                ProcessingStageRecord.status.in_(("completed", "skipped")),
-                and_(
-                    ProcessingStageRecord.id.is_(None),
-                    MediaFile.status == "completed",
-                    MediaFile.analysis_fingerprint != "",
-                ),
-            ),
+            MediaFile.media_type.in_(("image", "video")),
+            MediaFile.id.in_(completed_stage7_file_ids),
         )
-    )
-    face_media_filters = (
-        MediaFile.is_missing.is_(False),
-        MediaFile.is_hidden.is_(False),
-        MediaFile.media_type.in_(("image", "video")),
-        MediaFile.id.in_(completed_stage7_file_ids),
-    )
-    face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
-    if scope_filter is not None:
-        face_media_query = face_media_query.where(scope_filter)
-    face_total = int(db.scalar(face_media_query) or 0)
-    eligible_media_query = select(func.count(MediaFile.id)).where(
-        MediaFile.is_missing.is_(False),
-        MediaFile.is_hidden.is_(False),
-        MediaFile.media_type.in_(("image", "video")),
-    )
-    if scope_filter is not None:
-        eligible_media_query = eligible_media_query.where(scope_filter)
-    eligible_media_total = int(db.scalar(eligible_media_query) or 0)
-
-    face_query = (
-        select(FaceScanJob.status, func.count(FaceScanJob.id))
-        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        face_query = face_query.where(scope_filter)
-    face_counts = {
-        str(state): int(count)
-        for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()
-    }
-    region_query = (
-        select(FaceRegion.status, func.count(FaceRegion.id))
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        region_query = region_query.where(scope_filter)
-    region_counts = {
-        str(state): int(count)
-        for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
-    }
-
-    scan_file_query = (
-        select(FaceScanJob.file_id, FaceScanJob.status)
-        .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
-        .where(*face_media_filters)
-    )
-    if scope_filter is not None:
-        scan_file_query = scan_file_query.where(scope_filter)
-    scan_file_states = db.execute(scan_file_query).all()
-
-    # A completed YuNet scan is not a completed stage 8. The durable per-file
-    # stage journal is set to completed only after SFace and Vision have both run.
-    stage8_record_query = (
-        select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
-        .join(Job, ProcessingStageRecord.job_id == Job.id)
-        .join(
-            latest_stage_jobs,
-            and_(
-                latest_stage_jobs.c.job_id == Job.id,
-                latest_stage_jobs.c.file_id == Job.file_id,
-            ),
+        face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
+        if scope_filter is not None:
+            face_media_query = face_media_query.where(scope_filter)
+        face_total = int(db.scalar(face_media_query) or 0)
+        eligible_media_query = select(func.count(MediaFile.id)).where(
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+            MediaFile.media_type.in_(("image", "video")),
         )
-        .join(MediaFile, MediaFile.id == Job.file_id)
-        .where(*face_media_filters, ProcessingStageRecord.stage_index == 8)
-    )
-    if scope_filter is not None:
-        stage8_record_query = stage8_record_query.where(scope_filter)
-    stage8_record_states = db.execute(stage8_record_query).all()
-
-    detected_region_query = (
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "detected")
-    )
-    if scope_filter is not None:
-        detected_region_query = detected_region_query.where(scope_filter)
-    detected_file_ids = set(db.scalars(detected_region_query).all())
-
-    error_region_query = (
-        select(FaceRegion.file_id)
-        .join(MediaFile, FaceRegion.file_id == MediaFile.id)
-        .where(*face_media_filters, FaceRegion.status == "error")
-    )
-    if scope_filter is not None:
-        error_region_query = error_region_query.where(scope_filter)
-    region_error_file_ids = set(db.scalars(error_region_query).all())
-
-    scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
-    stage8_status_by_file = {
-        int(file_id): str(status) for file_id, status in stage8_record_states
-    }
-    face_status = face_worker.status()
-    scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
-    record_error_file_ids = {
-        file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
-    }
-    face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
-    face_done_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items()
-        if status == "completed"
-        and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
-        and file_id not in detected_file_ids
-        and file_id not in face_error_file_ids
-    }
-    face_done = len(face_done_file_ids)
-
-    # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
-    # as "processing". Detected files not yet taken by SFace remain in the queue.
-    face_current = face_status.get("current") or {}
-    active_face_file_ids = {
-        int(value) for value in (face_current.get("file_ids") or [])
-        if str(value).isdigit()
-    }
-    if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
-        active_face_file_ids.add(int(face_current["file_id"]))
-    face_processing_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
-    }
-    face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
-    face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
-    face_processing = len(face_processing_file_ids)
-    face_errors = len(face_error_file_ids)
-    face_pending = max(0, face_total - face_done - face_processing - face_errors)
-    face_disabled = not bool(settings.enable_face_detection)
-    face_skipped = eligible_media_total if face_disabled else 0
-    if face_disabled:
-        face_done = face_processing = face_errors = face_pending = 0
-    # Terminal failures are attempted but are not counted as completed work.
-    face_attempted = face_done + face_errors + face_skipped
-    face_processed = face_done + face_skipped
-    non_visual_skipped = max(0, total - eligible_media_total)
-    face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
-    face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
-    stage8_state = (
-        "skipped" if face_disabled or eligible_media_total == 0 else
-        "processing" if face_processing else
-        "failed" if face_errors else
-        "completed" if face_done + face_skipped == eligible_media_total else
-        "pending"
-    )
-    face_error_samples = []
-    if face_error_file_ids:
-        sample_ids = sorted(face_error_file_ids)[:8]
-        stage8_error_messages = (
-            select(
-                ProcessingStageRecord.file_id.label("file_id"),
-                func.max(ProcessingStageRecord.message).label("message"),
-            )
-            .join(Job, Job.id == ProcessingStageRecord.job_id)
+        if scope_filter is not None:
+            eligible_media_query = eligible_media_query.where(scope_filter)
+        eligible_media_total = int(db.scalar(eligible_media_query) or 0)
+    
+        face_query = (
+            select(FaceScanJob.status, func.count(FaceScanJob.id))
+            .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            face_query = face_query.where(scope_filter)
+        face_counts = {
+            str(state): int(count)
+            for state, count in db.execute(face_query.group_by(FaceScanJob.status)).all()
+        }
+        region_query = (
+            select(FaceRegion.status, func.count(FaceRegion.id))
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            region_query = region_query.where(scope_filter)
+        region_counts = {
+            str(state): int(count)
+            for state, count in db.execute(region_query.group_by(FaceRegion.status)).all()
+        }
+    
+        scan_file_query = (
+            select(FaceScanJob.file_id, FaceScanJob.status)
+            .join(MediaFile, FaceScanJob.file_id == MediaFile.id)
+            .where(*face_media_filters)
+        )
+        if scope_filter is not None:
+            scan_file_query = scan_file_query.where(scope_filter)
+        scan_file_states = db.execute(scan_file_query).all()
+    
+        # A completed YuNet scan is not a completed stage 8. The durable per-file
+        # stage journal is set to completed only after SFace and Vision have both run.
+        stage8_record_query = (
+            select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
+            .join(Job, ProcessingStageRecord.job_id == Job.id)
             .join(
                 latest_stage_jobs,
                 and_(
@@ -3980,49 +3904,181 @@ def processing_stage_summary(
                     latest_stage_jobs.c.file_id == Job.file_id,
                 ),
             )
-            .where(
-                ProcessingStageRecord.stage_index == 8,
-                ProcessingStageRecord.status == "failed",
-            )
-            .group_by(ProcessingStageRecord.file_id)
-            .subquery()
+            .join(MediaFile, MediaFile.id == Job.file_id)
+            .where(*face_media_filters, ProcessingStageRecord.stage_index == 8)
         )
-        sample_rows = db.execute(
-            select(
-                MediaFile.id,
-                MediaFile.name,
-                FaceScanJob.error,
-                func.max(FaceRegion.error),
-                stage8_error_messages.c.message,
+        if scope_filter is not None:
+            stage8_record_query = stage8_record_query.where(scope_filter)
+        stage8_record_states = db.execute(stage8_record_query).all()
+    
+        detected_region_query = (
+            select(FaceRegion.file_id)
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters, FaceRegion.status == "detected")
+        )
+        if scope_filter is not None:
+            detected_region_query = detected_region_query.where(scope_filter)
+        detected_file_ids = set(db.scalars(detected_region_query).all())
+    
+        error_region_query = (
+            select(FaceRegion.file_id)
+            .join(MediaFile, FaceRegion.file_id == MediaFile.id)
+            .where(*face_media_filters, FaceRegion.status == "error")
+        )
+        if scope_filter is not None:
+            error_region_query = error_region_query.where(scope_filter)
+        region_error_file_ids = set(db.scalars(error_region_query).all())
+    
+        scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
+        stage8_status_by_file = {
+            int(file_id): str(status) for file_id, status in stage8_record_states
+        }
+        face_status = face_worker.status()
+        scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
+        record_error_file_ids = {
+            file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
+        }
+        face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
+        face_done_file_ids = {
+            file_id for file_id, status in scan_status_by_file.items()
+            if status == "completed"
+            and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
+            and file_id not in detected_file_ids
+            and file_id not in face_error_file_ids
+        }
+        face_done = len(face_done_file_ids)
+    
+        # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
+        # as "processing". Detected files not yet taken by SFace remain in the queue.
+        face_current = face_status.get("current") or {}
+        active_face_file_ids = {
+            int(value) for value in (face_current.get("file_ids") or [])
+            if str(value).isdigit()
+        }
+        if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
+            active_face_file_ids.add(int(face_current["file_id"]))
+        face_processing_file_ids = {
+            file_id for file_id, status in scan_status_by_file.items() if status == "processing"
+        }
+        face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
+        face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        face_processing = len(face_processing_file_ids)
+        face_errors = len(face_error_file_ids)
+        face_pending = max(0, face_total - face_done - face_processing - face_errors)
+        face_disabled = not bool(settings.enable_face_detection)
+        face_skipped = eligible_media_total if face_disabled else 0
+        if face_disabled:
+            face_done = face_processing = face_errors = face_pending = 0
+        # Terminal failures are attempted but are not counted as completed work.
+        face_attempted = face_done + face_errors + face_skipped
+        face_processed = face_done + face_skipped
+        non_visual_skipped = max(0, total - eligible_media_total)
+        face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
+        face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
+        stage8_state = (
+            "skipped" if face_disabled or eligible_media_total == 0 else
+            "processing" if face_processing else
+            "failed" if face_errors else
+            "completed" if face_done + face_skipped == eligible_media_total else
+            "pending"
+        )
+        face_error_samples = []
+        if face_error_file_ids:
+            sample_ids = sorted(face_error_file_ids)[:8]
+            stage8_error_messages = (
+                select(
+                    ProcessingStageRecord.file_id.label("file_id"),
+                    func.max(ProcessingStageRecord.message).label("message"),
+                )
+                .join(Job, Job.id == ProcessingStageRecord.job_id)
+                .join(
+                    latest_stage_jobs,
+                    and_(
+                        latest_stage_jobs.c.job_id == Job.id,
+                        latest_stage_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status == "failed",
+                )
+                .group_by(ProcessingStageRecord.file_id)
+                .subquery()
             )
-            .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
-            .outerjoin(
-                FaceRegion,
-                and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
-            )
-            .outerjoin(
-                stage8_error_messages,
-                stage8_error_messages.c.file_id == MediaFile.id,
-            )
-            .where(MediaFile.id.in_(sample_ids))
-            .group_by(
-                MediaFile.id,
-                MediaFile.name,
-                FaceScanJob.error,
-                stage8_error_messages.c.message,
-            )
-            .order_by(MediaFile.id.asc())
-            .limit(3)
-        ).all()
-        for media_id, name, scan_error, region_error, record_error in sample_rows:
-            message = str(
-                scan_error or region_error or record_error
-                or "Этап 8 завершился ошибкой без подробного сообщения."
-            )[:1200]
-            face_error_samples.append({
-                "file": str(name or f"Media #{int(media_id)}"),
-                "message": message,
-            })
+            sample_rows = db.execute(
+                select(
+                    MediaFile.id,
+                    MediaFile.name,
+                    FaceScanJob.error,
+                    func.max(FaceRegion.error),
+                    stage8_error_messages.c.message,
+                )
+                .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
+                .outerjoin(
+                    FaceRegion,
+                    and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
+                )
+                .outerjoin(
+                    stage8_error_messages,
+                    stage8_error_messages.c.file_id == MediaFile.id,
+                )
+                .where(MediaFile.id.in_(sample_ids))
+                .group_by(
+                    MediaFile.id,
+                    MediaFile.name,
+                    FaceScanJob.error,
+                    stage8_error_messages.c.message,
+                )
+                .order_by(MediaFile.id.asc())
+                .limit(3)
+            ).all()
+            for media_id, name, scan_error, region_error, record_error in sample_rows:
+                message = str(
+                    scan_error or region_error or record_error
+                    or "Этап 8 завершился ошибкой без подробного сообщения."
+                )[:1200]
+                face_error_samples.append({
+                    "file": str(name or f"Media #{int(media_id)}"),
+                    "message": message,
+                })
+    except Exception:
+        # Keep stages 1-7 available if the optional face worker/schema is stale.
+        logger.exception('Could not build Face Worker stage-8 summary; using journal-only counters.')
+        face_status = {'current': face_worker.current or {}, 'models': {}, 'last_error': 'Статистика Face Worker временно недоступна.'}
+        face_done_file_ids = set()
+        face_error_file_ids = set()
+        face_processing_file_ids = set()
+        for media_row, job_row in rows:
+            if job_row is None or media_row.media_type not in {'image', 'video'}:
+                continue
+            record = record_map.get((int(job_row.id), 8))
+            if record and record.status in {'completed', 'skipped'}:
+                face_done_file_ids.add(int(media_row.id))
+            elif record and record.status == 'failed':
+                face_error_file_ids.add(int(media_row.id))
+            elif record and record.status == 'processing':
+                face_processing_file_ids.add(int(media_row.id))
+        live_face_current = face_status.get('current') or {}
+        for value in (live_face_current.get('file_ids') or []):
+            if str(value).isdigit():
+                face_processing_file_ids.add(int(value))
+        if str(live_face_current.get('file_id') or '').isdigit():
+            face_processing_file_ids.add(int(live_face_current['file_id']))
+        face_done = len(face_done_file_ids)
+        face_errors = len(face_error_file_ids)
+        face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        face_processing = len(face_processing_file_ids)
+        if face_disabled:
+            face_done = face_errors = face_processing = 0
+            face_skipped = eligible_media_total
+        else:
+            face_skipped = 0
+        face_processed = face_done + face_skipped
+        face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
+        face_remaining = face_pending + face_errors
+        face_queued = face_pending
+        stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
+        face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
     # outstanding work from every eligible image/video, including files that
     # have not reached stage 7 yet and therefore have no FaceScanJob row.
