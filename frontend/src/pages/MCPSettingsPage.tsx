@@ -117,7 +117,6 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       : {
           command:info.python_executable,
           args:['-m','app.mcp_server'],
-          cwd:info.backend_root,
           env:{PYTHONPATH:info.backend_root},
         };
     return JSON.stringify({mcpServers:{graphsieve:server}},null,2);
@@ -140,7 +139,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       JSON.stringify({mcpServers:{graphsieve:{url:info.sse_url,transport:'sse'}}},null,2),
       '',
       'Вариант локального stdio для mcp.json:',
-      JSON.stringify({mcpServers:{graphsieve:{command:info.python_executable,args:['-m','app.mcp_server'],cwd:info.backend_root,env:{PYTHONPATH:info.backend_root}}}},null,2),
+      JSON.stringify({mcpServers:{graphsieve:{command:info.python_executable,args:['-m','app.mcp_server'],env:{PYTHONPATH:info.backend_root}}}},null,2),
       '',
       'GraphSieve — локальный интеллектуальный архив фотографий и видео. Доступные возможности:',
       '- гибридный поиск по названиям, описаниям, OCR, транскрибациям Whisper и эмбеддингам Ollama/Qdrant;',
@@ -188,6 +187,10 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
     setConfig(current=>{
       const selected=new Set(current.allowed_folders.length?current.allowed_folders:(info?.folders||[]).map(folder=>folder.path));
       if(enabled)selected.add(path);else selected.delete(path);
+      if(selected.size===0){
+        notify('Нужно оставить хотя бы один каталог. Пустой список означает «Все каталоги».');
+        return current;
+      }
       return {...current,allowed_folders:Array.from(selected)};
     });
   };
