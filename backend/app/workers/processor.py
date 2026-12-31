@@ -3,10 +3,13 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, func
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord
-from app.services.ai import OllamaService, VisionAnalysisError
+from app.services.ai import (
+    OllamaService, VisionAnalysisError, normalize_llm_payload, ensure_str,
+    ensure_list_of_str, ensure_bool, ensure_float, safe_json_loads, fallback_media_payload,
+)
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
 from app.services.analysis import extract_ocr, extract_ocr_detailed, detect_faces_detailed
@@ -20,6 +23,20 @@ IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
+
+
+def self_heal_failure_ratio(failed_count: int, total_count: int) -> float:
+    """Return a bounded failure ratio; empty catalogs never divide by zero."""
+    total = max(1, int(total_count or 0))
+    failed = max(0, int(failed_count or 0))
+    return min(1.0, failed / total)
+
+
+def self_heal_is_allowed(failed_count: int, total_count: int) -> bool:
+    """Allow per-file recovery for 1..50%; reject mass failures strictly above 50%."""
+    failed = max(0, int(failed_count or 0))
+    return failed > 0 and self_heal_failure_ratio(failed, total_count) <= 0.5
+
 
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
 class Processor(ProcessingPipelineMixin):
@@ -206,6 +223,326 @@ class Processor(ProcessingPipelineMixin):
         return {"job_id": int(job_id), "file_id": int(file_id), "name": current.get("name") or Path(current.get("path") or "").name}
 
 
+
+    async def _self_heal_catalog_stage(self, barrier, catalog_id):
+        """One bounded Chat-model repair pass for exhausted files in the current catalog."""
+        failed_files = barrier.get("failed_files") or []
+        if not failed_files:
+            return {"scheduled": False, "reason": "Нет файлов для восстановления."}
+
+        stage_index = max(1, min(7, int(barrier.get("stage_index") or 1)))
+        strict_block = bool(getattr(settings, "block_analysis_on_stage_errors", True))
+        non_strict_finalized = 0
+        file_ids = [int(item.get("file_id") or 0) for item in failed_files if int(item.get("file_id") or 0) > 0]
+        if not file_ids:
+            return {"scheduled": False, "reason": "В журнале этапа отсутствуют идентификаторы сбойных файлов."}
+
+        with SessionLocal() as db:
+            total_query = select(func.count(MediaFile.id)).where(MediaFile.is_missing.is_(False))
+            scope_filter = catalog_path_filter(db, catalog_id)
+            if scope_filter is not None:
+                total_query = total_query.where(scope_filter)
+            total_files = int(db.scalar(total_query) or 0)
+
+            latest_jobs = select(func.max(Job.id).label("job_id")).group_by(Job.file_id).subquery()
+            run_query = (
+                select(func.count(Job.id))
+                .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+                .where(MediaFile.is_missing.is_(False))
+            )
+            if scope_filter is not None:
+                run_query = run_query.where(scope_filter)
+            jobs_in_run = int(db.scalar(run_query) or 0)
+            # Catalog size is the canonical denominator. When no catalog is
+            # selected, use the latest-job set to avoid including orphan rows.
+            denominator = total_files if catalog_id is not None else jobs_in_run
+            denominator = max(1, denominator or len(file_ids))
+            failed_count = len(set(file_ids))
+            failure_ratio = self_heal_failure_ratio(failed_count, denominator)
+
+            if not self_heal_is_allowed(failed_count, denominator):
+                signature = (catalog_id, stage_index, tuple(sorted(file_ids)))
+                seen = getattr(self, "_self_heal_mass_warnings", set())
+                if signature not in seen:
+                    logger.error(
+                        "SELF-HEALING ABORTED: mass failure %.1f%% (%s/%s) at stage %s; Chat model will not be called",
+                        failure_ratio * 100, failed_count, denominator, stage_index,
+                    )
+                    seen.add(signature)
+                    self._self_heal_mass_warnings = seen
+                for item in failed_files:
+                    if not item.get("partial"):
+                        continue
+                    partial_job = db.get(Job, int(item.get("job_id") or 0))
+                    partial_media = db.get(MediaFile, int(item.get("file_id") or 0))
+                    partial_record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == int(item.get("job_id") or 0),
+                        ProcessingStageRecord.stage_index == stage_index,
+                    ))
+                    if partial_job and partial_media and partial_record:
+                        partial_record.status = "failed"
+                        partial_record.attempts = max(3, int(partial_record.attempts or 0))
+                        partial_record.repair_attempts = 1
+                        partial_record.message = (
+                            f"Массовый сбой: {failed_count}/{denominator} файлов ({failure_ratio * 100:.1f}%). "
+                            "Chat-восстановление отключено защитным порогом 50%."
+                        )
+                        partial_record.completed_at = datetime.utcnow()
+                        partial_job.status = "error"
+                        partial_job.stage = f"self_heal_mass_guard:{stage_index}"
+                        partial_job.error = partial_record.message
+                        partial_job.lease_until = None
+                        partial_job.retry_after = None
+                        partial_media.status = "error"
+                        partial_media.stage = partial_job.stage
+                        partial_media.error = partial_record.message
+                db.commit()
+                return {
+                    "scheduled": False,
+                    "mass_failure": True,
+                    "reason": (
+                        f"Массовый сбой: {failed_count} из {denominator} файлов "
+                        f"({failure_ratio * 100:.1f}%). Chat-восстановление отключено, проверь Ollama, диск и сеть."
+                    ),
+                    "failed_count": failed_count,
+                    "total_count": denominator,
+                }
+
+            job_ids = [
+                int(item.get("job_id") or 0) for item in failed_files
+                if int(item.get("job_id") or 0) > 0
+            ]
+            records = db.scalars(
+                select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id.in_(job_ids),
+                    ProcessingStageRecord.stage_index == stage_index,
+                    ProcessingStageRecord.status.in_(("failed", "completed", "skipped")),
+                )
+            ).all() if job_ids else []
+            record_by_job = {int(record.job_id): record for record in records}
+            candidates = []
+            for item in failed_files:
+                file_id = int(item.get("file_id") or 0)
+                job_id = int(item.get("job_id") or 0)
+                job = db.get(Job, job_id)
+                media = db.get(MediaFile, file_id)
+                record = record_by_job.get(job_id)
+                if record is None:
+                    continue
+                if int(record.repair_attempts or 0) >= 1:
+                    if not strict_block and job and media:
+                        record.status = "skipped"
+                        record.message = (ensure_str(record.message, max_length=12000) + "\nChat repair was already used; accepted durable partial metadata because strict blocking is disabled.")[-16000:]
+                        record.completed_at = datetime.utcnow()
+                        job.status = "completed"
+                        job.stage = "completed_partial"
+                        job.error = ""
+                        job.lease_until = None
+                        job.retry_after = None
+                        media.status = "completed"
+                        media.stage = "completed_partial"
+                        media.error = ""
+                        media.progress = 100
+                        media.analysis_quality = "partial"
+                        non_strict_finalized += 1
+                        db.commit()
+                    continue
+                if not job or not media:
+                    record.repair_attempts = 1
+                    record.message = (ensure_str(record.message, max_length=12000) + "\nSelf-healing skipped: job/media row is missing.")[-16000:]
+                    continue
+                # Consume the single repair token durably BEFORE calling Ollama.
+                record.repair_attempts = int(record.repair_attempts or 0) + 1
+                db.commit()
+                tags = safe_json_loads(media.tags, [])
+                objects = safe_json_loads(media.objects, [])
+                candidates.append({
+                    "file_id": file_id,
+                    "job_id": int(job.id),
+                    "record_id": int(record.id),
+                    "partial": bool(item.get("partial")),
+                    "path": ensure_str(media.path, max_length=4096),
+                    "file_name": ensure_str(media.name, max_length=512),
+                    "folder": str(Path(media.path).parent.name),
+                    "taken_at": media.taken_at.isoformat() if media.taken_at else "",
+                    "duration": ensure_float(media.duration, 0.0, 0.0, 10_000_000.0),
+                    "width": ensure_float(media.width, 0.0, 0.0, 1_000_000.0),
+                    "height": ensure_float(media.height, 0.0, 0.0, 1_000_000.0),
+                    "gps_lat": media.gps_lat,
+                    "gps_lon": media.gps_lon,
+                    "ocr_text": ensure_str(media.ocr_text, max_length=12000),
+                    "transcript": ensure_str(media.transcript, max_length=12000),
+                    "description": ensure_str(media.description, max_length=6000),
+                    "tags": ensure_list_of_str(tags),
+                    "objects": ensure_list_of_str(objects),
+                    "scene": ensure_str(media.scene, max_length=255),
+                    "raw_response": ensure_str(media.ai_raw_response, max_length=20000),
+                    "error": ensure_str(record.message or media.analysis_error or job.error, max_length=12000),
+                })
+            db.commit()
+
+        if not candidates:
+            return {
+                "scheduled": non_strict_finalized > 0,
+                "reason": (
+                    f"Вне строгого режима завершено с частичными данными: {non_strict_finalized} файл(ов)."
+                    if non_strict_finalized
+                    else "Chat-восстановление уже использовано; строгая блокировка сохраняется."
+                ),
+            }
+
+        logger.warning(
+            "Starting bounded Chat self-healing: stage=%s files=%s/%s ratio=%.1f%% model=%s",
+            stage_index, len(candidates), denominator, failure_ratio * 100,
+            getattr(settings, "chat_model", "") or getattr(settings, "text_model", ""),
+        )
+        recovered_count = 0
+        failed_recovery_count = 0
+        for candidate in candidates:
+            try:
+                payload = await asyncio.wait_for(
+                    self.ai.repair_media_with_chat(
+                        metadata=candidate,
+                        raw_response=candidate["raw_response"],
+                        error=candidate["error"],
+                        fallback_description=f"Файл «{candidate['file_name']}» из каталога «{candidate['folder']}».",
+                    ),
+                    timeout=150.0,
+                )
+                payload = normalize_llm_payload(payload)
+                if not ensure_str(payload.get("description")):
+                    raise ValueError("Chat returned no usable description.")
+                recovered_by_chat = ensure_bool(payload.get("_recovered_by_chat"), False)
+                recovery_error = ""
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Chat self-healing failed; using filename/folder fallback: media_id=%s file=%s",
+                    candidate["file_id"], candidate["file_name"],
+                )
+                payload = fallback_media_payload(
+                    candidate["path"],
+                    candidate["folder"] + " " + candidate["taken_at"],
+                    candidate["raw_response"],
+                    ensure_str(exc, max_length=2000),
+                )
+                recovered_by_chat = False
+                recovery_error = ensure_str(exc, max_length=2000)
+                failed_recovery_count += 1
+
+            with SessionLocal() as db:
+                media = db.get(MediaFile, candidate["file_id"])
+                job = db.get(Job, candidate["job_id"])
+                record = db.get(ProcessingStageRecord, candidate["record_id"])
+                if not media or not job or not record:
+                    logger.error(
+                        "Self-healing result could not be persisted because a row disappeared: media_id=%s job_id=%s",
+                        candidate["file_id"], candidate["job_id"],
+                    )
+                    continue
+
+                media.description = ensure_str(payload.get("description"), max_length=12000)
+                media.tags = json.dumps(ensure_list_of_str(payload.get("tags")), ensure_ascii=False)
+                media.objects = json.dumps(ensure_list_of_str(payload.get("objects")), ensure_ascii=False)
+                media.scene = ensure_str(payload.get("scene"), max_length=255)
+                media.semantic_note = ensure_str(payload.get("semantic_note"), max_length=500)
+                if payload.get("media_type"):
+                    media.ai_media_type = ensure_str(payload.get("media_type"), max_length=80)
+                media.analysis_quality = "recovered" if recovered_by_chat else "partial"
+                media.analysis_error = ensure_str(
+                    candidate["error"] + (("\nChat repair error: " + recovery_error) if recovery_error else ""),
+                    max_length=12000,
+                )
+                media.ai_raw_response = ensure_str(candidate["raw_response"], max_length=20000)
+                media.adult_confidence = ensure_float(payload.get("adult_confidence"), 0.0, 0.0, 1.0)
+                if ensure_bool(payload.get("adult_content"), False) and settings.auto_classify_adult and media.adult_source != "reviewed":
+                    media.is_adult = True
+                    media.adult_classification = "suspected"
+                    media.adult_source = "ai_suspected"
+                    media.adult_reason = ensure_str(payload.get("adult_reason") or "Восстановлено Chat-моделью; нужна ручная проверка.", max_length=1000)
+
+                record.message = (
+                    f"Восстановлено через Chat-модель ({getattr(settings, 'chat_model', '') or settings.text_model}). "
+                    + ("Результат частичный: использована заглушка по имени файла." if not recovered_by_chat else "Метаданные нормализованы.")
+                )
+                record.completed_at = datetime.utcnow()
+                if recovered_by_chat:
+                    recovered_count += 1
+
+                if recovered_by_chat or not strict_block:
+                    if stage_index <= 5:
+                        record.status = "completed" if recovered_by_chat else "skipped"
+                        next_stage = min(7, stage_index + 1)
+                        job.status = "queued"
+                        job.stage = f"resume:{next_stage}"
+                        job.error = ""
+                        job.attempts = 0
+                        job.retry_after = None
+                        job.lease_until = None
+                        job.worker_id = ""
+                        job.heartbeat_at = datetime.utcnow()
+                        media.status = "queued"
+                        media.stage = f"resume:{next_stage}"
+                        media.error = ""
+                        media.progress = max(0, int((next_stage - 1) / 7 * 100))
+                    elif recovered_by_chat:
+                        # For embeddings/graph, Chat can repair the text/data,
+                        # but the real indexing operation must still be retried.
+                        record.status = "pending"
+                        record.attempts = 0
+                        record.completed_at = None
+                        job.status = "queued"
+                        job.stage = f"resume:{stage_index}"
+                        job.error = ""
+                        job.attempts = 0
+                        job.retry_after = None
+                        job.lease_until = None
+                        job.worker_id = ""
+                        job.heartbeat_at = datetime.utcnow()
+                        media.status = "queued"
+                        media.stage = f"resume:{stage_index}"
+                        media.error = ""
+                    else:
+                        # Non-strict mode accepts a durable partial archive record;
+                        # graph/vector status is still visibly incomplete in quality.
+                        record.status = "skipped"
+                        job.status = "completed"
+                        job.stage = "completed_partial"
+                        job.error = ""
+                        job.lease_until = None
+                        media.status = "completed"
+                        media.stage = "completed_partial"
+                        media.error = ""
+                        media.progress = 100
+                else:
+                    # Strict blocking remains explicit and keeps the failed row visible.
+                    record.status = "failed"
+                    record.attempts = max(3, int(record.attempts or 0))
+                    record.message += "\nСтрогая блокировка включена: файл остаётся failed."
+                    job.status = "error"
+                    job.error = media.analysis_error
+                    job.stage = f"self_heal_failed:{stage_index}"
+                    job.lease_until = None
+                    job.retry_after = None
+                    media.status = "error"
+                    media.stage = f"self_heal_failed:{stage_index}"
+                    media.error = media.analysis_error
+
+                db.commit()
+
+        return {
+            "scheduled": recovered_count > 0 or (failed_recovery_count > 0 and not strict_block),
+            "recovered": recovered_count,
+            "fallbacks": failed_recovery_count,
+            "reason": (
+                f"Chat восстановила {recovered_count} файл(ов); заглушек: {failed_recovery_count}."
+                if recovered_count or failed_recovery_count
+                else "Нет восстановленных файлов."
+            ),
+        }
+
     async def loop(self):
         self.running = True
         try:
@@ -216,19 +553,56 @@ class Processor(ProcessingPipelineMixin):
                 # hash queue. Hashing may continue, but it must not overwrite a
                 # blocked/retry-wait AI state in the controller.
                 active_catalog_id = processing_scope.get_active_catalog_id()
-                with SessionLocal() as gate_db:
-                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                try:
+                    with SessionLocal() as gate_db:
+                        stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Stage barrier failed; AI queue stays alive and retries after a short cooldown: catalog_id=%s",
+                        active_catalog_id,
+                    )
+                    self.current = {
+                        "stage": "queue_guard_retry",
+                        "stage_index": 0,
+                        "stage_total": 7,
+                        "stage_label": "Ошибка чтения очереди/журнала этапов · автоматический повтор",
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(2.0)
+                    continue
 
                 if stage_barrier and stage_barrier.get("blocked"):
+                    try:
+                        repair_status = await self._self_heal_catalog_stage(stage_barrier, active_catalog_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception(
+                            "Self-healing mechanism failed unexpectedly; keeping the failed rows durable and queue alive",
+                        )
+                        repair_status = {
+                            "scheduled": False,
+                            "reason": f"Сбой самого механизма восстановления: {ensure_str(exc, max_length=1000)}",
+                        }
+                    if repair_status.get("scheduled"):
+                        logger.warning("Self-healing queued continuation: %s", repair_status.get("reason"))
+                        await asyncio.sleep(0.25)
+                        continue
                     self.current = {
                         "stage": "stage_blocked",
                         "stage_index": int(stage_barrier.get("stage_index") or 1),
                         "stage_total": 7,
                         "progress": 0,
-                        "stage_label": stage_barrier.get("stage_label") or "Этап заблокирован после трёх попыток",
+                        "stage_label": (
+                            repair_status.get("reason")
+                            or stage_barrier.get("stage_label")
+                            or "Этап заблокирован после исчерпания восстановления"
+                        ),
                         "catalog_id": active_catalog_id,
                         "failed_files": stage_barrier.get("failed_files") or [],
-                        "error": "После трёх попыток остались файлы с ошибками. Следующие этапы остановлены настройкой.",
+                        "error": repair_status.get("reason") or "После обычных повторов и одного Chat-восстановления остались ошибки.",
                     }
                     await asyncio.sleep(1.0)
                     continue
@@ -652,6 +1026,22 @@ class Processor(ProcessingPipelineMixin):
             self.stop_requested=False
             self.current=None
             return
+        except Exception as exc:
+            logger.exception(
+                "AI queue supervisor encountered an unhandled exception; the worker will restart after cooldown",
+            )
+            self.current = {
+                "stage": "queue_guard_retry",
+                "stage_index": 0,
+                "stage_total": 7,
+                "stage_label": f"Сбой супервизора очереди · повторный запуск: {ensure_str(exc, max_length=500)}",
+                "error": ensure_str(exc, max_length=2000),
+            }
+            if not self.stop_requested and not self.paused:
+                try:
+                    asyncio.get_running_loop().call_later(3.0, self._start_on_loop)
+                except RuntimeError:
+                    logger.exception("Could not schedule AI queue supervisor restart")
         finally:
             self.running=False
 
