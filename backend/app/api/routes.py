@@ -3632,7 +3632,10 @@ def processing_stage_summary(
         eta_analytics.get("enabled") and eta_analytics.get("collect_performance")
     )
 
+    fallback_eta_count = 0
+
     def predict_stage_seconds(media_row: MediaFile, stage_index: int) -> dict[str, Any]:
+        nonlocal fallback_eta_count
         prediction = estimate_operation_seconds(
             eta_buckets,
             f"stage_{stage_index}",
@@ -3642,6 +3645,7 @@ def processing_stage_summary(
         )
         if prediction.get("average_seconds") is not None:
             return prediction
+        fallback_eta_count += 1
         return fallback_operation_seconds(
             f"stage_{stage_index}",
             media_row.media_type,
@@ -4228,6 +4232,14 @@ def processing_stage_summary(
             )
             current_file_eta_complete = True
 
+    if fallback_eta_count:
+        if saved_sample_count and journal_sample_count:
+            eta_source_label = "Сохранённая аналитика + реальные этапы; для остальных — математическая оценка"
+        elif saved_sample_count:
+            eta_source_label = "Сохранённая аналитика; для несовпадающих файлов — математическая оценка"
+        elif journal_sample_count:
+            eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
+
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
         "state": stage8_state,
@@ -4275,7 +4287,8 @@ def processing_stage_summary(
             "analytics_collection_enabled": eta_collection_enabled,
             "saved_sample_count": saved_sample_count,
             "stage_journal_sample_count": journal_sample_count,
-            "mathematical_fallback": eta_source == "mathematical_fallback",
+            "mathematical_fallback": fallback_eta_count > 0,
+            "mathematical_fallback_files": fallback_eta_count,
             "blocked_files": len(eta_blocked_file_ids),
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
