@@ -978,6 +978,22 @@ class Processor(ProcessingPipelineMixin):
             self.stop_requested=False
             self.current=None
             return
+        except Exception as exc:
+            logger.exception(
+                "AI queue supervisor encountered an unhandled exception; the worker will restart after cooldown",
+            )
+            self.current = {
+                "stage": "queue_guard_retry",
+                "stage_index": 0,
+                "stage_total": 7,
+                "stage_label": f"Сбой супервизора очереди · повторный запуск: {ensure_str(exc, max_length=500)}",
+                "error": ensure_str(exc, max_length=2000),
+            }
+            if not self.stop_requested and not self.paused:
+                try:
+                    asyncio.get_running_loop().call_later(3.0, self._start_on_loop)
+                except RuntimeError:
+                    logger.exception("Could not schedule AI queue supervisor restart")
         finally:
             self.running=False
 
