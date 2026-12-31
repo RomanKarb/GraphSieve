@@ -3514,6 +3514,14 @@ def processing_stage_summary(
     if scope_filter is not None:
         face_media_query = face_media_query.where(scope_filter)
     face_total = int(db.scalar(face_media_query) or 0)
+    eligible_media_query = select(func.count(MediaFile.id)).where(
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+        MediaFile.media_type.in_(("image", "video")),
+    )
+    if scope_filter is not None:
+        eligible_media_query = eligible_media_query.where(scope_filter)
+    eligible_media_total = int(db.scalar(eligible_media_query) or 0)
 
     face_query = (
         select(FaceScanJob.status, func.count(FaceScanJob.id))
@@ -3616,18 +3624,20 @@ def processing_stage_summary(
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
     face_status = face_worker.status()
     face_disabled = not bool(settings.enable_face_detection)
-    face_skipped = face_total if face_disabled else 0
+    face_skipped = eligible_media_total if face_disabled else 0
     if face_disabled:
         face_done = face_processing = face_errors = face_pending = 0
-    # Terminally failed files remain visible in the separate errors counter.
+    # Terminal failures are attempted but are not counted as completed work.
     face_attempted = face_done + face_errors + face_skipped
     face_processed = face_done + face_skipped
-    non_visual_skipped = max(0, total - face_total)
+    non_visual_skipped = max(0, total - eligible_media_total)
+    face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
+    face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
     stage8_state = (
-        "skipped" if face_disabled or face_total == 0 else
+        "skipped" if face_disabled or eligible_media_total == 0 else
         "processing" if face_processing else
         "failed" if face_errors else
-        "completed" if face_done == face_total else
+        "completed" if face_done + face_skipped == eligible_media_total else
         "pending"
     )
     stage_output.append({
@@ -3641,12 +3651,12 @@ def processing_stage_summary(
         # The overall progress meter counts every media file through all eight
         # stages. Files outside the face worker's image/video scope are explicit
         # skips, not missing work and not omitted from the denominator.
-        "total": total, "eligible_total": face_total,
+        "total": total, "eligible_total": eligible_media_total, "stage7_ready_total": face_total,
         "completed": face_done, "skipped": face_skipped + non_visual_skipped,
         "processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
-        "remaining": max(0, face_total - face_attempted),
-        "queued": face_pending, "processing": face_processing, "errors": face_errors,
+        "remaining": face_remaining,
+        "queued": face_queued, "processing": face_processing, "errors": face_errors,
         "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
