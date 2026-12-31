@@ -5179,7 +5179,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             .all()
         )
         hash_counts={str(status):int(count) for status,count in hash_rows}
-        ai_counts={str(status):int(count) for status,count in ai_rows}
+        ai_counts=_normalize_job_status_counts({
+            str(status):int(count) for status,count in ai_rows
+        })
         is_selected=int(active_catalog_id or 0)==catalog.id
         ai_stage_name=str(ai_current.get('stage') or '')
         hash_stage_name=str(hash_current.get('stage') or '')
@@ -5207,7 +5209,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             .filter(
                 scope_filter,
                 MediaFile.is_missing.is_(False),
-                Job.status.in_(("queued","error","processing"))
+                Job.status.in_(("queued","retry_wait","error","failed","processing"))
             )
             .all()
         )
@@ -5221,7 +5223,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         blocked_job_id=None
         if stage_candidates:
             stage_index=min(item[0] for item in stage_candidates)
-            blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status=="error"]
+            blocked=[item for item in stage_candidates if item[0]==stage_index and item[1].status in {"error","failed"}]
             if blocked:
                 blocked_name=blocked[0][2].name
                 blocked_job_id=int(blocked[0][1].id)
