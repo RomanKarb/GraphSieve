@@ -379,7 +379,7 @@ async def startup():
                     queued_visual,
                 )
         except Exception:
-            logger.warning(
+            _app_logger.warning(
                 "SigLIP visual-index startup backfill could not be queued",
                 exc_info=True,
             )
