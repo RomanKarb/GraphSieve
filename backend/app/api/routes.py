@@ -3091,6 +3091,25 @@ def processing_stage_summary(
         scan_file_query = scan_file_query.where(scope_filter)
     scan_file_states = db.execute(scan_file_query).all()
 
+    # A completed YuNet scan is not a completed stage 8. The durable per-file
+    # stage journal is set to completed only after SFace and Vision have both run.
+    stage8_record_query = (
+        select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
+        .join(Job, ProcessingStageRecord.job_id == Job.id)
+        .join(
+            latest_stage_jobs,
+            and_(
+                latest_stage_jobs.c.job_id == Job.id,
+                latest_stage_jobs.c.file_id == Job.file_id,
+            ),
+        )
+        .join(MediaFile, MediaFile.id == Job.file_id)
+        .where(*face_media_filters, ProcessingStageRecord.stage_index == 8)
+    )
+    if scope_filter is not None:
+        stage8_record_query = stage8_record_query.where(scope_filter)
+    stage8_record_states = db.execute(stage8_record_query).all()
+
     detected_region_query = (
         select(FaceRegion.file_id)
         .join(MediaFile, FaceRegion.file_id == MediaFile.id)
@@ -3110,18 +3129,32 @@ def processing_stage_summary(
     region_error_file_ids = set(db.scalars(error_region_query).all())
 
     scan_status_by_file = {int(file_id): str(status) for file_id, status in scan_file_states}
+    stage8_status_by_file = {
+        int(file_id): str(status) for file_id, status in stage8_record_states
+    }
     scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
-    face_processing_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "processing"}
-    # A detection pass alone is not full completion: any un-vectorized or failed
-    # SFace region keeps its source file unfinished in stage 8.
-    face_error_file_ids = scan_error_file_ids | region_error_file_ids
+    record_error_file_ids = {
+        file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
+    }
+    face_processing_file_ids = {
+        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
+    }
+    face_processing_file_ids.update(
+        file_id for file_id, status in stage8_status_by_file.items() if status == "processing"
+    )
+    # A completed scan and even clustered SFace vectors do not complete stage 8
+    # until the stage journal records the Vision review as successful.
+    face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
     face_done_file_ids = {
         file_id for file_id, status in scan_status_by_file.items()
         if status == "completed"
+        and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
         and file_id not in detected_file_ids
         and file_id not in region_error_file_ids
     }
     face_done = len(face_done_file_ids)
+    face_processing_file_ids.update(detected_file_ids)
+    face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
     face_processing = len(face_processing_file_ids)
     face_errors = len(face_error_file_ids)
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
@@ -3130,13 +3163,13 @@ def processing_stage_summary(
     face_skipped = face_total if face_disabled else 0
     if face_disabled:
         face_done = face_processing = face_errors = face_pending = 0
-    # Terminally failed files are processed for the queue-progress denominator,
-    # but remain visible in the separate errors counter.
+    # Terminally failed files remain visible in the separate errors counter.
     face_processed = face_done + face_errors + face_skipped
     stage8_state = (
-        "processing" if face_processing or face_status.get("stage8_active") else
-        "completed" if face_done + face_skipped == face_total and face_errors == 0 and face_total > 0 else
+        "skipped" if face_disabled else
+        "processing" if face_processing else
         "failed" if face_errors else
+        "completed" if face_done == face_total and face_total > 0 else
         "pending"
     )
     stage_output.append({
@@ -3154,7 +3187,7 @@ def processing_stage_summary(
         "progress": 100 if face_disabled or not face_total else round(face_processed * 100 / face_total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
-        "stage8_state": "skipped" if face_disabled else stage8_state,
+        "stage8_state": stage8_state,
         "models_ready": bool(face_status.get("models", {}).get("ready")),
         "worker_running": bool(face_status.get("running")),
         "current": face_status.get("current"), "error_samples": [],
