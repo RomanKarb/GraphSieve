@@ -212,6 +212,13 @@ class SupervisorWindowlessTests(unittest.TestCase):
 
 
 class SingleInstanceLockTests(unittest.TestCase):
+    def test_windows_lock_is_shared_by_all_project_folders_for_current_user(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), mock.patch.object(service.os, "name", "nt"):
+            self.assertEqual(
+                service.manager_instance_lock_path(),
+                Path(tmp) / "GraphSieve" / "manager.lock",
+            )
+
     def test_only_one_supervisor_can_hold_project_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / ".runtime" / "service" / "manager.lock"
