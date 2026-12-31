@@ -4767,6 +4767,53 @@ def processing_stage_jobs(
         raise HTTPException(403, "Нет доступа к этому каталогу.")
     scope_filter = catalog_path_filter(db, catalog_id)
 
+    if stage_index == 9:
+        album_scopes = archive_grouping_catalog_scopes(db, catalog_id)
+        scope_names = {
+            int(item.id): str(item.name or f"Каталог {item.id}")
+            for item in db.scalars(select(Catalog).where(Catalog.id.in_(
+                [value for value in album_scopes if value is not None]
+            ))).all()
+        } if any(value is not None for value in album_scopes) else {}
+        rows = []
+        for scope_id in album_scopes:
+            state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
+            resolved = str(state.status or "pending") if state else "pending"
+            if resolved in {"empty", "cached"}:
+                resolved = "completed"
+            elif resolved == "disabled":
+                resolved = "skipped"
+            if status_filter == "completed" and resolved not in {"completed", "skipped"}:
+                continue
+            if status_filter and status_filter != "completed" and resolved != status_filter:
+                continue
+            rows.append({
+                "id": int(scope_id or 0) * -1 - 900000,
+                "file_id": None,
+                "file": f"ИИ-альбомы · {scope_names.get(int(scope_id), 'Вся библиотека') if scope_id is not None else 'Вся библиотека'}",
+                "path": "",
+                "status": resolved,
+                "stage": "Этап 9 · Макро-кластеры, Ollama и BELONGS_TO_ALBUM",
+                "error": str(state.error or "")[:1600] if state else "",
+                "attempts": 0,
+                "retryable": False,
+                "progress": int(state.progress or 0) if state else 0,
+                "groups": int(state.group_count or 0) if state else 0,
+                "clusters": int(state.cluster_count or 0) if state else 0,
+            })
+        total = len(rows)
+        items = rows[offset:offset + limit]
+        return {
+            "items": items,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(items) < total,
+            "status_filter": status_filter,
+            "catalog_id": catalog_id,
+            "stage_index": 9,
+        }
+
     if stage_index == 8:
         media_filters = (
             MediaFile.is_missing.is_(False),
