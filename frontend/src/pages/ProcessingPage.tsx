@@ -545,7 +545,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <span>{hashQueueDone.toLocaleString('ru-RU')} проверено</span><span>{hashQueueProcessing} выполняется</span><span>{hashQueuePending} в очереди</span><span>{hashQueueFailed} ошибок</span>
      {hash.current?.path&&<small>Сейчас: {hash.current.path}</small>}
     </div>}
-    {(hashCounts.failed||0)>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
+    {hashQueueFailed>0&&<button className="subtle-btn" onClick={retryAllHashes}>Повторить ошибки хеширования</button>}
    </section>}
 
    {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'||current.stage==='archive_grouping_batch'))&&<div className="ollama-live-widget processing-ollama-compact">
