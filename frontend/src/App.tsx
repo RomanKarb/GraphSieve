@@ -28,6 +28,11 @@ function AppShell(){
   const [data,setData]=useState<any>(null);
   const [toast,setToast]=useState('');
   const [dialog,setDialog]=useState<DialogRequest|null>(null);const [dialogValue,setDialogValue]=useState('');const [updateNotice,setUpdateNotice]=useState<any>(null);
+  const [updateFlow,setUpdateFlow]=useState<any>({status:'idle',version:'',message:''});
+  const updateFlowRef=useRef<any>(updateFlow);updateFlowRef.current=updateFlow;
+  const updateDisconnectedRef=useRef(false);
+  const updateVerificationRef=useRef(false);
+  const updateReloadTimerRef=useRef<number|undefined>(undefined);
   const [mobile,setMobile]=useState(false);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
   const [query,setQuery]=useState('');
@@ -41,8 +46,55 @@ function AppShell(){
   const notify=(s:string)=>{setToast(s);window.setTimeout(()=>setToast(''),3200)};
   const finishDialog=(value:any)=>{dialog?.resolve(value);setDialog(null);setDialogValue('')};
   useEffect(()=>{const handler=(event:any)=>{setDialog(event.detail);setDialogValue('')};window.addEventListener('rosh:dialog-request',handler);return()=>window.removeEventListener('rosh:dialog-request',handler)},[]);
-  const waitForServiceRestart=async()=>{let wentOffline=false;for(let i=0;i<360;i++){await new Promise(r=>window.setTimeout(r,500));try{const state=await api.service();if(wentOffline&&state?.running!==false){window.location.reload();return}}catch{wentOffline=true}}notify('Служба не вернулась после обновления. Проверь .runtime\\service\\service.log')};
-  useEffect(()=>{const handler=(event:any)=>{const value=event.detail||null;setUpdateNotice(value)};window.addEventListener('rosh:update-event',handler);return()=>window.removeEventListener('rosh:update-event',handler)},[]);
+  const showUpdateCompleted=(lastUpdate:any)=>{
+    if(!lastUpdate||lastUpdate.status!=='completed')return;
+    const key='graphsieve:update-complete:'+String(lastUpdate.version||'unknown')+':'+String(lastUpdate.completed_at||'');
+    try{
+      if(window.sessionStorage.getItem(key)==='shown'){
+        const idle={status:'idle',version:'',message:''};
+        setUpdateFlow(idle);updateFlowRef.current=idle;
+        return;
+      }
+      window.sessionStorage.setItem(key,'shown');
+    }catch{}
+    const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.'};
+    setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+    if(updateReloadTimerRef.current!==undefined)window.clearTimeout(updateReloadTimerRef.current);
+    updateReloadTimerRef.current=window.setTimeout(()=>window.location.reload(),3000);
+  };
+  const showUpdateFailure=(lastUpdate:any)=>{
+    const next={status:'failed',version:lastUpdate?.version||updateFlowRef.current.version||'',message:lastUpdate?.message||'Обновление не завершилось. Предыдущая версия восстановлена.'};
+    setUpdateFlow(next);updateFlowRef.current=next;
+  };
+  const verifyUpdateAfterReconnect=async()=>{
+    if(updateVerificationRef.current)return;
+    updateVerificationRef.current=true;
+    try{
+      for(let attempt=0;attempt<60;attempt++){
+        if(updateFlowRef.current.status!=='installing')return;
+        try{
+          const value=await api.updateSettings();
+          const result=value?.last_update;
+          if(result?.status==='completed'){showUpdateCompleted(result);return;}
+          if(result?.status==='rolled_back'||result?.status==='failed'){showUpdateFailure(result);return;}
+        }catch{}
+        await new Promise(resolve=>window.setTimeout(resolve,750));
+      }
+      showUpdateFailure({version:updateFlowRef.current.version,message:'WebSocket восстановлен, но подтверждение завершения обновления не получено. Проверь .runtime\\service\\service.log.'});
+    }finally{updateVerificationRef.current=false;}
+  };
+  useEffect(()=>{
+    const handler=(event:any)=>{
+      const value=event.detail||null;
+      setUpdateNotice(value);
+      if(value?.type==='update.installing'){
+        const next={status:'installing',version:value.version||'',message:value.release_notes||''};
+        setUpdateFlow(next);updateFlowRef.current=next;
+      }
+    };
+    window.addEventListener('rosh:update-event',handler);
+    return()=>window.removeEventListener('rosh:update-event',handler);
+  },[]);
   useEffect(()=>{let timer:number|undefined;const handler=(event:any)=>{const value=event.detail||null;if(value.state==='complete'&&value.updated_at&&Date.now()/1000-value.updated_at>12){setInitNotice(null);return}setInitNotice(value);window.clearTimeout(timer);if(value.state==='complete')timer=window.setTimeout(()=>setInitNotice(null),8000)};window.addEventListener('rosh:system-initialization',handler);return()=>{window.clearTimeout(timer);window.removeEventListener('rosh:system-initialization',handler)}},[]);
   useEffect(()=>{
     if(!user)return;
@@ -90,8 +142,32 @@ function AppShell(){
       if(console.error===wrappedError)console.error=originalError;
     };
   },[user?.id]);
-  useEffect(()=>{if(!user)return;api.updateSettings().then((value:any)=>{if(value.available_update){window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}))}}).catch(()=>{})},[user]);
-  const startUpdate=async()=>{try{const result=await api.applyUpdate();setUpdateNotice({type:'update.installing',version:result.version,release_notes:result.message});notify(result.message||'Обновление запущено');void waitForServiceRestart()}catch(e:any){notify(e.message||'Не удалось запустить обновление')}};
+  useEffect(()=>{
+    if(!user)return;
+    api.updateSettings().then((value:any)=>{
+      if(value.available_update){
+        window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}));
+      }
+      const last=value.last_update;
+      const completedAt=last?.completed_at?Date.parse(last.completed_at):0;
+      if(last?.status==='completed'&&completedAt>0&&Date.now()-completedAt<180000)showUpdateCompleted(last);
+      else if(last?.status==='rolled_back'&&completedAt>0&&Date.now()-completedAt<180000)showUpdateFailure(last);
+    }).catch(()=>{});
+  },[user]);
+  const startUpdate=async(manifest:any=null)=>{
+    const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
+    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…'};
+    updateDisconnectedRef.current=false;
+    setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+    try{
+      const result=await api.applyUpdate();
+      const accepted={...next,version:result.version||version,message:'Обновление принято. Ожидаю завершения установки и восстановления WebSocket…'};
+      setUpdateFlow(accepted);updateFlowRef.current=accepted;
+    }catch(e:any){
+      const failed={status:'failed',version,message:e.message||'Не удалось запустить обновление.'};
+      setUpdateFlow(failed);updateFlowRef.current=failed;
+    }
+  };
   useEffect(()=>{document.title=`${activePageTitle(page)} · GraphSieve`},[page]);
 
   useEffect(()=>{
@@ -135,16 +211,79 @@ function AppShell(){
   },[user]);
   useEffect(()=>{
     if(!user)return;
-    const token=getAccessToken();
-    if(!token)return;
     const protocol=window.location.protocol==='https:'?'wss:':'ws:';
-    const ws=new WebSocket(`${protocol}//${window.location.host}/ws/status?token=${encodeURIComponent(token)}`);
-    ws.onmessage=e=>{try{setStatus(JSON.parse(e.data))}catch{}};
-    ws.onclose=()=>{};
-    const live=new WebSocket(`${protocol}//${window.location.host}/ws/live?token=${encodeURIComponent(token)}`);
+    let disposed=false;
+    let generation=0;
+    let reconnectTimer:number|undefined;
+    let reconnectDelay=1000;
     let refreshTimer:number|undefined;
-    live.onmessage=e=>{try{const event=JSON.parse(e.data);if(event.type==='system.initialization')window.dispatchEvent(new CustomEvent('rosh:system-initialization',{detail:event}));if(event.type==='library.changed'){window.dispatchEvent(new CustomEvent('rosh:library-changed',{detail:event}));window.clearTimeout(refreshTimer);refreshTimer=window.setTimeout(()=>setRefresh(v=>v+1),2000)}if(event.type==='discovery.progress'){window.dispatchEvent(new CustomEvent('rosh:discovery-progress',{detail:event.data}))}if(event.type==='catalog.progress'){window.dispatchEvent(new CustomEvent('rosh:catalog-progress',{detail:event}))}if(event.type?.startsWith('module.install.'))window.dispatchEvent(new CustomEvent('rosh:module-event',{detail:event}));if(event.type?.startsWith('model.pull.'))window.dispatchEvent(new CustomEvent('rosh:model-pull',{detail:event}));if(event.type?.startsWith('ollama.generation.'))window.dispatchEvent(new CustomEvent('rosh:ollama-generation',{detail:event}));if(event.type?.startsWith('update.'))window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:event}))}catch{}};
-    return()=>{window.clearTimeout(refreshTimer);ws.close();live.close()};
+    let statusSocket:WebSocket|null=null;
+    let liveSocket:WebSocket|null=null;
+
+    const scheduleReconnect=()=>{
+      if(disposed||reconnectTimer!==undefined)return;
+      reconnectTimer=window.setTimeout(()=>{
+        reconnectTimer=undefined;
+        connect();
+      },reconnectDelay);
+      reconnectDelay=Math.min(10000,Math.round(reconnectDelay*1.6));
+    };
+    const connect=()=>{
+      if(disposed)return;
+      const currentGeneration=++generation;
+      try{statusSocket?.close();}catch{}
+      try{liveSocket?.close();}catch{}
+      const token=getAccessToken();
+      if(!token){scheduleReconnect();return;}
+      const ws=new WebSocket(`${protocol}//${window.location.host}/ws/status?token=${encodeURIComponent(token)}`);
+      statusSocket=ws;
+      ws.onmessage=e=>{if(currentGeneration===generation){try{setStatus(JSON.parse(e.data))}catch{}}};
+      ws.onclose=()=>{if(!disposed&&currentGeneration===generation)scheduleReconnect();};
+      ws.onerror=()=>{try{ws.close()}catch{}};
+
+      const live=new WebSocket(`${protocol}//${window.location.host}/ws/live?token=${encodeURIComponent(token)}`);
+      liveSocket=live;
+      live.onopen=()=>{
+        reconnectDelay=1000;
+        if(updateFlowRef.current.status==='installing'&&updateDisconnectedRef.current){
+          updateDisconnectedRef.current=false;
+          void verifyUpdateAfterReconnect();
+        }
+      };
+      live.onmessage=e=>{
+        if(currentGeneration!==generation)return;
+        try{
+          const event=JSON.parse(e.data);
+          if(event.type==='system.initialization')window.dispatchEvent(new CustomEvent('rosh:system-initialization',{detail:event}));
+          if(event.type==='library.changed'){
+            window.dispatchEvent(new CustomEvent('rosh:library-changed',{detail:event}));
+            window.clearTimeout(refreshTimer);
+            refreshTimer=window.setTimeout(()=>setRefresh(v=>v+1),2000);
+          }
+          if(event.type==='discovery.progress')window.dispatchEvent(new CustomEvent('rosh:discovery-progress',{detail:event.data}));
+          if(event.type==='catalog.progress')window.dispatchEvent(new CustomEvent('rosh:catalog-progress',{detail:event}));
+          if(event.type?.startsWith('module.install.'))window.dispatchEvent(new CustomEvent('rosh:module-event',{detail:event}));
+          if(event.type?.startsWith('model.pull.'))window.dispatchEvent(new CustomEvent('rosh:model-pull',{detail:event}));
+          if(event.type?.startsWith('ollama.generation.'))window.dispatchEvent(new CustomEvent('rosh:ollama-generation',{detail:event}));
+          if(event.type?.startsWith('update.'))window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:event}));
+        }catch{}
+      };
+      live.onclose=()=>{
+        if(disposed||currentGeneration!==generation)return;
+        if(updateFlowRef.current.status==='installing')updateDisconnectedRef.current=true;
+        scheduleReconnect();
+      };
+      live.onerror=()=>{try{live.close()}catch{}};
+    };
+    connect();
+    return()=>{
+      disposed=true;
+      generation++;
+      if(reconnectTimer!==undefined)window.clearTimeout(reconnectTimer);
+      if(refreshTimer!==undefined)window.clearTimeout(refreshTimer);
+      try{statusSocket?.close();}catch{}
+      try{liveSocket?.close();}catch{}
+    };
   },[user,tokenEpoch]);
 
   const visibleNav=user?.role==='viewer'?nav.filter(n=>!['catalogs','groups','processing','models','settings'].includes(n.id)):nav;
@@ -154,6 +293,7 @@ function AppShell(){
   if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
   if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
   if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
+  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onReturn={()=>{setUpdateFlow({status:'idle',version:'',message:''});updateFlowRef.current={status:'idle',version:'',message:''};}}/>;
   const logout=async()=>{try{await api.authLogout()}finally{clearPhotoImageCache();setUser(null);setData(null);setPage('overview')}};
 
   return <div className="app-shell">
@@ -198,7 +338,7 @@ function AppShell(){
               <Route path="/memory-chat" element={<ChatPage notify={notify}/>}/>
               <Route path="/faces" element={<FacesPage notify={notify} askConfirm={askConfirm} askInput={askInput}/>}/>
               <Route path="/duplicates" element={<DuplicatesPage notify={notify} currentUser={user}/>}/>
-              <Route path="/settings/*" element={<SettingsPage notify={notify} currentUser={user}/>}/>
+              <Route path="/settings/*" element={<SettingsPage notify={notify} currentUser={user} startUpdate={startUpdate}/>}/>
               <Route path="/accounts" element={<AccountsPage currentUser={user} notify={notify}/>}/>
               <Route path="*" element={<Navigate to="/overview" replace/>}/>
             </Routes>
@@ -210,6 +350,27 @@ function AppShell(){
     {updateNotice&&<div className="notification-card"><div className="notification-icon"><RefreshCw size={17}/></div><div className="notification-copy"><b>{updateNotice.type==='update.available'?'Доступно обновление':updateNotice.type==='update.auto_scheduled'?'Обновление запланировано':'Установка обновления'}</b><p>{updateNotice.type==='update.available'?('Версия '+updateNotice.version+' доступна. '+(updateNotice.release_notes||'')):updateNotice.type==='update.auto_scheduled'?('Версия '+updateNotice.version+'. '+(updateNotice.release_notes||'Список изменений не указан.')+' GraphSieve перезапустится через 5 минут.'):((updateNotice.version||'')+' · '+(updateNotice.release_notes||'Служба перезапускается после установки.'))}</p></div><button className="notification-close" onClick={()=>setUpdateNotice(null)} aria-label="Закрыть">×</button>{updateNotice.type==='update.available'&&<button className="primary-btn notification-action" onClick={startUpdate}>Обновить</button>}</div>}
     {dialog&&<div className="dialog-backdrop" role="presentation"><form className="dialog-card" onSubmit={e=>{e.preventDefault();finishDialog(dialog.kind==='confirm'?true:dialogValue)}}><div className="dialog-mark"><Shield size={18}/></div><h3>{dialog.kind==='confirm'?'Подтверди действие':'Введи данные'}</h3><p>{dialog.message}</p>{dialog.kind==='input'&&<input autoFocus type="password" value={dialogValue} onChange={e=>setDialogValue(e.target.value)} className="dialog-input"/>}<div className="dialog-actions"><button type="button" className="subtle-btn" onClick={()=>finishDialog(dialog.kind==='confirm'?false:null)}>Отмена</button><button type="submit" className="primary-btn">{dialog.kind==='confirm'?'Подтвердить':'Продолжить'}</button></div></form></div>}
     {toast&&<div className="toast"><CheckCircle2 size={17}/>{toast}</div>}
+  </div>;
+}
+
+
+function UpdateFlowScreen({flow,onReturn}:any){
+  const complete=flow.status==='complete';
+  const failed=flow.status==='failed';
+  return <div className="update-fullscreen" role="status" aria-live="polite">
+    <div className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`}>
+      <div className="update-fullscreen-brand"><span className="brand-mark"><Sparkles size={20}/></span><b>Graph<span>Sieve</span></b></div>
+      <div className="update-fullscreen-icon">
+        {complete?<CheckCircle2 size={38}/>:failed?<AlertCircle size={38}/>:<RefreshCw size={38} className="update-fullscreen-spinner"/>}
+      </div>
+      <h1>{complete?'Система обновлена':failed?'Не удалось завершить обновление':'Устанавливается обновление'}</h1>
+      <p>{complete?`Версия ${flow.version||'GraphSieve'} успешно установлена. Приложение снова работает.`:failed?(flow.message||'Предыдущая версия приложения восстановлена.'): 'Пожалуйста, не закрывай окно. GraphSieve обновит файлы, перезапустит службы и дождётся повторного подключения WebSocket.'}</p>
+      {flow.version&&<span className="update-fullscreen-version">Версия {flow.version}</span>}
+      {complete&&<small className="update-fullscreen-countdown">Страница обновится через 3 секунды…</small>}
+      {failed&&<button className="primary-btn" onClick={onReturn}>Вернуться в приложение</button>}
+      {flow.status==='installing'&&<div className="update-fullscreen-progress"><i/></div>}
+      <small className="update-fullscreen-foot">{complete?'Установка и проверка запуска завершены':failed?'Проверь журнал .runtime\\service\\service.log':'Ожидание остановки старых служб и восстановления соединения…'}</small>
+    </div>
   </div>;
 }
 
@@ -829,7 +990,7 @@ function DatabasePerformanceSettings({notify}:any){
   </section>;
 }
 
-function SettingsPage({notify,currentUser}:any){
+function SettingsPage({notify,currentUser,startUpdate}:any){
   const settingsLocation=useLocation();const settingsNavigate=useNavigate();
   const settingsPath=settingsLocation.pathname;
   const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'|'mcp'>(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
@@ -998,7 +1159,7 @@ function SettingsPage({notify,currentUser}:any){
      </div>}
 
      <div className="section-row"><div><h3>Фоновая работа GraphSieve</h3><p>Управление службой приложения.</p></div></div>
-    <div className="settings-card update-settings-card"><div className="service-control-copy"><b>Обновления GraphSieve</b><p>Проверка GitHub выполняется автоматически раз в час. Версия установлена: {updatePrefs.current_version||'—'}.</p><small>Источник: RomanKarb/GraphSieve · version.json</small></div><div className="update-controls"><label className="update-toggle"><span>Проверять обновления</span><span className="switch-control"><input type="checkbox" checked={!!updatePrefs.enabled} onChange={e=>setUpdatePrefs((v:any)=>({...v,enabled:e.target.checked}))} aria-label="Проверять обновления"/><span/></span></label><label className="update-mode-control">Режим<select value={updatePrefs.mode||'ask'} onChange={e=>setUpdatePrefs((v:any)=>({...v,mode:e.target.value}))}><option value="ask">Спрашивать перед обновлением</option><option value="auto">Автообновление через 5 минут</option></select></label><div className="inline-actions"><button className="subtle-btn" onClick={async()=>{setUpdateBusy(true);try{const result=await api.checkUpdatesNow();setUpdateCheck(result);if(result.available){setUpdatePrefs((v:any)=>({...v,available_update:result.manifest,current_release_notes:result.manifest?.release_notes||v.current_release_notes||''}));notify(result.message)}else notify(result.message)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>{updateBusy?'Проверяю…':'Проверить сейчас'}</button><button className="primary-btn" onClick={saveUpdatePrefs} disabled={updateBusy}>{updateBusy?'Сохраняю…':'Сохранить'}</button>{updatePrefs.available_update&&<button className="primary-btn" onClick={async()=>{if(!await askConfirm('Установить обновление GraphSieve? Служба временно перезапустится.'))return;setUpdateBusy(true);try{const result=await api.applyUpdate();notify(result.message||'Обновление запущено');window.setTimeout(()=>window.location.reload(),8000)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>Установить {updatePrefs.available_update.version}</button>}</div>{updateCheck&&<small>{updateCheck.message}</small>}</div><div className="update-release-card"><div className="update-release-heading"><RefreshCw size={16}/><b>{updatePrefs.available_update?'Что нового в версии '+updatePrefs.available_update.version:'Изменения установленной версии '+(updatePrefs.current_version||'')}</b></div><p>{updatePrefs.available_update?.release_notes||updatePrefs.current_release_notes||'Для этой версии описание изменений пока не опубликовано.'}</p>{updatePrefs.available_update&&<span className="badge queued">Доступно для установки</span>}</div></div>
+    <div className="settings-card update-settings-card"><div className="service-control-copy"><b>Обновления GraphSieve</b><p>Проверка GitHub выполняется автоматически раз в час. Версия установлена: {updatePrefs.current_version||'—'}.</p><small>Источник: RomanKarb/GraphSieve · version.json</small></div><div className="update-controls"><label className="update-toggle"><span>Проверять обновления</span><span className="switch-control"><input type="checkbox" checked={!!updatePrefs.enabled} onChange={e=>setUpdatePrefs((v:any)=>({...v,enabled:e.target.checked}))} aria-label="Проверять обновления"/><span/></span></label><label className="update-mode-control">Режим<select value={updatePrefs.mode||'ask'} onChange={e=>setUpdatePrefs((v:any)=>({...v,mode:e.target.value}))}><option value="ask">Спрашивать перед обновлением</option><option value="auto">Автообновление через 5 минут</option></select></label><div className="inline-actions"><button className="subtle-btn" onClick={async()=>{setUpdateBusy(true);try{const result=await api.checkUpdatesNow();setUpdateCheck(result);if(result.available){setUpdatePrefs((v:any)=>({...v,available_update:result.manifest,current_release_notes:result.manifest?.release_notes||v.current_release_notes||''}));notify(result.message)}else notify(result.message)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>{updateBusy?'Проверяю…':'Проверить сейчас'}</button><button className="primary-btn" onClick={saveUpdatePrefs} disabled={updateBusy}>{updateBusy?'Сохраняю…':'Сохранить'}</button>{updatePrefs.available_update&&<button className="primary-btn" onClick={async()=>{if(!await askConfirm('Установить обновление GraphSieve? Служба временно перезапустится.'))return;setUpdateBusy(false);startUpdate(updatePrefs.available_update)}} disabled={updateBusy}>Установить {updatePrefs.available_update.version}</button>}</div>{updateCheck&&<small>{updateCheck.message}</small>}</div><div className="update-release-card"><div className="update-release-heading"><RefreshCw size={16}/><b>{updatePrefs.available_update?'Что нового в версии '+updatePrefs.available_update.version:'Изменения установленной версии '+(updatePrefs.current_version||'')}</b></div><p>{updatePrefs.available_update?.release_notes||updatePrefs.current_release_notes||'Для этой версии описание изменений пока не опубликовано.'}</p>{updatePrefs.available_update&&<span className="badge queued">Доступно для установки</span>}</div></div>
     <div className="settings-card service-control"><div className="service-control-copy"><b>Автоматическое восстановление</b><p>Отдельный watchdog-процесс следит за диспетчером. Диспетчер дополнительно перезапускает упавший backend или frontend.</p><small>Защита от бесконечного цикла: максимум 5 перезапусков за час.</small></div><div className="inline-actions"><label className="switch-control"><input type="checkbox" checked={!!recovery.auto_restart_after_crash} onChange={e=>setRecovery((v:any)=>({...v,auto_restart_after_crash:e.target.checked}))}/><span/></label><button className="primary-btn" disabled={recoveryBusy} onClick={async()=>{setRecoveryBusy(true);try{const saved=await api.saveRecoverySettings(recovery);setRecovery(saved);notify(saved.auto_restart_after_crash?'Автовосстановление включено. Watchdog запустится/обновит режим.':'Автовосстановление выключено.')}catch(e:any){notify(e.message)}finally{setRecoveryBusy(false)}}}>{recoveryBusy?'Сохраняю…':'Сохранить'}</button></div></div>
     <div className="settings-card service-control"><div className="service-control-copy"><b>Служба приложения</b><p>{serviceStopping||service?.stopping?'Получена команда остановки. Закрываю backend и веб-интерфейс…':service?.orphaned?'Диспетчер не найден, но процессы ещё работают.':(service?.running||service?.manager_alive)?'Backend и React работают в фоне.':'Фоновый диспетчер не найден или приложение уже остановлено.'}</p><small>{service?.manager_pid?`PID диспетчера: ${service.manager_pid}`:'После запуска здесь появится PID службы.'}</small>{service?.error&&<small className="service-error">{service.error}</small>}</div><div className="inline-actions"><span className={`badge ${service?.orphaned?'queued':(service?.running||service?.manager_alive)&&!serviceStopping?'completed':'queued'}`}>{serviceStopping||service?.stopping?'Остановка…':service?.orphaned?'Без диспетчера':(service?.running||service?.manager_alive)?'Работает':'Не запущена'}</span><button className="subtle-btn" onClick={restartServiceAction} disabled={busy||serviceStopping}><RefreshCw size={14}/> Перезапустить</button><button className="subtle-btn danger-btn" onClick={stopService} disabled={busy||serviceStopping}><Square size={14}/> {serviceStopping?'Останавливаю…':'Остановить систему'}</button></div></div>
     {serviceStopError&&<div className="hint-box warning"><AlertCircle size={17}/><span>{serviceStopError}</span></div>}

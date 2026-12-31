@@ -27,6 +27,14 @@ UPDATE_REQUEST = SERVICE_DIR / "update.request"
 UPDATE_MANIFEST = SERVICE_DIR / "update.json"
 
 
+def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if not use_windows_rules or python.name.lower() == "pythonw.exe":
+        return python
+    candidate = python.with_name("pythonw.exe")
+    return candidate if candidate.is_file() else python
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -329,9 +337,7 @@ def start_update_handoff(snapshot: dict, version: str, log) -> int:
         "old_manager_pid": os.getpid(),
         "created_at": utc_now(),
     })
-    python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
-        python = python.with_name("python.exe")
+    python = _windowless_interpreter(Path(sys.executable))
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(ROOT)
     env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
@@ -486,10 +492,10 @@ def serve() -> int:
     base_env["PYTHONPATH"] = str(BACKEND)
     base_env.setdefault("PYTHONUTF8", "1")
     python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe":
-        matching = python.with_name("python.exe")
-        if matching.is_file():
-            python = matching
+    if os.name == "nt" and python.name.lower() != "pythonw.exe":
+        windowless = python.with_name("pythonw.exe")
+        if windowless.is_file():
+            python = windowless
     node_exe = base_env.get("ROSH_NODE_EXE") or shutil.which("node") or shutil.which("node.exe")
     vite = FRONTEND / "node_modules" / "vite" / "bin" / "vite.js"
     if not node_exe or not vite.is_file() or not (FRONTEND / "dist" / "index.html").is_file():
@@ -508,7 +514,8 @@ def serve() -> int:
 
         while True:
             if recovery_enabled() and (watchdog_process is None or watchdog_process.poll() is not None):
-                watchdog_process = start_watchdog(python, base_env, manager_log)
+                watchdog_python = _windowless_interpreter(python)
+                watchdog_process = start_watchdog(watchdog_python, base_env, manager_log)
             stop_file.unlink(missing_ok=True)
             restart_file.unlink(missing_ok=True)
             cfg = read_network()
@@ -609,6 +616,8 @@ def serve() -> int:
                         break
                     if restart_file.exists() or update_file.exists():
                         should_update = update_file.exists()
+                        if should_update:
+                            (SERVICE_DIR / "update-result.json").unlink(missing_ok=True)
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
@@ -665,6 +674,12 @@ def serve() -> int:
                             rollback_failed = str(exc).startswith("UPDATE_ROLLBACK_FAILED:")
                             manager_log.write(f"[{utc_now()}] update failed; rollback_failed={rollback_failed}: {exc!r}\n")
                             manager_log.flush()
+                            write_json(SERVICE_DIR / "update-result.json", {
+                                "status": "failed",
+                                "version": update_version or "unknown",
+                                "message": str(exc)[:1000],
+                                "completed_at": utc_now(),
+                            })
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
                             update_snapshot = None

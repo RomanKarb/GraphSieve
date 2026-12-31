@@ -676,3 +676,36 @@ input:not([type=checkbox]):not([type=range]):focus,select:focus,textarea:focus {
 .update-release-heading svg{color:var(--rm-accent,#e87932);flex:none}
 .update-release-card p{margin:8px 0 0;color:var(--rm-muted,#929db0);font-size:11px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .update-release-card .badge{display:inline-flex;margin-top:10px}
+
+
+/* Full-screen update state: the old app stays visible only until its WebSocket
+   disconnects, then the whole interface is replaced until the new stack is ready. */
+.update-fullscreen{
+ position:fixed;inset:0;z-index:10000;display:grid;place-items:center;
+ padding:24px;background:
+ radial-gradient(ellipse at 50% 20%,rgba(232,121,50,.12),transparent 52%),
+ #080d16;color:var(--rm-text,#eef1f7);
+}
+.update-fullscreen-card{
+ width:min(560px,100%);padding:36px 34px;border:1px solid var(--rm-border,#344057);
+ border-radius:22px;background:linear-gradient(145deg,rgba(23,32,48,.98),rgba(12,18,29,.99));
+ box-shadow:0 28px 100px #0009;text-align:center;
+}
+.update-fullscreen-brand{display:flex;align-items:center;justify-content:center;gap:10px;font-size:15px;letter-spacing:-.02em}
+.update-fullscreen-brand .brand-mark{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;background:var(--accent,#e87932);color:#fff}
+.update-fullscreen-brand b span{color:var(--accent,#e87932)}
+.update-fullscreen-icon{display:grid;place-items:center;width:76px;height:76px;margin:34px auto 20px;border-radius:24px;background:rgba(232,121,50,.12);color:var(--accent,#e87932)}
+.update-fullscreen-spinner{animation:update-fullscreen-spin 1.15s linear infinite}
+.update-fullscreen-card.is-complete .update-fullscreen-icon{background:rgba(34,197,94,.12);color:#22c55e}
+.update-fullscreen-card.is-failed .update-fullscreen-icon{background:rgba(239,68,68,.12);color:#ef4444}
+.update-fullscreen-card h1{margin:0;font-size:25px;letter-spacing:-.035em}
+.update-fullscreen-card p{max-width:430px;margin:12px auto 0;color:var(--rm-muted,#929db0);font-size:13px;line-height:1.75}
+.update-fullscreen-version{display:inline-flex;margin-top:18px;padding:6px 11px;border:1px solid var(--rm-border,#344057);border-radius:999px;color:var(--rm-muted,#929db0);font-size:11px}
+.update-fullscreen-countdown{display:block;margin-top:22px;color:#22c55e;font-size:12px;font-weight:650}
+.update-fullscreen-progress{height:5px;margin:30px 0 0;border-radius:99px;background:rgba(148,163,184,.16);overflow:hidden}
+.update-fullscreen-progress i{display:block;width:35%;height:100%;border-radius:99px;background:var(--accent,#e87932);animation:update-fullscreen-progress 1.7s ease-in-out infinite}
+.update-fullscreen-foot{display:block;margin-top:20px;color:var(--rm-muted,#929db0);font-size:10px;line-height:1.5}
+.update-fullscreen-card.is-failed button{margin-top:24px}
+@keyframes update-fullscreen-spin{to{transform:rotate(360deg)}}
+@keyframes update-fullscreen-progress{0%{transform:translateX(-120%)}100%{transform:translateX(310%)}}
+@media(max-width:560px){.update-fullscreen-card{padding:28px 20px;border-radius:18px}.update-fullscreen-card h1{font-size:21px}}

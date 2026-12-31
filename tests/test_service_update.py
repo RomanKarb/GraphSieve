@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import stat
 import sys
@@ -141,6 +142,73 @@ class SafeUpdateArchiveTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path) as archive:
                 with self.assertRaises(RuntimeError):
                     service.safe_extract_zip(archive, target)
+
+
+
+class WindowlessSupervisorTests(unittest.TestCase):
+    def test_prefers_pythonw_for_background_supervisor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            pythonw = Path(tmp) / "pythonw.exe"
+            python.touch()
+            pythonw.touch()
+            self.assertEqual(update_handoff._windowless_interpreter(python, windows=True), pythonw)
+
+    def test_keeps_pythonw_when_already_running_without_console(self):
+        pythonw = Path("C:/GraphSieve/backend/.venv/Scripts/pythonw.exe")
+        self.assertEqual(update_handoff._windowless_interpreter(pythonw, windows=True), pythonw)
+
+    def test_falls_back_to_python_if_pythonw_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            python.touch()
+            self.assertEqual(update_handoff._windowless_interpreter(python, windows=True), python)
+
+    def test_non_windows_keeps_original_interpreter(self):
+        python = Path("/opt/graphsieve/bin/python")
+        self.assertEqual(update_handoff._windowless_interpreter(python, windows=False), python)
+
+
+class UpdateResultMarkerTests(unittest.TestCase):
+    def test_update_result_marker_is_written_atomically_and_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            update_handoff.write_update_result(
+                service_dir,
+                {"status": "completed", "version": "0.14.20", "completed_at": "2026-12-31T12:00:00Z"},
+                StringIO(),
+            )
+            result = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["version"], "0.14.20")
+            self.assertFalse((service_dir / "update-result.json.tmp").exists())
+
+
+class SupervisorWindowlessTests(unittest.TestCase):
+    def test_service_prefers_pythonw_for_background_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            pythonw = Path(tmp) / "pythonw.exe"
+            python.touch()
+            pythonw.touch()
+            self.assertEqual(service._windowless_interpreter(python, windows=True), pythonw)
+
+    def test_service_keeps_pythonw_and_falls_back_when_missing(self):
+        pythonw = Path("C:/GraphSieve/backend/.venv/Scripts/pythonw.exe")
+        self.assertEqual(service._windowless_interpreter(pythonw, windows=True), pythonw)
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            python.touch()
+            self.assertEqual(service._windowless_interpreter(python, windows=True), python)
+
+    def test_watchdog_prefers_pythonw_for_recovery(self):
+        import watchdog
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            pythonw = Path(tmp) / "pythonw.exe"
+            python.touch()
+            pythonw.touch()
+            self.assertEqual(watchdog._windowless_interpreter(python, windows=True), pythonw)
 
 
 if __name__ == "__main__":
