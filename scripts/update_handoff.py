@@ -158,15 +158,102 @@ def record_update_analytics(root: Path, version: str, attempt_id: str, duration_
         log_line(log, f"optional update analytics write failed and was ignored: {exc!r}")
 
 
+
+def _discover_failed_rollback_backup(root: Path, service_dir: Path, log) -> Path:
+    """Find only the backup explicitly named by the supervisor's rollback-failed log."""
+    updates_root = (root / ".runtime" / "updates").resolve()
+    log_files = sorted(
+        service_dir.glob("service.log*"),
+        key=lambda item: item.stat().st_mtime if item.exists() else 0,
+        reverse=True,
+    )
+    for log_path in log_files:
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            match = re.search(r"backup retained at (.+?): [A-Za-z_][A-Za-z0-9_.]*\\(", line)
+            if not match:
+                continue
+            candidate = Path(match.group(1).strip().strip('"')).resolve()
+            if (updates_root in candidate.parents and candidate.name.startswith("rollback-")
+                    and candidate.is_dir()):
+                log_line(log, f"found rollback directory explicitly recorded in {log_path.name}: {candidate}")
+                return candidate
+    raise RuntimeError(
+        "Нет update-handoff.json и в service.log не найден однозначный путь 'backup retained at'. "
+        "Снимки не тронуты. Сохрани .runtime целиком и проверь service.log вручную."
+    )
+
+
+def _reconstruct_rollback_snapshot(root: Path, backup_dir: Path, log) -> dict:
+    """Load new snapshot metadata or reconstruct it from an older interrupted update."""
+    metadata_file = backup_dir / "snapshot.json"
+    if metadata_file.is_file():
+        snapshot = json.loads(metadata_file.read_text(encoding="utf-8"))
+        recorded_backup = Path(snapshot.get("backup_dir") or "").resolve()
+        if recorded_backup != backup_dir.resolve():
+            raise RuntimeError("snapshot.json points to a different backup directory.")
+        snapshot["backup_dir"] = str(backup_dir.resolve())
+        return snapshot
+
+    # Older releases kept only the copied files, dependency freeze and extracted
+    # archive. Rebuild the lists with the same exclusions as apply_project_update.
+    backup_files = backup_dir / "files"
+    backed_up = [
+        item.relative_to(backup_files).as_posix()
+        for item in backup_files.rglob("*")
+        if item.is_file()
+    ] if backup_files.is_dir() else []
+    extracted_dir = root / ".runtime" / "updates" / "extracted"
+    roots = [item for item in extracted_dir.iterdir() if item.is_dir()] if extracted_dir.is_dir() else []
+    if len(roots) != 1:
+        raise RuntimeError(
+            "Старый rollback-снимок не содержит snapshot.json, а распакованный архив обновления недоступен. "
+            "Нельзя безопасно определить список новых файлов; резервная копия оставлена без изменений."
+        )
+
+    protected = {".runtime", ".git", "__pycache__", "node_modules", ".venv", "data", "dist"}
+    backed_up_set = set(backed_up)
+    created = []
+    source_root = roots[0]
+    for current, dirs, names in os.walk(source_root):
+        current_path = Path(current)
+        relative = current_path.relative_to(source_root)
+        dirs[:] = [name for name in dirs if name not in protected and not name.startswith(".pytest_cache")]
+        for filename in names:
+            if filename in {".env", ".env.local"}:
+                continue
+            relative_file = (relative / filename).as_posix()
+            if relative_file not in backed_up_set:
+                created.append(relative_file)
+
+    freeze_file = backup_dir / "python-freeze.txt"
+    frontend = root / "frontend"
+    snapshot = {
+        "backup_dir": str(backup_dir.resolve()),
+        "backed_up": backed_up,
+        "created": created,
+        "dist_backed_up": (backup_dir / "frontend-dist").is_dir(),
+        "python_dependencies_touched": freeze_file.is_file(),
+        "python_freeze_file": str(freeze_file) if freeze_file.is_file() else "",
+        # apply_project_update always runs npm install before committing the snapshot.
+        "frontend_dependencies_touched": (frontend / "package.json").is_file(),
+    }
+    log_line(
+        log,
+        f"reconstructed old rollback metadata: {len(backed_up)} replaced files, "
+        f"{len(created)} new files, python_freeze={freeze_file.is_file()}",
+    )
+    return snapshot
+
+
 def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
-    """Manually restore the preserved pre-update snapshot after an interrupted rollback."""
+    """Manually restore a preserved pre-update snapshot after an interrupted rollback."""
     root = root.resolve()
     service_dir = service_dir.resolve()
     handoff_file = service_dir / "update-handoff.json"
-    if not handoff_file.is_file():
-        raise FileNotFoundError(
-            "Не найден .runtime/service/update-handoff.json. Без метаданных снимка безопасный автоматический откат невозможен."
-        )
 
     # Never overwrite files while the supervisor or its watchdog is still running.
     for pid_name in ("manager.pid", "watchdog.pid"):
@@ -181,23 +268,33 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
                     f"Процесс из {pid_name} (PID {pid}) ещё работает. Полностью закрой GraphSieve и повтори команду."
                 )
 
-    payload = json.loads(handoff_file.read_text(encoding="utf-8"))
-    old_manager_pid = int(payload.get("old_manager_pid") or 0)
-    if old_manager_pid > 0 and process_alive(old_manager_pid):
-        raise RuntimeError(
-            f"Старый диспетчер GraphSieve (PID {old_manager_pid}) ещё работает. Сначала полностью останови GraphSieve."
-        )
+    if handoff_file.is_file():
+        payload = json.loads(handoff_file.read_text(encoding="utf-8"))
+        old_manager_pid = int(payload.get("old_manager_pid") or 0)
+        if old_manager_pid > 0 and process_alive(old_manager_pid):
+            raise RuntimeError(
+                f"Старый диспетчер GraphSieve (PID {old_manager_pid}) ещё работает. Сначала полностью останови GraphSieve."
+            )
+        snapshot = payload.get("snapshot")
+        if not isinstance(snapshot, dict) or not snapshot.get("backup_dir"):
+            raise RuntimeError("В update-handoff.json отсутствуют данные резервного снимка.")
+        backup_dir = Path(snapshot["backup_dir"]).resolve()
+        attempted_version = str(payload.get("version") or "unknown")
+        attempt_id = str(payload.get("attempt_id") or "")
+    else:
+        backup_dir = _discover_failed_rollback_backup(root, service_dir, log)
+        snapshot = _reconstruct_rollback_snapshot(root, backup_dir, log)
+        try:
+            marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            marker = {}
+        attempted_version = str(marker.get("version") or "unknown")
+        attempt_id = str(marker.get("attempt_id") or "")
 
-    snapshot = payload.get("snapshot")
-    if not isinstance(snapshot, dict) or not snapshot.get("backup_dir"):
-        raise RuntimeError("В update-handoff.json отсутствуют данные резервного снимка.")
-    backup_dir = Path(snapshot["backup_dir"]).resolve()
     updates_root = (root / ".runtime" / "updates").resolve()
     if updates_root not in backup_dir.parents or not backup_dir.is_dir():
         raise RuntimeError("Rollback-снимок отсутствует или находится вне .runtime/updates; файлы не изменены.")
 
-    attempted_version = str(payload.get("version") or "unknown")
-    attempt_id = str(payload.get("attempt_id") or "")
     log_line(log, f"manual repair: restoring preserved rollback snapshot for attempted version {attempted_version}")
     restore_snapshot(snapshot, root, log)
 
@@ -208,12 +305,23 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     except Exception as exc:
         raise RuntimeError(f"Файлы восстановлены, но version.json не удалось прочитать: {exc}") from exc
 
-    archived_handoff = service_dir / f"update-handoff.recovered-{time.time_ns()}.json"
-    handoff_file.replace(archived_handoff)
+    completed_at = datetime.now(timezone.utc).isoformat()
+    if handoff_file.is_file():
+        archived_handoff = service_dir / f"update-handoff.recovered-{time.time_ns()}.json"
+        handoff_file.replace(archived_handoff)
+    else:
+        repair_record = service_dir / f"rollback-repair.recovered-{time.time_ns()}.json"
+        repair_record.write_text(json.dumps({
+            "backup_dir": str(backup_dir),
+            "attempted_version": attempted_version,
+            "installed_version": installed_version,
+            "attempt_id": attempt_id,
+            "completed_at": completed_at,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
     for name in ("update.request", "update.json", "update.json.tmp", "manager.pid", "watchdog.pid"):
         (service_dir / name).unlink(missing_ok=True)
 
-    completed_at = datetime.now(timezone.utc).isoformat()
     write_update_result(service_dir, {
         "status": "rolled_back",
         "version": attempted_version,
@@ -235,7 +343,6 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
 
     log_line(log, f"manual repair completed: installed_version={installed_version}; rollback backup retained at {backup_dir}")
     return 0
-
 
 def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
     use_windows_rules = os.name == "nt" if windows is None else windows
