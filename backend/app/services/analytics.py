@@ -11,7 +11,7 @@ import subprocess
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db.database import SessionLocal
@@ -151,6 +151,59 @@ def save_analytics_settings(payload: dict[str, Any]) -> dict[str, Any]:
     return get_analytics_settings()
 
 
+def record_operation_in_session(
+    db,
+    operation: str,
+    media_type: str,
+    size_bytes: int | float,
+    duration_seconds: int | float,
+    media_duration_seconds: int | float | None = None,
+) -> None:
+    """Increment one aggregate bucket inside the caller's transaction."""
+    elapsed = float(duration_seconds or 0)
+    if not operation or elapsed <= 0 or elapsed > 24 * 60 * 60:
+        return
+    settings_row = db.get(AnalyticsSettings, 1)
+    if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+        return
+
+    media_kind = str(media_type or "unknown").lower()[:20]
+    duration_bucket = (
+        media_duration_bucket(media_duration_seconds)
+        if media_kind in {"audio", "video"} else "not_applicable"
+    )
+    values = {
+        "operation": str(operation)[:48],
+        "media_type": media_kind,
+        "size_bucket": file_size_bucket(size_bytes),
+        "duration_bucket": duration_bucket,
+        "hardware_key": settings_row.hardware_key or "local",
+        "sample_count": 1,
+        "total_seconds": elapsed,
+        "min_seconds": elapsed,
+        "max_seconds": elapsed,
+        "updated_at": datetime.utcnow(),
+    }
+    stmt = sqlite_insert(ProcessingAnalyticsBucket).values(**values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[
+            ProcessingAnalyticsBucket.operation,
+            ProcessingAnalyticsBucket.media_type,
+            ProcessingAnalyticsBucket.size_bucket,
+            ProcessingAnalyticsBucket.duration_bucket,
+            ProcessingAnalyticsBucket.hardware_key,
+        ],
+        set_={
+            "sample_count": ProcessingAnalyticsBucket.sample_count + 1,
+            "total_seconds": ProcessingAnalyticsBucket.total_seconds + elapsed,
+            "min_seconds": func.min(stmt.excluded.min_seconds, ProcessingAnalyticsBucket.min_seconds),
+            "max_seconds": func.max(stmt.excluded.max_seconds, ProcessingAnalyticsBucket.max_seconds),
+            "updated_at": datetime.utcnow(),
+        },
+    )
+    db.execute(stmt)
+
+
 def record_operation(
     operation: str,
     media_type: str,
@@ -159,56 +212,15 @@ def record_operation(
     media_duration_seconds: int | float | None = None,
 ) -> None:
     """Increment an aggregate bucket; no individual file event is persisted."""
-    elapsed = float(duration_seconds or 0)
-    if not operation or elapsed <= 0 or elapsed > 24 * 60 * 60:
-        return
     try:
         with SessionLocal() as db:
-            settings_row = _get_or_create_settings(db)
-            if not settings_row.enabled or not settings_row.collect_performance:
-                db.rollback()
-                return
-            hardware_key = settings_row.hardware_key or "local"
-            media_kind = str(media_type or "unknown").lower()[:20]
-            duration_bucket = (
-                media_duration_bucket(media_duration_seconds)
-                if media_kind in {"audio", "video"} else "not_applicable"
+            record_operation_in_session(
+                db, operation, media_type, size_bytes, duration_seconds, media_duration_seconds
             )
-            values = {
-                "operation": str(operation)[:48],
-                "media_type": media_kind,
-                "size_bucket": file_size_bucket(size_bytes),
-                "duration_bucket": duration_bucket,
-                "hardware_key": hardware_key,
-                "sample_count": 1,
-                "total_seconds": elapsed,
-                "min_seconds": elapsed,
-                "max_seconds": elapsed,
-                "updated_at": datetime.utcnow(),
-            }
-            stmt = sqlite_insert(ProcessingAnalyticsBucket).values(**values)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=[
-                    ProcessingAnalyticsBucket.operation,
-                    ProcessingAnalyticsBucket.media_type,
-                    ProcessingAnalyticsBucket.size_bucket,
-                    ProcessingAnalyticsBucket.duration_bucket,
-                    ProcessingAnalyticsBucket.hardware_key,
-                ],
-                set_={
-                    "sample_count": ProcessingAnalyticsBucket.sample_count + 1,
-                    "total_seconds": ProcessingAnalyticsBucket.total_seconds + elapsed,
-                    "min_seconds": stmt.excluded.min_seconds.minimum(ProcessingAnalyticsBucket.min_seconds),
-                    "max_seconds": stmt.excluded.max_seconds.maximum(ProcessingAnalyticsBucket.max_seconds),
-                    "updated_at": datetime.utcnow(),
-                },
-            )
-            db.execute(stmt)
             db.commit()
     except Exception:
         # Analytics must never interrupt the file-processing pipeline.
         return
-
 
 def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
