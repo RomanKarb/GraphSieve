@@ -28,7 +28,7 @@ class MediaImageProfileTests(unittest.TestCase):
         try:
             for size in AI_IMAGE_SIZES:
                 settings.vision_image_size = size
-                self.assertEqual(image_profile_limits("vision"), (size, size * size, 90))
+                self.assertEqual(image_profile_limits("vision"), (size, size * size, 85))
         finally:
             settings.vision_image_size = original
 
@@ -100,11 +100,11 @@ class MediaImageProfileTests(unittest.TestCase):
             source = Path(tmp) / "photo.jpg"
             Image.new("RGB", (4096, 3072), "white").save(source, "JPEG")
             original = settings.vision_image_size
-            settings.vision_image_size = 768
+            settings.vision_image_size = 896
             try:
                 image = open_media_image(source, "vision")
-                self.assertLessEqual(max(image.size), 768)
-                self.assertLessEqual(image.width * image.height, 768 * 768)
+                self.assertLessEqual(max(image.size), 896)
+                self.assertLessEqual(image.width * image.height, 896 * 896)
             finally:
                 settings.vision_image_size = original
 
