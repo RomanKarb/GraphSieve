@@ -163,7 +163,7 @@ class ProcessingStageSummaryLegacyDatabaseTests(unittest.TestCase):
 
 
 class ProcessingStageSummaryEndpointTests(unittest.TestCase):
-    def test_complete_endpoint_returns_all_eight_stages_and_eta(self):
+    def test_complete_endpoint_returns_all_nine_stages_and_eta(self):
         engine = create_engine(
             "sqlite://",
             connect_args={"check_same_thread": False},
@@ -249,11 +249,13 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                     )
 
             self.assertEqual(result["total_files"], 1)
-            self.assertEqual(len(result["stages"]), 8)
+            self.assertEqual(len(result["stages"]), 9)
             self.assertEqual(result["stages"][0]["completed"], 1)
             self.assertEqual(result["stages"][0]["progress"], 100)
             self.assertEqual(result["stages"][1]["queued"], 1)
             self.assertEqual(result["stages"][7]["state"], "skipped")
+            self.assertEqual(result["stages"][8]["index"], 9)
+            self.assertEqual(result["stages"][8]["state"], "pending")
             self.assertTrue(result["eta"]["enabled"])
             self.assertIsNotNone(result["eta"]["catalog_seconds"])
             self.assertNotIn("summary_degraded", result)
@@ -314,7 +316,7 @@ class ProcessingStageSummaryFallbackTests(unittest.TestCase):
 
             self.assertTrue(result["summary_degraded"])
             self.assertEqual(result["total_files"], 1)
-            self.assertEqual(len(result["stages"]), 8)
+            self.assertEqual(len(result["stages"]), 9)
             self.assertEqual(result["stages"][0]["queued"], 1)
         finally:
             Base.metadata.drop_all(engine)

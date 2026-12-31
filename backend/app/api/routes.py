@@ -3012,7 +3012,12 @@ def groups(request:Request,actor:User=Depends(require_user),db:Session=Depends(g
             "description":"" if state=='locked' else g.description,"kind":g.kind,"rules":"" if state=='locked' else g.rules,
             "auto_enabled":g.auto_enabled,"threshold":g.threshold,"count":visible_count,
             "is_adult":bool(g.is_adult or any(token in (g.name + " " + g.description + " " + g.rules).casefold() for token in ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых"))),"adult_locked":state=='locked',"adult_access_mode":g.adult_access_mode,
-            "is_auto_generated":bool(g.is_auto_generated)})
+            "is_auto_generated":bool(g.is_auto_generated),
+            "is_album":bool(g.is_auto_generated and (
+                (g.auto_created_from or "").startswith(("ai-album:", "ai-archive:"))
+                or g.auto_created_from == "ai"
+            )),
+            "is_user_modified":bool(g.is_user_modified),"is_pinned":bool(g.is_pinned)})
     return items
 
 
@@ -3061,7 +3066,7 @@ def request_ai_group_regeneration(
         "scope_keys": scope_keys,
         "message": (
             f"Перегенерация AI-групп для области «{scope_label}» поставлена в очередь. "
-            "Она начнётся после завершения этапа 4 текущего набора файлов; "
+            "Она начнётся на финальном этапе 9 только после завершения этапов 1–8, включая Qdrant, Kùzu и распознавание лиц; "
             "предыдущие группы останутся доступны до успешной замены."
         ),
     }
@@ -3098,6 +3103,10 @@ def update_group(group_id:int,payload:dict,background_tasks:BackgroundTasks,acto
     if not g: raise HTTPException(404,'Группа не найдена')
     for key in ('name','description','kind','rules','auto_enabled'):
         if key in payload: setattr(g,key,payload[key])
+    if g.is_auto_generated and any(key in payload for key in ('name','description','kind','rules','threshold')):
+        g.is_user_modified = True
+    if 'is_pinned' in payload:
+        g.is_pinned = bool(payload.get('is_pinned'))
     if 'threshold' in payload: g.threshold=max(.1,min(1,float(payload['threshold'])))
     if 'is_adult' in payload or 'adult_access_mode' in payload or 'password' in payload:
         if actor.role!='owner': raise HTTPException(403,'Только владелец может изменять защиту группы 18+.')
@@ -3248,8 +3257,11 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
 def add_to_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if not db.get(Group,group_id) or not db.get(MediaFile,file_id): raise HTTPException(404,'Группа или файл не найдены')
     if not db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id)):
-        db.add(GroupFile(group_id=group_id,file_id=file_id,source='manual')); db.commit()
+        db.add(GroupFile(group_id=group_id,file_id=file_id,source='manual'))
     group=db.get(Group,group_id)
+    if group and group.is_auto_generated:
+        group.is_user_modified = True
+    db.commit()
     if group and (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + group.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))):
         media=db.get(MediaFile,file_id)
         if media and not media.is_adult:
@@ -3265,6 +3277,9 @@ def add_to_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:S
 def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     row=db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id))
     if row:
+        group = db.get(Group, group_id)
+        if group and group.is_auto_generated:
+            group.is_user_modified = True
         db.delete(row)
         # File-level adult marking is persistent: removing group membership must
         # never make the item public. Only an explicit unmark action may do that.
@@ -3393,7 +3408,7 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
     db.commit()
     processor.resume()
     processor.start()
-    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/8."}
+    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/9."}
 
 @router.post('/processing/restart-current')
 def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
@@ -3416,7 +3431,7 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
         'job_id':current['job_id'],
         'file_id':current['file_id'],
         'file':current['name'],
-        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/8."
+        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/9."
     }
 
 
@@ -3425,17 +3440,111 @@ _PROCESSING_STAGES = [
     (2, "Создание миниатюр"),
     (3, "Whisper, кадры, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
-    (5, "Правила и события"),
+    (5, "События и локальные связи"),
     (6, "Векторизация и Qdrant"),
-    (7, "ИИ-группы и граф KùzuDB"),
-    (8, "Полный ИИ-анализ и группировка лиц"),
+    (7, "Граф связей KùzuDB"),
+    (8, "Глобальная кластеризация лиц"),
+    (9, "Макро-кластеризация и ИИ-альбомы"),
 ]
 _STAGE_INDEX_BY_KEY = {
     "metadata": 1, "preprocessing": 2, "transcription": 3,
     "video_frames": 3, "ocr": 3, "visual_analysis": 4,
     "summarization": 4, "grouping": 5, "embedding": 6,
     "graph": 7, "completed": 7, "face_detection": 8, "face_ai": 8,
+    "archive_grouping_batch": 9, "stage_9_failed": 9, "catalog_completed": 9,
 }
+
+
+def _archive_album_stage_projection(
+    db: Session,
+    catalog_id: int | None,
+    total_files: int,
+    actor: User | None = None,
+) -> dict[str, Any]:
+    """Project durable per-scope album state as the catalog-wide ninth progress stage."""
+    if catalog_id is None and actor is not None and actor.role != "owner":
+        # Aggregate only catalogs the caller may already see. Do not expose
+        # progress/errors for protected catalogs through a library-wide summary.
+        visible_catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        scopes = sorted(
+            int(catalog.id)
+            for catalog in visible_catalogs
+            if not _has_adult_marker(catalog.path, catalog.name)
+        )
+    else:
+        scopes = archive_grouping_catalog_scopes(db, catalog_id)
+    if not scopes and catalog_id is not None:
+        scopes = [catalog_id]
+    states = []
+    for scope_id in scopes:
+        state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
+        if state is not None:
+            states.append(state)
+
+    if total_files <= 0:
+        state_name = "skipped"
+        progress = processed = 0
+    elif len(states) == len(scopes) and all(
+        str(item.status or "") in {"completed", "empty", "cached", "disabled"}
+        and int(item.progress or 0) >= 100
+        for item in states
+    ):
+        state_name = "skipped" if all(str(item.status or "") == "disabled" for item in states) else "completed"
+        progress = 100
+        processed = total_files
+    elif any(str(item.status or "") == "failed" for item in states):
+        state_name = "failed"
+        progress = 0
+        processed = 0
+    elif any(str(item.status or "") in {"processing", "writing"} for item in states):
+        state_name = "processing"
+        progress = round(sum(max(0, min(100, int(item.progress or 0))) for item in states) / max(1, len(states)))
+        processed = int(total_files * progress / 100)
+    else:
+        state_name = "pending"
+        progress = 0
+        processed = 0
+
+    return {
+        "index": 9,
+        "key": "stage_9",
+        "label": "Макро-кластеризация и ИИ-альбомы",
+        "state": state_name,
+        "description": (
+            "После Qdrant, связей Kùzu и глобальной кластеризации лиц создаются крупные "
+            "семантические альбомы. Кластеры меньше порога не публикуются."
+        ),
+        "total": total_files,
+        "eligible_total": total_files,
+        "completed": total_files if state_name in {"completed", "skipped"} else 0,
+        "skipped": total_files if state_name == "skipped" else 0,
+        "processed": processed,
+        "estimated_processed": processed,
+        "verified": total_files if state_name in {"completed", "skipped"} else 0,
+        "unverified": 0,
+        "remaining": max(0, total_files - processed),
+        "queued": max(0, total_files - processed) if state_name == "pending" else 0,
+        "processing": 1 if state_name == "processing" else 0,
+        "errors": sum(1 for item in states if str(item.status or "") == "failed"),
+        "progress": progress,
+        "eta_seconds": None,
+        "eta_sample_count": 0,
+        "eta_estimated_files": 0,
+        "eta_missing_files": max(0, total_files - processed),
+        "eta_coverage_percent": 0,
+        "eta_complete": state_name in {"completed", "skipped"},
+        "group_count": sum(int(item.group_count or 0) for item in states),
+        "cluster_count": sum(int(item.cluster_count or 0) for item in states),
+        "state_details": [
+            {
+                "scope_key": str(item.scope_key),
+                "status": str(item.status or ""),
+                "progress": int(item.progress or 0),
+                "error": str(item.error or "")[:500],
+            }
+            for item in states
+        ],
+    }
 
 
 def _catalog_path_contains(path_value: str, root_value: str) -> bool:
@@ -3737,8 +3846,8 @@ def _processing_stage_summary_impl(
                 })
 
     for index, label in _PROCESSING_STAGES:
-        # Stage 8 has its own FaceScanJob + face-region journal below.
-        if index == 8:
+        # Stage 8 and stage 9 have independent durable workers/state projections below.
+        if index in {8, 9}:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
@@ -4349,6 +4458,7 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
     current = processor.current or {}
     return {
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
@@ -4378,7 +4488,7 @@ def _processing_stage_summary_impl(
             "current_file_id": current_file_eta_id,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
-            "model": "max(stage_1_to_7_worker, stage_8_face_worker)",
+            "model": "max(stage_1_to_7_worker, stage_8_face_worker, stage_9_album_builder)",
         },
         "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
@@ -4435,7 +4545,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 })
 
     for index, label in _PROCESSING_STAGES:
-        if index == 8:
+        if index in {8, 9}:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
@@ -4567,6 +4677,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "current": face_current,
         "error_samples": [],
     })
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
 
     return {
         "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
@@ -4666,7 +4777,7 @@ def processing_stage_summary(
 @router.get('/processing/stage-jobs')
 def processing_stage_jobs(
     catalog_id: int = Query(..., ge=1),
-    stage_index: int = Query(..., ge=1, le=8),
+    stage_index: int = Query(..., ge=1, le=9),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     status_filter: str | None = None,
@@ -4685,6 +4796,57 @@ def processing_stage_jobs(
     if actor.role != "owner" and _has_adult_marker(catalog.path, catalog.name):
         raise HTTPException(403, "Нет доступа к этому каталогу.")
     scope_filter = catalog_path_filter(db, catalog_id)
+
+    if stage_index == 9:
+        album_scopes = archive_grouping_catalog_scopes(db, catalog_id)
+        scope_names = {
+            int(item.id): str(item.name or f"Каталог {item.id}")
+            for item in db.scalars(select(Catalog).where(Catalog.id.in_(
+                [value for value in album_scopes if value is not None]
+            ))).all()
+        } if any(value is not None for value in album_scopes) else {}
+        rows = []
+        for scope_id in album_scopes:
+            state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
+            resolved = str(state.status or "pending") if state else "pending"
+            if resolved == "writing":
+                resolved = "processing"
+            elif resolved in {"idle", "queued"}:
+                resolved = "pending"
+            if resolved in {"empty", "cached"}:
+                resolved = "completed"
+            elif resolved == "disabled":
+                resolved = "skipped"
+            if status_filter == "completed" and resolved not in {"completed", "skipped"}:
+                continue
+            if status_filter and status_filter != "completed" and resolved != status_filter:
+                continue
+            rows.append({
+                "id": int(scope_id or 0) * -1 - 900000,
+                "file_id": None,
+                "file": f"ИИ-альбомы · {scope_names.get(int(scope_id), 'Вся библиотека') if scope_id is not None else 'Вся библиотека'}",
+                "path": "",
+                "status": resolved,
+                "stage": "Этап 9 · Макро-кластеры, Ollama и BELONGS_TO_ALBUM",
+                "error": str(state.error or "")[:1600] if state else "",
+                "attempts": 0,
+                "retryable": False,
+                "progress": int(state.progress or 0) if state else 0,
+                "groups": int(state.group_count or 0) if state else 0,
+                "clusters": int(state.cluster_count or 0) if state else 0,
+            })
+        total = len(rows)
+        items = rows[offset:offset + limit]
+        return {
+            "items": items,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(items) < total,
+            "status_filter": status_filter,
+            "catalog_id": catalog_id,
+            "stage_index": 9,
+        }
 
     if stage_index == 8:
         media_filters = (
@@ -4977,8 +5139,36 @@ def restart_catalog_from_stage(
         stage_index = int(payload.get("stage_index", 0))
     except (TypeError, ValueError):
         stage_index = 0
-    if stage_index < 1 or stage_index > 8:
-        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 8.")
+    if stage_index < 1 or stage_index > 9:
+        raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 9.")
+
+    if stage_index == 9:
+        grouping_scopes = archive_grouping_catalog_scopes(db, catalog_id)
+        scope_keys = []
+        for grouping_scope in grouping_scopes:
+            scope_key = archive_grouping_scope_key(grouping_scope)
+            scope_keys.append(scope_key)
+            state = db.get(ArchiveGroupingState, scope_key)
+            if state is None:
+                state = ArchiveGroupingState(scope_key=scope_key, catalog_id=grouping_scope)
+                db.add(state)
+            state.catalog_id = grouping_scope
+            state.force_requested = True
+            state.status = "queued"
+            state.progress = 0
+            state.error = "Перезапуск финального этапа ИИ-альбомов запрошен пользователем."
+        db.commit()
+        try:
+            processor.start()
+        except RuntimeError:
+            logger.warning("Stage-9 album rebuild was queued but the processor loop is not bound yet.")
+        return {
+            "ok": True,
+            "catalog_id": catalog_id,
+            "stage_index": 9,
+            "queued": len(scope_keys),
+            "message": "Финальная генерация альбомов поставлена в очередь. Она начнётся только после повторной проверки готовности этапов 1–8.",
+        }
 
     if stage_index == 8:
         scope_filter = catalog_path_filter(db, catalog_id)
@@ -5129,7 +5319,7 @@ def restart_catalog_from_stage(
         "message": (
             f"Повторно поставлено {queued} файлов. "
             f"Задачи без достоверной истории этапов ({legacy_restarted_from_one}) запущены с этапа 1; "
-            f"остальные продолжаются с этапа {stage_index}/8. "
+            f"остальные продолжаются с этапа {stage_index}/9. "
             f"Свежая очередь ({left_at_stage_one}) остаётся на этапе 1."
         )
     }
@@ -5229,9 +5419,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
                 blocked_name=blocked[0][2].name
                 blocked_job_id=int(blocked[0][1].id)
                 blocked_error=str(blocked[0][1].error or "Ошибка этапа")[:1200]
-                stage_label=f"Этап {stage_index}/8 заблокирован ошибкой"
+                stage_label=f"Этап {stage_index}/9 заблокирован ошибкой"
             else:
-                stage_label=f"Этап {stage_index}/8: ожидает обработки"
+                stage_label=f"Этап {stage_index}/9: ожидает обработки"
         else:
             stage_index=1 if hash_counts.get('pending',0)>0 else 7
             stage_label='Подготовка файлов · хеширование' if stage_index==1 else 'Очередь завершена'
@@ -5274,7 +5464,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
             'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
             'current_path':current_item.get('path') or '',
-            'current_stage':current_stage,'stage_index':stage_index,'stage_total':8,'stage_label':stage_label,
+            'current_stage':current_stage,'stage_index':stage_index,'stage_total':9,'stage_label':stage_label,
             'stage_progress':int(current_item.get('progress') or 0) if is_current else 0,
             'ai_current_file':ai_current.get('name') if ai_is_current else '',
             'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
