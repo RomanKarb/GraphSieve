@@ -253,8 +253,9 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
 
         statements = [statement for statement, _parameters in connection.statements]
         self.assertEqual(written, 600)
-        self.assertEqual(statements.count("BEGIN TRANSACTION"), 2)
-        self.assertEqual(statements.count("COMMIT"), 2)
+        # 250 media IDs × 2 relationship types = at most 500 edges per transaction.
+        self.assertEqual(statements.count("BEGIN TRANSACTION"), 3)
+        self.assertEqual(statements.count("COMMIT"), 3)
         self.assertEqual(sum("BELONGS_TO_ALBUM" in statement for statement in statements), 600)
         self.assertEqual(sum("IN_GROUP" in statement for statement in statements), 600)
 
