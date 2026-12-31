@@ -919,6 +919,7 @@ def get_update_settings():
     except Exception:
         pass
     return {"settings": preferences, "current_version": current.get("version", "unknown"),
+            "current_release_notes": current.get("release_notes", ""),
             "available_update": available, "check_interval_hours": 1,
             "source": "github.com/RomanKarb/GraphSieve"}
 
