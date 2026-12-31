@@ -251,6 +251,31 @@ function AppShell(){
     return()=>{alive=false};
   },[user?.id,user?.role]);
   useEffect(()=>{
+    if(!user)return;
+    let alive=true;
+    api.updateProgress().then((value:any)=>{
+      if(!alive)return;
+      const progress=value?.update_progress;
+      const status=String(progress?.status||'');
+      if(progress&&['installing','rolling_back'].includes(status)){
+        const current=updateFlowRef.current;
+        if(current.attemptId&&current.attemptId!=='pending'&&current.attemptId!==String(progress.attempt_id||''))return;
+        const next={
+          status:'installing',
+          version:progress.version||'',
+          message:progress.message||'Установка обновления…',
+          attemptId:String(progress.attempt_id||''),
+          progress,
+          statusWs:value.update_status_ws||null,
+        };
+        setUpdateFlow(next);updateFlowRef.current=next;
+      }else if((value?.last_update?.status==='rolled_back'||value?.last_update?.status==='failed')&&!value.last_update.diagnostics_acknowledged_at){
+        showUpdateFailure(value.last_update);
+      }
+    }).catch(()=>{});
+    return()=>{alive=false};
+  },[user?.id,user?.role]);
+  useEffect(()=>{
     if(!user||!['owner','admin'].includes(user.role)||updateFlow.status!=='installing')return;
     let active=true;
     let timer:number|undefined;
@@ -693,58 +718,81 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     'Не удаляй .runtime/updates и показанную ниже резервную копию. В ней сохранены файлы для ручного восстановления.',
     'Сохрани .runtime/service/service.log и backend.log. Если службы не запускаются, восстановление нужно продолжить из резервной копии.',
   ];
-  return <div className="update-fullscreen" role="status" aria-live="polite">
-    <div className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`} style={{maxHeight:'min(92vh, 960px)',overflowY:'auto'}}>
-      <div className="update-fullscreen-brand"><span className="brand-mark"><Sparkles size={20}/></span><b>Graph<span>Sieve</span></b></div>
-      <div className="update-fullscreen-icon">
-        {complete?<CheckCircle2 size={38}/>:failed?<AlertCircle size={38}/>:<RefreshCw size={38} className="update-fullscreen-spinner"/>}
+  return <div
+    role="status"
+    aria-live="polite"
+    style={{
+      position:'fixed',
+      top:14,
+      right:14,
+      zIndex:12000,
+      width:'min(440px, calc(100vw - 28px))',
+      pointerEvents:'none',
+    }}
+  >
+    <section
+      className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`}
+      style={{
+        pointerEvents:'auto',
+        maxHeight:'min(72vh, 640px)',
+        overflowY:'auto',
+        padding:16,
+        borderRadius:18,
+        border:'1px solid var(--border, rgba(148,163,184,.24))',
+        boxShadow:'0 18px 55px rgba(0,0,0,.3)',
+        background:'var(--panel, var(--surface, #171a22))',
+        backdropFilter:'blur(18px)',
+      }}
+    >
+      <div style={{display:'flex',alignItems:'center',gap:10,minWidth:0}}>
+        <span style={{display:'grid',placeItems:'center',width:34,height:34,borderRadius:11,flex:'0 0 auto',background:'rgba(148,163,184,.14)'}}>
+          {complete?<CheckCircle2 size={19}/>:failed?<AlertCircle size={19}/>:<RefreshCw size={18} className="update-fullscreen-spinner"/>}
+        </span>
+        <div style={{minWidth:0,flex:1}}>
+          <b style={{display:'block',fontSize:14}}>{complete?'Обновление завершено':failed?'Проблема при обновлении':'Установка обновления'}</b>
+          <small style={{opacity:.72}}>{flow.version?'GraphSieve '+flow.version:'GraphSieve'}</small>
+        </div>
+        {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление">×</button>}
       </div>
-      <h1>{flow.status==='recovered'?'Рабочая версия восстановлена':complete?'Система обновлена':failed?'Ошибка установки обновления':'Устанавливается обновление'}</h1>
-      <p>{complete?(flow.message||'Версия '+(flow.version||'GraphSieve')+' готова к работе.'):failed?(flow.message||'Обновление не завершилось. Проверь журнал и варианты восстановления ниже.'): (flow.message||'GraphSieve устанавливает обновление, перезапускает службы и проверяет запуск.')}</p>
-      {flow.version&&<span className="update-fullscreen-version">Целевая версия: {flow.version}</span>}
-      {failed&&<>
-        <div style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) minmax(0,1fr)',gap:8,textAlign:'left',marginTop:16}}>
-          {versionRows.map(([label,value])=><div key={label} style={{padding:10,border:'1px solid var(--border, rgba(148,163,184,.2))',borderRadius:10,minWidth:0}}>
-            <small style={{display:'block',opacity:.68}}>{label}</small><b style={{overflowWrap:'anywhere'}}>{value}</b>
-          </div>)}
-        </div>
-        <div style={{textAlign:'left',marginTop:16}}>
-          <b>Журнал ошибки</b>
-          <pre style={{maxHeight:240,overflow:'auto',whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:11,lineHeight:1.45,padding:12,borderRadius:10,background:'rgba(0,0,0,.24)',border:'1px solid var(--border, rgba(148,163,184,.2))'}}>{Array.isArray(flow.errorLog)&&flow.errorLog.length?flow.errorLog.join('\n'):'Подробный фрагмент журнала не сохранён. Полные журналы: .runtime/service/service.log и .runtime/service/backend.log.'}</pre>
-          <b>{flow.rollbackCompleted?'Откат выполнен':'Откат требует восстановления'}</b>
-          <ul style={{textAlign:'left',paddingLeft:20,lineHeight:1.6}}>{remedies.map(item=><li key={item}>{item}</li>)}</ul>
-          {flow.rollbackBackup&&<p><b>Резервная копия:</b> <code>{flow.rollbackBackup}</code></p>}
-        </div>
-      </>}
       {flow.status==='installing'&&<>
-        <div style={{marginTop:18,textAlign:'left',display:'grid',gap:7}}>
-          <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
-            <b>{phaseLabel}</b>
-            <strong style={{fontVariantNumeric:'tabular-nums'}}>{progressPercent==null?'Выполняется':progressPercent+'%'}</strong>
-          </div>
-          <div className="update-fullscreen-progress" style={{height:9,overflow:'hidden',borderRadius:99,background:'rgba(148,163,184,.18)'}}>
-            <i style={{
-              display:'block',
-              height:'100%',
-              width:progressPercent==null?'28%':progressPercent+'%',
-              borderRadius:99,
-              transition:'width .35s ease',
-              animation:progressPercent==null?'update-progress-indeterminate 1.4s ease-in-out infinite':'none',
-            }}/>
-          </div>
-          <div style={{display:'flex',justifyContent:'space-between',gap:12,flexWrap:'wrap'}}>
-            <small style={{opacity:.75}}>{elapsedLabel}</small>
-            <small style={{opacity:.75}}>{socketConnected?'WebSocket менеджера подключён':'Ожидаю канал менеджера · API-проверка резервирует состояние'}</small>
-          </div>
-          {progressDetail&&<small style={{opacity:.8,overflowWrap:'anywhere'}}>{progressDetail}</small>}
-          {progressAgeSeconds!=null&&progressAgeSeconds>15&&<small style={{color:'#f59e0b'}}>Нет новых сообщений {Math.floor(progressAgeSeconds)} с. Проверяю состояние updater’а, а не считаю установку завершённой.</small>}
+        <div style={{display:'flex',justifyContent:'space-between',gap:10,alignItems:'center',marginTop:14}}>
+          <b style={{fontSize:13}}>{phaseLabel}</b>
+          <strong style={{fontVariantNumeric:'tabular-nums',fontSize:14}}>{progressPercent==null?'…':progressPercent+'%'}</strong>
         </div>
+        <div style={{height:7,marginTop:8,overflow:'hidden',borderRadius:99,background:'rgba(148,163,184,.18)'}}>
+          <i style={{
+            display:'block',height:'100%',
+            width:progressPercent==null?'28%':progressPercent+'%',
+            borderRadius:99,background:'var(--accent, #e87932)',
+            transition:'width .35s ease',
+            animation:progressPercent==null?'update-progress-indeterminate 1.4s ease-in-out infinite':'none',
+          }}/>
+        </div>
+        <p style={{fontSize:12,margin:'9px 0 0',opacity:.88}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
+        <div style={{display:'flex',justifyContent:'space-between',gap:8,flexWrap:'wrap',marginTop:8}}>
+          <small style={{opacity:.72}}>{elapsedLabel}</small>
+          <small style={{color:socketConnected?'#22c55e':'#f59e0b'}}>{socketConnected?'Общий WebSocket подключён':'Подключаю канал обновления…'}</small>
+        </div>
+        {progressDetail&&<small style={{display:'block',marginTop:7,opacity:.7,overflowWrap:'anywhere'}}>{progressDetail}</small>}
+        {progressAgeSeconds!=null&&progressAgeSeconds>15&&<small style={{display:'block',marginTop:7,color:'#f59e0b'}}>Нет новых сообщений {Math.floor(progressAgeSeconds)} с. Проверяю heartbeat updater’а.</small>}
       </>}
-      {complete&&<small className="update-fullscreen-countdown">Страница обновится через 3 секунды…</small>}
-      {failed&&<button className="primary-btn" onClick={onReturn}>Вернуться в приложение</button>}
+      {failed&&<>
+        <p style={{fontSize:13,margin:'12px 0 4px'}}>{flow.message||'Обновление не завершилось.'}</p>
+        <details style={{marginTop:8,fontSize:12}}>
+          <summary style={{cursor:'pointer',fontWeight:600}}>Диагностика и журнал ошибки</summary>
+          <div style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) minmax(0,1fr)',gap:7,textAlign:'left',marginTop:10}}>
+            {versionRows.map(([label,value])=><div key={label} style={{padding:8,border:'1px solid var(--border, rgba(148,163,184,.2))',borderRadius:9,minWidth:0}}>
+              <small style={{display:'block',opacity:.68}}>{label}</small><b style={{overflowWrap:'anywhere'}}>{value}</b>
+            </div>)}
+          </div>
+          <pre style={{maxHeight:210,overflow:'auto',whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:10,lineHeight:1.4,padding:10,borderRadius:9,background:'rgba(0,0,0,.22)',marginTop:8}}>{Array.isArray(flow.errorLog)&&flow.errorLog.length?flow.errorLog.join('\\n'):'Подробный журнал не сохранён. Полные журналы находятся в .runtime/service/.'}</pre>
+          {flow.rollbackBackup&&<p style={{overflowWrap:'anywhere'}}><b>Резервная копия:</b> <code>{flow.rollbackBackup}</code></p>}
+          <small>{flow.rollbackCompleted?'Предыдущая рабочая версия восстановлена.':'Откат не завершён. Не запускай обновление повторно, пока службы не восстановлены.'}</small>
+        </details>
+      </>}
+      {complete&&<small style={{display:'block',marginTop:8,opacity:.75}}>Новая версия готова. Страница обновится автоматически.</small>}
       <style>{'@keyframes update-progress-indeterminate{0%{transform:translateX(-130%)}100%{transform:translateX(470%)}}'}</style>
-      <small className="update-fullscreen-foot">{complete?'Состояние и версия сохранены. Резервная копия остаётся доступной.':failed?'Диагностика останется доступной до подтверждения.':'Процент не подменяется оценкой: точный прогресс показывается только там, где updater знает объём работ.'}</small>
-    </div>
+    </section>
   </div>;
 }
 
