@@ -929,11 +929,13 @@ class ProcessingPipelineMixin:
                 media.scene=ensure_str(result.get("scene"), max_length=255)
                 media.semantic_note=semantic_note
                 media.analysis_quality = "partial" if analysis_quality in {"partial", "regex", "empty"} or analysis_error else "complete"
+                media.ai_raw_response = ensure_str(raw_vision_response, max_length=20000)
+                media.analysis_error = ensure_str(analysis_error, max_length=4000)
                 media.ai_media_type=ensure_str(result.get("media_type") or media.ai_media_type or ("аудио" if ext in AUDIO else "видеозапись" if ext in VIDEO else "фото"), max_length=80)
                 if ext in AUDIO:
-                    media.audio_type=str(result.get('media_type') or media.audio_type or '')[:80]
-                    media.audio_genre=str(result.get('genre') or media.audio_genre or '')[:255]
-                    media.audio_mood=str(result.get('mood') or media.audio_mood or '')[:255]
+                    media.audio_type=ensure_str(result.get("media_type") or media.audio_type, max_length=80)
+                    media.audio_genre=ensure_str(result.get("genre") or media.audio_genre, max_length=255)
+                    media.audio_mood=ensure_str(result.get("mood") or media.audio_mood, max_length=255)
                 media.thumbnail=thumbnail
                 adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, 0.0, 1.0)
                 adult_flag = bool(
@@ -1922,6 +1924,8 @@ class ProcessingPipelineMixin:
                     "tags": ensure_list_of_str([Path(path).stem, Path(path).parent.name]),
                     "_parse_quality": "partial",
                 })
+            summary["_raw_response"] = ensure_str(raw_summary, max_length=20000)
+            summary["_analysis_error"] = "" if ensure_str(summary.get("description")) else "Итоговая сводка видео восстановлена по частичным кадрам/метаданным."
             summary["transcript"] = ensure_str(transcript, max_length=20000)
             summary["thumbnail"] = ensure_str(thumb, max_length=4096)
             summary["ocr_text"] = ensure_str(ocr_context, max_length=20000)
@@ -1941,6 +1945,8 @@ class ProcessingPipelineMixin:
                 raw_summary,
                 ensure_str(exc, max_length=2000),
             )
+            fallback["_raw_response"] = ensure_str(raw_summary, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(exc, max_length=2000)
             fallback["transcript"] = ensure_str(transcript, max_length=20000)
             fallback["thumbnail"] = ensure_str(thumb, max_length=4096)
             fallback["ocr_text"] = ensure_str(ocr_context, max_length=20000)
