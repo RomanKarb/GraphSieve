@@ -87,6 +87,17 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_module_package_manager.py" -v
+      - name: Run hybrid search FTS regression tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_search_utils.py" -v
+
+      - name: Run SigLIP tokenizer dependency tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_siglip.py" -v
 
       - name: Install RapidOCR CPU runtime for deterministic CI OCR tests
         run: |

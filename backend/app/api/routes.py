@@ -12,6 +12,7 @@ from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
+from app.services.search_utils import fts_has_results as _fts_has_results
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -1626,9 +1627,15 @@ def rebuild_visual_index(actor:User=Depends(require_admin)):
         raise HTTPException(409,'Сначала включи SigLIP в настройках.')
     from app.workers.visual_worker import visual_worker
     try:
-        import torch, transformers  # noqa: F401
+        import torch, transformers, sentencepiece  # noqa: F401
+        import google.protobuf  # noqa: F401
     except Exception:
-        raise HTTPException(409,'Не установлены PyTorch и Transformers. Установи backend/requirements-advanced.txt и подходящую CUDA-сборку PyTorch.')
+        raise HTTPException(
+            409,
+            'Для SigLIP нужны PyTorch, Transformers, SentencePiece и Protobuf. '
+            'Установи модуль «SigLIP» в разделе «Модули» или выполни '
+            'python -m pip install -r backend/requirements.txt; затем перезапусти GraphSieve.',
+        )
     try: count=visual_worker.enqueue_all()
     except Exception as exc: raise HTTPException(503,f'Не удалось поставить визуальный индекс в очередь: {exc}')
     return {'queued':count,'message':f'В очередь визуальных эмбеддингов добавлено: {count}'}
@@ -1641,10 +1648,20 @@ def processing_capabilities(actor:User=Depends(require_user)):
     try: resources=scheduler.snapshot().__dict__
     except Exception as exc: resources={'error':str(exc)}
     optional={}
-    for module in ('scenedetect','imagehash','nudenet','transformers','torch'):
+    optional_imports = {
+        'scenedetect': 'scenedetect',
+        'imagehash': 'imagehash',
+        'nudenet': 'nudenet',
+        'transformers': 'transformers',
+        'torch': 'torch',
+        'sentencepiece': 'sentencepiece',
+        'protobuf': 'google.protobuf',
+    }
+    for label, module in optional_imports.items():
         try:
-            __import__(module); optional[module]=True
-        except Exception: optional[module]=False
+            __import__(module); optional[label]=True
+        except Exception:
+            optional[label]=False
     return {'resources':resources,'optional_dependencies':optional,'siglip':siglip_encoder.status(),
             'settings':{'scene_detection':settings.enable_scene_detection,'perceptual_hash':settings.enable_perceptual_hash,
                         'nudenet':settings.enable_nudenet,'siglip':settings.enable_siglip,
@@ -4022,22 +4039,54 @@ def graph(actor:User=Depends(require_user),db:Session=Depends(get_db)):
 
 @router.get('/search/visual')
 async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
-    from app.services.siglip import siglip_encoder
+    async def fallback(reason: str):
+        logger.warning("SigLIP visual search unavailable; using local hybrid search: %s", reason)
+        return await search(q=q, request=request, actor=actor, db=db)
+
     if not settings.enable_siglip:
-        raise HTTPException(409,'Включи SigLIP в настройках и установи backend/requirements-advanced.txt вместе с совместимой сборкой PyTorch.')
+        reason = "SigLIP отключён в настройках."
+    else:
+        reason = ""
+        try:
+            from app.services.siglip import siglip_encoder
+            vector=await asyncio.to_thread(siglip_encoder.text_vector,q.strip())
+            points=processor.vectors.search_visual(vector,limit=100)
+            ids=[int(p.id) for p in points if str(p.id).isdigit()]
+            if not ids:
+                return {'items':[],'query':q,'visual_enabled':True,'visual_fallback':False,'count':0,'scores':{}}
+            rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids),MediaFile.is_missing.is_(False))).all()
+            scores={int(p.id):float(getattr(p,'score',0) or 0) for p in points}
+            session_id=_current_session(request)
+            visible=[row for row in rows if media_adult_state(db,row,actor,session_id)!='forbidden']
+            visible.sort(key=lambda row:scores.get(row.id,0),reverse=True)
+            return {'items':[media_dict(row,media_adult_state(db,row,actor,session_id)) for row in visible[:100]],
+                    'query':q,'visual_enabled':True,'visual_fallback':False,'count':len(visible),
+                    'scores':{str(row.id):round(scores.get(row.id,0),4) for row in visible[:100]}}
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+
     try:
-        vector=await asyncio.to_thread(siglip_encoder.text_vector,q.strip())
-        points=processor.vectors.search_visual(vector,limit=100)
-    except Exception as exc:
-        raise HTTPException(503,f'Визуальный поиск недоступен: {exc}')
-    ids=[int(p.id) for p in points if str(p.id).isdigit()]
-    if not ids: return {'items':[],'query':q,'visual_enabled':True,'count':0}
-    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids),MediaFile.is_missing.is_(False))).all()
-    scores={int(p.id):float(getattr(p,'score',0) or 0) for p in points}
-    session_id=_current_session(request)
-    visible=[row for row in rows if media_adult_state(db,row,actor,session_id)!='forbidden']
-    visible.sort(key=lambda row:scores.get(row.id,0),reverse=True)
-    return {'items':[media_dict(row,media_adult_state(db,row,actor,session_id)) for row in visible[:100]],'query':q,'visual_enabled':True,'count':len(visible),'scores':{str(row.id):round(scores.get(row.id,0),4) for row in visible[:100]}}
+        result = await fallback(reason)
+        items = result.get('items', []) if isinstance(result, dict) else []
+        return {
+            'items': items,
+            'query': q,
+            'visual_enabled': False,
+            'visual_fallback': True,
+            'fallback_mode': 'hybrid_text_vector',
+            'fallback_reason': reason[:500],
+            'message': 'SigLIP недоступен. Показаны результаты обычного текстового и векторного поиска.',
+            'count': len(items),
+            'semantic_enabled': bool(result.get('semantic_enabled', False)) if isinstance(result, dict) else False,
+            'fts_enabled': bool(result.get('fts_enabled', False)) if isinstance(result, dict) else False,
+        }
+    except Exception as fallback_exc:
+        logger.exception("Both SigLIP and hybrid fallback failed for visual query %r", q)
+        raise HTTPException(
+            503,
+            'SigLIP недоступен, а резервный поиск не смог выполнить запрос: '
+            + (str(fallback_exc) or type(fallback_exc).__name__)[:500],
+        ) from fallback_exc
 
 
 @router.get('/search')
@@ -4355,7 +4404,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         payload.append(row)
     return {
         "items":payload,"query":q,"query_core":core,
-        "semantic_enabled":bool(vector_scores),"fts_enabled":bool(fts_rows),
+        "semantic_enabled":bool(vector_scores),"fts_enabled":_fts_has_results(fts_rows_by_source),
         "lexical_count":len(lexical),"vector_count":len(vector_scores),
         "graph_count":len(graph_ids),"transcript_count":len(best_segments),
         "search_tuning":{"mode":search_mode,"score_threshold":score_threshold,"weights":source_weights},

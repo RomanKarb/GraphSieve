@@ -144,5 +144,20 @@ class PytorchCudaStackTests(unittest.TestCase):
         self.assertIn('torchaudio.__version__', source)
 
 
+
+
+
+
+class SigLIPModuleDependencyTests(unittest.TestCase):
+    def test_module_declares_and_installs_sentencepiece_and_protobuf(self):
+        meta = modules.MODULES['siglip']
+        self.assertIn('sentencepiece', meta['imports'])
+        self.assertIn('google.protobuf', meta['imports'])
+        self.assertIn('sentencepiece>=0.2.0,<1', meta['packages'])
+        self.assertIn('protobuf>=4.25.3,<7', meta['packages'])
+        self.assertIn('sentencepiece>=0.2.0,<1', modules.PIP_ALLOWLIST)
+        self.assertIn('protobuf>=4.25.3,<7', modules.PIP_ALLOWLIST)
+
+
 if __name__ == '__main__':
     unittest.main()
