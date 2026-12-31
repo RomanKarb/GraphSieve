@@ -640,19 +640,29 @@ class GraphStore:
     ):
         """Atomically update every graph relation for one processed media item.
 
-        This outer operation owns the transaction and retry. The smaller public
-        writers below detect the active transaction and execute without starting
-        nested retries, so a transient conflict replays the complete media update.
+        This is the stage-7 transaction boundary. Invoke the undecorated inner
+        implementations while this outer transaction owns the global mutex;
+        any conflict propagates here so the decorator rolls back and retries
+        the complete media update rather than retrying one nested statement.
         """
-        self.add_media(str(media_id), **dict(media_fields or {}))
-        for group_id, group_name in group_links or ():
-            self.add_group_link(str(media_id), str(group_id), group_name)
-        self.add_multimodal_context(
-            str(media_id),
-            **dict(multimodal_fields or {}),
-        )
-        if audio_fields:
-            self.add_audio_context(str(media_id), **dict(audio_fields))
+        mid = str(media_id)
+        with self.transaction():
+            GraphStore.add_media.__wrapped__(self, mid, **dict(media_fields or {}))
+            for group_id, group_name in group_links or ():
+                GraphStore.add_group_link.__wrapped__(
+                    self, mid, str(group_id), group_name
+                )
+            GraphStore.add_multimodal_context.__wrapped__(
+                self,
+                mid,
+                **dict(multimodal_fields or {}),
+            )
+            if audio_fields:
+                GraphStore.add_audio_context.__wrapped__(
+                    self,
+                    mid,
+                    **dict(audio_fields),
+                )
 
 
     @_serialized_graph_write
