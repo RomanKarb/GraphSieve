@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, BarChart3, Clock3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
+import { Activity, BarChart3, Clock3, Cpu, Database, LockKeyhole, Send, ShieldCheck, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 
 type AnalyticsPrefs = {
@@ -48,11 +48,12 @@ function secondsLabel(value: number) {
   return minutes + ' мин ' + rest + ' с';
 }
 
-export function AnalyticsSettings({ notify, currentUser }: any) {
+export function AnalyticsSettings({ notify, currentUser, askConfirm }: any) {
   const [prefs, setPrefs] = useState<AnalyticsPrefs>(DEFAULT_PREFS);
   const [summary, setSummary] = useState<any>({ sample_count: 0, bucket_count: 0, buckets: [], hardware: {} });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [error, setError] = useState('');
   const canManage = currentUser?.role === 'owner' || currentUser?.role === 'admin';
 
@@ -102,6 +103,34 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
       notify(e.message || 'Не удалось сохранить настройки аналитики.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const reset = async () => {
+    if (!canManage || saving || resetting) return;
+    const confirmed = await askConfirm(
+      'Сбросить всю локальную аналитику? Будут удалены накопленные измерения скорости обработки и история успешных обновлений. Настройки сбора и характеристики компьютера сохранятся. Старые длительности этапов перестанут использоваться для ETA, но журнал статусов файлов останется нетронутым. Это действие нельзя отменить.'
+    );
+    if (!confirmed) return;
+
+    setResetting(true);
+    setError('');
+    try {
+      const result = await api.resetAnalytics();
+      await refresh();
+      notify(
+        'Аналитика сброшена. Удалено групп измерений: '
+        + Number(result.processing_samples_cleared || 0)
+        + ', историй обновлений: '
+        + Number(result.update_records_cleared || 0)
+        + '. Новые замеры будут собираться с нуля.'
+      );
+    } catch (e: any) {
+      const message = e.message || 'Не удалось сбросить аналитику.';
+      setError(message);
+      notify(message);
+    } finally {
+      setResetting(false);
     }
   };
 
@@ -185,7 +214,12 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
       <section className="panel analytics-summary">
         <div className="section-row">
           <div><h3>Локальная статистика</h3><p>Данные накапливаются локально во время обработки. Исторические файлы задним числом не пересчитываются; по мере накопления выборок прогноз становится точнее.</p></div>
-          <button type="button" className="subtle-btn" onClick={() => void refresh()} disabled={loading}><Activity size={14} /> Обновить</button>
+          <div className="inline-actions">
+            <button type="button" className="subtle-btn" onClick={() => void refresh()} disabled={loading || resetting}><Activity size={14} /> Обновить</button>
+            <button type="button" className="subtle-btn danger-btn" onClick={() => void reset()} disabled={loading || saving || resetting} title="Удалить накопленные измерения скорости и историю обновлений">
+              <Trash2 size={14} /> {resetting ? 'Сбрасываю…' : 'Сбросить аналитику'}
+            </button>
+          </div>
         </div>
         <div className="analytics-metrics">
           <div><small>Измерений в агрегатах</small><b>{Number(summary.sample_count || 0).toLocaleString('ru-RU')}</b></div>
@@ -257,7 +291,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
           </div>
         )}
       </section>
-      <div className="hint-box"><LockKeyhole size={16} /><span>Аналитика остаётся в локальной SQLite. Сохраняются агрегаты обработки и версия/длительность подтверждённых обновлений; имя, путь, содержимое, ID и хеши файлов не записываются. Отправка на сервер отключена.</span></div>
+      <div className="hint-box"><LockKeyhole size={16} /><span>Аналитика остаётся в локальной SQLite. Сохраняются агрегаты обработки и версия/длительность подтверждённых обновлений; имя, путь, содержимое, ID и хеши файлов не записываются. Кнопка сброса удаляет эти замеры, но сохраняет настройки, профиль компьютера и журнал статусов обработки. Отправка на сервер отключена.</span></div>
     </div>
   );
 }
