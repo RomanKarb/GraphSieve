@@ -494,5 +494,117 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             self.assertTrue((service_dir / "update-handoff.json").exists())
 
 
+
+
+class WatchdogAwareHandoffReadinessTests(unittest.TestCase):
+    def test_manager_health_snapshot_accepts_current_pid_restarted_by_watchdog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            state_file = service_dir / "state.json"
+            state_file.write_text(json.dumps({
+                "running": True,
+                "manager_pid": 5678,
+                "api_port": 8000,
+                "client_port": 7261,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            (service_dir / "manager.pid").write_text("5678", encoding="ascii")
+
+            with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                 mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True) as probe:
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+
+            self.assertTrue(snapshot["ready"])
+            self.assertEqual(snapshot["manager_pid"], 5678)
+            self.assertTrue(snapshot["api_ok"])
+            self.assertTrue(snapshot["frontend_ok"])
+            self.assertEqual(probe.call_count, 2)
+
+    def test_manager_health_snapshot_rejects_stale_or_mismatched_manager_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            state_file = service_dir / "state.json"
+            state_file.write_text(json.dumps({
+                "running": True,
+                "manager_pid": 5678,
+                "api_port": 8000,
+                "client_port": 7261,
+                "updated_at": "2020-01-01T00:00:00+00:00",
+            }), encoding="utf-8")
+            (service_dir / "manager.pid").write_text("1234", encoding="ascii")
+            with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                 mock.patch.object(update_handoff, "_loopback_http_ok", return_value=True):
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+            self.assertFalse(snapshot["ready"])
+            self.assertFalse(snapshot["state_fresh"])
+            self.assertFalse(snapshot["manager_alive"])
+
+    def test_wait_for_ready_accepts_watchdog_successor_even_when_original_popen_exited(self):
+        original_process = mock.Mock()
+        original_process.pid = 1234
+        original_process.poll.return_value = 1
+        snapshot = {
+            "ready": True,
+            "manager_pid": 5678,
+            "state_fresh": True,
+            "api_ok": True,
+            "frontend_ok": True,
+            "detail": "manager_pid=5678 api=OK frontend=OK",
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(update_handoff, "manager_health_snapshot", return_value=snapshot), \
+             mock.patch.object(update_handoff.time, "sleep", return_value=None):
+            ready = update_handoff.wait_for_ready(
+                original_process,
+                Path(tmp) / "state.json",
+                timeout=1.0,
+                stable_seconds=0.0,
+            )
+        self.assertTrue(ready)
+
+    def test_wait_for_ready_does_not_accept_manager_without_http_health(self):
+        original_process = mock.Mock()
+        original_process.pid = 1234
+        original_process.poll.return_value = None
+        snapshot = {
+            "ready": False,
+            "manager_pid": 5678,
+            "state_fresh": True,
+            "api_ok": True,
+            "frontend_ok": False,
+            "detail": "manager_pid=5678 api=OK frontend=DOWN",
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(update_handoff, "manager_health_snapshot", return_value=snapshot), \
+             mock.patch.object(update_handoff.time, "sleep", return_value=None):
+            ready = update_handoff.wait_for_ready(
+                original_process,
+                Path(tmp) / "state.json",
+                timeout=0.02,
+                stable_seconds=0.0,
+            )
+        self.assertFalse(ready)
+
+    def test_rollback_stops_watchdog_and_normalizes_stale_state_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            (service_dir / "state.json").write_text(
+                json.dumps({"running": True, "manager_pid": 1001, "backend_pid": 1002}),
+                encoding="utf-8",
+            )
+            (service_dir / "manager.pid").write_text("1001", encoding="ascii")
+            (service_dir / "watchdog.pid").write_text("1003", encoding="ascii")
+            log = StringIO()
+            with mock.patch.object(update_handoff, "process_alive", return_value=False), \
+                 mock.patch.object(update_handoff, "_kill_process_tree") as kill:
+                update_handoff.stop_update_supervision(service_dir, None, log)
+
+            self.assertTrue((service_dir / "watchdog.stop").exists())
+            self.assertFalse((service_dir / "watchdog.pid").exists())
+            state = json.loads((service_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertFalse(state["running"])
+            self.assertFalse(state["updating"])
+
+
 if __name__ == "__main__":
     unittest.main()
