@@ -128,6 +128,17 @@ class Processor(ProcessingPipelineMixin):
                         media.error = ""
                         media.analysis_error = ""
                         changed += 1
+                    latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+                    if latest_job_id:
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == latest_job_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ))
+                        if stage_record:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "completed"
+                            stage_record.completed_at = datetime.utcnow()
+                            stage_record.message = "Полный ИИ-анализ лиц завершён: YuNet + SFace + Vision."
             db.commit()
         return changed
 
@@ -149,6 +160,17 @@ class Processor(ProcessingPipelineMixin):
                     media.progress = 88
                     media.error = message
                     media.analysis_error = message
+                    latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+                    if latest_job_id:
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == latest_job_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ))
+                        if stage_record:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "failed"
+                            stage_record.completed_at = datetime.utcnow()
+                            stage_record.message = message[:2000]
                     changed += 1
             db.commit()
         return changed
