@@ -29,7 +29,7 @@ The embedding model is **AdaFace IR-101 trained on WebFace12M**, with 512D outpu
 | HF repository | `minchul/cvlface_adaface_ir101_webface12m` |
 | Pinned revision | `027f6149a89100a21e599d38a5010c24968120be` |
 | File | `model.safetensors` (stored locally as `adaface_ir101_webface12m.safetensors`) |
-| Published size | approximately 261 MB |
+| Published size | 260,980,552 bytes (261 MB) |
 | SHA-256 | `2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56` |
 | Output | 512D float32, L2 normalized |
 | Input | RGB, 112×112, mean/std 0.5 |
