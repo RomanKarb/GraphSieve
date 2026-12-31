@@ -5,6 +5,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 import zipfile
 from io import StringIO
 from pathlib import Path
@@ -310,6 +311,29 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
         self.assertIsNone(update_handoff.update_duration_seconds(110.0, 105.0))
         self.assertIsNone(update_handoff.update_duration_seconds("invalid", 115.0))
         self.assertIsNone(update_handoff.update_duration_seconds(0.0, 8 * 24 * 60 * 60))
+
+
+    def test_legacy_handoff_recovers_timer_from_first_frontend_backend_stop_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            start = 1_800_000_000.0
+            marker = {"started_at": start}
+            (service_dir / "update-result.json").write_text(json.dumps(marker), encoding="utf-8")
+
+            def line(timestamp, name):
+                value = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+                return f"[{value}] stopping {name} pid=123"
+
+            (service_dir / "service.log").write_text("\n".join([
+                line(start + 2, "frontend"),
+                line(start + 3, "backend"),
+                # A second pair can occur when the staged stack is stopped for handoff.
+                line(start + 45, "frontend"),
+                line(start + 46, "backend"),
+            ]), encoding="utf-8")
+
+            recovered = update_handoff.resolve_update_start_time({}, service_dir, StringIO())
+            self.assertEqual(recovered, start + 3)
 
     def test_manual_repair_restores_snapshot_and_clears_stale_update_request(self):
         with tempfile.TemporaryDirectory() as tmp:
