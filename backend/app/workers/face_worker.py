@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from sqlalchemy import func, select, or_, and_
+from sqlalchemy.orm import aliased
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
@@ -692,6 +693,8 @@ class FaceWorker:
             if not latest_job_id:
                 job.status = "pending"
                 job.error = "Ожидает подтверждённого завершения этапа 7."
+                media.stage = "stage_7_wait"
+                media.status = "processing"
                 db.commit()
                 return None
             latest_ai_job = db.get(Job, latest_job_id)
