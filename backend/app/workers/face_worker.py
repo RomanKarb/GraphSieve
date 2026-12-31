@@ -247,6 +247,7 @@ class FaceWorker:
         if not ids:
             return 0
         queued = 0
+        work_pending = 0
         for offset in range(0, len(ids), 500):
             batch = ids[offset:offset + 500]
             media_rows = db.scalars(
@@ -286,11 +287,35 @@ class FaceWorker:
                 else:
                     needs_stage8 = job.status in {"pending", "processing"} or int(media.id) in unvectorized_ids
                 if needs_stage8:
+                    work_pending += 1
                     media.status = "processing"
                     media.stage = "face_detection"
                     media.progress = max(88, int(media.progress or 0))
+                    latest_job_id = db.scalar(
+                        select(func.max(Job.id)).where(Job.file_id == media.id)
+                    )
+                    if latest_job_id:
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == latest_job_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ))
+                        if stage_record is None:
+                            db.add(ProcessingStageRecord(
+                                job_id=latest_job_id,
+                                file_id=media.id,
+                                stage_index=8,
+                                stage_key="face_ai",
+                                status="pending",
+                                message="Ожидает полного анализа и группировки лиц.",
+                            ))
+                        else:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "pending"
+                            stage_record.started_at = None
+                            stage_record.completed_at = None
+                            stage_record.message = "Повторный запуск полного анализа лиц после этапа 7."
         db.commit()
-        if queued:
+        if work_pending:
             self.wake()
         return queued
 
