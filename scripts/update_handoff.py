@@ -595,6 +595,9 @@ def restore_last_good_handoff(
     old_pid = int(payload.get("old_manager_pid") or 0)
     target_version = str(recovery.get("previous_version") or "")
     current_version = str(recovery.get("installed_version") or "")
+    rollback_request = payload.get("rollback_request") if isinstance(payload.get("rollback_request"), dict) else {}
+    rollback_attempt_id = str(payload.get("attempt_id") or rollback_request.get("attempt_id") or f"rollback-{time.time_ns()}")
+    actual_server_version = str(payload.get("server_version") or rollback_request.get("server_version") or recovery.get("server_version") or "")
     updates_root = (root / ".runtime" / "updates").resolve()
     backup_dir = Path(str(snapshot.get("backup_dir") or "")).resolve()
     stable_dir = (updates_root / "last-known-good").resolve()
@@ -621,12 +624,14 @@ def restore_last_good_handoff(
         update_state = {}
     update_state.update({
         "installed_version": restored_version,
-        "server_version": str(recovery.get("server_version") or ""),
-        "last_checked_server_version": str(recovery.get("server_version") or ""),
+        "server_version": actual_server_version,
+        "last_checked_server_version": actual_server_version,
         "rollback_offer": None,
+        "rollback_pending": False,
+        "last_attempt_id": rollback_attempt_id,
         "last_update_status": "restored",
         "last_rollback_at": stamp(),
-        "last_rollback_attempt_id": str(recovery.get("attempt_id") or ""),
+        "last_rollback_attempt_id": rollback_attempt_id,
     })
     write_json_atomic(state_path, update_state)
     # The restored supervisor owns manager.pid now; never delete its live PID marker.
@@ -641,8 +646,9 @@ def restore_last_good_handoff(
         "installed_version": restored_version,
         "previous_version": restored_version,
         "attempted_version": str(recovery.get("attempted_version") or current_version),
-        "server_version": str(recovery.get("server_version") or ""),
-        "attempt_id": str(recovery.get("attempt_id") or ""),
+        "server_version": actual_server_version,
+        "attempt_id": rollback_attempt_id,
+        "rollback_completed": True,
         "message": f"По запросу владельца восстановлена рабочая версия {restored_version}. База данных, каталоги и оригиналы медиа не изменялись.",
         "completed_at": stamp(),
     }, log)
