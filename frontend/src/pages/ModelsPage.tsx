@@ -6,7 +6,7 @@ import {api} from '../lib/api';
 export function Models({Empty,formatBytes}:any){
  const [data,setData]=useState<any>({models:[],connected:false});
  const [runningModels,setRunningModels]=useState<any[]>([]);
- const [cfg,setCfg]=useState<any>({vision_model:'llava:7b',vision_image_size:1024,text_model:'qwen2.5:7b',embedding_model:'nomic-embed-text',whisper_model:'small',video_frame_interval:12,video_max_frames:20,ollama_keep_alive:'15m',vision_thinking:false,assistant_thinking:true,grouping_thinking:false});
+ const [cfg,setCfg]=useState<any>({vision_model:'llava:7b',vision_image_size:1024,text_model:'qwen2.5:7b',chat_model:'',embedding_model:'nomic-embed-text',whisper_model:'small',video_frame_interval:12,video_max_frames:20,ollama_keep_alive:'15m',vision_thinking:false,assistant_thinking:true,grouping_thinking:false});
  const [refresh,setRefresh]=useState(0);const [saving,setSaving]=useState(false);const [pullName,setPullName]=useState('');const [pulling,setPulling]=useState(false);const [activePull,setActivePull]=useState('');const [activePullRole,setActivePullRole]=useState<string|null>(null);const [pullLog,setPullLog]=useState<string[]>([]);const [message,setMessage]=useState('');const [reindex,setReindex]=useState<any>({running:false,processed:0,total:0});
  const [recommendations,setRecommendations]=useState<any>({});
  const [configDirty,setConfigDirty]=useState(false);
@@ -112,7 +112,7 @@ export function Models({Empty,formatBytes}:any){
  const pull=async()=>{if(!pullName.trim())return;const name=pullName.trim();setPullName('');await startPull(name)};
  const unload=async(name:string)=>{try{await api.unloadModel(name);setMessage(`${name} выгружена из памяти`);await refreshModelStatus()}catch(e:any){setMessage(e.message)}};
  const rebuild=async()=>{try{const r=await api.vectorReindex();setMessage(r.message||'Перестроение запущено');api.vectorReindexStatus().then(setReindex)}catch(e:any){setMessage(e.message)}};
- const roles=[['vision_model','Vision','Анализ фотографий и кадров'],['text_model','Текстовая модель','Описания видео, контекст и чат'],['embedding_model','Embeddings','Семантический векторный поиск']];
+ const roles=[['vision_model','Vision','Анализ фотографий и кадров'],['text_model','Текстовая модель','Сводки видео и контекст'],['chat_model','Chat / восстановление','Чат и автоматическое восстановление ошибок (Think Mode всегда выключен)'],['embedding_model','Embeddings','Семантический векторный поиск']];
  const recommendedModels=[
   {key:'vision_model',label:'Vision',name:String(recommendations.vision||cfg.vision_model||''),hint:'Подбор по доступной видеопамяти'},
   {key:'text_model',label:'Текстовая модель',name:String(recommendations.text||cfg.text_model||''),hint:'Подбор по объёму оперативной памяти'},
@@ -149,13 +149,14 @@ export function Models({Empty,formatBytes}:any){
   })}</div>
   <div className="section-row"><div><h3>Назначение моделей</h3><p>В списке доступны локальные модели из Ollama. Отсутствующие можно установить прямо здесь.</p></div></div>
   <div className="model-config-grid">{roles.map(([key,label,desc])=>{
-   const selectedModel=findInstalledModel(cfg[key]);
-   const selectedName=selectedModel?.name||selectedModel?.model||cfg[key];
+   const configuredName=key==='chat_model'?(cfg.chat_model||cfg.text_model):cfg[key];
+   const selectedModel=findInstalledModel(configuredName);
+   const selectedName=selectedModel?.name||selectedModel?.model||configuredName;
    return <div className="model-config" key={key}>
     <span>{label}</span><small>{desc}</small>
     <select value={selectedName||''} onChange={e=>updateConfig(key,e.target.value)}>
-     <option value={selectedName||''}>{cfg[key]||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
-     {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(cfg[key])).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
+     <option value={selectedName||''}>{configuredName||'Модель не выбрана'} {!data.connected?'(статус недоступен)':selectedModel?'(установлена · назначена)':'(не установлена)'}</option>
+     {installedModels.filter((m:any)=>modelKey(m.name||m.model)!==modelKey(configuredName)).map((m:any)=><option value={m.name||m.model} key={m.name||m.model}>{m.name||m.model} (установлена)</option>)}
     </select>
     {selectedModel?<span className="badge completed">✓ Модель установлена</span>:!data.connected?<span className="badge">Статус недоступен · нет соединения</span>:<button className="subtle-btn" disabled={pulling||!cfg[key]} onClick={()=>startPull(cfg[key],key)}>{pulling&&modelKey(activePull)===modelKey(cfg[key])?'Проверка…':`Скачать ${cfg[key]}`}</button>}
    </div>;
