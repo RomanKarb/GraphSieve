@@ -1076,6 +1076,7 @@ class FaceWorker:
                                     "[SYSTEM_EVENT] Stage 8 singleton reconciliation: profiles=%s moved=%s.",
                                     len(changed_profile_ids), moved,
                                 )
+                            self._set_stage8_phase("profile_assembly", "Финальная сборка профилей и аватаров", 100)
                             logger.info(
                                 "[SYSTEM_EVENT] AdaFace batch completed: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
@@ -1502,7 +1503,11 @@ class FaceWorker:
 
         # Batch inference is preferred; a corrupt crop is isolated and does not
         # fail otherwise healthy regions in the same worker batch.
-        for offset in range(0, len(pending_crops), 32):
+        total_pending = len(pending_crops)
+        self._set_stage8_phase("vectorization", "PyTorch AdaFace: TTA и построение 512D-векторов", 0)
+        if not total_pending:
+            self._set_stage8_phase("vectorization", "512D-векторы уже актуальны", 100)
+        for offset in range(0, total_pending, 32):
             crop_batch = pending_crops[offset:offset + 32]
             id_batch = pending_ids[offset:offset + 32]
             try:
@@ -1516,6 +1521,11 @@ class FaceWorker:
                         vectors[region_id] = extract_embeddings([crop])[0]
                     except Exception as exc:
                         errors[region_id] = str(exc)
+            self._set_stage8_phase(
+                "vectorization",
+                "PyTorch AdaFace: обработано кропов " + str(min(offset + len(crop_batch), total_pending)) + "/" + str(total_pending),
+                int(100 * min(offset + len(crop_batch), total_pending) / max(1, total_pending)),
+            )
 
         with SessionLocal() as db:
             rows = db.scalars(select(FaceRegion).where(FaceRegion.id.in_(requested_ids))).all()
@@ -1537,7 +1547,7 @@ class FaceWorker:
 
         with SessionLocal() as db:
             # Include every valid embedding from every completed/partial scan.
-            # Old 128D AdaFace blobs are rejected by feature_from_blob and lazily rebuilt.
+            # Legacy 128D SFace blobs are rejected by feature_from_blob and lazily rebuilt.
             all_rows = db.scalars(
                 select(FaceRegion).where(
                     FaceRegion.status.in_(("detected", "clustered")),
@@ -1718,9 +1728,9 @@ class FaceWorker:
                     row.is_single = len(members) == 1
                     row.is_single_passerby = len(members) == 1
                 self._set_stage8_phase(
-                    "profile_assembly",
-                    "Сборка и стабилизация профилей людей",
-                    35 + int(55 * (cluster_index + 1) / total_clusters),
+                    "clustering",
+                    "Сопоставление кластеров и сохранение назначений",
+                    35 + int(60 * (cluster_index + 1) / total_clusters),
                 )
 
             # Anchors remain assigned to their original profile. Recompute all
@@ -1746,7 +1756,7 @@ class FaceWorker:
                     db.delete(profile)
 
             db.commit()
-            self._set_stage8_phase("profile_assembly", "Профили обновлены", 100)
+            self._set_stage8_phase("clustering", "Глобальные кластеры собраны", 100)
             return sorted(touched_ids)
 
     def _set_stage8_phase(self, phase: str, label: str, progress: int) -> None:
@@ -1987,6 +1997,9 @@ class FaceWorker:
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
         reviewed_now = 0
+        review_total = min(3, len(candidate_pairs))
+        if not review_total:
+            self._set_stage8_phase("vlm_arbitration", "Пограничных пар для Ollama VLM нет", 100)
         for score, pair in candidate_pairs:
             if pair in self._vision_reviewed_pairs:
                 continue
@@ -2068,6 +2081,11 @@ class FaceWorker:
                         pair_invalid_ids.add(encoded_pair[index][0])
 
             self._vision_reviewed_pairs.add(pair)
+            self._set_stage8_phase(
+                "vlm_arbitration",
+                "Ollama VLM: проверено пар " + str(reviewed_now) + "/" + str(review_total),
+                int(100 * reviewed_now / max(1, review_total)),
+            )
             with self._mutation_lock, SessionLocal() as db:
                 left_profile = db.get(FaceProfile, left_id)
                 right_profile = db.get(FaceProfile, right_id)
