@@ -12,6 +12,7 @@ from app.db.database import get_db, SessionLocal
 from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
+from app.services.search_utils import fts_has_results as _fts_has_results
 from app.services.ai import OllamaService, normalize_ollama_model_name, ollama_model_matches, ollama_error_message
 from app.services.stores import GraphStore
 from app.core.config import settings, resolve_data_path
@@ -4086,11 +4087,6 @@ async def visual_search(q:str=Query(min_length=2),request:Request=None,actor:Use
             'SigLIP недоступен, а резервный поиск не смог выполнить запрос: '
             + (str(fallback_exc) or type(fallback_exc).__name__)[:500],
         ) from fallback_exc
-
-
-def _fts_has_results(fts_rows_by_source: dict | None) -> bool:
-    """Return whether any source-specific FTS query contributed candidates."""
-    return any(bool(rows) for rows in (fts_rows_by_source or {}).values())
 
 
 @router.get('/search')
