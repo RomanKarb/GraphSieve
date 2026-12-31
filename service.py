@@ -419,18 +419,24 @@ def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = ""
     return proc.pid
 
 
-def start_rollback_handoff(snapshot: dict, recovery: dict, log) -> int:
+def start_rollback_handoff(snapshot: dict, recovery: dict, log, request_metadata: dict | None = None) -> int:
     """Restore the saved predecessor only after the user explicitly accepts the offer."""
     script = ROOT / "scripts" / "update_handoff.py"
     if not script.is_file():
         raise RuntimeError("Не найден scripts/update_handoff.py; безопасный откат невозможен.")
     compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
+    request_metadata = request_metadata if isinstance(request_metadata, dict) else {}
     handoff_file = SERVICE_DIR / "rollback-handoff.json"
+    rollback_attempt_id = str(request_metadata.get("attempt_id") or f"rollback-{time.time_ns()}")
+    server_version = str(request_metadata.get("server_version") or recovery.get("server_version") or "unknown")
     write_json(handoff_file, {
         "operation": "restore_last_good",
         "version": str(recovery.get("previous_version") or "unknown"),
         "installed_version": str(recovery.get("installed_version") or project_version(ROOT)),
-        "attempt_id": str(recovery.get("attempt_id") or ""),
+        "attempt_id": rollback_attempt_id,
+        "source_attempt_id": str(recovery.get("attempt_id") or ""),
+        "server_version": server_version,
+        "rollback_request": request_metadata,
         "snapshot": snapshot,
         "recovery": recovery,
         "old_manager_pid": os.getpid(),
@@ -878,7 +884,7 @@ def serve() -> int:
                                 stop_child(watchdog_process, "watchdog", manager_log)
                                 (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
                                 watchdog_process = None
-                            helper_pid = start_rollback_handoff(snapshot, recovery, manager_log)
+                            helper_pid = start_rollback_handoff(snapshot, recovery, manager_log, marker)
                             rollback_file.unlink(missing_ok=True)
                             write_json(state_file, {
                                 "running": False, "updating": True, "rollback": True,
