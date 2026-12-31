@@ -19,7 +19,7 @@ from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
-from app.services.face_stage import is_face_media_type, resolve_face_stage_status
+from app.services.face_stage import is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
     MANUAL_PROFILE_THRESHOLD,
@@ -434,7 +434,10 @@ class FaceWorker:
                     db.add(job)
                     existing_jobs[media_id] = job
                     queued += 1
-                elif job.status == "cancelled" and not terminal_failure:
+                elif should_requeue_face_scan(
+                    job.status,
+                    stage_record.status if stage_record is not None else None,
+                ):
                     # Cancellation is resumable. A real error is not: it must
                     # remain visible until an operator explicitly retries stage 8.
                     job.status = "pending"
