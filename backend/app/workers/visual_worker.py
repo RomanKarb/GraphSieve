@@ -149,7 +149,7 @@ class VisualEmbeddingWorker:
                     from app.services.advanced_media import scene_frames
                     import math
                     frame_dir=resolve_data_path(settings.data_dir)/'frames'/'siglip'/str(file_id)
-                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(duration/4)) if duration>0 else 1,max_frames=5,min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
+                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(duration/4)) if duration>0 else 1,max_frames=5,min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=False,duration_seconds=duration)
                     vectors=[]
                     try:
                         for frame_path,_stamp in frames:
