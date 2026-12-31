@@ -3686,58 +3686,62 @@ def processing_stage_summary(
     face_error_samples = []
     if face_error_file_ids:
         sample_ids = sorted(face_error_file_ids)[:8]
+        stage8_error_messages = (
+            select(
+                ProcessingStageRecord.file_id.label("file_id"),
+                func.max(ProcessingStageRecord.message).label("message"),
+            )
+            .join(Job, Job.id == ProcessingStageRecord.job_id)
+            .join(
+                latest_stage_jobs,
+                and_(
+                    latest_stage_jobs.c.job_id == Job.id,
+                    latest_stage_jobs.c.file_id == Job.file_id,
+                ),
+            )
+            .where(
+                ProcessingStageRecord.stage_index == 8,
+                ProcessingStageRecord.status == "failed",
+            )
+            .group_by(ProcessingStageRecord.file_id)
+            .subquery()
+        )
         sample_rows = db.execute(
-            select(MediaFile.id, MediaFile.name, FaceScanJob.error, FaceRegion.error)
+            select(
+                MediaFile.id,
+                MediaFile.name,
+                FaceScanJob.error,
+                func.max(FaceRegion.error),
+                stage8_error_messages.c.message,
+            )
             .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
             .outerjoin(
                 FaceRegion,
                 and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
             )
+            .outerjoin(
+                stage8_error_messages,
+                stage8_error_messages.c.file_id == MediaFile.id,
+            )
             .where(MediaFile.id.in_(sample_ids))
-            .order_by(MediaFile.id.asc(), FaceRegion.id.asc())
-            .limit(12)
+            .group_by(
+                MediaFile.id,
+                MediaFile.name,
+                FaceScanJob.error,
+                stage8_error_messages.c.message,
+            )
+            .order_by(MediaFile.id.asc())
+            .limit(3)
         ).all()
-        seen_sample_ids = set()
-        for media_id, name, scan_error, region_error in sample_rows:
-            media_id = int(media_id)
-            if media_id in seen_sample_ids:
-                continue
-            seen_sample_ids.add(media_id)
-            message = str(scan_error or region_error or "Этап 8 завершился ошибкой без подробного сообщения.")[:1200]
-            face_error_samples.append({"file": str(name or f"Media #{media_id}"), "message": message})
-            if len(face_error_samples) >= 3:
-                break
-        if len(face_error_samples) < 3:
-            latest_stage8_error_rows = db.execute(
-                select(MediaFile.id, MediaFile.name, ProcessingStageRecord.message)
-                .join(Job, Job.file_id == MediaFile.id)
-                .join(
-                    latest_stage_jobs,
-                    and_(latest_stage_jobs.c.job_id == Job.id, latest_stage_jobs.c.file_id == Job.file_id),
-                )
-                .join(
-                    ProcessingStageRecord,
-                    and_(
-                        ProcessingStageRecord.job_id == Job.id,
-                        ProcessingStageRecord.stage_index == 8,
-                        ProcessingStageRecord.status == "failed",
-                    ),
-                )
-                .where(MediaFile.id.in_(sample_ids))
-                .order_by(MediaFile.id.asc())
-                .limit(8)
-            ).all()
-            for media_id, name, message in latest_stage8_error_rows:
-                media_id = int(media_id)
-                if media_id in seen_sample_ids:
-                    continue
-                seen_sample_ids.add(media_id)
-                face_error_samples.append({
-                    "file": str(name or f"Media #{media_id}"),
-                    "message": str(message or "Полный анализ лиц завершился ошибкой.")[:1200],
-                })
-                if len(face_error_samples) >= 3:
-                    break
+        for media_id, name, scan_error, region_error, record_error in sample_rows:
+            message = str(
+                scan_error or region_error or record_error
+                or "Этап 8 завершился ошибкой без подробного сообщения."
+            )[:1200]
+            face_error_samples.append({
+                "file": str(name or f"Media #{int(media_id)}"),
+                "message": message,
+            })
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
         "state": stage8_state,
