@@ -4110,27 +4110,29 @@ def processing_stage_summary(
                 if stage_record and stage_record.status in {"failed", "unverified"}:
                     estimate_complete = False
                     break
-                prediction = estimate_operation_seconds(
-                    eta_buckets,
-                    f"stage_{estimate_stage}",
-                    current_media.media_type,
-                    current_media.size,
-                    current_media.duration,
-                )
-                average = prediction.get("average_seconds")
-                if average is None:
-                    estimate_complete = False
-                    break
-                seconds = float(average)
+                prediction = predict_stage_seconds(current_media, estimate_stage)
+                seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
                 if estimate_stage == current_pipeline_stage:
+                    elapsed = 0.0
                     started_at = (
                         stage_record.started_at
                         if stage_record and stage_record.started_at
                         else None
                     )
                     if started_at:
-                        seconds = max(0.0, seconds - max(0.0, (eta_now - started_at).total_seconds()))
-                estimate_total += seconds
+                        try:
+                            elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                        except (TypeError, ValueError, OverflowError):
+                            elapsed = 0.0
+                    else:
+                        try:
+                            started_timestamp = pipeline_current.get("stage_started_at")
+                            if started_timestamp:
+                                elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                        except (TypeError, ValueError, OverflowError):
+                            elapsed = 0.0
+                    seconds = max(seconds, elapsed * 1.15) - elapsed
+                estimate_total += max(0.0, seconds)
 
             if (
                 estimate_complete
@@ -4139,14 +4141,8 @@ def processing_stage_summary(
                 and int(current_media.id) not in face_done_file_ids
                 and int(current_media.id) not in face_error_file_ids
             ):
-                face_prediction = estimate_operation_seconds(
-                    eta_buckets, "stage_8", current_media.media_type,
-                    current_media.size, current_media.duration,
-                )
-                if face_prediction.get("average_seconds") is None:
-                    estimate_complete = False
-                else:
-                    estimate_total += float(face_prediction["average_seconds"])
+                face_prediction = predict_stage_seconds(current_media, 8)
+                estimate_total += max(0.1, float(face_prediction.get("average_seconds") or 0.1))
             if estimate_complete:
                 current_file_eta_seconds = round(estimate_total, 1)
                 current_file_eta_complete = True
@@ -4157,17 +4153,14 @@ def processing_stage_summary(
             None,
         )
         if active_media is not None:
-            prediction = estimate_operation_seconds(
-                eta_buckets, "stage_8", active_media.media_type,
-                active_media.size, active_media.duration,
+            prediction = predict_stage_seconds(active_media, 8)
+            current_file_eta_id = int(active_media.id)
+            estimated_face_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+            current_file_eta_seconds = round(
+                max(0.0, max(estimated_face_seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed),
+                1,
             )
-            if prediction.get("average_seconds") is not None:
-                current_file_eta_id = int(active_media.id)
-                current_file_eta_seconds = round(
-                    max(0.0, float(prediction["average_seconds"]) - active_face_stage_elapsed),
-                    1,
-                )
-                current_file_eta_complete = True
+            current_file_eta_complete = True
 
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
@@ -4210,6 +4203,12 @@ def processing_stage_summary(
         "eta": {
             "enabled": eta_enabled,
             "available": eta_available,
+            "source": eta_source,
+            "source_label": eta_source_label,
+            "analytics_collection_enabled": eta_collection_enabled,
+            "saved_sample_count": saved_sample_count,
+            "stage_journal_sample_count": journal_sample_count,
+            "mathematical_fallback": eta_source == "mathematical_fallback",
             "blocked_files": len(eta_blocked_file_ids),
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
