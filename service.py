@@ -596,6 +596,9 @@ def _run_update_phase(
 def apply_project_update(manifest: dict, log) -> dict:
     """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
+    # GitHub branch archives can also be CDN-cached; make each release download unique.
+    separator = "&" if "?" in url else "?"
+    url = f"{url}{separator}cachebust={time.time_ns()}"
     parsed_url = urlparse(url)
     if (parsed_url.scheme != "https" or parsed_url.hostname not in {"github.com", "codeload.github.com"}
             or "RomanKarb/GraphSieve" not in parsed_url.path or "/archive/" not in parsed_url.path):
