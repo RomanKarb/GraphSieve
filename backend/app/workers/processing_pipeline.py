@@ -2753,6 +2753,7 @@ class ProcessingPipelineMixin:
             points = self.vectors.retrieve_vectors(file_ids, batch_size=256)
             row_by_id = {int(row.id): row for row in rows}
             vectors_by_id = {}
+            payloads_by_id = {}
             for point in points:
                 try:
                     media_id = int(point.id)
@@ -2770,6 +2771,7 @@ class ProcessingPipelineMixin:
                 norm = float(np.linalg.norm(values))
                 if values.ndim == 1 and norm > 1e-12 and media_id in row_by_id:
                     vectors_by_id[media_id] = values / norm
+                    payloads_by_id[media_id] = dict(getattr(point, "payload", None) or {})
 
             if len(vectors_by_id) < 8:
                 raise RuntimeError(
@@ -2963,6 +2965,42 @@ class ProcessingPipelineMixin:
                     self.graph.delete_group_links(str(old_group_id))
                 except Exception:
                     logger.warning("Could not remove stale Kùzu group %s", old_group_id, exc_info=True)
+
+            # Remove replaced group IDs from Qdrant payloads before adding the
+            # freshly generated groups. Keep manual and unrelated group links.
+            stale_group_ids = {str(value) for value in old_group_ids}
+            if stale_group_ids:
+                for media_id, payload in payloads_by_id.items():
+                    old_groups = payload.get("groups")
+                    if not isinstance(old_groups, list):
+                        continue
+                    retained_groups = [
+                        item for item in old_groups
+                        if not isinstance(item, dict)
+                        or str(item.get("id") or "") not in stale_group_ids
+                    ]
+                    if len(retained_groups) == len(old_groups):
+                        continue
+                    try:
+                        self.vectors.update_payload(media_id, {
+                            "groups": retained_groups,
+                            "group_names": [
+                                str(item.get("name") or "")
+                                for item in retained_groups
+                                if isinstance(item, dict)
+                            ],
+                            "ai_groups": [
+                                str(item.get("name") or "")
+                                for item in retained_groups
+                                if isinstance(item, dict) and item.get("kind") == "semantic"
+                            ],
+                        })
+                    except Exception:
+                        logger.warning(
+                            "Could not remove stale AI group payloads for media_id=%s",
+                            media_id,
+                            exc_info=True,
+                        )
 
             details = [{"name": item["name"], "files": 0} for item in created]
             self.ai.trace(
