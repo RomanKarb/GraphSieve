@@ -166,50 +166,56 @@ def record_operation_in_session(
     duration_seconds: int | float,
     media_duration_seconds: int | float | None = None,
 ) -> None:
-    """Increment one aggregate bucket inside the caller's transaction."""
+    """Increment one aggregate bucket inside a savepoint; telemetry cannot break processing."""
     elapsed = float(duration_seconds or 0)
     if not operation or elapsed <= 0 or elapsed > 24 * 60 * 60:
         return
-    settings_row = db.get(AnalyticsSettings, 1)
-    if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+    try:
+        # A savepoint isolates a failed analytics write from the caller's file/stage
+        # transaction. In particular, telemetry errors must never fail an AI worker.
+        with db.begin_nested():
+            settings_row = db.get(AnalyticsSettings, 1)
+            if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+                return
+
+            media_kind = str(media_type or "unknown").lower()[:20]
+            duration_bucket = (
+                media_duration_bucket(media_duration_seconds)
+                if media_kind in {"audio", "video"} else "not_applicable"
+            )
+            values = {
+                "operation": str(operation)[:48],
+                "media_type": media_kind,
+                "size_bucket": file_size_bucket(size_bytes),
+                "duration_bucket": duration_bucket,
+                "hardware_key": (settings_row.hardware_key or "local") if settings_row.collect_hardware else "local",
+                "sample_count": 1,
+                "total_seconds": elapsed,
+                "min_seconds": elapsed,
+                "max_seconds": elapsed,
+                "updated_at": datetime.utcnow(),
+            }
+            stmt = sqlite_insert(ProcessingAnalyticsBucket).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    ProcessingAnalyticsBucket.operation,
+                    ProcessingAnalyticsBucket.media_type,
+                    ProcessingAnalyticsBucket.size_bucket,
+                    ProcessingAnalyticsBucket.duration_bucket,
+                    ProcessingAnalyticsBucket.hardware_key,
+                ],
+                set_={
+                    "sample_count": ProcessingAnalyticsBucket.sample_count + 1,
+                    "total_seconds": ProcessingAnalyticsBucket.total_seconds + elapsed,
+                    "min_seconds": func.min(stmt.excluded.min_seconds, ProcessingAnalyticsBucket.min_seconds),
+                    "max_seconds": func.max(stmt.excluded.max_seconds, ProcessingAnalyticsBucket.max_seconds),
+                    "updated_at": datetime.utcnow(),
+                },
+            )
+            db.execute(stmt)
+    except Exception:
+        # A broken optional telemetry write is deliberately isolated from processing.
         return
-
-    media_kind = str(media_type or "unknown").lower()[:20]
-    duration_bucket = (
-        media_duration_bucket(media_duration_seconds)
-        if media_kind in {"audio", "video"} else "not_applicable"
-    )
-    values = {
-        "operation": str(operation)[:48],
-        "media_type": media_kind,
-        "size_bucket": file_size_bucket(size_bytes),
-        "duration_bucket": duration_bucket,
-        "hardware_key": (settings_row.hardware_key or "local") if settings_row.collect_hardware else "local",
-        "sample_count": 1,
-        "total_seconds": elapsed,
-        "min_seconds": elapsed,
-        "max_seconds": elapsed,
-        "updated_at": datetime.utcnow(),
-    }
-    stmt = sqlite_insert(ProcessingAnalyticsBucket).values(**values)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[
-            ProcessingAnalyticsBucket.operation,
-            ProcessingAnalyticsBucket.media_type,
-            ProcessingAnalyticsBucket.size_bucket,
-            ProcessingAnalyticsBucket.duration_bucket,
-            ProcessingAnalyticsBucket.hardware_key,
-        ],
-        set_={
-            "sample_count": ProcessingAnalyticsBucket.sample_count + 1,
-            "total_seconds": ProcessingAnalyticsBucket.total_seconds + elapsed,
-            "min_seconds": func.min(stmt.excluded.min_seconds, ProcessingAnalyticsBucket.min_seconds),
-            "max_seconds": func.max(stmt.excluded.max_seconds, ProcessingAnalyticsBucket.max_seconds),
-            "updated_at": datetime.utcnow(),
-        },
-    )
-    db.execute(stmt)
-
 
 def record_operation(
     operation: str,
