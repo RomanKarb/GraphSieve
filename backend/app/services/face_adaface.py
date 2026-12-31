@@ -37,6 +37,7 @@ ADA_MODEL = {
 _lock = threading.RLock()
 _model = None
 _device = None
+_torch_runtime_checked = False
 _verified_signature = None
 _model_status = {
     "status": "missing", "progress": 0, "phase": "not_started",
@@ -144,6 +145,40 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
             raise
 
 
+def _ensure_torch_runtime():
+    """Use GraphSieve's managed PyTorch installer before importing torch in this process.
+
+    The manager selects a verified CUDA 12.6 build when a compatible NVIDIA device
+    exists and otherwise installs/keeps its CPU build. It performs its probes in a
+    subprocess, so the active backend has not imported torch before a wheel upgrade.
+    """
+    global _torch_runtime_checked
+    with _lock:
+        try:
+            if not _torch_runtime_checked and os.environ.get("CI", "").lower() not in {"1", "true", "yes"}:
+                from app.services.modules import module_registry
+                try:
+                    module_registry.install(
+                        "pytorch_cuda",
+                        log=lambda line: logger.info("PyTorch runtime manager: %s", line),
+                    )
+                except Exception as exc:
+                    # An in-progress module installation or a package-manager outage
+                    # must not suppress a working existing CPU/CUDA installation.
+                    logger.warning("Managed PyTorch setup did not complete; checking existing runtime: %s", exc)
+            try:
+                import torch
+            except ImportError as exc:
+                raise RuntimeError(
+                    "PyTorch не установлен. Менеджер GraphSieve не смог подготовить "
+                    "CUDA/CPU backend; проверь раздел «Настройки → Модули → PyTorch GPU backend»."
+                ) from exc
+            _torch_runtime_checked = True
+            return torch
+        except Exception:
+            raise
+
+
 def _build_ir101():
     """AdaFace's IR-101 backbone, keeping the official checkpoint key layout."""
     import torch
@@ -199,7 +234,7 @@ def _build_ir101():
 
 def _load_runtime():
     global _model, _device
-    import torch
+    torch = _ensure_torch_runtime()
 
     with _lock:
         if _model is not None:
@@ -262,10 +297,10 @@ def _normalize_embedding(values: np.ndarray) -> np.ndarray:
 def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarray], batch_size: int | None = None) -> list[np.ndarray]:
     """Embed aligned BGR 112x112 crops with flip TTA and L2-normalized 512D output."""
     import cv2
-    import torch
 
     if not crops:
         return []
+    torch = _ensure_torch_runtime()
     model, device = _load_runtime()
     if batch_size is None:
         batch_size = 32 if device.type == "cuda" else 8
