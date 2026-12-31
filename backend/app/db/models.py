@@ -431,3 +431,41 @@ class KnowledgeGraphBuildState(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AnalyticsSettings(Base):
+    """Single local opt-in policy for anonymous processing-performance aggregates."""
+    __tablename__ = "analytics_settings"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    collect_performance: Mapped[bool] = mapped_column(Boolean, default=True)
+    collect_hardware: Mapped[bool] = mapped_column(Boolean, default=True)
+    upload_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    hardware_profile: Mapped[str] = mapped_column(Text, default="{}")
+    hardware_key: Mapped[str] = mapped_column(String(64), default="local")
+    hardware_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ProcessingAnalyticsBucket(Base):
+    """Aggregated timings only; deliberately no per-file IDs, paths, names or hashes."""
+    __tablename__ = "processing_analytics_buckets"
+    __table_args__ = (
+        UniqueConstraint(
+            "operation", "media_type", "size_bucket", "duration_bucket", "hardware_key",
+            name="uq_processing_analytics_bucket",
+        ),
+        Index("ix_processing_analytics_operation", "operation", "media_type"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operation: Mapped[str] = mapped_column(String(48), index=True)
+    media_type: Mapped[str] = mapped_column(String(20), default="unknown")
+    size_bucket: Mapped[str] = mapped_column(String(32), default="unknown")
+    duration_bucket: Mapped[str] = mapped_column(String(32), default="not_applicable")
+    hardware_key: Mapped[str] = mapped_column(String(64), default="local")
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    min_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    max_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
