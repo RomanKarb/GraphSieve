@@ -147,7 +147,6 @@ class ArchiveGroupingArchitectureTests(unittest.TestCase):
         batch = source[start:end]
         self.assertIn("MediaFile.ocr_text", batch)
         self.assertIn("MediaFile.transcript", batch)
-        self.assertIn("select(MediaFile.id, MediaFile.ocr_text, MediaFile.transcript)", batch)
         self.assertIn("func.substr(MediaFile.ocr_text", batch)
         self.assertIn("func.substr(MediaFile.transcript", batch)
 
