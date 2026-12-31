@@ -3450,9 +3450,24 @@ def restart_catalog_from_stage(
 
     if stage_index == 8:
         scope_filter = catalog_path_filter(db, catalog_id)
+        latest_restart_jobs = (
+            select(
+                Job.file_id.label("file_id"),
+                func.max(Job.id).label("job_id"),
+            )
+            .group_by(Job.file_id)
+            .subquery()
+        )
         completed_stage7_file_ids = (
             select(ProcessingStageRecord.file_id)
             .join(Job, ProcessingStageRecord.job_id == Job.id)
+            .join(
+                latest_restart_jobs,
+                and_(
+                    latest_restart_jobs.c.job_id == Job.id,
+                    latest_restart_jobs.c.file_id == Job.file_id,
+                ),
+            )
             .where(
                 Job.status == "completed",
                 ProcessingStageRecord.stage_index == 7,
