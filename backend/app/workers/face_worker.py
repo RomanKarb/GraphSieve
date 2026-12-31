@@ -255,8 +255,9 @@ class FaceWorker:
         if not ids:
             return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
         scan_states = {}
-        detected = 0
-        region_errors = 0
+        detected_file_ids = set()
+        error_file_ids = set()
+        detected_regions = 0
         with SessionLocal() as db:
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
@@ -264,29 +265,41 @@ class FaceWorker:
                     select(FaceScanJob.file_id, FaceScanJob.status).where(FaceScanJob.file_id.in_(batch))
                 ).all():
                     scan_states[int(file_id)] = str(status or "")
-                detected += int(db.scalar(
+                detected_file_ids.update(int(value) for value in db.scalars(
+                    select(FaceRegion.file_id).where(
+                        FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
+                    ).distinct()
+                ).all())
+                error_file_ids.update(int(value) for value in db.scalars(
+                    select(FaceRegion.file_id).where(
+                        FaceRegion.file_id.in_(batch), FaceRegion.status == "error"
+                    ).distinct()
+                ).all())
+                detected_regions += int(db.scalar(
                     select(func.count(FaceRegion.id)).where(
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
                     )
                 ) or 0)
-                region_errors += int(db.scalar(
-                    select(func.count(FaceRegion.id)).where(
-                        FaceRegion.file_id.in_(batch), FaceRegion.status == "error"
-                    )
-                ) or 0)
-        missing = len(ids) - len(scan_states)
-        pending = missing + sum(state == "pending" for state in scan_states.values()) + detected
-        processing = sum(state == "processing" for state in scan_states.values())
-        scan_errors = sum(state == "error" for state in scan_states.values())
-        completed = sum(state == "completed" for state in scan_states.values())
-        errors = scan_errors + region_errors
+
+        processing_ids = {file_id for file_id, state in scan_states.items() if state == "processing"}
+        scan_error_ids = {file_id for file_id, state in scan_states.items() if state == "error"}
+        scan_pending_ids = {file_id for file_id, state in scan_states.items() if state == "pending"}
+        scan_completed_ids = {file_id for file_id, state in scan_states.items() if state == "completed"}
+        missing_ids = set(ids) - set(scan_states)
+        errors_ids = scan_error_ids | error_file_ids
+        pending_ids = (
+            missing_ids
+            | scan_pending_ids
+            | (detected_file_ids - processing_ids - errors_ids)
+        ) - errors_ids
+        completed_ids = scan_completed_ids - detected_file_ids - errors_ids
         return {
             "total": len(ids),
-            "completed": max(0, len(ids) - pending - processing - errors),
-            "pending": pending,
-            "processing": processing,
-            "errors": errors,
-            "detected": detected,
+            "completed": len(completed_ids),
+            "pending": len(pending_ids),
+            "processing": len(processing_ids),
+            "errors": len(errors_ids),
+            "detected": detected_regions,
         }
 
     def enqueue_all(self, db) -> int:
