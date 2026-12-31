@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from sqlalchemy import func, select
+from sqlalchemy import func, select, or_
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
@@ -42,6 +42,18 @@ def _profile_count(db, profile_id: int) -> tuple[int, int]:
         .where(FaceRegion.profile_id == profile_id, FaceRegion.status == "clustered")
     ).one()
     return int(row[0] or 0), int(row[1] or 0)
+
+
+def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
+    """Decode and normalize a persisted FaceProfile centroid for cosine matching."""
+    vector = feature_from_blob(profile.centroid)
+    if vector is None:
+        return None
+    values = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if values.size == 0:
+        return None
+    norm = float(np.linalg.norm(values))
+    return (values / norm).astype(np.float32) if norm > 1e-12 else None
 
 
 def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
@@ -181,7 +193,17 @@ class FaceWorker:
                 for state, count in db.execute(
                     select(FaceScanJob.status, func.count(FaceScanJob.id))
                     .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
-                    .where(MediaFile.stage == "face_detection")
+                    .where(
+                        or_(
+                            MediaFile.stage == "face_detection",
+                            FaceScanJob.file_id.in_(
+                                select(ProcessingStageRecord.file_id).where(
+                                    ProcessingStageRecord.stage_index == 8,
+                                    ProcessingStageRecord.status == "completed",
+                                )
+                            ),
+                        )
+                    )
                     .group_by(FaceScanJob.status)
                 ).all()
             }
