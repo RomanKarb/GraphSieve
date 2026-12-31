@@ -316,23 +316,22 @@ class ProcessingPipelineMixin:
                 )
                 return self._catalog_stage_barrier(db, catalog_id)
 
-            if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
-                exhausted = [
-                    {"job_id": int(job.id), "file_id": int(job.file_id),
-                     "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
-                     "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
-                     "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
-                    for job, record in candidates
-                ]
-                return {
-                    "blocked": True,
-                    "stage_index": failed_stage,
-                    "queued_ids": [],
-                    "processing_ids": [],
-                    "stage_by_job": stages,
-                    "failed_files": exhausted,
-                    "stage_label": f"Этап {failed_stage}/7 заблокирован: {len(exhausted)} файл(ов) не прошли 3 попытки",
-                }
+            exhausted = [
+                {"job_id": int(job.id), "file_id": int(job.file_id),
+                 "name": (db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                 "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                 "error": str(record.message if record is not None else job.error or "Ошибка этапа")[:1200]}
+                for job, record in candidates
+            ]
+            return {
+                "blocked": True,
+                "stage_index": failed_stage,
+                "queued_ids": [],
+                "processing_ids": [],
+                "stage_by_job": stages,
+                "failed_files": exhausted,
+                "stage_label": f"Этап {failed_stage}/7: {len(exhausted)} файл(ов) исчерпали 3 попытки; запускаю recovery guard",
+            }
 
         if not jobs:
             return None
