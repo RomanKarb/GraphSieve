@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading
 import httpx
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -34,6 +34,7 @@ from app.services.processing_scope import processing_scope, catalog_path_filter,
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 logger=logging.getLogger(__name__)
+_frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
 
 
@@ -679,12 +680,12 @@ def save_recovery_settings(payload: dict):
 @router.get('/system/logs', dependencies=[Depends(require_admin)])
 def get_system_logs(
     source: str = "all",
-    level: str = "all",
+    level: str = "problems",
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
     allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
-    allowed_levels = {"all", "critical", "error", "warning", "info", "debug", "crash"}
+    allowed_levels = {"all", "problems", "critical", "crash", "error", "warning", "event", "info", "debug"}
     if source not in allowed_sources or level not in allowed_levels:
         raise HTTPException(400, "Неизвестный фильтр журнала.")
     paths = {
@@ -701,6 +702,7 @@ def get_system_logs(
         "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "SEGFAULT", "EXITED UNEXPECTEDLY", "CHILD PROCESS EXITED"),
         "error": ("ERROR", "EXCEPTION", "TRACEBACK", "FAILED", "FAILURE"),
         "warning": ("WARNING", "WARN"),
+        "event": ("[SYSTEM_EVENT]", "SYSTEM_EVENT", "SYSTEM EVENT:"),
         "debug": ("DEBUG",),
     }
     for name, path in selected.items():
@@ -717,7 +719,12 @@ def get_system_logs(
             for line in lines:
                 upper = line.upper()
                 detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
-                if level == "all" or detected == level:
+                include = (
+                    level == "all"
+                    or detected == level
+                    or (level == "problems" and detected in {"critical", "crash", "error", "warning", "event"})
+                )
+                if include:
                     rows.append({"source": name, "level": detected, "message": line})
     # The API returns newest entries first so the client can request older pages by offset.
     rows.reverse()
@@ -733,6 +740,37 @@ def get_system_logs(
         "sources": {name: str(path) for name, path in paths.items()},
         "updated_at": time.time(),
     }
+
+
+@router.post('/system/logs/frontend')
+def ingest_frontend_log(payload: dict):
+    """Persist browser warnings/errors in frontend.log without accepting arbitrary log levels."""
+    level = str(payload.get("level") or "error").strip().lower()
+    if level not in {"warning", "error", "critical", "crash"}:
+        raise HTTPException(400, "Frontend-журнал принимает только предупреждения, ошибки и вылеты.")
+    event_type = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(payload.get("event") or "browser").strip())[:48]
+    raw_message = str(payload.get("message") or "Пустое сообщение frontend")[:9000]
+    raw_stack = str(payload.get("stack") or "")[:12000]
+    message = raw_message + (("\\n" + raw_stack) if raw_stack else "")
+    # Never persist common credential-like values or URL query parameters from browser errors.
+    message = re.sub(
+        r"(?i)(authorization|access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key)\\s*[:=]\\s*[^\\s,;]+",
+        r"\\1=[REDACTED]",
+        message,
+    )
+    message = re.sub(r"(https?://[^\\s?]+)\\?[^\\s]+", r"\\1?[REDACTED]", message)
+    line = f"{datetime.utcnow().isoformat(timespec='seconds')}Z {level.upper()} frontend.browser.{event_type}: {message}\\n"
+    try:
+        log_path = _service_dir() / "frontend.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with _frontend_log_lock:
+            with log_path.open("a", encoding="utf-8", errors="replace") as stream:
+                stream.write(line)
+                stream.flush()
+    except Exception as exc:
+        logger.exception("Could not append browser diagnostic to frontend.log")
+        raise HTTPException(500, "Не удалось записать frontend-событие в журнал.") from exc
+    return {"logged": True, "source": "frontend", "level": level}
 
 
 def _update_preferences_path() -> Path:
