@@ -284,9 +284,13 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
             )
         snapshot = payload.get("snapshot")
         if not isinstance(snapshot, dict) or not snapshot.get("backup_dir"):
-            raise RuntimeError("В update-handoff.json отсутствуют данные резервного снимка.")
+            raise RuntimeError(f"В {handoff_file.name} отсутствуют данные резервного снимка.")
         backup_dir = Path(snapshot["backup_dir"]).resolve()
-        attempted_version = str(payload.get("version") or "unknown")
+        recovery = payload.get("recovery") if isinstance(payload.get("recovery"), dict) else {}
+        is_server_rollback = payload.get("operation") == "restore_last_good"
+        attempted_version = str(
+            recovery.get("attempted_version") or payload.get("version") or "unknown"
+        ) if is_server_rollback else str(payload.get("version") or "unknown")
         attempt_id = str(payload.get("attempt_id") or "")
     else:
         backup_dir = _discover_failed_rollback_backup(root, service_dir, log)
@@ -333,7 +337,11 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         (service_dir / name).unlink(missing_ok=True)
 
     snapshot_previous_version = str(snapshot.get("previous_version") or installed_version)
-    snapshot_server_version = str(snapshot.get("server_version") or "")
+    snapshot_server_version = str(
+        recovery.get("server_version") if is_server_rollback and recovery.get("server_version")
+        else payload.get("server_version") if is_server_rollback and payload.get("server_version")
+        else snapshot.get("server_version") or ""
+    ) if handoff_file.is_file() else str(snapshot.get("server_version") or "")
     write_update_result(service_dir, {
         "status": "rolled_back",
         "version": attempted_version,
@@ -343,7 +351,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         "server_version": snapshot_server_version,
         "attempt_id": attempt_id,
         "rollback_completed": True,
-        "message": f"После прерванного обновления восстановлена рабочая версия {installed_version}. База данных, каталоги и оригиналы медиа не изменялись.",
+        "message": f"После прерванной операции восстановлена рабочая версия {installed_version}. База данных, каталоги и оригиналы медиа не изменялись.",
         "completed_at": completed_at,
     }, log)
     update_state_path = service_dir / "update-state.json"
