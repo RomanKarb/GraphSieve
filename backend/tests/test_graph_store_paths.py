@@ -15,6 +15,21 @@ class _EmptyResult:
         return False
 
 
+class _RowsResult:
+    def __init__(self, rows):
+        self.rows = iter(rows)
+
+    def has_next(self):
+        if not hasattr(self, "_next"):
+            self._next = next(self.rows, None)
+        return self._next is not None
+
+    def get_next(self):
+        value = self._next
+        del self._next
+        return value
+
+
 class _FakeConnection:
     def __init__(self, database):
         self.database = database
@@ -258,6 +273,43 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
         self.assertEqual(statements.count("COMMIT"), 3)
         self.assertEqual(sum("BELONGS_TO_ALBUM" in statement for statement in statements), 600)
         self.assertEqual(sum("IN_GROUP" in statement for statement in statements), 600)
+
+    def test_stale_album_edge_deletions_are_bounded_to_500_pairs(self):
+        class PaginatedConnection(_FakeConnection):
+            def __init__(self, database):
+                super().__init__(database)
+                self.remaining = {"IN_GROUP": 600, "BELONGS_TO_ALBUM": 600}
+                self.deleted_batch_lengths = []
+
+            def execute(self, statement, parameters=None):
+                self.statements.append((statement, parameters))
+                if "RETURN m.id, n.id LIMIT" in statement:
+                    relation = "BELONGS_TO_ALBUM" if "BELONGS_TO_ALBUM" in statement else "IN_GROUP"
+                    count = min(500, self.remaining[relation])
+                    start = 600 - self.remaining[relation]
+                    self.remaining[relation] -= count
+                    return _RowsResult([
+                        (str(start + index), "album-1")
+                        for index in range(count)
+                    ])
+                if statement.startswith("UNWIND $items AS item"):
+                    self.deleted_batch_lengths.append(len((parameters or {}).get("items") or []))
+                return _EmptyResult()
+
+        graph = GraphStore()
+        connection = PaginatedConnection(None)
+        graph.conn = connection
+
+        deleted_nodes = graph.delete_group_links_batch(["album-1"], batch_size=500)
+
+        statements = [statement for statement, _parameters in connection.statements]
+        self.assertEqual(deleted_nodes, 1)
+        self.assertEqual(connection.deleted_batch_lengths, [500, 100, 500, 100])
+        self.assertTrue(all(size <= 500 for size in connection.deleted_batch_lengths))
+        self.assertEqual(statements.count("BEGIN TRANSACTION"), 5)
+        self.assertEqual(statements.count("COMMIT"), 5)
+        self.assertTrue(any("DELETE g" in statement for statement in statements))
+        self.assertTrue(any("DELETE a" in statement for statement in statements))
 
     def test_write_conflict_stops_after_three_attempts(self):
         class AlwaysConflictingConnection(_FakeConnection):
