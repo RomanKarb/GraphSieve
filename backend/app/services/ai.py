@@ -1314,6 +1314,11 @@ class OllamaService:
                     (parse_quality not in {"partial", "regex", "empty"} and last_done_reason != "length")
                     or is_retry
                 ):
+                    result["_raw_response"] = ensure_str(last_raw, max_length=20000)
+                    result["_analysis_error"] = (
+                        "Vision вернула только частичный/восстановленный ответ."
+                        if parse_quality in {"partial", "regex", "empty"} else ""
+                    )
                     return result
 
                 if not meaningful:
@@ -1597,11 +1602,14 @@ class OllamaService:
             stream_context=stream_context,
         )
         result = self.parse_json(raw, strict=False)
+        parse_quality = ensure_str(result.get("_parse_quality"), default="empty")
+        if parse_quality not in {"complete", "repaired", "regex"}:
+            raise ValueError(f"Chat-модель не вернула восстанавливаемый JSON (quality={parse_quality}).")
         description = ensure_str(result.get("description"), fallback_description, max_length=12000)
         if not description:
             raise ValueError("Chat-модель не восстановила description.")
         result["description"] = description
-        result["_parse_quality"] = ensure_str(result.get("_parse_quality"), default="partial")
+        result["_parse_quality"] = parse_quality
         result["_recovered_by_chat"] = True
         return normalize_llm_payload(result, fallback_description=fallback_description)
     async def embed(self, text: str, model: str | None = None):
