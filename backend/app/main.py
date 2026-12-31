@@ -16,6 +16,8 @@ from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
 from app.api.routes import router, _service_dir
 from app.api.knowledge_graph import router as knowledge_graph_router
+from app.api.mcp_routes import router as mcp_router
+from app.mcp_server import sse_app as mcp_sse_app, streamable_http_app as mcp_streamable_http_app
 from app.security.auth import auth_router, token_from_request, _resolve_token_user, decode_access_token
 from app.workers.processor import processor
 from app.core.config import settings, resolve_data_path
@@ -170,6 +172,12 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(router)
 app.include_router(knowledge_graph_router)
+app.include_router(mcp_router)
+
+# FastMCP owns both transport protocols and their session lifecycle. HTTP transports
+# are localhost-only; remote agents should use the explicitly configured stdio mode.
+app.mount('/mcp/streamable', mcp_streamable_http_app())
+app.mount('/mcp', mcp_sse_app())
 
 
 @app.middleware('http')
