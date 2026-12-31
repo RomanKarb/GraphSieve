@@ -287,7 +287,7 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
         self.assertIn("media_fields={", graph_block)
         self.assertIn("group_links=group_links", graph_block)
         self.assertIn("multimodal_fields={", graph_block)
-        self.assertIn("transcript_segments=transcript_segments", graph_block)
+        self.assertIn('"transcript_segments": transcript_segments', graph_block)
         self.assertNotIn("with self.graph.transaction():", graph_block)
 
 
