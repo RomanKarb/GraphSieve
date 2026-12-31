@@ -16,7 +16,7 @@ from app.db.database import Base, engine, SessionLocal
 from app.db import models
 from app.db.models import User, AuthSession, FaceScanJob
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
-from app.api.routes import router, _service_dir
+from app.api.routes import router, _service_dir, _write_update_result, _UPDATE_APPLY_LOCK
 from app.api.knowledge_graph import router as knowledge_graph_router
 from app.api.mcp_routes import router as mcp_router
 from app.mcp_server import mcp as mcp_instance, sse_app as mcp_sse_app, streamable_http_app as mcp_streamable_http_app
@@ -425,10 +425,41 @@ async def _update_monitor():
                         if current_preferences["enabled"] and current_preferences["mode"] == "auto":
                             service_dir = Path(os.environ.get("ROSH_SERVICE_DIR", PROJECT_ROOT / ".runtime" / "service"))
                             service_dir.mkdir(parents=True, exist_ok=True)
-                            (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-                            (service_dir / "update.request").write_text("requested\\n", encoding="ascii")
-                            scheduled_version = latest
-                            await hub.publish({"type": "update.installing", "version": latest})
+                            async with _UPDATE_APPLY_LOCK:
+                                request_marker = service_dir / "update.request"
+                                if not request_marker.exists():
+                                    attempt_id = f"{latest}-{time.time_ns()}"
+                                    _write_update_result({
+                                        "status": "installing",
+                                        "version": latest,
+                                        "attempt_id": attempt_id,
+                                        "started_at": time.time(),
+                                        "message": "Автоматическое обновление принято к установке.",
+                                    })
+                                    await hub.publish({
+                                        "type": "update.installing",
+                                        "version": latest,
+                                        "release_notes": str(manifest.get("release_notes") or ""),
+                                        "attempt_id": attempt_id,
+                                        "retain_key": "system.update.lifecycle",
+                                    })
+                                    manifest_path = service_dir / "update.json"
+                                    temporary_manifest = service_dir / "update.json.tmp"
+                                    temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                                    temporary_manifest.replace(manifest_path)
+                                    try:
+                                        with request_marker.open("x", encoding="ascii") as marker:
+                                            marker.write("requested\\n")
+                                    except FileExistsError:
+                                        _write_update_result({
+                                            "status": "failed",
+                                            "version": latest,
+                                            "attempt_id": attempt_id,
+                                            "message": "Обновление уже было запрошено другим процессом.",
+                                            "completed_at": time.time(),
+                                        })
+                                        raise
+                                    scheduled_version = latest
                     elif preferences["mode"] == "ask" and latest != notified_version:
                         notified_version = latest
                         await hub.publish({"type": "update.available", "version": latest,

@@ -172,7 +172,7 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
         freeze_file = Path(snapshot.get("python_freeze_file") or (backup_dir / "python-freeze.txt"))
         if not freeze_file.is_file():
             raise FileNotFoundError("pre-update Python package snapshot is missing during rollback")
-        run_hidden([str(python), "-m", "pip", "install", "-r", str(freeze_file)], root / "backend", log, timeout=3600)
+        run_hidden([str(python), "-m", "pip", "install", "--no-deps", "-r", str(freeze_file)], root / "backend", log, timeout=3600)
     if snapshot.get("frontend_dependencies_touched"):
         npm = os.environ.get("ROSH_NPM_EXE") or shutil.which("npm.cmd") or shutil.which("npm")
         if not npm or not (root / "frontend" / "package.json").is_file():
@@ -266,6 +266,7 @@ def main() -> int:
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
         update_context = bool(not args.legacy_bootstrap and handoff_file is not None)
         version = "unknown"
+        attempt_id = ""
         try:
             if args.legacy_bootstrap:
                 if args.old_manager_pid is None:
@@ -276,6 +277,7 @@ def main() -> int:
             payload = json.loads(handoff_file.read_text(encoding="utf-8"))
             snapshot = payload["snapshot"]
             version = str(payload.get("version") or "unknown")
+            attempt_id = str(payload.get("attempt_id") or "")
             old_pid = int(payload["old_manager_pid"])
             expected_handoff = (service_dir / "update-handoff.json").resolve()
             if handoff_file != expected_handoff:
@@ -305,6 +307,7 @@ def main() -> int:
                 write_update_result(service_dir, {
                     "status": "completed",
                     "version": version,
+                    "attempt_id": attempt_id,
                     "message": "Система GraphSieve успешно обновлена.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
@@ -324,6 +327,7 @@ def main() -> int:
                 write_update_result(service_dir, {
                     "status": "rolled_back",
                     "version": version,
+                    "attempt_id": attempt_id,
                     "message": "Новую версию не удалось запустить. Восстановлена предыдущая версия GraphSieve.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
@@ -337,6 +341,7 @@ def main() -> int:
                 write_update_result(service_dir, {
                     "status": "failed",
                     "version": version,
+                    "attempt_id": attempt_id,
                     "message": str(exc)[:1000],
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Regression tests for stale and duplicate GraphSieve update manifests."""
+import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
@@ -97,8 +98,11 @@ class ApplyUpdateGuardTests(unittest.TestCase):
             patch.object(routes, "_project_root", return_value=root),
             patch.object(routes, "_service_dir", return_value=service),
             patch("urllib.request.urlopen", return_value=_ManifestResponse(manifest)),
+            patch("app.services.realtime.hub.publish", new_callable=AsyncMock) as publish,
+            patch.object(routes.processor, "stop"),
         ):
-            return routes.apply_available_update(), service
+            result = asyncio.run(routes.apply_available_update())
+            return result, service, publish
 
     def test_cannot_install_the_version_already_installed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,6 +110,7 @@ class ApplyUpdateGuardTests(unittest.TestCase):
                 self._apply(tmp, {"version": "0.14.21", "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"})
             self.assertEqual(caught.exception.status_code, 409)
             self.assertFalse((Path(tmp) / "service" / "update.request").exists())
+            self.assertFalse((Path(tmp) / "service" / "update-result.json").exists())
 
     def test_duplicate_update_request_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,6 +121,25 @@ class ApplyUpdateGuardTests(unittest.TestCase):
                 self._apply(tmp, {"version": "0.14.22", "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"})
             self.assertEqual(caught.exception.status_code, 409)
             self.assertEqual((service / "update.request").read_text(encoding="ascii"), "requested\n")
+
+
+    def test_manual_update_persists_installing_marker_and_broadcasts_before_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, service, publish = self._apply(tmp, {
+                "version": "0.14.22",
+                "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
+                "release_notes": "Update lifecycle regression",
+            })
+            marker = json.loads((service / "update-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(marker["status"], "installing")
+            self.assertEqual(marker["version"], "0.14.22")
+            self.assertEqual(marker["attempt_id"], result["attempt_id"])
+            publish.assert_awaited_once()
+            event = publish.await_args.args[0]
+            self.assertEqual(event["type"], "update.installing")
+            self.assertEqual(event["attempt_id"], result["attempt_id"])
+            self.assertEqual(event["retain_key"], "system.update.lifecycle")
+            self.assertTrue((service / "update.request").exists())
 
 
 if __name__ == "__main__":

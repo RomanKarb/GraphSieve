@@ -69,53 +69,46 @@ function AppShell(){
   useEffect(()=>{const handler=(event:any)=>{setDialog(event.detail);setDialogValue('')};window.addEventListener('rosh:dialog-request',handler);return()=>window.removeEventListener('rosh:dialog-request',handler)},[]);
   const showUpdateCompleted=(lastUpdate:any)=>{
     if(!lastUpdate||lastUpdate.status!=='completed')return;
-    const key='graphsieve:update-complete:'+String(lastUpdate.version||'unknown')+':'+String(lastUpdate.completed_at||'');
+    const activeAttempt=updateFlowRef.current.attemptId;
+    if(activeAttempt&&lastUpdate.attempt_id&&activeAttempt!==lastUpdate.attempt_id)return;
+    const key='graphsieve:update-complete:'+String(lastUpdate.attempt_id||lastUpdate.version||'unknown')+':'+String(lastUpdate.completed_at||'');
     try{
       if(window.sessionStorage.getItem(key)==='shown'){
-        const idle={status:'idle',version:'',message:''};
+        const idle={status:'idle',version:'',message:'',attemptId:''};
         setUpdateFlow(idle);updateFlowRef.current=idle;
         return;
       }
       window.sessionStorage.setItem(key,'shown');
     }catch{}
-    const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.'};
+    const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.',attemptId:lastUpdate.attempt_id||activeAttempt||''};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     if(updateReloadTimerRef.current!==undefined)window.clearTimeout(updateReloadTimerRef.current);
-    updateReloadTimerRef.current=window.setTimeout(()=>window.location.reload(),3000);
+    updateReloadTimerRef.current=window.setTimeout(()=>{
+      const target=new URL(window.location.href);
+      target.searchParams.set('gs-updated',String(Date.now()));
+      window.location.replace(target.toString());
+    },2500);
   };
   const showUpdateFailure=(lastUpdate:any)=>{
-    const next={status:'failed',version:lastUpdate?.version||updateFlowRef.current.version||'',message:lastUpdate?.message||'Обновление не завершилось. Предыдущая версия восстановлена.'};
+    const activeAttempt=updateFlowRef.current.attemptId;
+    if(activeAttempt&&lastUpdate?.attempt_id&&activeAttempt!==lastUpdate.attempt_id)return;
+    const next={status:'failed',version:lastUpdate?.version||updateFlowRef.current.version||'',message:lastUpdate?.message||'Обновление не завершилось. Предыдущая версия восстановлена.',attemptId:lastUpdate?.attempt_id||activeAttempt||''};
     setUpdateFlow(next);updateFlowRef.current=next;
-  };
-  const verifyUpdateAfterReconnect=async()=>{
-    if(updateVerificationRef.current)return;
-    updateVerificationRef.current=true;
-    try{
-      for(let attempt=0;attempt<60;attempt++){
-        if(updateFlowRef.current.status!=='installing')return;
-        try{
-          const value=await api.updateSettings();
-          const result=value?.last_update;
-          if(result?.status==='completed'){showUpdateCompleted(result);return;}
-          if(result?.status==='rolled_back'||result?.status==='failed'){showUpdateFailure(result);return;}
-        }catch{}
-        await new Promise(resolve=>window.setTimeout(resolve,750));
-      }
-      showUpdateFailure({version:updateFlowRef.current.version,message:'WebSocket восстановлен, но подтверждение завершения обновления не получено. Проверь .runtime\\service\\service.log.'});
-    }finally{updateVerificationRef.current=false;}
   };
   useEffect(()=>{
     const handler=(event:any)=>{
       const value=event.detail||null;
-      setUpdateNotice(value);
       if(value?.type==='update.installing'){
-        const next={status:'installing',version:value.version||'',message:value.release_notes||''};
-        setUpdateFlow(next);updateFlowRef.current=next;
+        if(!user||!['owner','admin'].includes(user.role))return;
+        const next={status:'installing',version:value.version||'',message:'Установка обновления. Проверяю запуск служб…',attemptId:value.attempt_id||''};
+        setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+        return;
       }
+      setUpdateNotice(value);
     };
     window.addEventListener('rosh:update-event',handler);
     return()=>window.removeEventListener('rosh:update-event',handler);
-  },[]);
+  },[user?.role]);
   useEffect(()=>{let timer:number|undefined;const handler=(event:any)=>{const value=event.detail||null;if(value.state==='complete'&&value.updated_at&&Date.now()/1000-value.updated_at>12){setInitNotice(null);return}setInitNotice(value);window.clearTimeout(timer);if(value.state==='complete')timer=window.setTimeout(()=>setInitNotice(null),8000)};window.addEventListener('rosh:system-initialization',handler);return()=>{window.clearTimeout(timer);window.removeEventListener('rosh:system-initialization',handler)}},[]);
   useEffect(()=>{
     if(!user)return;
@@ -164,28 +157,63 @@ function AppShell(){
     };
   },[user?.id]);
   useEffect(()=>{
-    if(!user)return;
+    if(!user||!['owner','admin'].includes(user.role))return;
+    let alive=true;
     api.updateSettings().then((value:any)=>{
+      if(!alive)return;
       if(value.available_update){
         window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}));
       }
       const last=value.last_update;
       const completedAt=last?.completed_at?Date.parse(last.completed_at):0;
-      if(last?.status==='completed'&&completedAt>0&&Date.now()-completedAt<180000)showUpdateCompleted(last);
-      else if(last?.status==='rolled_back'&&completedAt>0&&Date.now()-completedAt<180000)showUpdateFailure(last);
+      if(last?.status==='installing'){
+        const next={status:'installing',version:last.version||'',message:last.message||'Установка обновления. Ожидаю проверки служб…',attemptId:last.attempt_id||''};
+        setUpdateFlow(next);updateFlowRef.current=next;
+      }else if(last?.status==='completed'&&completedAt>0&&Date.now()-completedAt<180000&&String(value.current_version)===String(last.version)){
+        showUpdateCompleted(last);
+      }else if(last?.status==='rolled_back'||last?.status==='failed'){
+        if(completedAt===0||Date.now()-completedAt<180000)showUpdateFailure(last);
+      }
     }).catch(()=>{});
-  },[user]);
+    return()=>{alive=false};
+  },[user?.id,user?.role]);
+  useEffect(()=>{
+    if(!user||!['owner','admin'].includes(user.role)||updateFlow.status!=='installing')return;
+    let active=true;
+    let timer:number|undefined;
+    const poll=async()=>{
+      try{
+        const value=await api.updateSettings();
+        if(!active)return;
+        const result=value?.last_update;
+        const expectedAttempt=updateFlowRef.current.attemptId;
+        if(result?.attempt_id&&expectedAttempt&&result.attempt_id!==expectedAttempt){
+          // A result from a different update attempt must not dismiss this overlay.
+        }else if(result?.status==='completed'){
+          if(String(value.current_version)===String(result.version))showUpdateCompleted(result);
+          else showUpdateFailure({...result,message:'Проверка подтвердила запуск, но номер установленной версии не совпадает. Обновление не считается успешным.'});
+          return;
+        }else if(result?.status==='rolled_back'||result?.status==='failed'){
+          showUpdateFailure(result);
+          return;
+        }
+      }catch{}
+      if(active)timer=window.setTimeout(poll,1200);
+    };
+    void poll();
+    return()=>{active=false;if(timer!==undefined)window.clearTimeout(timer)};
+  },[user?.id,user?.role,updateFlow.status,updateFlow.attemptId]);
   const startUpdate=async(manifest:any=null)=>{
+    if(!user||!['owner','admin'].includes(user.role))return;
     const version=manifest?.version||updateNotice?.version||updateNotice?.available_update?.version||'';
-    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…'};
-    updateDisconnectedRef.current=false;
+    const next={status:'installing',version,message:'Останавливаю службы и устанавливаю обновление…',attemptId:''};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     try{
       const result=await api.applyUpdate();
-      const accepted={...next,version:result.version||version,message:'Обновление принято. Ожидаю завершения установки и восстановления WebSocket…'};
+      const accepted={...next,version:result.version||version,attemptId:result.attempt_id||'',message:'Обновление принято. Ожидаю завершения установки и проверки запуска…'};
       setUpdateFlow(accepted);updateFlowRef.current=accepted;
     }catch(e:any){
-      const failed={status:'failed',version,message:e.message||'Не удалось запустить обновление.'};
+      const failed={status:'failed',version,message:e.message||'Не удалось запустить обновление.',attemptId:''};
       setUpdateFlow(failed);updateFlowRef.current=failed;
     }
   };
@@ -264,13 +292,7 @@ function AppShell(){
 
       const live=new WebSocket(`${protocol}//${window.location.host}/ws/live?token=${encodeURIComponent(token)}`);
       liveSocket=live;
-      live.onopen=()=>{
-        reconnectDelay=1000;
-        if(updateFlowRef.current.status==='installing'&&updateDisconnectedRef.current){
-          updateDisconnectedRef.current=false;
-          void verifyUpdateAfterReconnect();
-        }
-      };
+      live.onopen=()=>{reconnectDelay=1000;};
       live.onmessage=e=>{
         if(currentGeneration!==generation)return;
         try{
@@ -291,7 +313,6 @@ function AppShell(){
       };
       live.onclose=()=>{
         if(disposed||currentGeneration!==generation)return;
-        if(updateFlowRef.current.status==='installing')updateDisconnectedRef.current=true;
         scheduleReconnect();
       };
       live.onerror=()=>{try{live.close()}catch{}};

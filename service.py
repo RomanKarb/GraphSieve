@@ -288,7 +288,7 @@ def restore_project_update(snapshot: dict, log) -> None:
             freeze_file = Path(snapshot.get("python_freeze_file") or (backup_dir / "python-freeze.txt"))
             if not freeze_file.is_file():
                 raise FileNotFoundError("pre-update Python package snapshot is missing")
-            _run_hidden([str(python), "-m", "pip", "install", "-r", str(freeze_file)],
+            _run_hidden([str(python), "-m", "pip", "install", "--no-deps", "-r", str(freeze_file)],
                         cwd=ROOT / "backend", log=log, timeout=3600)
         except Exception as exc:
             errors.append(f"restore Python dependencies: {exc!r}")
@@ -365,7 +365,7 @@ def safe_extract_zip(archive: zipfile.ZipFile, destination: Path, *, max_total_s
 
 
 
-def start_update_handoff(snapshot: dict, version: str, log) -> int:
+def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = "") -> int:
     """Start a tiny independent coordinator that relaunches the freshly updated supervisor."""
     script = ROOT / "scripts" / "update_handoff.py"
     if not script.is_file():
@@ -375,6 +375,7 @@ def start_update_handoff(snapshot: dict, version: str, log) -> int:
     handoff_file = SERVICE_DIR / "update-handoff.json"
     write_json(handoff_file, {
         "version": version,
+        "attempt_id": attempt_id,
         "snapshot": snapshot,
         "old_manager_pid": os.getpid(),
         "created_at": utc_now(),
@@ -566,6 +567,7 @@ def serve() -> int:
     crash_restarts: list[float] = []
     update_snapshot: dict | None = None
     update_version: str | None = None
+    update_attempt_id: str = ""
     try:
         # Ollama is an independently managed local service. GraphSieve only connects to it.
 
@@ -609,8 +611,14 @@ def serve() -> int:
                     if update_snapshot is not None:
                         restore_project_update(update_snapshot, manager_log)
                         shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        write_json(SERVICE_DIR / "update-result.json", {
+                            "status": "rolled_back", "version": update_version or "unknown",
+                            "attempt_id": update_attempt_id, "message": str(startup_error)[:1000],
+                            "completed_at": utc_now(),
+                        })
                         update_snapshot = None
                         update_version = None
+                        update_attempt_id = ""
                         write_json(state_file, {"running": False, "update_error": startup_error,
                                                 "updated_at": utc_now(), "recovered_previous_version": True})
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] update rolled back; starting previous version\n")
@@ -633,14 +641,20 @@ def serve() -> int:
                     stop_child(children.get("frontend"), "frontend", manager_log)
                     stop_child(children.get("backend"), "backend", manager_log)
                     try:
-                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log)
+                        helper_pid = start_update_handoff(update_snapshot, update_version or "unknown", manager_log, update_attempt_id)
                     except Exception as handoff_error:
                         manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\n")
                         manager_log.flush()
                         restore_project_update(update_snapshot, manager_log)
                         shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        write_json(SERVICE_DIR / "update-result.json", {
+                            "status": "rolled_back", "version": update_version or "unknown",
+                            "attempt_id": update_attempt_id, "message": str(handoff_error)[:1000],
+                            "completed_at": utc_now(),
+                        })
                         update_snapshot = None
                         update_version = None
+                        update_attempt_id = ""
                         write_json(state_file, {"running": False, "error": f"Не удалось перезапустить обновлённый диспетчер: {handoff_error}", "updated_at": utc_now(), "recovered_previous_version": True})
                         continue
                     write_json(state_file, {"running": False, "updating": True, "update_version": update_version,
@@ -673,7 +687,11 @@ def serve() -> int:
                     if restart_file.exists() or update_file.exists():
                         should_update = update_file.exists()
                         if should_update:
-                            (SERVICE_DIR / "update-result.json").unlink(missing_ok=True)
+                            try:
+                                update_result = json.loads((SERVICE_DIR / "update-result.json").read_text(encoding="utf-8"))
+                                update_attempt_id = str(update_result.get("attempt_id") or "")
+                            except Exception:
+                                update_attempt_id = ""
                         manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
@@ -733,6 +751,7 @@ def serve() -> int:
                             write_json(SERVICE_DIR / "update-result.json", {
                                 "status": "failed",
                                 "version": update_version or "unknown",
+                                "attempt_id": update_attempt_id,
                                 "message": str(exc)[:1000],
                                 "completed_at": utc_now(),
                             })
@@ -771,8 +790,14 @@ def serve() -> int:
                     try:
                         restore_project_update(update_snapshot, manager_log)
                         shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        write_json(SERVICE_DIR / "update-result.json", {
+                            "status": "rolled_back", "version": update_version or "unknown",
+                            "attempt_id": update_attempt_id, "message": str(exc)[:1000],
+                            "completed_at": utc_now(),
+                        })
                         update_snapshot = None
                         update_version = None
+                        update_attempt_id = ""
                         write_json(state_file, {"running": False, "error": str(exc), "updated_at": utc_now(), "recovered_previous_version": True})
                         manager_log.write(f"[{utc_now()}] update startup exception rolled back; restarting previous version\n")
                         manager_log.flush()
