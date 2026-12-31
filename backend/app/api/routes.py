@@ -4758,10 +4758,17 @@ def _processing_stage_summary_impl(
             album_eta_scopes.append({"catalog_id": album_scope, "status": album_status, "seconds": 0.0})
             continue
 
-        album_file_count = max(
-            1,
-            int(album_state.last_media_count or 0) if album_state and int(album_state.last_media_count or 0) > 0 else total,
+        album_scope_filter = catalog_path_filter(db, album_scope)
+        album_count_query = select(func.count(MediaFile.id)).where(
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+            MediaFile.is_adult.is_(False),
         )
+        if album_scope_filter is not None:
+            album_count_query = album_count_query.where(album_scope_filter)
+        current_scope_file_count = int(db.scalar(album_count_query) or 0)
+        previous_scope_file_count = int(album_state.last_media_count or 0) if album_state else 0
+        album_file_count = max(current_scope_file_count, previous_scope_file_count)
         if album_file_count < 15:
             album_eta_scopes.append({
                 "catalog_id": album_scope,
