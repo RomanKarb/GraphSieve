@@ -824,6 +824,7 @@ class ProcessingPipelineMixin:
             thumbnail = media.thumbnail or ""
             ocr = media.ocr_text or ""
             audio_analysis_error = ""
+            transcription_error = ""
             try:
                 audio_features = json.loads(media.audio_features or "{}")
                 if not isinstance(audio_features, dict):
