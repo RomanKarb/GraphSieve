@@ -2418,28 +2418,43 @@ class ProcessingPipelineMixin:
                     raise RuntimeError("Коллекция эмбеддингов Qdrant ещё не создана.")
             except Exception as qdrant_error:
                 raise RuntimeError(f"Не удалось проверить коллекцию Qdrant: {qdrant_error}") from qdrant_error
-            points = self.vectors.retrieve_vectors(file_ids, batch_size=500)
             row_by_id = {int(row.id): row for row in rows}
             vectors_by_id = {}
-            for point in points:
-                try:
-                    media_id = int(point.id)
-                except (TypeError, ValueError):
-                    continue
-                vector = getattr(point, "vector", None)
-                if isinstance(vector, dict):
-                    vector = next(iter(vector.values()), None)
-                if not isinstance(vector, (list, tuple)) or not vector or media_id not in row_by_id:
-                    continue
-                try:
-                    values = np.asarray(vector, dtype=np.float32)
-                except (TypeError, ValueError):
-                    continue
-                if values.ndim != 1 or not np.all(np.isfinite(values)):
-                    continue
-                norm = float(np.linalg.norm(values))
-                if norm > 1e-12:
-                    vectors_by_id[media_id] = values / norm
+            vector_batch_count = (len(file_ids) + 499) // 500
+            for batch_index, offset in enumerate(range(0, len(file_ids), 500), start=1):
+                batch_ids = file_ids[offset:offset + 500]
+                points = self.vectors.retrieve_vectors(batch_ids, batch_size=500)
+                for point in points:
+                    try:
+                        media_id = int(point.id)
+                    except (TypeError, ValueError):
+                        continue
+                    vector = getattr(point, "vector", None)
+                    if isinstance(vector, dict):
+                        vector = next(iter(vector.values()), None)
+                    if not isinstance(vector, (list, tuple)) or not vector or media_id not in row_by_id:
+                        continue
+                    try:
+                        values = np.asarray(vector, dtype=np.float32)
+                    except (TypeError, ValueError):
+                        continue
+                    if values.ndim != 1 or not np.all(np.isfinite(values)):
+                        continue
+                    norm = float(np.linalg.norm(values))
+                    if norm > 1e-12:
+                        vectors_by_id[media_id] = values / norm
+                # Do not keep full Qdrant point objects alive for the next chunk.
+                del points
+                if batch_index == 1 or batch_index % 10 == 0 or batch_index == vector_batch_count:
+                    update_state(
+                        progress=3 + int(17 * min(offset + len(batch_ids), len(file_ids)) / max(1, len(file_ids))),
+                        total_vectors=len(file_ids),
+                        processed_vectors=min(offset + len(batch_ids), len(file_ids)),
+                        error=(
+                            f"Чтение эмбеддингов Qdrant: "
+                            f"{min(offset + len(batch_ids), len(file_ids)):,} / {len(file_ids):,}."
+                        ),
+                    )
 
             if len(vectors_by_id) < 15:
                 raise RuntimeError(
