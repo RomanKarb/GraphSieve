@@ -2373,6 +2373,12 @@ class ProcessingPipelineMixin:
                     group for group in existing_groups
                     if bool(group.is_user_modified or group.is_pinned)
                 ]
+                protected_group_ids = [int(group.id) for group in protected_groups]
+                protected_file_ids = {
+                    int(value) for value in db.scalars(
+                        select(GroupFile.file_id).where(GroupFile.group_id.in_(protected_group_ids))
+                    ).all()
+                } if protected_group_ids else set()
                 mutable_existing = [group for group in existing_groups if group not in protected_groups]
                 protected_album_context = [
                     {
@@ -2730,8 +2736,11 @@ class ProcessingPipelineMixin:
                     media_id
                     for cluster_id in plan["cluster_ids"]
                     for media_id in cluster_files.get(cluster_id, [])
+                    if media_id not in protected_file_ids
                 })
-                if not media_ids:
+                # Respect the archive-relative core size even after excluding
+                # files whose album membership was manually changed or pinned.
+                if len(media_ids) < int(clustering["min_cluster_size"]):
                     continue
                 cluster_identity = hashlib.sha1(
                     ",".join(str(value) for value in media_ids[:1000]).encode("ascii")
@@ -2851,6 +2860,23 @@ class ProcessingPipelineMixin:
                     progress=55 + int(22 * written_pairs / max(1, len(membership_pairs))),
                     processed_vectors=min(len(ordered_ids), int(len(ordered_ids) * written_pairs / max(1, len(membership_pairs)))),
                     error=f"Сохранение связей SQLite: {min(written_pairs, len(membership_pairs)):,} / {len(membership_pairs):,}.",
+                )
+
+            # Update only the dedicated Qdrant album fields. Existing group arrays,
+            # manual collections and other payload metadata are left intact.
+            mutable_payload_file_ids = [
+                media_id for media_id in file_ids if media_id not in protected_file_ids
+            ]
+            self.vectors.clear_album_payload_batch(
+                mutable_payload_file_ids,
+                batch_size=batch_size,
+            )
+            for plan in created:
+                self.vectors.set_album_payload_batch(
+                    plan["group_id"],
+                    plan["name"],
+                    plan["media_ids"],
+                    batch_size=batch_size,
                 )
 
             # Sync all generated and legacy album edges in bounded Kùzu transactions.
