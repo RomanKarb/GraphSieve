@@ -97,6 +97,7 @@ class FaceEngineUnitTests(unittest.TestCase):
         from app.services.face_adaface import ADA_MODEL
         self.assertEqual(ADA_MODEL["embedding_dim"], 512)
         self.assertEqual(ADA_MODEL["filename"], "adaface_ir101_webface12m.safetensors")
+        self.assertEqual(ADA_MODEL["size"], 260980552)
         self.assertEqual(ADA_MODEL["size_label"], "261 MB")
         self.assertEqual(ADA_MODEL["revision"], "027f6149a89100a21e599d38a5010c24968120be")
         self.assertEqual(ADA_MODEL["input_color_space"], "RGB")
