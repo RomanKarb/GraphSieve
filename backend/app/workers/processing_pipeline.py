@@ -2237,6 +2237,19 @@ class ProcessingPipelineMixin:
                 for key, value in values.items():
                     setattr(state, key, value)
                 state_db.commit()
+                current = self.current or {}
+                if int(current.get("stage_index") or 0) == 9:
+                    self.current = {
+                        **current,
+                        "progress": int(state.progress or current.get("progress") or 0),
+                        "stage_label": current.get("stage_label") or "Этап 9/9 · Финальные ИИ-альбомы",
+                        "album_groups": int(state.group_count or 0),
+                        "album_clusters": int(state.cluster_count or 0),
+                        "album_vectors": int(state.processed_vectors or 0),
+                        "album_total_vectors": int(state.total_vectors or 0),
+                        "album_state": str(state.status or ""),
+                        "error": str(state.error or current.get("error") or ""),
+                    }
 
         try:
             # Snapshot only files whose stage-6 vectorization is durably complete.
