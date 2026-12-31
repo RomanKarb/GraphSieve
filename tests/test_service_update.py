@@ -376,6 +376,62 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             self.assertEqual(marker["version"], "0.14.26")
             self.assertTrue(backup.is_dir())
 
+
+    def test_manual_repair_recovers_legacy_partial_snapshot_without_handoff_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            service_dir = root / ".runtime" / "service"
+            updates_dir = root / ".runtime" / "updates"
+            backup = updates_dir / "rollback-legacy"
+            backup_files = backup / "files"
+            extracted = updates_dir / "extracted" / "GraphSieve-main"
+            service_dir.mkdir(parents=True)
+            backup_files.mkdir(parents=True)
+            (backup / "frontend-dist").mkdir(parents=True)
+            (extracted / "frontend").mkdir(parents=True)
+            (root / "frontend" / "node_modules").mkdir(parents=True)
+            (root / "frontend").mkdir(exist_ok=True)
+            (backup / "python-freeze.txt").write_text("fastapi==0.1\\n", encoding="utf-8")
+            (backup / "frontend-dist" / "index.html").write_text("old build", encoding="utf-8")
+            (backup_files / "README.md").write_text("old readme", encoding="utf-8")
+            (backup_files / "version.json").write_text(json.dumps({"version": "0.14.25"}), encoding="utf-8")
+            (extracted / "README.md").write_text("new readme", encoding="utf-8")
+            (extracted / "version.json").write_text(json.dumps({"version": "0.14.26"}), encoding="utf-8")
+            (extracted / "new_module.py").write_text("# new file", encoding="utf-8")
+            (root / "version.json").write_text(json.dumps({"version": "0.14.26"}), encoding="utf-8")
+            (root / "frontend" / "package.json").write_text("{}", encoding="utf-8")
+            (service_dir / "update-result.json").write_text(json.dumps({
+                "status": "failed", "version": "0.14.26", "attempt_id": "legacy-attempt",
+            }), encoding="utf-8")
+            critical = (
+                f"[{datetime.now(timezone.utc).isoformat()}] CRITICAL: update rollback failed; "
+                f"backup retained at {backup}: RuntimeError('pip rollback failed')"
+            )
+            (service_dir / "service.log").write_text(critical + "\\n", encoding="utf-8")
+
+            captured = {}
+            def restore(snapshot, project_root, _log):
+                captured.update(snapshot)
+                (project_root / "version.json").write_text(
+                    json.dumps({"version": "0.14.25"}), encoding="utf-8"
+                )
+
+            with mock.patch.object(update_handoff, "restore_snapshot", side_effect=restore):
+                result = update_handoff.repair_rollback_snapshot(root, service_dir, StringIO())
+
+            self.assertEqual(result, 0)
+            self.assertIn("README.md", captured["backed_up"])
+            self.assertIn("version.json", captured["backed_up"])
+            self.assertIn("new_module.py", captured["created"])
+            self.assertTrue(captured["dist_backed_up"])
+            self.assertTrue(captured["python_dependencies_touched"])
+            self.assertTrue(captured["frontend_dependencies_touched"])
+            marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+            self.assertEqual(marker["status"], "rolled_back")
+            self.assertEqual(marker["installed_version"], "0.14.25")
+            self.assertTrue((service_dir / "rollback-repair.recovered-" + Path("x")).exists() is False)
+            self.assertTrue(backup.is_dir())
+
     def test_manual_repair_refuses_to_touch_files_while_manager_is_alive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "GraphSieve"
