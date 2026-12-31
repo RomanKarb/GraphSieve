@@ -2,23 +2,27 @@
 
 ## Ordered catalog-wide stages
 
-The AI queue is a catalog-wide staged pipeline. It does not finish all seven stages for one file while the remaining files are still at stage 1. Instead, it holds a durable barrier at each stage:
+The AI queue is a catalog-wide staged pipeline. It does not finish all nine stages for one file while the remaining files are still at stage 1. Stages 1–7 are durable per-file work, stage 8 is the separate global face worker, and stage 9 is one catalog-wide album pass.
 
 1. **Metadata** — media metadata, capture date, dimensions, GPS and catalog context.
-2. **Local preparation** — image and video thumbnails; video speech transcription when the configured Whisper engine is enabled.
+2. **Local preparation** — image and video thumbnails; audio analysis and video speech transcription when the configured Whisper engine is enabled.
 3. **OCR and face regions** — OCR for images or extracted video frames, plus optional YuNet face detection, five-landmark alignment and durable face crops.
 4. **Ollama Vision** — visual descriptions and the final media summary.
-5. **Grouping and events** — rule/folder/date relationships and optional Ollama-assisted topic groups.
+5. **Events and local relationships** — date-derived events and configured folder membership. This stage does not create thematic AI groups or smart albums.
 6. **Semantic index** — Ollama embeddings and Qdrant upsert.
-7. **Knowledge graph** — Kuzu media and group relationships.
+7. **Knowledge graph** — Kùzu media, event, location, person, folder and other extracted-evidence relationships.
+8. **Global face clustering** — the separate YuNet/SFace face worker resolves person profiles and refreshes Kùzu person edges and Qdrant person payloads.
+9. **Smart albums** — archive-wide vector macro-clustering, compact evidence dossiers, Ollama naming/semantic merging, and batched SQLite + Kùzu album membership writes.
 
 The hash queue remains a separate prerequisite and is drained before the AI stage queue starts. Discovery and hashing do not count as successful AI stages.
 
 ## Hard stage barriers
 
-A catalog may advance from stage N to stage N+1 only after every queued media job in the selected catalog scope has a durable `completed` or permitted `skipped` record for stage N. Each successful per-file stage is committed and saved as `resume:N+1`; the worker then selects only files belonging to the catalog's earliest unfinished stage.
+A catalog may advance from per-file stage N to stage N+1 only after every queued media job in the selected catalog scope has a durable `completed` or permitted `skipped` record for stage N. Each successful per-file stage is committed and saved as `resume:N+1`; the worker then selects only files belonging to the catalog's earliest unfinished stage.
 
-A failure is not a successful skip. If an enabled/required module is missing, returns an error, produces an empty mandatory result, or its target index is unavailable, the current file fails that stage. The worker retries that same stage up to its retry limit. Once retries are exhausted, the catalog is blocked at that stage: no file can begin a later stage until the error is corrected and the failed stage is retried.
+Stage 8 starts only after the stage-1–7 catalog barrier has drained. It consumes only media with a durable successful stage-7 graph record. Stage 9 cannot start until every eligible stage-8 face job in every selected catalog scope has reached a terminal state and the face/person links have been synchronized to Kùzu. When face recognition is explicitly disabled, stage 8 is a verified skip and stage 9 may proceed.
+
+A failure is not a successful skip. If an enabled/required module is missing, returns an error, produces an empty mandatory result, or its target index is unavailable, the current file fails that stage. The worker retries that same stage up to its retry limit. Once retries are exhausted, the catalog is blocked at that stage: no file can begin a later per-file stage until the error is corrected and the failed stage is retried.
 
 Examples:
 - OCR disabled explicitly in analysis settings: stage 3 may record OCR as `skipped`.
@@ -26,17 +30,30 @@ Examples:
 - Face detection enabled but YuNet model loading, image decoding or frame detection fails: stage 3 fails. The stage does not silently fall back to Haar cascades.
 - Ollama Vision returns an empty result: stage 4 fails.
 - Embeddings enabled/required but Ollama embedding or Qdrant is unavailable: stage 6 fails.
-- Kuzu is unavailable or rejects a graph write: stage 7 fails.
+- Kùzu is unavailable or rejects a graph write: stage 7 fails.
+- A stage-9 Ollama/SQLite/Kùzu failure is recorded in `archive_grouping_states`; the already-built vectors and face profiles remain intact. The final album stage can be retried without repeating stages 1–8.
 
 A stage is skipped only for an explicitly disabled optional function or a media-type-inapplicable operation. A genuine error is never rewritten as a skip or success.
 
+## Stage 9: large-archive smart albums
+
+The album worker runs only after stages 1–8 are complete for the selected scope. It loads the already-computed text embeddings from Qdrant in bounded batches (up to 500 points) into a normalized NumPy matrix. It never re-embeds the media and never builds an N×N pairwise-similarity matrix.
+
+The macro-clustering pass uses bounded-memory spherical cosine k-means with at most 45 coarse clusters. The minimum core size is `max(15, int(total_vectors * 0.005))`; for 16,000 vectors this is 80. Buckets smaller than the minimum are treated as tails/noise. A tail file is attached to the nearest surviving centroid only when cosine similarity is at least 0.72; otherwise it stays outside smart albums in the general gallery. The similarity work is O(N×K) with a small K (at most 45), not O(N²).
+
+For each macro-cluster, GraphSieve creates a compact dossier with 3–5 central medoids, its dominant year/season, frequent OCR and Whisper terms, the share of files with clustered/recognized faces, and common cities/GPS cells. Ollama names each batch of dossiers in Russian (1–3 words). A final Ollama merge pass consolidates clusters with the same clear theme (for example, multiple screenshot or landscape clusters) and avoids protected user albums.
+
+The final album rows are stored as ordinary Groups for compatibility with the collection UI. Auto-managed membership rows use `GroupFile.source = "ai_album"`. Kùzu stores explicit `AlbumNode` nodes and `BELONGS_TO_ALBUM` edges; existing `GroupNode/IN_GROUP` links remain available for compatibility. SQL membership inserts/deletes and Kùzu relationship writes are chunked to at most 500 records per transaction.
+
+The album revision state is durable and idempotent. A crash during generation leaves the same revision resumable; retries reuse deterministic album identities and do not create duplicates. Only AI-owned memberships are replaced. Legacy generated groups are protected during migration because their previous edit history cannot be reconstructed. New user-renamed, manually edited, manually populated, or pinned albums are protected from future automatic replacement. The processing dashboard exposes the final stage's queue, status, progress, group count and cluster count.
+
 ## Resume and crash recovery
 
-Each stage boundary is saved in SQLite. A worker restart resumes from the first stage without a verified completed/skipped record. A resume marker cannot bypass an earlier missing, failed, pending, processing, or unverified stage record.
+Each per-file stage boundary is saved in SQLite. A worker restart resumes from the first stage without a verified completed/skipped record. A resume marker cannot bypass an earlier missing, failed, pending, processing, or unverified stage record.
 
-A retry resumes the exact failed stage, not stage 1. Successful completion resets the retry counter for the next stage. A failed stage blocks only the selected catalog scope; other independent catalogs can still be processed when selected separately.
+A retry resumes the exact failed per-file stage, not stage 1. Successful completion resets the retry counter for the next stage. A failed stage blocks only the selected catalog scope; other independent catalogs can still be processed when selected separately.
 
-The existing stage-summary and restart controls use the durable per-file stage journal. Restarting from a selected stage requeues the necessary files without discarding already verified earlier-stage results.
+The existing stage-summary and restart controls use the durable per-file stage journal. Restarting from stages 1–8 requeues the necessary files without discarding already verified earlier-stage results. Restarting stage 9 only sets the album-revision force flag; it does not rerun per-file analysis or face recognition.
 
 ## Face recognition stage 8
 
@@ -46,7 +63,7 @@ The stage-8 worker writes a 128-dimensional normalized feature, compares it with
 
 ## Resource policy
 
-Hashing is streaming and uses bounded chunks; it does not load complete files into memory. The first three local stages can continue when GPU VRAM is low; GPU pressure must not prevent metadata, thumbnail, or CPU OCR work. Model-backed stages (Vision, AI grouping when enabled, and embeddings) consult the resource governor before starting another heavy inference. GPU inference remains serialized by the shared inference lock where used.
+Hashing is streaming and uses bounded chunks; it does not load complete files into memory. The first three local stages can continue when GPU VRAM is low; GPU pressure must not prevent metadata, thumbnail, or CPU OCR work. Model-backed stages (Vision, embeddings and the final stage-9 Ollama naming/merge pass) consult the resource governor before starting another heavy inference. GPU inference remains serialized by the shared inference lock where used.
 
 Ollama manages its own GPU offload and model retention. The catalog barrier ensures Vision cannot start until every file has reached a verified stage-3 result. Model availability is checked only when the catalog reaches a model-backed stage, so a missing Ollama model cannot prevent local preprocessing from finishing.
 
