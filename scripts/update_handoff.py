@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 import subprocess
@@ -84,6 +85,55 @@ def update_duration_seconds(started_at: float | str | None, finished_at: float |
     if not math.isfinite(elapsed) or elapsed <= 0 or elapsed > 7 * 24 * 60 * 60:
         return None
     return round(elapsed, 3)
+
+
+
+def resolve_update_start_time(payload: dict, service_dir: Path, log) -> float | None:
+    """Resolve the timer origin, including releases whose in-memory supervisor predates this field."""
+    try:
+        explicit_start = float(payload.get("update_started_at"))
+        if math.isfinite(explicit_start) and explicit_start > 0:
+            return explicit_start
+    except (TypeError, ValueError, OverflowError):
+        pass
+
+    # The current supervisor may still be the old service.py loaded before the
+    # archive was applied. Older builds log both child shutdowns but cannot
+    # persist update_started_at in update-handoff.json. Pair the first shutdown
+    # of frontend and backend after the durable installing marker was written.
+    marker_started_at = None
+    try:
+        marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+        marker_started_at = float(marker.get("started_at"))
+    except (OSError, ValueError, TypeError):
+        pass
+
+    if marker_started_at and math.isfinite(marker_started_at):
+        log_path = service_dir / "service.log"
+        stopped_at: dict[str, float] = {}
+        try:
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                match = re.search(r"^\\[([^\\]]+)\\].*stopping (frontend|backend) pid=\\d+", line)
+                if not match:
+                    continue
+                try:
+                    timestamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    continue
+                if marker_started_at <= timestamp <= marker_started_at + 180:
+                    stopped_at.setdefault(match.group(2), timestamp)
+                    if "frontend" in stopped_at and "backend" in stopped_at:
+                        actual_start = max(stopped_at.values())
+                        log_line(log, "recovered update timer origin from old supervisor shutdown log")
+                        return actual_start
+        except OSError as exc:
+            log_line(log, f"could not inspect old supervisor shutdown log for timer origin: {exc!r}")
+
+        log_line(log, "old supervisor did not leave a complete frontend/backend shutdown pair; using update acceptance timestamp")
+        return marker_started_at
+
+    log_line(log, "update timer origin unavailable in handoff payload and durable status marker")
+    return None
 
 
 def record_update_analytics(root: Path, version: str, attempt_id: str, duration_seconds: float | None, log) -> None:
@@ -398,7 +448,7 @@ def main() -> int:
             snapshot = payload["snapshot"]
             version = str(payload.get("version") or "unknown")
             attempt_id = str(payload.get("attempt_id") or "")
-            update_started_at = payload.get("update_started_at")
+            update_started_at = resolve_update_start_time(payload, service_dir, log)
             old_pid = int(payload["old_manager_pid"])
             expected_handoff = (service_dir / "update-handoff.json").resolve()
             if handoff_file != expected_handoff:
