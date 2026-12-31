@@ -409,7 +409,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hash.current?.path||hash.current?.file_id);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
-  &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
+  &&currentStageIndex>0&&currentStageTotal===8
  );
  // The four cards describe the selected stage, matching the progress line below.
  // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
