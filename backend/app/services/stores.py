@@ -912,7 +912,7 @@ class GraphStore:
             self._execute("MATCH ()-[r:CONTAINS_MEDIA]->(m:Media {id:$id}) DELETE r", {"id": mid})
             self._execute("MATCH (m:Media {id:$id}) DELETE m", {"id": mid})
 
-    @_serialized_graph_write
+    @_serialized_graph_write(transactional=False)
     def delete_media_batch(self, media_ids, batch_size=400):
         if not self.conn:
             raise RuntimeError("Kùzu is not connected")
