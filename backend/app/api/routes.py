@@ -32,6 +32,7 @@ from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
     estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
     file_size_bucket, media_duration_bucket, reset_analytics_data,
+    stage_sample_is_after_reset,
 )
 from app.services.system_notifications import get_notification_settings, save_notification_settings
 from app.workers.hash_worker import hash_worker
@@ -4122,9 +4123,7 @@ def _processing_stage_summary_impl(
             # A user reset clears historical ETA samples without deleting the
             # durable stage journal needed for progress and recovery. Only stages
             # that both started and finished after the reset become new samples.
-            if analytics_reset_at is not None and (
-                started_at < analytics_reset_at or finished_at < analytics_reset_at
-            ):
+            if not stage_sample_is_after_reset(started_at, finished_at, analytics_reset_at):
                 continue
             try:
                 elapsed_seconds = max(0.0, (finished_at - started_at).total_seconds())
