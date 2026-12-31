@@ -210,6 +210,35 @@ if (-not $managedPython) {
 if (-not $managedPython) { Stop-WithMessage "Python 3.12 не найден внутри $pythonDir" }
 Write-Host "Python 3.12: $managedPython" -ForegroundColor Green
 
+# Recreate only if the existing venv is broken or points outside this project's managed Python runtime.
+$recreateVenv = $true
+if (Test-Path -LiteralPath $venvPython) {
+    $venvInfo = Get-PythonRuntimeInfo -Executable $venvPython
+    if ($venvInfo -and $venvInfo.version -eq '3.12') {
+        $base = [System.IO.Path]::GetFullPath([string]$venvInfo.base_prefix).TrimEnd([char[]]@('\', '/'))
+        $managedRoot = [System.IO.Path]::GetFullPath($pythonDir).TrimEnd([char[]]@('\', '/'))
+        if ($base.StartsWith($managedRoot, [StringComparison]::OrdinalIgnoreCase)) { $recreateVenv = $false }
+    }
+}
+if ($recreateVenv) {
+    if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+    Write-Host 'Создаю backend\.venv на локальном Python…' -ForegroundColor Yellow
+    & $uvExe venv --python $managedPython $venv
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $venvPython)) { Stop-WithMessage 'Не удалось создать backend\.venv.' }
+}
+
+# The recovery helper restores package freezes through pip; make sure the venv has pip first.
+& $venvPython -m ensurepip --upgrade
+if ($LASTEXITCODE -ne 0) { Stop-WithMessage 'Не удалось подготовить pip для проверки/восстановления резервной копии.' }
+
+$nodeCommand = Get-Command 'node.exe' -ErrorAction SilentlyContinue
+$npmCommand = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
+if (-not $nodeCommand -or -not $npmCommand) { Stop-WithMessage 'Не найден Node.js LTS. Установи Node.js с https://nodejs.org/ и снова запусти УСТАНОВИТЬ.bat.' }
+
+# Frontend dependencies live in frontend/node_modules; npm cache remains inside .runtime.
+$env:npm_config_cache = Join-Path $runtimeRoot 'npm-cache'
+New-Item -ItemType Directory -Force -Path $env:npm_config_cache | Out-Null
+
 # Recover an interrupted update/rollback before npm build or normal service startup.
 # A live manager or handoff coordinator owns the transaction; never repair files while it runs.
 $handoffScript = Join-Path $ProjectRoot 'scripts\update_handoff.py'
@@ -304,31 +333,6 @@ if ($pendingHandoffs.Count -gt 0) {
         Write-Host 'Проверка восстановления завершена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
     }
 }
-
-# Recreate only if the existing venv is broken or points outside this project's managed Python runtime.
-$recreateVenv = $true
-if (Test-Path -LiteralPath $venvPython) {
-    $venvInfo = Get-PythonRuntimeInfo -Executable $venvPython
-    if ($venvInfo -and $venvInfo.version -eq '3.12') {
-        $base = [System.IO.Path]::GetFullPath([string]$venvInfo.base_prefix).TrimEnd([char[]]@('\', '/'))
-        $managedRoot = [System.IO.Path]::GetFullPath($pythonDir).TrimEnd([char[]]@('\', '/'))
-        if ($base.StartsWith($managedRoot, [StringComparison]::OrdinalIgnoreCase)) { $recreateVenv = $false }
-    }
-}
-if ($recreateVenv) {
-    if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
-    Write-Host 'Создаю backend\.venv на локальном Python…' -ForegroundColor Yellow
-    & $uvExe venv --python $managedPython $venv
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $venvPython)) { Stop-WithMessage 'Не удалось создать backend\.venv.' }
-}
-
-$nodeCommand = Get-Command 'node.exe' -ErrorAction SilentlyContinue
-$npmCommand = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
-if (-not $nodeCommand -or -not $npmCommand) { Stop-WithMessage 'Не найден Node.js LTS. Установи Node.js с https://nodejs.org/ и снова запусти УСТАНОВИТЬ.bat.' }
-
-# Frontend dependencies live in frontend/node_modules; npm cache remains inside .runtime.
-$env:npm_config_cache = Join-Path $runtimeRoot 'npm-cache'
-New-Item -ItemType Directory -Force -Path $env:npm_config_cache | Out-Null
 $npmMarker = Join-Path $frontend 'node_modules\.rosh-package-installed.txt'
 $packageJson = Join-Path $frontend 'package.json'
 $needNpm = -not (Test-Path -LiteralPath $npmMarker) -or -not (Test-Path -LiteralPath (Join-Path $frontend 'node_modules\vite\bin\vite.js'))
