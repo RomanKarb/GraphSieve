@@ -4505,7 +4505,13 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         if not settings.enable_siglip:
             return {}, "", False
         from app.services.siglip import siglip_encoder
-        vector = await asyncio.to_thread(siglip_encoder.text_vector, core[:512])
+        from app.services.resource_scheduler import scheduler
+
+        def _encode_visual_query():
+            with scheduler.inference_lock():
+                return siglip_encoder.text_vector(core[:512])
+
+        vector = await asyncio.to_thread(_encode_visual_query)
         points = await asyncio.to_thread(
             processor.vectors.search_visual,
             vector,
