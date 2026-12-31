@@ -44,6 +44,11 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_group_management.py" -v
+      - name: Run archive grouping revision and evidence tests (offline)
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_archive_grouping.py" -v
       - name: Run realtime WebSocket backpressure tests (offline)
         env:
           PYTHONPATH: backend
