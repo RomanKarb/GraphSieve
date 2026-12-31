@@ -3,6 +3,7 @@ import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, 
 import httpx
 from datetime import datetime, timedelta
 from collections import defaultdict
+from typing import Any
 from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.responses import FileResponse
@@ -3798,7 +3799,7 @@ def processing_stage_summary(
             "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(estimated_processed * 100 / total) if total else 100,
-            "eta_seconds": round(stage_eta_seconds, 1) if eta_stage_estimated else (0.0 if not eta_media else None),
+            "eta_seconds": round(stage_eta_seconds, 1) if stage_eta_estimated else (0.0 if not eta_media else None),
             "eta_sample_count": stage_eta_samples,
             "eta_estimated_files": stage_eta_estimated,
             "eta_missing_files": stage_eta_missing,

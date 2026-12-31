@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Regression coverage for processing dashboard queries on additive/legacy SQLite schemas."""
 import unittest
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
-from app.db.models import Job, MediaFile
+from app.api import routes
+from app.db.database import Base
+from app.db.models import Catalog, Job, MediaFile, ProcessingStageRecord
+
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.services.processing_stage_summary import processing_stage_rows_query
 
@@ -124,6 +131,98 @@ class ProcessingStageSummaryLegacyDatabaseTests(unittest.TestCase):
                 (22, 202, 4, "failed", "vision failed"),
             ])
         finally:
+            engine.dispose()
+
+
+class ProcessingStageSummaryEndpointTests(unittest.TestCase):
+    def test_complete_endpoint_returns_all_eight_stages_and_eta(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            now = datetime.utcnow()
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/TEST", name="TEST", enabled=True)
+                db.add(catalog)
+                db.flush()
+                media = MediaFile(
+                    path="C:/TEST/photo.jpg",
+                    name="photo.jpg",
+                    extension=".jpg",
+                    media_type="image",
+                    size=2 * 1024 * 1024,
+                    duration=0,
+                    status="processing",
+                    stage="metadata",
+                    is_missing=False,
+                    is_hidden=False,
+                )
+                db.add(media)
+                db.flush()
+                job = Job(
+                    file_id=media.id,
+                    status="processing",
+                    stage="metadata",
+                    error="",
+                )
+                db.add(job)
+                db.flush()
+                db.add(ProcessingStageRecord(
+                    job_id=job.id,
+                    file_id=media.id,
+                    stage_index=1,
+                    stage_key="metadata",
+                    status="completed",
+                    message="",
+                    started_at=now - timedelta(seconds=2),
+                    completed_at=now,
+                    updated_at=now,
+                ))
+                db.commit()
+
+                with (
+                    patch.object(routes.settings, "enable_face_detection", False),
+                    patch.object(
+                        routes,
+                        "analytics_summary",
+                        return_value={
+                            "enabled": False,
+                            "collect_performance": False,
+                            "buckets": [],
+                        },
+                    ),
+                    patch.object(
+                        routes.face_worker,
+                        "status",
+                        return_value={
+                            "current": {},
+                            "models": {"ready": False, "download": {}},
+                            "last_error": "",
+                            "running": False,
+                        },
+                    ),
+                    patch.object(routes.processor, "current", {}),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            self.assertEqual(result["total_files"], 1)
+            self.assertEqual(len(result["stages"]), 8)
+            self.assertEqual(result["stages"][0]["completed"], 1)
+            self.assertEqual(result["stages"][0]["progress"], 100)
+            self.assertEqual(result["stages"][1]["queued"], 1)
+            self.assertEqual(result["stages"][7]["state"], "skipped")
+            self.assertTrue(result["eta"]["enabled"])
+            self.assertIsNotNone(result["eta"]["catalog_seconds"])
+        finally:
+            Base.metadata.drop_all(engine)
             engine.dispose()
 
 
