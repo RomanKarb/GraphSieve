@@ -51,13 +51,16 @@ class SigLIPEncoder:
         from app.core.config import settings
         if not settings.enable_siglip:
             raise RuntimeError('SigLIP выключен в настройках модели.')
-        from app.services.modules import module_registry
-        if not module_registry.is_enabled('siglip'):
-            raise RuntimeError('Модуль SigLIP не установлен или отключён.')
         if self._model is not None and self._loaded_name==settings.siglip_model: return
+        # Check tokenizer wheels before module_registry.is_enabled(): the module
+        # registry also checks these imports and would otherwise hide the exact
+        # missing package behind a generic "module disabled" message.
         missing_dependencies = _missing_tokenizer_dependencies()
         if missing_dependencies:
             raise SigLIPDependencyError(_tokenizer_install_hint(missing_dependencies))
+        from app.services.modules import module_registry
+        if not module_registry.is_enabled('siglip'):
+            raise RuntimeError('Модуль SigLIP не установлен или отключён.')
         try:
             import torch
             from transformers import AutoProcessor, AutoModel
