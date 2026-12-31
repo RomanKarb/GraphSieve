@@ -198,6 +198,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const selectVisible = () => {
+    if (faceAnalysisActive) return;
     setSelected((current) => current.size === regions.length
       ? new Set()
       : new Set(regions.map((region) => region.id)));
@@ -493,7 +494,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                 <button className={mode === 'faces' ? 'active' : ''} onClick={() => void switchMode('faces')}><UserRound size={14} /> Только лица</button>
                 <button className={mode === 'media' ? 'active' : ''} onClick={() => void switchMode('media')}><ImageIcon size={14} /> Фото и видео целиком</button>
               </div>
-              <button className="subtle-btn" onClick={selectVisible} disabled={!regions.length}>
+              <button className="subtle-btn" onClick={selectVisible} disabled={faceAnalysisActive || !regions.length}>
                 {selected.size === regions.length && regions.length ? 'Снять выделение' : 'Выбрать загруженные'}
               </button>
             </div>
