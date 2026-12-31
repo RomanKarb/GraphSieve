@@ -3,6 +3,6 @@
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
   "published_at": "2026-12-31T09:30:00Z",
-  "release_notes": "Переделан центр обновлений: настройки автосохранения, актуальное сравнение версий и установка только действительно новой версии. Добавлена блокировка второго экземпляра GraphSieve (updater работает отдельно). Исправлен запуск Windows: supervisor и watchdog работают без консоли, Uvicorn запускается через python.exe с CREATE_NO_WINDOW и логированием в файлы.",
+  "release_notes": "Переделан центр обновлений: настройки автосохраняются, устаревшие версии больше нельзя установить. Добавлена блокировка второго экземпляра GraphSieve для текущего пользователя Windows (updater работает отдельно). Исправлен запуск: supervisor и watchdog работают без консоли, Uvicorn использует python.exe с CREATE_NO_WINDOW и логированием в файлы.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip"
 }
