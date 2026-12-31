@@ -3466,6 +3466,7 @@ def processing_stage_summary(
     eta_required = 0
     eta_predicted = 0
     eta_missing = 0
+    eta_blocked_file_ids: set[int] = set()
     eta_core_seconds = 0.0
     eta_core_complete = True
     eta_stage_values: dict[int, dict[str, Any]] = {}
@@ -3511,6 +3512,8 @@ def processing_stage_summary(
             counts[status] += 1
             if status in {"pending", "processing"}:
                 eta_media.append((media, job, record, status))
+            elif status in {"failed", "unverified"}:
+                eta_blocked_file_ids.add(int(media.id))
             if status == "failed" and len(error_samples) < 3:
                 error_samples.append({
                     "file": media.name,
@@ -3862,6 +3865,8 @@ def processing_stage_summary(
     eta_predicted += eta_face_estimated
     eta_missing += eta_face_missing
     eta_face_complete = eta_face_missing == 0
+    eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
+    eta_available = bool(eta_enabled and eta_missing == 0 and not eta_blocked_file_ids)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
@@ -3882,7 +3887,7 @@ def processing_stage_summary(
     )
     eta_catalog_value = (
         round(max(eta_core_seconds, eta_face_seconds), 1)
-        if eta_core_complete and eta_face_complete else None
+        if eta_core_complete and eta_face_complete and not eta_blocked_file_ids else None
     )
     eta_coverage = round(eta_predicted * 100 / eta_required) if eta_required else 100
 
@@ -4009,7 +4014,8 @@ def processing_stage_summary(
         "stages": stage_output,
         "eta": {
             "enabled": eta_enabled,
-            "available": bool(eta_enabled and eta_missing == 0),
+            "available": eta_available,
+            "blocked_files": len(eta_blocked_file_ids),
             "catalog_seconds": eta_catalog_value if eta_enabled else None,
             "catalog_work_seconds": eta_total_work_value if eta_enabled else None,
             "core_pipeline_seconds": eta_core_value if eta_enabled else None,
