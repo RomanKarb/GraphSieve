@@ -307,6 +307,7 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
         while active_batch_size >= 1:
             try:
                 output = run_batches(model, device, active_batch_size)
+                last_cuda_error = None
                 break
             except RuntimeError as exc:
                 last_cuda_error = exc
@@ -321,14 +322,6 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
                     active_batch_size, next_batch_size, exc,
                 )
                 active_batch_size = next_batch_size
-        else:
-            last_cuda_error = last_cuda_error or RuntimeError("AdaFace CUDA batch could not be executed.")
-        if last_cuda_error is not None and active_batch_size == 1:
-            try:
-                output = run_batches(model, device, 1)
-                last_cuda_error = None
-            except RuntimeError as exc:
-                last_cuda_error = exc
         if last_cuda_error is not None:
             logger.warning("AdaFace CUDA inference failed after batch-size retries; falling back to CPU: %s", last_cuda_error)
             torch.cuda.empty_cache()
