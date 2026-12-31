@@ -188,7 +188,8 @@ def macro_cluster_vectors(
     norms = np.linalg.norm(matrix, axis=1)
     valid = np.isfinite(norms) & (norms > 1e-12)
     valid_indices = np.flatnonzero(valid)
-    matrix = matrix[valid]
+    if not np.all(valid):
+        matrix = matrix[valid]
     if matrix.shape[0] == 0:
         return {
             "clusters": [],
@@ -197,7 +198,12 @@ def macro_cluster_vectors(
             "min_cluster_size": 15,
             "algorithm": "spherical-kmeans",
         }
-    matrix = matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
+    if not matrix.flags.writeable:
+        matrix = matrix.copy()
+    # Normalize in place; the stage-9 Qdrant loader already supplies float32
+    # normalized vectors, so this avoids a second full N×D allocation at 100k files.
+    row_norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    np.divide(matrix, np.maximum(row_norms, 1e-12), out=matrix)
     total = int(matrix.shape[0])
     minimum = max(15, int(total * 0.005))
     cluster_count = max(1, min(int(max_clusters), total // minimum))
