@@ -54,7 +54,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const [ollamaFullOpen,setOllamaFullOpen]=useState(false);
  const [ollamaFullOutput,setOllamaFullOutput]=useState('');
  const [ollamaDurations,setOllamaDurations]=useState<number[]>([]);
- const [analyticsData,setAnalyticsData]=useState<any>({buckets:[],enabled:false});
  const [clockNow,setClockNow]=useState(Date.now());
  const [ollamaNow,setOllamaNow]=useState(Date.now());
  const ollamaMediaIdRef=useRef<number|string|null>(null);
@@ -63,13 +62,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  useEffect(()=>{
   const timer=window.setInterval(()=>setClockNow(Date.now()),1000);
   return()=>window.clearInterval(timer);
- },[]);
- useEffect(()=>{
-  let active=true;
-  const refreshAnalytics=()=>api.analyticsSummary().then((value:any)=>{if(active)setAnalyticsData(value||{buckets:[],enabled:false})}).catch(()=>{});
-  void refreshAnalytics();
-  const timer=window.setInterval(refreshAnalytics,15000);
-  return()=>{active=false;window.clearInterval(timer)};
  },[]);
  useEffect(()=>{
   const onOllamaEvent=(event:Event)=>{
@@ -454,7 +446,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
   ?Number(etaSummary.catalog_seconds)
   :null;
- const etaCoverage=Number(etaSummary?.coverage_percent||0);
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const currentFileLabel=String(
   current.name||
