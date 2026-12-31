@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Opt-in local processing analytics. Stores aggregated timing buckets only."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select, func
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from app.db.database import SessionLocal
+from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket
+
+
+def file_size_bucket(size_bytes: int | float | None) -> str:
+    size = max(0, int(size_bytes or 0))
+    ranges = [
+        (10 * 1024, "0–10 KB"),
+        (50 * 1024, "10–50 KB"),
+        (100 * 1024, "50–100 KB"),
+        (200 * 1024, "100–200 KB"),
+        (500 * 1024, "200–500 KB"),
+        (1024 * 1024, "500 KB–1 MB"),
+        (5 * 1024**2, "1–5 MB"),
+        (20 * 1024**2, "5–20 MB"),
+        (100 * 1024**2, "20–100 MB"),
+    ]
+    for upper, label in ranges:
+        if size < upper:
+            return label
+    return "100 MB+"
+
+
+def media_duration_bucket(duration_seconds: int | float | None) -> str:
+    duration = max(0.0, float(duration_seconds or 0))
+    if duration <= 30:
+        return "0–30 с"
+    if duration <= 120:
+        return "30–120 с"
+    if duration <= 300:
+        return "2–5 мин"
+    if duration <= 900:
+        return "5–15 мин"
+    if duration <= 3600:
+        return "15–60 мин"
+    return "1 ч+"
+
+
+def _hardware_snapshot() -> dict[str, Any]:
+    """Collect coarse local PC facts only; never reads hostname, username or device IDs."""
+    cpu_name = (platform.processor() or platform.machine() or "unknown").strip()[:120]
+    logical = os.cpu_count() or 0
+    physical = None
+    ram_gb = None
+    try:
+        import psutil
+        physical = psutil.cpu_count(logical=False)
+        ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
+    except Exception:
+        pass
+
+    gpu_name = ""
+    gpu_vram_mb = 0
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            result = subprocess.run(
+                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                first = result.stdout.splitlines()[0].split(",", 1)
+                gpu_name = first[0].strip()[:120]
+                if len(first) > 1:
+                    gpu_vram_mb = max(0, int(float(first[1].strip())))
+        except Exception:
+            pass
+
+    return {
+        "cpu": cpu_name or "unknown",
+        "logical_threads": int(logical),
+        "physical_cores": int(physical) if physical else None,
+        "ram_gb": ram_gb,
+        "gpu": gpu_name or "не обнаружена",
+        "gpu_vram_mb": gpu_vram_mb,
+        "os_family": platform.system(),
+        "os_release": platform.release()[:40],
+    }
+
+
+def _hardware_key(profile: dict[str, Any]) -> str:
+    canonical = json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def _get_or_create_settings(db) -> AnalyticsSettings:
+    row = db.get(AnalyticsSettings, 1)
+    if row is None:
+        row = AnalyticsSettings(id=1, enabled=False, collect_performance=True,
+                                collect_hardware=True, upload_enabled=False,
+                                hardware_profile="{}", hardware_key="local")
+        db.add(row)
+        db.flush()
+    return row
+
+
+def get_analytics_settings(refresh_hardware: bool = False) -> dict[str, Any]:
+    with SessionLocal() as db:
+        row = _get_or_create_settings(db)
+        if refresh_hardware and row.enabled and row.collect_hardware:
+            profile = _hardware_snapshot()
+            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
+            row.hardware_key = _hardware_key(profile)
+            row.hardware_updated_at = datetime.utcnow()
+        # Upload is intentionally not wired to any network endpoint yet.
+        row.upload_enabled = False
+        db.commit()
+        return {
+            "enabled": bool(row.enabled),
+            "collect_performance": bool(row.collect_performance),
+            "collect_hardware": bool(row.collect_hardware),
+            "upload_enabled": False,
+            "upload_available": False,
+            "hardware": (
+                json.loads(row.hardware_profile or "{}")
+                if row.enabled and row.collect_hardware else {}
+            ),
+            "hardware_updated_at": row.hardware_updated_at.isoformat() if row.hardware_updated_at and row.enabled and row.collect_hardware else None,
+        }
+
+
+def save_analytics_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    with SessionLocal() as db:
+        row = _get_or_create_settings(db)
+        row.enabled = bool(payload.get("enabled", row.enabled))
+        row.collect_performance = bool(payload.get("collect_performance", row.collect_performance))
+        row.collect_hardware = bool(payload.get("collect_hardware", row.collect_hardware))
+        # Deliberate stub: never enable a network upload before a reviewed protocol exists.
+        row.upload_enabled = False
+        if row.enabled and row.collect_hardware:
+            profile = _hardware_snapshot()
+            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
+            row.hardware_key = _hardware_key(profile)
+            row.hardware_updated_at = datetime.utcnow()
+        elif not row.collect_hardware:
+            row.hardware_profile = "{}"
+            row.hardware_key = "local"
+            row.hardware_updated_at = None
+        row.updated_at = datetime.utcnow()
+        db.commit()
+    return get_analytics_settings()
+
+
+def record_operation_in_session(
+    db,
+    operation: str,
+    media_type: str,
+    size_bytes: int | float,
+    duration_seconds: int | float,
+    media_duration_seconds: int | float | None = None,
+) -> None:
+    """Increment one aggregate bucket inside a savepoint; telemetry cannot break processing."""
+    elapsed = float(duration_seconds or 0)
+    if not operation or elapsed <= 0 or elapsed > 24 * 60 * 60:
+        return
+    try:
+        # A savepoint isolates a failed analytics write from the caller's file/stage
+        # transaction. In particular, telemetry errors must never fail an AI worker.
+        with db.begin_nested():
+            settings_row = db.get(AnalyticsSettings, 1)
+            if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+                return
+
+            media_kind = str(media_type or "unknown").lower()[:20]
+            duration_bucket = (
+                media_duration_bucket(media_duration_seconds)
+                if media_kind in {"audio", "video"} else "not_applicable"
+            )
+            values = {
+                "operation": str(operation)[:48],
+                "media_type": media_kind,
+                "size_bucket": file_size_bucket(size_bytes),
+                "duration_bucket": duration_bucket,
+                "hardware_key": (settings_row.hardware_key or "local") if settings_row.collect_hardware else "local",
+                "sample_count": 1,
+                "total_seconds": elapsed,
+                "min_seconds": elapsed,
+                "max_seconds": elapsed,
+                "updated_at": datetime.utcnow(),
+            }
+            stmt = sqlite_insert(ProcessingAnalyticsBucket).values(**values)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    ProcessingAnalyticsBucket.operation,
+                    ProcessingAnalyticsBucket.media_type,
+                    ProcessingAnalyticsBucket.size_bucket,
+                    ProcessingAnalyticsBucket.duration_bucket,
+                    ProcessingAnalyticsBucket.hardware_key,
+                ],
+                set_={
+                    "sample_count": ProcessingAnalyticsBucket.sample_count + 1,
+                    "total_seconds": ProcessingAnalyticsBucket.total_seconds + elapsed,
+                    "min_seconds": func.min(stmt.excluded.min_seconds, ProcessingAnalyticsBucket.min_seconds),
+                    "max_seconds": func.max(stmt.excluded.max_seconds, ProcessingAnalyticsBucket.max_seconds),
+                    "updated_at": datetime.utcnow(),
+                },
+            )
+            db.execute(stmt)
+    except Exception:
+        # A broken optional telemetry write is deliberately isolated from processing.
+        return
+
+def record_operation(
+    operation: str,
+    media_type: str,
+    size_bytes: int | float,
+    duration_seconds: int | float,
+    media_duration_seconds: int | float | None = None,
+) -> None:
+    """Increment an aggregate bucket; no individual file event is persisted."""
+    try:
+        with SessionLocal() as db:
+            record_operation_in_session(
+                db, operation, media_type, size_bytes, duration_seconds, media_duration_seconds
+            )
+            db.commit()
+    except Exception:
+        # Analytics must never interrupt the file-processing pipeline.
+        return
+
+def analytics_summary() -> dict[str, Any]:
+    with SessionLocal() as db:
+        settings_row = _get_or_create_settings(db)
+        bucket_query = select(ProcessingAnalyticsBucket)
+        if settings_row.collect_hardware:
+            bucket_query = bucket_query.where(
+                ProcessingAnalyticsBucket.hardware_key == (settings_row.hardware_key or "local")
+            )
+        rows = db.scalars(bucket_query.order_by(
+            ProcessingAnalyticsBucket.operation,
+            ProcessingAnalyticsBucket.media_type,
+            ProcessingAnalyticsBucket.size_bucket,
+            ProcessingAnalyticsBucket.duration_bucket,
+        )).all()
+        buckets = [{
+            "operation": row.operation,
+            "media_type": row.media_type,
+            "size_bucket": row.size_bucket,
+            "duration_bucket": row.duration_bucket,
+            "sample_count": int(row.sample_count or 0),
+            "average_seconds": round(float(row.total_seconds or 0) / max(1, int(row.sample_count or 0)), 3),
+            "min_seconds": round(float(row.min_seconds or 0), 3),
+            "max_seconds": round(float(row.max_seconds or 0), 3),
+            "total_seconds": round(float(row.total_seconds or 0), 3),
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        } for row in rows]
+        return {
+            "enabled": bool(settings_row.enabled),
+            "collect_performance": bool(settings_row.collect_performance),
+            "collect_hardware": bool(settings_row.collect_hardware),
+            "sample_count": sum(item["sample_count"] for item in buckets),
+            "bucket_count": len(buckets),
+            "buckets": buckets,
+            "hardware": json.loads(settings_row.hardware_profile or "{}") if settings_row.enabled and settings_row.collect_hardware else {},
+        }

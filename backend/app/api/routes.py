@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -26,6 +26,7 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
+from app.services.analytics import get_analytics_settings, save_analytics_settings, analytics_summary
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
@@ -550,6 +551,27 @@ def start_database_graph_resync(background_tasks:BackgroundTasks, actor:User=Dep
     background_tasks.add_task(rebuild_graph_background)
     return {"started": True, "message": "Пересинхронизация Kùzu с SQLite запущена.", "status": graph_resync_status()}
 
+
+
+
+@router.get('/system/analytics/settings', dependencies=[Depends(require_admin)])
+def system_analytics_settings():
+    """Read local opt-in analytics controls and the coarse hardware profile."""
+    return get_analytics_settings(refresh_hardware=True)
+
+
+@router.post('/system/analytics/settings', dependencies=[Depends(require_admin)])
+async def save_system_analytics_settings(request: Request):
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Ожидается объект настроек аналитики.")
+    return save_analytics_settings(payload)
+
+
+@router.get('/system/analytics/summary', dependencies=[Depends(require_admin)])
+def system_analytics_summary():
+    """Return size/duration-bucket aggregates; individual file activity is not stored."""
+    return analytics_summary()
 
 @router.get('/system/service')
 def system_service():
@@ -3492,6 +3514,14 @@ def processing_stage_summary(
     if scope_filter is not None:
         face_media_query = face_media_query.where(scope_filter)
     face_total = int(db.scalar(face_media_query) or 0)
+    eligible_media_query = select(func.count(MediaFile.id)).where(
+        MediaFile.is_missing.is_(False),
+        MediaFile.is_hidden.is_(False),
+        MediaFile.media_type.in_(("image", "video")),
+    )
+    if scope_filter is not None:
+        eligible_media_query = eligible_media_query.where(scope_filter)
+    eligible_media_total = int(db.scalar(eligible_media_query) or 0)
 
     face_query = (
         select(FaceScanJob.status, func.count(FaceScanJob.id))
@@ -3594,16 +3624,20 @@ def processing_stage_summary(
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
     face_status = face_worker.status()
     face_disabled = not bool(settings.enable_face_detection)
-    face_skipped = face_total if face_disabled else 0
+    face_skipped = eligible_media_total if face_disabled else 0
     if face_disabled:
         face_done = face_processing = face_errors = face_pending = 0
-    # Terminally failed files remain visible in the separate errors counter.
-    face_processed = face_done + face_errors + face_skipped
+    # Terminal failures are attempted but are not counted as completed work.
+    face_attempted = face_done + face_errors + face_skipped
+    face_processed = face_done + face_skipped
+    non_visual_skipped = max(0, total - eligible_media_total)
+    face_remaining = max(0, eligible_media_total - face_attempted - face_processing)
+    face_queued = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
     stage8_state = (
-        "skipped" if face_disabled else
+        "skipped" if face_disabled or eligible_media_total == 0 else
         "processing" if face_processing else
         "failed" if face_errors else
-        "completed" if face_done == face_total and face_total > 0 else
+        "completed" if face_done + face_skipped == eligible_media_total else
         "pending"
     )
     stage_output.append({
@@ -3614,11 +3648,16 @@ def processing_stage_summary(
             if face_disabled else
             "YuNet обнаруживает лица, SFace строит эмбеддинги, алгоритм формирует кластеры, Vision проверяет спорные пары и ложные срабатывания."
         ),
-        "total": face_total, "completed": face_done, "skipped": face_skipped, "processed": face_processed,
+        # The overall progress meter counts every media file through all eight
+        # stages. Files outside the face worker's image/video scope are explicit
+        # skips, not missing work and not omitted from the denominator.
+        "total": total, "eligible_total": eligible_media_total, "stage7_ready_total": face_total,
+        "completed": face_done, "skipped": face_skipped + non_visual_skipped,
+        "processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
-        "remaining": max(0, face_total - face_processed),
-        "queued": face_pending, "processing": face_processing, "errors": face_errors,
-        "progress": 100 if face_disabled or not face_total else round(face_processed * 100 / face_total),
+        "remaining": face_remaining,
+        "queued": face_queued, "processing": face_processing, "errors": face_errors,
+        "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
@@ -4048,6 +4087,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
     hash_catalog_id=hash_current.get('catalog_id')
     current_catalog_id=ai_catalog_id if ai_catalog_id is not None else hash_catalog_id
     display_current=ai_current if ai_current.get('stage') else hash_current
+    face_current=face_worker.current or {}
+    if ai_current.get('stage')=='stage_8_wait' and face_current:
+        display_current={**face_current,'catalog_id':ai_catalog_id or active_catalog_id}
     current_catalog=db.get(Catalog,int(current_catalog_id)) if current_catalog_id is not None else None
     if display_current and current_catalog:
         display_current={**display_current,'catalog_id':current_catalog.id,'catalog_name':current_catalog.name}
@@ -4097,7 +4139,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
         )
         is_current=ai_is_current or hash_is_current
         paused=bool(is_selected and (processor.paused or hash_worker.paused))
-        current_item=ai_current if ai_is_current else hash_current if hash_is_current else {}
+        current_item=(display_current if ai_is_current and display_current else ai_current) if ai_is_current else hash_current if hash_is_current else {}
         current_stage=current_item.get('stage') or ('hashing' if hash_is_current else '')
 
         stage_jobs=(
