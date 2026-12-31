@@ -133,19 +133,25 @@ class SigLIPEncoder:
         preferred = str(getattr(settings, "siglip_device", "auto") or "auto").lower()
         if mode == "cpu" or preferred == "cpu":
             return "cpu"
+        gpu_required = mode == "gpu" or preferred in {"cuda", "gpu"}
         cuda_ready = bool(torch.cuda.is_available())
         if not cuda_ready:
-            if mode == "gpu":
+            if gpu_required:
                 raise RuntimeError(
-                    "GPU-режим включён, но CUDA PyTorch не готов. "
+                    "Для SigLIP выбран обязательный GPU backend, но CUDA PyTorch не готов. "
                     "Проверь модуль «PyTorch · CPU / CUDA» и драйвер NVIDIA."
                 )
             return "cpu"
-        free_bytes, _total_bytes = torch.cuda.mem_get_info()
-        free_mb = int(free_bytes / (1024 * 1024))
+        try:
+            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+            free_mb = int(free_bytes / (1024 * 1024))
+        except Exception as exc:
+            if gpu_required:
+                raise RuntimeError(f"Не удалось проверить свободную VRAM для SigLIP 2: {exc}") from exc
+            return "cpu"
         required_mb = max(1200, int(getattr(settings, "resource_gpu_free_mb", 700) or 700))
         if free_mb < required_mb:
-            if mode == "gpu":
+            if gpu_required:
                 raise RuntimeError(
                     f"Недостаточно свободной VRAM для SigLIP 2: {free_mb} МБ свободно, "
                     f"требуется минимум {required_mb} МБ."
