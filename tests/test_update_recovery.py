@@ -112,6 +112,45 @@ class LastKnownGoodTests(unittest.TestCase):
             self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
             self.assertTrue(Path(snapshot["python_freeze_file"]).is_file())
 
+    def test_failed_state_commit_keeps_previous_backup_and_source_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            first = self._snapshot(root, "0.14.26", "stable")
+            promote_last_good_snapshot(
+                first, root, service,
+                previous_version="0.14.26", installed_version="0.14.27",
+                attempted_version="0.14.27", server_version="0.14.27",
+                attempt_id="attempt-stable",
+            )
+            stable = root / ".runtime" / "updates" / "last-known-good"
+            original_recovery = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
+            second = self._snapshot(root, "0.14.27", "next")
+            source = Path(second["backup_dir"])
+            real_write = __import__("update_recovery").write_json_atomic
+
+            def fail_only_state_file(path, payload):
+                if Path(path).name == "update-state.json":
+                    raise PermissionError("simulated state file lock")
+                return real_write(path, payload)
+
+            with unittest.mock.patch("update_recovery.write_json_atomic", side_effect=fail_only_state_file):
+                with self.assertRaises(PermissionError):
+                    promote_last_good_snapshot(
+                        second, root, service,
+                        previous_version="0.14.27", installed_version="0.14.28",
+                        attempted_version="0.14.28", server_version="0.14.28",
+                        attempt_id="attempt-next",
+                    )
+
+            current_recovery = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(current_recovery["attempt_id"], original_recovery["attempt_id"])
+            self.assertTrue(source.is_dir())
+            snapshot, recovery = load_last_good_snapshot(root)
+            self.assertEqual(recovery["installed_version"], "0.14.27")
+            self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
+
     def test_detects_only_a_server_rollback_to_the_saved_predecessor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
