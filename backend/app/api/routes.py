@@ -3854,33 +3854,40 @@ def processing_stage_jobs(
             MediaFile.id.in_(sorted(active_face_ids))
             if active_face_ids else MediaFile.id == -1
         )
-        stage_status = case(
-            (
-                or_(
-                    FaceScanJob.status == "error",
-                    error_files.c.file_id.is_not(None),
-                    latest_stage8_records.c.status == "failed",
+        stage_status = (
+            case(
+                (MediaFile.id.is_not(None), "skipped"),
+                else_="pending",
+            ).label("stage_status")
+            if not settings.enable_face_detection else
+            case(
+                (
+                    or_(
+                        FaceScanJob.status == "error",
+                        error_files.c.file_id.is_not(None),
+                        latest_stage8_records.c.status == "failed",
+                    ),
+                    "failed",
                 ),
-                "failed",
-            ),
-            (
-                or_(
-                    FaceScanJob.status == "processing",
-                    active_condition,
+                (
+                    or_(
+                        FaceScanJob.status == "processing",
+                        active_condition,
+                    ),
+                    "processing",
                 ),
-                "processing",
-            ),
-            (
-                and_(
-                    FaceScanJob.status == "completed",
-                    latest_stage8_records.c.status.in_(("completed", "skipped")),
-                    detected_files.c.file_id.is_(None),
-                    error_files.c.file_id.is_(None),
+                (
+                    and_(
+                        FaceScanJob.status == "completed",
+                        latest_stage8_records.c.status.in_(("completed", "skipped")),
+                        detected_files.c.file_id.is_(None),
+                        error_files.c.file_id.is_(None),
+                    ),
+                    "completed",
                 ),
-                "completed",
-            ),
-            else_="pending",
-        ).label("stage_status")
+                else_="pending",
+            ).label("stage_status")
+        )
         query = (
             select(
                 MediaFile, FaceScanJob, stage_status,
@@ -3894,7 +3901,7 @@ def processing_stage_jobs(
             .where(*media_filters)
         )
         if status_filter == "completed":
-            query = query.where(stage_status == "completed")
+            query = query.where(stage_status.in_(("completed", "skipped")))
         elif status_filter:
             query = query.where(stage_status == status_filter)
         total = int(db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0)
