@@ -12,7 +12,7 @@ import subprocess
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, func
+from sqlalchemy import delete, select, func
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db.database import SessionLocal
@@ -440,6 +440,29 @@ def get_analytics_settings(refresh_hardware: bool = False) -> dict[str, Any]:
                 if row.enabled and row.collect_hardware else {}
             ),
             "hardware_updated_at": row.hardware_updated_at.isoformat() if row.hardware_updated_at and row.enabled and row.collect_hardware else None,
+            "performance_reset_at": row.performance_reset_at.isoformat() if row.performance_reset_at else None,
+        }
+
+
+def reset_analytics_data() -> dict[str, Any]:
+    """Clear collected timing samples while preserving policies and file-stage history.
+
+    The reset timestamp is also used to ignore older completed stage-journal
+    durations when building future ETA predictions.
+    """
+    reset_at = datetime.utcnow()
+    with SessionLocal() as db:
+        settings_row = _get_or_create_settings(db)
+        bucket_result = db.execute(delete(ProcessingAnalyticsBucket))
+        update_result = db.execute(delete(SystemUpdateAnalytics))
+        settings_row.performance_reset_at = reset_at
+        settings_row.updated_at = reset_at
+        db.commit()
+        return {
+            "reset": True,
+            "processing_samples_cleared": max(0, int(bucket_result.rowcount or 0)),
+            "update_records_cleared": max(0, int(update_result.rowcount or 0)),
+            "performance_reset_at": reset_at.isoformat(),
         }
 
 
@@ -640,5 +663,6 @@ def analytics_summary() -> dict[str, Any]:
             "buckets": buckets,
             "update_install_count": update_install_count,
             "update_installs": update_installs,
+            "performance_reset_at": settings_row.performance_reset_at.isoformat() if settings_row.performance_reset_at else None,
             "hardware": json.loads(settings_row.hardware_profile or "{}") if settings_row.enabled and settings_row.collect_hardware else {},
         }
