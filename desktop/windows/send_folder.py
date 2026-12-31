@@ -51,50 +51,53 @@ def api_base() -> str:
 def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
     """Normalize arguments from Explorer verbs without damaging spaces/Unicode."""
     paths: list[str] = []
-    expect_value = False
     seen: set[str] = set()
+    expect_value = False
+    expected_value_is_path = False
+
+    def add_path(raw_value: str) -> None:
+        value = str(raw_value or "").strip().strip('"')
+        if not value or value.startswith("--") or value.casefold() in {"%1", "%v", "%l", "%*", "%w"}:
+            return
+        key = os.path.normcase(os.path.normpath(value))
+        if key not in seen:
+            seen.add(key)
+            paths.append(value)
+
     for raw in arguments:
         value = str(raw or "").strip()
         if expect_value:
             expect_value = False
-            # Empty "%V" can be emitted for a background verb; do not let
-            # the next switch or unrelated argument become its replacement.
-            if not value:
-                continue
-        elif not value:
+            if expected_value_is_path and value:
+                add_path(value)
+            expected_value_is_path = False
             continue
-        elif value.casefold() in {"--path", "--folder", "--selection", "--explorer-path", "--service-dir"}:
+        if not value:
+            continue
+        lowered = value.casefold()
+        if lowered in {"--path", "--folder", "--selection", "--explorer-path"}:
             expect_value = True
+            expected_value_is_path = True
             continue
-        elif value.startswith("--path=") or value.startswith("--folder="):
-            value = value.split("=", 1)[1].strip()
-        elif value.startswith("--paths-json="):
-            encoded = value.split("=", 1)[1]
+        if lowered == "--service-dir":
+            expect_value = True
+            expected_value_is_path = False
+            continue
+        if value.startswith("--path=") or value.startswith("--folder="):
+            add_path(value.split("=", 1)[1])
+            continue
+        if value.startswith("--paths-json="):
             try:
-                nested = json.loads(encoded)
+                nested = json.loads(value.split("=", 1)[1])
             except (TypeError, ValueError):
                 continue
             if isinstance(nested, list):
                 for item in nested:
                     if isinstance(item, str):
-                        nested_path = item.strip().strip('"')
-                        if nested_path and nested_path.casefold() not in {"%1", "%v", "%l", "%*"}:
-                            key = os.path.normcase(os.path.normpath(nested_path))
-                            if key not in seen:
-                                seen.add(key)
-                                paths.append(nested_path)
+                        add_path(item)
             continue
-        # Ignore shell placeholders that were not expanded. Do not treat
-        # switches or debug flags as paths.
-        value = value.strip().strip('"')
-        if not value or value.startswith("--") or value.casefold() in {"%1", "%v", "%l", "%*", "%w"}:
-            continue
-        key = os.path.normcase(os.path.normpath(value))
-        if key not in seen:
-            seen.add(key)
-            paths.append(value)
+        add_path(value)
     return paths[:500]
-
 
 def main(argv: list[str] | None = None) -> int:
     global SERVICE
