@@ -125,10 +125,9 @@ def hybrid_similarity(
     ):
         kind = "series"
         label = "Серия"
-    elif visual is not None and visual >= 0.90 and (
-        (hash_distance is not None and hash_distance <= 16.0)
-        or (face is not None and face >= 0.65)
-    ):
+    elif visual is not None and visual >= 0.88:
+        # A high SigLIP cosine score is itself strong visual evidence; do not
+        # require a pHash match because camera angle/orientation can change it.
         kind = "near_duplicate"
         label = "Почти дубль"
     elif face is not None and face >= 0.65 and visual is not None and visual >= 0.55:
