@@ -17,6 +17,14 @@ from urllib.parse import urlparse
 from datetime import datetime, timezone
 from pathlib import Path
 
+from update_recovery import (
+    load_last_good_snapshot,
+    project_version,
+    promote_last_good_snapshot,
+    read_json as read_recovery_json,
+    tail_log as update_log_tail,
+)
+
 ROOT = Path(__file__).resolve().parent
 BACKEND = ROOT / "backend"
 FRONTEND = ROOT / "frontend"
@@ -25,6 +33,7 @@ SERVICE_DIR = Path(os.environ.get("ROSH_SERVICE_DIR", RUNTIME / "service")).reso
 NETWORK_FILE = SERVICE_DIR / "network.json"
 UPDATE_REQUEST = SERVICE_DIR / "update.request"
 UPDATE_MANIFEST = SERVICE_DIR / "update.json"
+ROLLBACK_REQUEST = SERVICE_DIR / "rollback.request"
 
 
 def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
@@ -399,6 +408,41 @@ def start_update_handoff(snapshot: dict, version: str, log, attempt_id: str = ""
     return proc.pid
 
 
+def start_rollback_handoff(snapshot: dict, recovery: dict, log) -> int:
+    """Restore the saved predecessor only after the user explicitly accepts the offer."""
+    script = ROOT / "scripts" / "update_handoff.py"
+    if not script.is_file():
+        raise RuntimeError("Не найден scripts/update_handoff.py; безопасный откат невозможен.")
+    compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
+    handoff_file = SERVICE_DIR / "rollback-handoff.json"
+    write_json(handoff_file, {
+        "operation": "restore_last_good",
+        "version": str(recovery.get("previous_version") or "unknown"),
+        "installed_version": str(recovery.get("installed_version") or project_version(ROOT)),
+        "attempt_id": str(recovery.get("attempt_id") or ""),
+        "snapshot": snapshot,
+        "recovery": recovery,
+        "old_manager_pid": os.getpid(),
+        "created_at": utc_now(),
+    })
+    python = _windowless_interpreter(Path(sys.executable))
+    env = os.environ.copy()
+    env["ROSH_PROJECT_ROOT"] = str(ROOT)
+    env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(
+        [str(python), str(script), "--project-root", str(ROOT),
+         "--service-dir", str(SERVICE_DIR), "--handoff-file", str(handoff_file)],
+        cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
+        stdout=log, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True,
+    )
+    log.write(f"[{utc_now()}] user-approved rollback coordinator started pid={proc.pid}; target={recovery.get('previous_version')}\n")
+    log.flush()
+    return proc.pid
+
+
 def apply_project_update(manifest: dict, log) -> dict:
     """Download, snapshot, install and build an update; caller validates startup before commit."""
     url = str(manifest.get("download_url") or "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip")
@@ -416,7 +460,20 @@ def apply_project_update(manifest: dict, log) -> dict:
     if backup_dir.exists():
         shutil.rmtree(backup_dir, ignore_errors=True)
     backup_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = {"backup_dir": str(backup_dir), "backed_up": [], "created": [], "dist_backed_up": False, "python_dependencies_touched": False, "frontend_dependencies_touched": False}
+    previous_version = project_version(ROOT)
+    attempted_version = str(manifest.get("version") or "unknown")
+    snapshot = {
+        "backup_dir": str(backup_dir),
+        "backed_up": [],
+        "created": [],
+        "dist_backed_up": False,
+        "python_dependencies_touched": False,
+        "frontend_dependencies_touched": False,
+        "previous_version": previous_version,
+        "attempted_version": attempted_version,
+        "server_version": attempted_version,
+        "attempt_id": str(manifest.get("attempt_id") or ""),
+    }
     try:
         log.write(f"[{utc_now()}] downloading update archive: {url}\n"); log.flush()
         request = urllib.request.Request(url, headers={"User-Agent": "GraphSieve-Updater"})
@@ -512,12 +569,23 @@ def apply_project_update(manifest: dict, log) -> dict:
     except Exception as update_error:
         try:
             restore_project_update(snapshot, log)
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            previous_version = str(snapshot.get("previous_version") or project_version(ROOT))
+            promote_last_good_snapshot(
+                snapshot, ROOT, SERVICE_DIR,
+                previous_version=previous_version,
+                installed_version=project_version(ROOT),
+                attempted_version=str(snapshot.get("attempted_version") or manifest.get("version") or "unknown"),
+                server_version=str(snapshot.get("server_version") or manifest.get("version") or "unknown"),
+                attempt_id=str(snapshot.get("attempt_id") or ""),
+                status="rolled_back",
+                log=log,
+            )
         except Exception as rollback_error:
             log.write(f"[{utc_now()}] CRITICAL: update rollback failed; backup retained at {backup_dir}: {rollback_error!r}\n")
             log.flush()
             raise RuntimeError(f"UPDATE_ROLLBACK_FAILED: update error={update_error!r}; rollback error={rollback_error!r}; backup={backup_dir}") from update_error
         raise
+
 
 _MANAGER_INSTANCE_LOCK = None
 
@@ -540,6 +608,7 @@ def serve() -> int:
     stop_file = SERVICE_DIR / "stop.request"
     restart_file = SERVICE_DIR / "restart.request"
     update_file = UPDATE_REQUEST
+    rollback_file = ROLLBACK_REQUEST
     pid_file = SERVICE_DIR / "manager.pid"
     watchdog_stop_file = SERVICE_DIR / "watchdog.stop"
     watchdog_stop_file.unlink(missing_ok=True)
@@ -616,10 +685,21 @@ def serve() -> int:
                     stop_child(children.get("backend"), "backend", manager_log)
                     if update_snapshot is not None:
                         restore_project_update(update_snapshot, manager_log)
-                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        previous_version = str(update_snapshot.get("previous_version") or project_version(ROOT))
+                        promote_last_good_snapshot(
+                            update_snapshot, ROOT, SERVICE_DIR,
+                            previous_version=previous_version,
+                            installed_version=project_version(ROOT),
+                            attempted_version=update_version or "unknown",
+                            server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
+                            attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
+                        )
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
+                            "installed_version": project_version(ROOT), "previous_version": previous_version,
+                            "attempted_version": update_version or "unknown", "server_version": update_version or "unknown",
                             "attempt_id": update_attempt_id, "message": str(startup_error)[:1000],
+                            "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                             "completed_at": utc_now(),
                         })
                         update_snapshot = None
@@ -653,10 +733,21 @@ def serve() -> int:
                         manager_log.write(f"[{utc_now()}] update handoff could not start; rolling back: {handoff_error!r}\n")
                         manager_log.flush()
                         restore_project_update(update_snapshot, manager_log)
-                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        previous_version = str(update_snapshot.get("previous_version") or project_version(ROOT))
+                        promote_last_good_snapshot(
+                            update_snapshot, ROOT, SERVICE_DIR,
+                            previous_version=previous_version,
+                            installed_version=project_version(ROOT),
+                            attempted_version=update_version or "unknown",
+                            server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
+                            attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
+                        )
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
+                            "installed_version": project_version(ROOT), "previous_version": previous_version,
+                            "attempted_version": update_version or "unknown", "server_version": update_version or "unknown",
                             "attempt_id": update_attempt_id, "message": str(handoff_error)[:1000],
+                            "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                             "completed_at": utc_now(),
                         })
                         update_snapshot = None
@@ -683,6 +774,7 @@ def serve() -> int:
                 write_json(state_file, state)
                 should_restart = False
                 should_update = False
+                should_rollback = False
                 failure = None
                 while True:
                     if stop_file.exists():
@@ -692,8 +784,9 @@ def serve() -> int:
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
                         break
-                    if restart_file.exists() or update_file.exists():
-                        should_update = update_file.exists()
+                    if restart_file.exists() or update_file.exists() or rollback_file.exists():
+                        should_rollback = rollback_file.exists()
+                        should_update = update_file.exists() and not should_rollback
                         if should_update:
                             try:
                                 update_result = json.loads((SERVICE_DIR / "update-result.json").read_text(encoding="utf-8"))
@@ -701,10 +794,11 @@ def serve() -> int:
                             except Exception:
                                 update_attempt_id = ""
                         update_started_at = None
-                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'update' if should_update else 'restart'} request received\n")
+                        manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] {'user-approved rollback' if should_rollback else 'update' if should_update else 'restart'} request received\n")
                         state["stopping"] = True
                         state["restart_requested"] = True
-                        state["updating"] = should_update
+                        state["updating"] = should_update or should_rollback
+                        state["rollback_requested"] = should_rollback
                         state["updated_at"] = utc_now()
                         write_json(state_file, state)
                         should_restart = True
@@ -721,7 +815,7 @@ def serve() -> int:
                 # marker and returns its HTTP response; after a short grace period the manager
                 # closes Vite and Uvicorn itself. This avoids self-signalling Uvicorn, which can
                 # leave the detached stack orphaned on some Windows/PowerShell combinations.
-                if stop_file.exists() or restart_file.exists() or update_file.exists():
+                if stop_file.exists() or restart_file.exists() or update_file.exists() or rollback_file.exists():
                     time.sleep(1.8)  # Let the API response reach the browser and pending DB commits settle.
                 stop_child(children.get("frontend"), "frontend", manager_log)
                 stop_child(children.get("backend"), "backend", manager_log)
@@ -749,6 +843,44 @@ def serve() -> int:
                 if should_restart:
                     restart_file.unlink(missing_ok=True)
                     stop_file.unlink(missing_ok=True)
+                    if should_rollback:
+                        try:
+                            marker = json.loads(rollback_file.read_text(encoding="utf-8"))
+                            snapshot, recovery = load_last_good_snapshot(ROOT)
+                            expected_restore = str(recovery.get("previous_version") or "")
+                            expected_installed = str(recovery.get("installed_version") or "")
+                            if str(marker.get("restore_version") or "") != expected_restore:
+                                raise RuntimeError("Запрошенная версия отката не совпадает с сохранённой резервной копией.")
+                            if project_version(ROOT) != expected_installed:
+                                raise RuntimeError("Установленная версия изменилась после показа предложения отката. Обнови страницу и проверь состояние.")
+                            watchdog_stop_file.write_text("user-approved rollback handoff", encoding="utf-8")
+                            if watchdog_process is not None:
+                                stop_child(watchdog_process, "watchdog", manager_log)
+                                (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
+                                watchdog_process = None
+                            helper_pid = start_rollback_handoff(snapshot, recovery, manager_log)
+                            rollback_file.unlink(missing_ok=True)
+                            write_json(state_file, {
+                                "running": False, "updating": True, "rollback": True,
+                                "restore_version": expected_restore, "handoff_pid": helper_pid,
+                                "updated_at": utc_now(),
+                            })
+                            manager_log.write(f"[{utc_now()}] [SYSTEM_EVENT] rollback handoff pid={helper_pid}; restoring version {expected_restore}\n")
+                            manager_log.flush()
+                            break
+                        except Exception as rollback_request_error:
+                            rollback_file.unlink(missing_ok=True)
+                            manager_log.write(f"[{utc_now()}] [ERROR] user-approved rollback could not start: {rollback_request_error!r}\n")
+                            manager_log.flush()
+                            write_json(SERVICE_DIR / "update-result.json", {
+                                "status": "failed",
+                                "version": str(project_version(ROOT)),
+                                "installed_version": str(project_version(ROOT)),
+                                "message": str(rollback_request_error)[:1000],
+                                "completed_at": utc_now(),
+                                "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
+                            })
+                            continue
                     if should_update:
                         try:
                             manifest = json.loads(UPDATE_MANIFEST.read_text(encoding="utf-8"))
@@ -801,10 +933,21 @@ def serve() -> int:
                 if update_snapshot is not None:
                     try:
                         restore_project_update(update_snapshot, manager_log)
-                        shutil.rmtree(update_snapshot["backup_dir"], ignore_errors=True)
+                        previous_version = str(update_snapshot.get("previous_version") or project_version(ROOT))
+                        promote_last_good_snapshot(
+                            update_snapshot, ROOT, SERVICE_DIR,
+                            previous_version=previous_version,
+                            installed_version=project_version(ROOT),
+                            attempted_version=update_version or "unknown",
+                            server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
+                            attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
+                        )
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
+                            "installed_version": project_version(ROOT), "previous_version": previous_version,
+                            "attempted_version": update_version or "unknown", "server_version": update_version or "unknown",
                             "attempt_id": update_attempt_id, "message": str(exc)[:1000],
+                            "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                             "completed_at": utc_now(),
                         })
                         update_snapshot = None
@@ -832,7 +975,7 @@ def serve() -> int:
                 break
     finally:
         if watchdog_process is not None and watchdog_process.poll() is None:
-            if stop_file.exists() or UPDATE_REQUEST.exists() or watchdog_stop_file.exists():
+            if stop_file.exists() or UPDATE_REQUEST.exists() or ROLLBACK_REQUEST.exists() or watchdog_stop_file.exists():
                 stop_child(watchdog_process, "watchdog", manager_log)
                 (SERVICE_DIR / "watchdog.pid").unlink(missing_ok=True)
         pid_file.unlink(missing_ok=True)
