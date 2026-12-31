@@ -159,9 +159,9 @@ function Show-GraphSieveToast {
 <toast>
   <visual>
     <binding template="ToastGeneric">
-      <text>GraphSieve — обновление завершено</text>
-      <text>Установлена версия VERSION_PLACEHOLDER.</text>
-      <text>Приложение успешно перезапущено. Можно обновить страницу в браузере.</text>
+      <text>Система GraphSieve обновлена</text>
+      <text>Успешно установлена версия VERSION_PLACEHOLDER.</text>
+      <text>Приложение снова запущено и готово к работе.</text>
     </binding>
   </visual>
 </toast>
