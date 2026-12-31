@@ -567,6 +567,15 @@ def apply_project_update(manifest: dict, log) -> dict:
         shutil.rmtree(extract_dir, ignore_errors=True)
         return snapshot
     except Exception as update_error:
+        snapshot_has_changes = bool(
+            snapshot.get("backed_up") or snapshot.get("created") or snapshot.get("dist_backed_up")
+            or snapshot.get("python_dependencies_touched") or snapshot.get("frontend_dependencies_touched")
+        )
+        if not snapshot_has_changes:
+            # DNS/TLS/download/ZIP errors happen before touching installed files.
+            # Do not replace a valid last-known-good backup with an empty snapshot.
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            raise
         try:
             restore_project_update(snapshot, log)
             previous_version = str(snapshot.get("previous_version") or project_version(ROOT))
@@ -892,12 +901,28 @@ def serve() -> int:
                             rollback_failed = str(exc).startswith("UPDATE_ROLLBACK_FAILED:")
                             manager_log.write(f"[{utc_now()}] update failed; rollback_failed={rollback_failed}: {exc!r}\n")
                             manager_log.flush()
+                            previous_version = str(read_recovery_json(SERVICE_DIR / "update-state.json", {}).get("previous_version") or project_version(ROOT))
+                            installed_after_failure = project_version(ROOT)
+                            failure_status = "failed" if rollback_failed else "rolled_back"
                             write_json(SERVICE_DIR / "update-result.json", {
-                                "status": "failed",
+                                "status": failure_status,
                                 "version": update_version or "unknown",
+                                "installed_version": installed_after_failure,
+                                "previous_version": previous_version,
+                                "attempted_version": update_version or "unknown",
+                                "server_version": update_version or "unknown",
                                 "attempt_id": update_attempt_id,
                                 "message": str(exc)[:1000],
+                                "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                                 "completed_at": utc_now(),
+                            })
+                            write_json(SERVICE_DIR / "update-state.json", {
+                                **(read_recovery_json(SERVICE_DIR / "update-state.json", {}) or {}),
+                                "installed_version": installed_after_failure,
+                                "server_version": update_version or "unknown",
+                                "last_checked_server_version": update_version or "unknown",
+                                "last_update_status": failure_status,
+                                "rollback_pending": False,
                             })
                             update_file.unlink(missing_ok=True)
                             UPDATE_MANIFEST.unlink(missing_ok=True)
