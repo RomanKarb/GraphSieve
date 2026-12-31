@@ -2825,52 +2825,10 @@ class ProcessingPipelineMixin:
                     state.error = "Сохранение альбомов и связей в SQLite."
                 db.commit()
 
-            # Delete only AI-owned memberships, 500 rows per SQLite transaction.
-            # Manual rows are never removed; edited/pinned albums are never touched.
-            while True:
-                with SessionLocal() as db:
-                    stale_membership_ids = db.scalars(
-                        select(GroupFile.id).where(
-                            GroupFile.group_id.in_(sorted(mutable_group_ids)) if mutable_group_ids else False,
-                            GroupFile.source == "ai_album",
-                        ).limit(batch_size)
-                    ).all()
-                    if not stale_membership_ids:
-                        break
-                    db.query(GroupFile).filter(GroupFile.id.in_(stale_membership_ids)).delete(
-                        synchronize_session=False
-                    )
-                    db.commit()
-
-            if obsolete_ids:
-                # Remove old graph nodes before their SQL identities disappear.
-                # If Kùzu fails, the SQL rows remain discoverable for a safe retry.
-                self.graph.delete_group_links_batch(
-                    sorted(obsolete_ids),
-                    batch_size=batch_size,
-                )
-                while True:
-                    with SessionLocal() as db:
-                        stale_ids = db.scalars(
-                            select(GroupFile.id).where(
-                                GroupFile.group_id.in_(sorted(obsolete_ids)),
-                                GroupFile.source == "ai_album",
-                            ).limit(batch_size)
-                        ).all()
-                        if not stale_ids:
-                            break
-                        db.query(GroupFile).filter(GroupFile.id.in_(stale_ids)).delete(
-                            synchronize_session=False
-                        )
-                        db.commit()
-                with SessionLocal() as db:
-                    db.query(Group).filter(Group.id.in_(sorted(obsolete_ids))).delete(
-                        synchronize_session=False
-                    )
-                    db.commit()
-
-            # Persist membership rows in batches. Manual membership is preserved
-            # even if it happens to point at one of the same files.
+            # Persist the new revision first. Existing successful albums remain
+            # visible until SQLite, Qdrant and Kùzu have all accepted the new set.
+            # Reused deterministic IDs are idempotent; manual memberships are never
+            # removed by this worker.
             membership_pairs = [
                 (int(plan["group_id"]), int(media_id))
                 for plan in created for media_id in plan["media_ids"]
@@ -2898,19 +2856,24 @@ class ProcessingPipelineMixin:
                 written_pairs += len(chunk)
                 update_state(
                     progress=55 + int(22 * written_pairs / max(1, len(membership_pairs))),
-                    processed_vectors=min(len(ordered_ids), int(len(ordered_ids) * written_pairs / max(1, len(membership_pairs)))),
-                    error=f"Сохранение связей SQLite: {min(written_pairs, len(membership_pairs)):,} / {len(membership_pairs):,}.",
+                    processed_vectors=min(
+                        len(ordered_ids),
+                        int(len(ordered_ids) * written_pairs / max(1, len(membership_pairs))),
+                    ),
+                    error=(
+                        f"Сохранение связей SQLite: "
+                        f"{min(written_pairs, len(membership_pairs)):,} / {len(membership_pairs):,}."
+                    ),
                 )
 
-            # Update only the dedicated Qdrant album fields. Existing group arrays,
-            # manual collections and other payload metadata are left intact.
-            mutable_payload_file_ids = [
-                media_id for media_id in file_ids if media_id not in protected_file_ids
-            ]
-            self.vectors.clear_album_payload_batch(
-                mutable_payload_file_ids,
-                batch_size=batch_size,
-            )
+            # Dedicated Qdrant keys are updated without touching the existing
+            # groups payload. Set memberships first, then clear stale album fields
+            # only for non-protected files that are not in any new album.
+            assigned_media_ids = sorted({
+                int(media_id)
+                for plan in created
+                for media_id in plan["media_ids"]
+            })
             for plan in created:
                 self.vectors.set_album_payload_batch(
                     plan["group_id"],
@@ -2918,17 +2881,19 @@ class ProcessingPipelineMixin:
                     plan["media_ids"],
                     batch_size=batch_size,
                 )
+            assigned_media_set = set(assigned_media_ids)
+            unassigned_media_ids = [
+                media_id for media_id in file_ids
+                if media_id not in protected_file_ids and media_id not in assigned_media_set
+            ]
+            self.vectors.clear_album_payload_batch(
+                unassigned_media_ids,
+                batch_size=batch_size,
+            )
 
-            # Sync all generated and legacy album edges in bounded Kùzu transactions.
-            # Remove outgoing links for old unmodified album IDs before re-adding the
-            # current assignment. Pinned/user-edited album nodes remain untouched.
-            if mutable_group_ids:
-                self.graph.remove_album_links_batch(
-                    file_ids,
-                    sorted(mutable_group_ids),
-                    batch_size=batch_size,
-                )
-            for plan in created:
+            # Add new Kùzu links idempotently. Old album nodes/edges remain until
+            # every new link has been written successfully.
+            for plan_index, plan in enumerate(created, start=1):
                 self.graph.sync_album_links_batch(
                     plan["group_id"],
                     plan["name"],
@@ -2936,9 +2901,37 @@ class ProcessingPipelineMixin:
                     batch_size=batch_size,
                 )
                 update_state(
-                    progress=min(96, 78 + int(18 * created.index(plan) / max(1, len(created)))),
-                    error=f"Kùzu: сохранён альбом «{plan['name']}».",
+                    progress=min(96, 78 + int(18 * plan_index / max(1, len(created)))),
+                    error=f"Kùzu: сохранён альбом «{plan['name']}» ({plan_index}/{len(created)}).",
                 )
+
+            # The replacement is now fully materialized in SQLite/Qdrant/Kùzu.
+            # Remove obsolete auto-owned graph nodes first; keep SQL identities
+            # until Kùzu succeeds so a restart can rediscover and clean them.
+            if obsolete_ids:
+                self.graph.delete_group_links_batch(
+                    sorted(obsolete_ids),
+                    batch_size=batch_size,
+                )
+                while True:
+                    with SessionLocal() as db:
+                        stale_ids = db.scalars(
+                            select(GroupFile.id).where(
+                                GroupFile.group_id.in_(sorted(obsolete_ids)),
+                                GroupFile.source == "ai_album",
+                            ).limit(batch_size)
+                        ).all()
+                        if not stale_ids:
+                            break
+                        db.query(GroupFile).filter(GroupFile.id.in_(stale_ids)).delete(
+                            synchronize_session=False
+                        )
+                        db.commit()
+                with SessionLocal() as db:
+                    db.query(Group).filter(Group.id.in_(sorted(obsolete_ids))).delete(
+                        synchronize_session=False
+                    )
+                    db.commit()
 
             update_state(
                 status="completed", progress=100,
