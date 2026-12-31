@@ -3621,11 +3621,12 @@ def processing_stage_summary(
         face_done = face_processing = face_errors = face_pending = 0
     # Terminally failed files remain visible in the separate errors counter.
     face_processed = face_done + face_errors + face_skipped
+    non_visual_skipped = max(0, total - face_total)
     stage8_state = (
-        "skipped" if face_disabled else
+        "skipped" if face_disabled or face_total == 0 else
         "processing" if face_processing else
         "failed" if face_errors else
-        "completed" if face_done == face_total and face_total > 0 else
+        "completed" if face_done == face_total else
         "pending"
     )
     stage_output.append({
@@ -3636,11 +3637,16 @@ def processing_stage_summary(
             if face_disabled else
             "YuNet обнаруживает лица, SFace строит эмбеддинги, алгоритм формирует кластеры, Vision проверяет спорные пары и ложные срабатывания."
         ),
-        "total": face_total, "completed": face_done, "skipped": face_skipped, "processed": face_processed,
+        # The overall progress meter counts every media file through all eight
+        # stages. Files outside the face worker's image/video scope are explicit
+        # skips, not missing work and not omitted from the denominator.
+        "total": total, "eligible_total": face_total,
+        "completed": face_done, "skipped": face_skipped + non_visual_skipped,
+        "processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
         "remaining": max(0, face_total - face_processed),
         "queued": face_pending, "processing": face_processing, "errors": face_errors,
-        "progress": 100 if face_disabled or not face_total else round(face_processed * 100 / face_total),
+        "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
