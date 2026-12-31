@@ -549,9 +549,9 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                 <article className={'faces-region-card ' + (selected.has(region.id) ? 'selected' : '')} key={region.id}>
                   <label className="faces-select"><input type="checkbox" checked={selected.has(region.id)} onChange={() => toggleSelected(region.id)} disabled={faceAnalysisActive} /><span /></label>
                   {mode === 'faces' ? (
-                    <img className="faces-region-image" src={region.thumbnail_url} alt={region.name} loading="lazy" />
+                    <button type="button" className="faces-region-open" onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: region.file_id, seek_to: region.frame_time } }))}><img className="faces-region-image" src={region.thumbnail_url} alt={region.name} loading="lazy" /></button>
                   ) : (
-                    <a className="faces-full-media" href={'/gallery?faceMediaId=' + region.file_id + '&t=' + (region.media_type === 'video' && region.frame_time != null ? region.frame_time : 0)} target="_blank" rel="noreferrer">
+                    <button type="button" className="faces-full-media" onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: region.file_id, seek_to: region.frame_time } }))}>
                       {region.media_thumbnail_url
                         ? <img src={region.media_thumbnail_url} alt={region.name} loading="lazy" />
                         : <div className="faces-media-placeholder"><ImageIcon size={24} /></div>}
@@ -562,7 +562,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                         height: (Math.min(100, region.height / Math.max(1, region.media?.height || 1) * 100)) + '%',
                       }} />
                       {region.media_type === 'video' && <span className="faces-video-time"><Video size={12} /> {timeLabel(region.frame_time)}</span>}
-                    </a>
+                    </button>
                   )}
                   <div className="faces-region-caption">
                     <span title={region.name}>{region.name}</span>

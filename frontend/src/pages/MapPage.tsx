@@ -220,11 +220,11 @@ export function MapPage(){
      <button className="icon-btn" onClick={()=>setSelected(null)} title="Закрыть"><X size={16}/></button>
     </div>
     <div className="photo-map-selection-grid">
-     {(selected.samples||[]).map((photo:any)=><a key={photo.id} href={photo.content_url||`/api/media/${photo.id}/content`} target="_blank" rel="noreferrer" className="photo-map-selection-item" title={photo.name} onClick={(e:any)=>e.stopPropagation()}>
+     {(selected.samples||[]).map((photo:any)=><button key={photo.id} type="button" className="photo-map-selection-item" title={photo.name} onClick={(e:any)=>{e.stopPropagation();window.dispatchEvent(new CustomEvent('rosh:open-media',{detail:{id:photo.id}}))}}>
       {photo.thumbnail_url?<img src={photo.thumbnail_url} alt="" loading="lazy"/>:<div className="photo-map-selection-placeholder"><ImageIcon size={18}/></div>}
       <span>{photo.name}</span>
       <small>{photo.taken_at?new Date(photo.taken_at).toLocaleDateString('ru-RU'):'Дата неизвестна'} · {photo.media_type==='video'?'Видео':'Фото'}</small>
-     </a>)}
+     </button>)}
     </div>
     {selected.count>(selected.samples||[]).length&&<p className="photo-map-selection-note">Показаны последние {selected.samples.length} из {selected.count} объектов в этой точке/группе. Приблизь карту, чтобы разделить её на более мелкие группы.</p>}
     <div className="photo-map-selection-coords">{selected.lat.toFixed(5)}, {selected.lon.toFixed(5)}</div>
