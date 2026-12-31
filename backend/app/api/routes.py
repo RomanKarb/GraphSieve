@@ -2380,6 +2380,7 @@ def duplicates(
         parents={int(item.id):int(item.id) for item in burst_rows}
         component_sizes={int(item.id):1 for item in burst_rows}
         edge_scores=defaultdict(list)
+        accepted_series_edges=[]
         def series_find(value):
             while parents[value]!=value:
                 parents[value]=parents[parents[value]]
@@ -2399,8 +2400,9 @@ def duplicates(
                     a,b=b,a
                 parents[b]=a
                 component_sizes[a]+=component_sizes[b]
-            root=series_find(left)
-            edge_scores[root].append(float(cosine))
+            accepted_series_edges.append((left,right,float(cosine)))
+        for left,right,score in accepted_series_edges:
+            edge_scores[series_find(left)].append(score)
         component_members=defaultdict(set)
         for media_id in parents:
             root=series_find(media_id)
