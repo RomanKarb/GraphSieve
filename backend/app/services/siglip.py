@@ -190,7 +190,6 @@ class SigLIPEncoder:
                 model = AutoModel.from_pretrained(
                     settings.siglip_model,
                     torch_dtype=dtype,
-                    low_cpu_mem_usage=True,
                 )
                 model = model.to(device).eval()
                 self._processor = processor
