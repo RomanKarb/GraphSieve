@@ -4201,7 +4201,18 @@ def _processing_stage_summary_impl(
             status = "pending"
             inferred_legacy_status = False
             record = record_map.get((int(job.id), index)) if job else None
-            if record:
+            prior_stage_failed = bool(job) and any(
+                (
+                    prior_record := record_map.get((int(job.id), prior_index))
+                ) is not None
+                and prior_record.status in {"failed", "unverified"}
+                for prior_index in range(1, index)
+            )
+            if prior_stage_failed:
+                # A file cannot enter a downstream stage until its failed or
+                # explicitly unverified predecessor has been repaired/retried.
+                status = "unverified"
+            elif record:
                 status = record.status if record.status in counts else "pending"
             elif job and job.status == "queued":
                 stage_key = str(job.stage or "")
@@ -4632,6 +4643,12 @@ def _processing_stage_summary_impl(
     # Face Worker runs independently from the main processor. Estimate its
     # outstanding work from every eligible image/video, including files that
     # have not reached stage 7 yet and therefore have no FaceScanJob row.
+    eligible_face_file_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type in {"image", "video"} and not media.is_missing and not media.is_hidden
+    }
+    face_upstream_blocked_ids = eligible_face_file_ids & eta_blocked_file_ids
     eta_face_media = [
         media for media, _job in rows
         if not face_disabled
@@ -4640,6 +4657,7 @@ def _processing_stage_summary_impl(
         and not media.is_hidden
         and int(media.id) not in face_done_file_ids
         and int(media.id) not in face_error_file_ids
+        and int(media.id) not in face_upstream_blocked_ids
     ]
     face_current_eta = face_status.get("current") or {}
     active_face_file_id = face_current_eta.get("file_id")
@@ -4677,15 +4695,17 @@ def _processing_stage_summary_impl(
     eta_predicted += eta_face_estimated
     eta_measured_files += eta_face_measured_files
     eta_missing += eta_face_missing
-    eta_face_complete = eta_face_missing == 0
+    eta_face_complete = eta_face_missing == 0 and not face_upstream_blocked_ids
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
     if eta_face_missing:
         # Keep the known partial value available in diagnostics, but do not
         # publish it as a complete whole-stage estimate.
         pass
+    eta_face_blocked_files = face_errors + len(face_upstream_blocked_ids)
+    eta_face_coverage_denominator = len(eta_face_media) + eta_face_blocked_files
     eta_face_coverage = (
-        round(eta_face_measured_files * 100 / (len(eta_face_media) + face_errors))
-        if (len(eta_face_media) + face_errors) else 100
+        round(eta_face_measured_files * 100 / eta_face_coverage_denominator)
+        if eta_face_coverage_denominator else 100
     )
     eta_face_values = {
         "seconds": round(eta_face_seconds, 1),
@@ -4694,7 +4714,7 @@ def _processing_stage_summary_impl(
         "measured_files": eta_face_measured_files,
         "mathematical_fallback_files": max(0, eta_face_estimated - eta_face_measured_files),
         "missing_files": eta_face_missing,
-        "blocked_files": face_errors,
+        "blocked_files": eta_face_blocked_files,
         "coverage_percent": eta_face_coverage,
         "overrun": eta_face_overrun,
         "complete": eta_face_complete,
