@@ -2408,6 +2408,16 @@ class ProcessingPipelineMixin:
                 return {"status": "empty", "groups": 0, "files": len(rows), "signature": signature}
 
             file_ids = [int(row.id) for row in rows]
+            if not getattr(self.vectors, "client", None):
+                raise RuntimeError(
+                    f"Qdrant недоступен для финальной генерации альбомов: "
+                    f"{getattr(self.vectors, 'mode', 'клиент не инициализирован')}"
+                )
+            try:
+                if not self.vectors.client.collection_exists(self.vectors.collection_name):
+                    raise RuntimeError("Коллекция эмбеддингов Qdrant ещё не создана.")
+            except Exception as qdrant_error:
+                raise RuntimeError(f"Не удалось проверить коллекцию Qdrant: {qdrant_error}") from qdrant_error
             points = self.vectors.retrieve_vectors(file_ids, batch_size=500)
             row_by_id = {int(row.id): row for row in rows}
             vectors_by_id = {}
@@ -2432,13 +2442,10 @@ class ProcessingPipelineMixin:
                     vectors_by_id[media_id] = values / norm
 
             if len(vectors_by_id) < 15:
-                update_state(
-                    status="empty", progress=100, total_vectors=len(vectors_by_id),
-                    processed_vectors=len(vectors_by_id), group_count=0, cluster_count=0,
-                    error=f"В Qdrant найдено только {len(vectors_by_id)} векторов; макро-альбомы не созданы.",
-                    last_success_at=datetime.utcnow(),
+                raise RuntimeError(
+                    f"В Qdrant найдено только {len(vectors_by_id)} векторов из {len(rows)} "
+                    "проиндексированных файлов; финальная генерация альбомов остановлена."
                 )
-                return {"status": "empty", "groups": 0, "files": len(vectors_by_id), "signature": signature}
 
             ordered_ids = sorted(vectors_by_id)
             matrix = np.stack([vectors_by_id[item] for item in ordered_ids]).astype(np.float32, copy=False)
