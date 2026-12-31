@@ -997,13 +997,40 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
   const [settingsSubTab,setSettingsSubTab]=useState<'processing'|'privacy'|'server'|'databases'|'analytics'>(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing');
   const goSettings=(path:string)=>settingsNavigate(path);
   useEffect(()=>{setSettingsTab(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
-  const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'0.13.6',current_release_notes:''});const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const [updateCheck,setUpdateCheck]=useState<any>(null);
+  const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'',current_release_notes:'',available_update:null});const [updatePrefsReady,setUpdatePrefsReady]=useState(false);const [updateSaveState,setUpdateSaveState]=useState<'idle'|'saving'|'saved'|'error'>('idle');const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const [updateCheck,setUpdateCheck]=useState<any>(null);
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({analysis_complete:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
   const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);
   const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
   const isOwner=currentUser?.role==='owner';const canAdult=!!(adult?.can_view_adult||isOwner);
-  const load=()=>{api.updateSettings().then((v:any)=>setUpdatePrefs({...v.settings,current_version:v.current_version,current_release_notes:v.current_release_notes||'',available_update:v.available_update})).catch(()=>{});api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo).catch(()=>{});api.modelConfig().then(setCfg).catch(()=>{});api.service().then(setService).catch(()=>{});api.contextMenu().then(setMenu).catch(()=>{});api.systemNotifications().then(setDesktopNotifications).catch(()=>{});api.network().then(setNetwork).catch(()=>{});api.discoveryStatus().then(setDiscovery).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{});};
+  const isUpdateVersionNewer=(candidate:any,current=updatePrefs.current_version)=>{
+    const tuple=(value:any)=>String(value||'0').split(/[^0-9]+/).filter(Boolean).slice(0,3).map((part:string)=>Number(part)||0);
+    const a=tuple(candidate?.version||candidate);const b=tuple(current);
+    for(let i=0;i<3;i++){if((a[i]||0)!==(b[i]||0))return (a[i]||0)>(b[i]||0)}
+    return false;
+  };
+
+  const load=()=>{
+    api.updateSettings().then((v:any)=>{
+      const candidate=v.available_update&&isUpdateVersionNewer(v.available_update,v.current_version)?v.available_update:null;
+      setUpdatePrefs({...v.settings,current_version:v.current_version,current_release_notes:v.current_release_notes||'',available_update:candidate});
+      setUpdatePrefsReady(true);
+    }).catch(()=>{});
+api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo).catch(()=>{});api.modelConfig().then(setCfg).catch(()=>{});api.service().then(setService).catch(()=>{});api.contextMenu().then(setMenu).catch(()=>{});api.systemNotifications().then(setDesktopNotifications).catch(()=>{});api.network().then(setNetwork).catch(()=>{});api.discoveryStatus().then(setDiscovery).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{});};
+  useEffect(()=>{
+    if(!updatePrefsReady)return;
+    let active=true;
+    setUpdateSaveState('saving');
+    const timer=window.setTimeout(async()=>{
+      try{
+        await api.saveUpdateSettings({enabled:!!updatePrefs.enabled,mode:updatePrefs.mode||'ask'});
+        if(active)setUpdateSaveState('saved');
+      }catch{
+        if(active)setUpdateSaveState('error');
+      }
+    },350);
+    return()=>{active=false;window.clearTimeout(timer)};
+  },[updatePrefs.enabled,updatePrefs.mode,updatePrefsReady]);
   useEffect(()=>{load();const onProgress=(event:Event)=>setDiscovery((event as CustomEvent).detail||{});const onModule=(event:Event)=>{const e=(event as CustomEvent).detail||{};if(['pytorch_cuda','rapidocr_cuda'].includes(e.module_id)&&e.type==='module.install.log')setGpuInstallLogs(v=>[...v.slice(-119),e.line]);if(['pytorch_cuda','rapidocr_cuda'].includes(e.module_id)&&e.type==='module.install.done')setGpuInstallState(e.ok?'Подготовка GPU backend завершена. Перезапусти приложение для полной активации.':'Подготовка GPU backend завершилась ошибкой; смотри лог.')};window.addEventListener('rosh:discovery-progress',onProgress);window.addEventListener('rosh:module-event',onModule);const timer=window.setInterval(()=>{api.service().then(setService).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{})},4000);return()=>{window.clearInterval(timer);window.removeEventListener('rosh:discovery-progress',onProgress);window.removeEventListener('rosh:module-event',onModule)}},[]);
   const rebuildPreviewsAndOcr=async()=>{if(previewOcrRebuild.running)return;try{const result=await api.startPreviewOcrRebuild();setPreviewOcrRebuild(result);notify(result.message||'Пересоздание миниатюр и OCR запущено.')}catch(e:any){notify(e.message||'Не удалось запустить обслуживание изображений')}};
   const save=async()=>{setBusy(true);try{const payload={...cfg};delete payload.presets;delete payload.adult_vault_password_set;if(!isOwner){delete payload.auto_classify_adult;delete payload.adult_classification_threshold;delete payload.adult_shield_enabled;delete payload.adult_password_required;delete payload.enable_nudenet;delete payload.nsfw_score_threshold;delete payload.enable_ollama_nsfw_review;delete payload.nsfw_ollama_full_check;delete payload.enable_reverse_geocoding}const updated=await api.saveModelConfig(payload);setCfg(updated);setMessage('Настройки сохранены. Изменения фонового наблюдения применены сразу.')}catch(e:any){setMessage(e.message)}finally{setBusy(false)}};
@@ -1023,7 +1050,6 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
     }catch(e:any){notify(e.message||'Не удалось сохранить настройку уведомлений')}
     finally{setNotificationsBusy(false)}
   };
-  const saveUpdatePrefs=async()=>{setUpdateBusy(true);try{const saved=await api.saveUpdateSettings({enabled:!!updatePrefs.enabled,mode:updatePrefs.mode});setUpdatePrefs((v:any)=>({...v,...saved.settings}));notify('Настройки обновлений сохранены. Проверка выполняется раз в час.')}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}};
   const restartServiceAction=async()=>{if(!(await askConfirm('Перезапустить GraphSieve? Все текущие фоновые задачи и очереди восстановятся после запуска.')))return;try{await api.restartService();notify('Перезапуск службы запрошен. Страница обновится автоматически.');window.setTimeout(()=>window.location.reload(),6000)}catch(e:any){notify(e.message)}};
   const stopService=async()=>{
     if(!await askConfirm('Остановить GraphSieve? Фоновый backend и веб-клиент этой копии завершатся.'))return;
