@@ -28,19 +28,90 @@ class VisualEmbeddingWorker:
     def wake(self): self._wake.set()
 
     def enqueue_all(self):
+        """Queue missing/stale image and video vectors in bounded DB batches."""
+        queued = 0
         with SessionLocal() as db:
-            rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done')).all()
-            count=0
-            for media in rows:
-                model_fingerprint=hashlib.sha256(f"{media.content_fingerprint}|{settings.siglip_model}".encode()).hexdigest()
-                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id==media.id))
-                if job and job.status=='done' and job.model_fingerprint==model_fingerprint: continue
-                if job:
-                    job.status='pending'; job.error=''; job.retry_after=None; job.attempts=0; job.model_fingerprint=model_fingerprint
-                else: db.add(VisualEmbeddingJob(file_id=media.id,status='pending',model_fingerprint=model_fingerprint))
-                media.visual_embedding_status='pending'; count+=1
+            last_id = 0
+            while True:
+                rows = db.scalars(
+                    select(MediaFile)
+                    .where(
+                        MediaFile.id > last_id,
+                        MediaFile.media_type.in_(("image", "video")),
+                        MediaFile.is_missing.is_(False),
+                        MediaFile.hash_status == "done",
+                    )
+                    .order_by(MediaFile.id)
+                    .limit(500)
+                ).all()
+                if not rows:
+                    break
+                file_ids = [int(media.id) for media in rows]
+                jobs = db.scalars(
+                    select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id.in_(file_ids))
+                ).all()
+                jobs_by_file = {int(job.file_id): job for job in jobs}
+                for media in rows:
+                    fingerprint = hashlib.sha256(
+                        f"{media.content_fingerprint}|{settings.siglip_model}".encode()
+                    ).hexdigest()
+                    job = jobs_by_file.get(int(media.id))
+                    if job and job.model_fingerprint == fingerprint:
+                        if job.status in ("done", "pending", "processing"):
+                            continue
+                        # Failed jobs are eligible for a deliberate bulk rebuild.
+                    if job:
+                        job.status = "pending"
+                        job.error = ""
+                        job.retry_after = None
+                        job.attempts = 0
+                        job.model_fingerprint = fingerprint
+                    else:
+                        db.add(VisualEmbeddingJob(
+                            file_id=media.id,
+                            status="pending",
+                            model_fingerprint=fingerprint,
+                        ))
+                    media.visual_embedding_status = "pending"
+                    queued += 1
+                db.commit()
+                last_id = int(rows[-1].id)
+        self.wake()
+        return queued
+
+    def enqueue_file(self, file_id: int) -> bool:
+        """Queue one new/stale image or video, without duplicating live work."""
+        if not settings.enable_siglip:
+            return False
+        with SessionLocal() as db:
+            media = db.get(MediaFile, int(file_id))
+            if not media or media.is_missing or media.media_type not in ("image", "video"):
+                return False
+            fingerprint = hashlib.sha256(
+                f"{media.content_fingerprint}|{settings.siglip_model}".encode()
+            ).hexdigest()
+            job = db.scalar(
+                select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id == media.id)
+            )
+            if job and job.model_fingerprint == fingerprint:
+                if job.status in ("done", "pending", "processing"):
+                    return False
+            if job:
+                job.status = "pending"
+                job.error = ""
+                job.retry_after = None
+                job.attempts = 0
+                job.model_fingerprint = fingerprint
+            else:
+                db.add(VisualEmbeddingJob(
+                    file_id=media.id,
+                    status="pending",
+                    model_fingerprint=fingerprint,
+                ))
+            media.visual_embedding_status = "pending"
             db.commit()
-        self.wake(); return count
+        self.wake()
+        return True
 
     def status(self):
         with SessionLocal() as db:
@@ -52,7 +123,12 @@ class VisualEmbeddingWorker:
             if not settings.enable_siglip:
                 self._wake.wait(2.0); self._wake.clear(); continue
             try:
+                from app.services.modules import module_registry
+                if not module_registry.is_enabled("siglip"):
+                    self._wake.wait(10.0); self._wake.clear(); continue
                 import torch, transformers  # noqa: F401
+                import sentencepiece  # noqa: F401
+                import google.protobuf  # noqa: F401
             except Exception:
                 self._wake.wait(10.0); self._wake.clear(); continue
             allowed,delay,resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
@@ -78,7 +154,7 @@ class VisualEmbeddingWorker:
                     from app.services.advanced_media import scene_frames
                     import math
                     frame_dir=resolve_data_path(settings.data_dir)/'frames'/'siglip'/str(file_id)
-                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(settings.video_frame_interval)),max_frames=max(1,min(24,int(settings.video_max_frames))),min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
+                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(duration/4)) if duration>0 else 1,max_frames=5,min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=False,duration_seconds=duration)
                     vectors=[]
                     try:
                         for frame_path,_stamp in frames:
@@ -96,7 +172,33 @@ class VisualEmbeddingWorker:
                 else:
                     with scheduler.inference_lock(): vector=siglip_encoder.image_vector(path)
                     media_kind='image'
-                self.vectors.upsert_visual(file_id,vector,{'path':path,'name':Path(path).name,'type':media_kind})
+                self.vectors.upsert_visual(
+                    file_id, vector,
+                    {'path':path,'name':Path(path).name,'type':media_kind,'media_type':media_kind}
+                )
+                # Refresh Kùzu visual similarity after the async vector flush. This
+                # makes SIMILAR_TO visual-first even when stage 7 ran before backfill.
+                try:
+                    nearest = self.vectors.search_visual(vector, limit=12)
+                    neighbours = []
+                    for point in nearest or []:
+                        try:
+                            neighbour_id = str(int(point.id))
+                            score = float(getattr(point, 'score', 0) or 0)
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        if neighbour_id != str(file_id) and score > 0.72:
+                            neighbours.append((neighbour_id, score))
+                    from app.workers.processor import processor
+                    if processor.graph:
+                        neighbours.sort(key=lambda item: item[1], reverse=True)
+                        processor.graph.replace_similar_links(str(file_id), neighbours[:3])
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "Could not refresh SigLIP SIMILAR_TO edges for media_id=%s",
+                        file_id, exc_info=True
+                    )
                 with SessionLocal() as db:
                     job=db.get(VisualEmbeddingJob,job_id); media=db.get(MediaFile,file_id)
                     if job: job.status='done'; job.error=''; job.retry_after=None; job.model_fingerprint=hashlib.sha256(f'{content_fingerprint}|{settings.siglip_model}'.encode()).hexdigest()

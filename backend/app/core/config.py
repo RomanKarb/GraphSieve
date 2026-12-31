@@ -63,8 +63,8 @@ class Settings(BaseSettings):
     enable_ollama_nsfw_review: bool = True
     nsfw_ollama_full_check: bool = False
     enable_reverse_geocoding: bool = False
-    enable_siglip: bool = False
-    siglip_model: str = "google/siglip-base-patch16-256-multilingual"
+    enable_siglip: bool = True
+    siglip_model: str = "google/siglip2-base-patch16-256"
     siglip_device: str = "auto"
     # auto | cpu | gpu | balanced. GPU is used only by compatible workloads.
     compute_device_mode: str = "auto"

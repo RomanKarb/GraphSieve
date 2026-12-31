@@ -88,7 +88,7 @@ MODULES = {
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':True},
  'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision','torchaudio'],'package':'torch','packages':['torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0'],'install':'Совместимый PyTorch 2.8.0 + TorchVision 0.23.0 + TorchAudio 2.8.0 (CUDA 12.6).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
  'rapidocr_cuda': {'title':'RapidOCR GPU backend (ONNX Runtime CUDA)','kind':'python','binary':'','imports':['onnxruntime'],'package':'onnxruntime-gpu','packages':['onnxruntime-gpu==1.20.0'],'install':'ONNX Runtime GPU 1.20.0 · CUDA 12.x · cuDNN 9 · CUDAExecutionProvider для RapidOCR.','removable':False},
- 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers','sentencepiece','google.protobuf'],'package':'transformers','packages':['transformers','sentencepiece>=0.2.0,<1','protobuf>=4.25.3,<7'],'install':'Transformers + SentencePiece + Protobuf для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
+ 'siglip': {'title':'SigLIP 2 · Multilingual Visual Search','kind':'python','binary':'','imports':['torch','transformers','sentencepiece','google.protobuf'],'package':'transformers','packages':['transformers>=4.50.0','sentencepiece>=0.2.0,<1','protobuf>=4.25.3,<7'],'install':'SigLIP 2 multilingual checkpoint + Transformers, SentencePiece и Protobuf; CUDA PyTorch проверяется отдельно.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
  'rawpy': {'title':'RAW photo decoder (LibRaw)','kind':'python','binary':'','imports':['rawpy'],'package':'rawpy','install':'LibRaw decoder for camera RAW previews.','removable':True},
  'mutagen': {'title':'Audio metadata (Mutagen)','kind':'python','binary':'','imports':['mutagen'],'package':'mutagen','install':'Fast ID3/Vorbis/MP4 metadata reader.','removable':True},
@@ -461,6 +461,12 @@ class ModuleRegistry:
    item={'id':key,'title':meta['title'],'kind':meta['kind'],'installed':ok,'enabled':ok and not disabled,'path':path,'source':source,'connected':connected,'install_hint':meta.get('install') or f"pip install {meta.get('package','')}",'managed':(meta['kind']=='python' and bool(meta.get('package'))) or bool(meta.get('project_managed')),'removable':bool(meta.get('removable',True)),'external_install':bool(meta.get('external_id')) or bool(meta.get('project_managed'))}
    if key=='ollama':
     item['connection_error']=connection_error
+   if key=='siglip':
+    try:
+     from app.services.siglip import siglip_encoder
+     item['siglip_status']=siglip_encoder.status()
+    except Exception as exc:
+     item['siglip_status']={'enabled':bool(settings.enable_siglip),'ready':False,'error':f'{type(exc).__name__}: {exc}'}
    items.append(item)
   hw=self.hardware(deep=deep)
   try:
@@ -791,9 +797,33 @@ class ModuleRegistry:
    )
    if probe.returncode:
     raise RuntimeError('Зависимости SigLIP установлены, но проверочный импорт не прошёл: '+(probe.stderr or probe.stdout or '')[-2000:])
-   say('Проверены импорты: Transformers, SentencePiece и Protobuf.')
-   self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
-   self._save(); return self.scan()
+   say('Проверены импорты: PyTorch, Transformers, SentencePiece и Protobuf.')
+   model_name=str(settings.siglip_model)
+   say(f'Скачиваю мультиязычную модель SigLIP 2: {model_name}…')
+   download_code=(
+    "from huggingface_hub import snapshot_download; "
+    f"model_name={model_name!r}; "
+    "path=snapshot_download(repo_id=model_name); "
+    "from transformers import AutoProcessor; "
+    "AutoProcessor.from_pretrained(model_name); "
+    "print('SIGLIP_MODEL_DOWNLOAD_OK', model_name, path)"
+   )
+   downloaded=_stream_process(
+    [target_python,'-c',download_code],3600,log,cwd=str(_project_root())
+   )
+   if downloaded.returncode:
+    raise RuntimeError(
+     f'Зависимости SigLIP установлены, но модель {model_name} не скачалась: '
+     + (downloaded.stderr or downloaded.stdout or 'ошибка Hugging Face')[-3000:]
+    )
+   from app.services.siglip import siglip_encoder
+   cache_status=siglip_encoder.status()
+   if not cache_status.get('model_cached'):
+    raise RuntimeError(f'Загрузка завершилась, но checkpoint {model_name} не найден в кэше Hugging Face.')
+   say(f'Checkpoint {model_name} скачан и проверен в кэше Hugging Face.')
+   if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
+   self._save()
+   return self.scan()
   if meta.get('external_id'):
    if os.name!='nt' or not shutil.which('winget'):raise ValueError('Для установки внешнего приложения нужен Windows Package Manager (winget).')
    say('Запускаю winget. Этот установщик приложения может использовать системный каталог Windows.')

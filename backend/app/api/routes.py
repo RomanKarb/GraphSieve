@@ -1996,28 +1996,78 @@ def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),reques
 def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     threshold=max(0,min(16,int(threshold)))
     source=db.get(MediaFile,media_id)
-    if not source or not source.perceptual_hash:
-        raise HTTPException(404,'У материала пока нет perceptual hash. Включи эту функцию и повторно проиндексируй материал.')
-    value=str(source.perceptual_hash).lower()
-    if len(value)!=16: raise HTTPException(422,'Некорректный perceptual hash.')
-    # Exact Hamming scan over compact 64-bit hashes avoids false negatives from
-    # approximate bucket prefilters. The query reads only two small columns and is capped.
-    hash_rows=db.execute(select(MediaFile.id,MediaFile.perceptual_hash).where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None)).limit(500000)).all()
+    if not source or source.is_missing:
+        raise HTTPException(404,'Материал не найден.')
+    session_id=_current_session(request)
+    source_state=media_adult_state(db,source,actor,session_id)
+    if source_state=='forbidden':
+        raise HTTPException(404,'Материал не найден.')
+
+    # Exact Hamming scan remains the inexpensive first source. SigLIP adds
+    # semantic visual similarity for related scenes, not just near-duplicates.
     scored=[]
-    source_value=int(value,16)
-    for candidate_id,candidate_hash in hash_rows:
-        try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
-        except Exception: continue
-        if distance<=threshold: scored.append((distance,int(candidate_id)))
-    scored.sort(key=lambda item:item[0])
-    ids=[item[1] for item in scored[:100]]
-    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
-    by_id={row.id:row for row in rows}; session_id=_current_session(request); matches=[]
+    hash_rows=[]
+    value=str(source.perceptual_hash or '').lower()
+    if value:
+        if len(value)!=16:
+            raise HTTPException(422,'Некорректный perceptual hash.')
+        hash_rows=db.execute(
+            select(MediaFile.id,MediaFile.perceptual_hash)
+            .where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None))
+            .limit(500000)
+        ).all()
+        source_value=int(value,16)
+        for candidate_id,candidate_hash in hash_rows:
+            try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
+            except Exception: continue
+            if distance<=threshold: scored.append((distance,int(candidate_id)))
+
+    siglip_scores={}
+    if settings.enable_siglip:
+        try:
+            stored=processor.vectors.retrieve_visual_vectors([source.id],batch_size=1)
+            source_vector=getattr(stored[0],'vector',None) if stored else None
+            if isinstance(source_vector,dict):
+                source_vector=next(iter(source_vector.values()),None)
+            if isinstance(source_vector,(list,tuple)) and source_vector:
+                visual_points=processor.vectors.search_visual(list(source_vector),limit=100)
+                siglip_scores={
+                    int(point.id):float(getattr(point,'score',0) or 0)
+                    for point in visual_points
+                    if str(point.id).isdigit() and int(point.id)!=source.id
+                }
+        except Exception:
+            logger.warning('SigLIP similar-media lookup failed for media_id=%s',source.id,exc_info=True)
+
+    by_id={}
     for distance,candidate_id in scored[:100]:
-        item=by_id.get(candidate_id)
+        by_id[candidate_id]={'distance':distance,'similarity':1.0-distance/64,'visual_similarity':0.0}
+    for candidate_id,visual_score in siglip_scores.items():
+        current=by_id.setdefault(candidate_id,{'distance':None,'similarity':0.0,'visual_similarity':0.0})
+        current['visual_similarity']=max(float(current['visual_similarity']),visual_score)
+        current['similarity']=max(float(current['similarity']),visual_score)
+    ranked=sorted(by_id.items(),key=lambda item:(-float(item[1]['similarity']),item[1]['distance'] if item[1]['distance'] is not None else 65))[:100]
+    ids=[candidate_id for candidate_id,_scores in ranked]
+    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
+    rows_by_id={row.id:row for row in rows}; matches=[]
+    for candidate_id,scores in ranked:
+        item=rows_by_id.get(candidate_id)
         if item and media_adult_state(db,item,actor,session_id)!='forbidden':
-            matches.append({'distance':distance,'similarity':round(1-distance/64,4),'media':media_dict(item,media_adult_state(db,item,actor,session_id))})
-    return {'source':media_dict(source,media_adult_state(db,source,actor,session_id)),'matches':matches,'threshold':threshold,'candidate_count':len(hash_rows),'truncated':len(hash_rows)>=500000}
+            matches.append({
+                'distance':scores['distance'],
+                'similarity':round(float(scores['similarity']),4),
+                'visual_similarity':round(float(scores['visual_similarity']),4),
+                'media':media_dict(item,media_adult_state(db,item,actor,session_id)),
+            })
+    if not matches and not source.perceptual_hash and not siglip_scores:
+        raise HTTPException(404,'Для файла ещё нет pHash или готового SigLIP-вектора. Дождись завершения индексации.')
+    return {
+        'source':media_dict(source,source_state),
+        'matches':matches,'threshold':threshold,
+        'candidate_count':len(hash_rows)+len(siglip_scores),
+        'visual_index_enabled':bool(siglip_scores),
+        'truncated':len(hash_rows)>=500000,
+    }
 
 
 @router.get('/duplicates')
@@ -3997,6 +4047,12 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 @router.post('/model-config')
 def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     previous_auto_fill = bool(settings.auto_fill_groups)
+    previous_siglip_runtime = (
+        bool(settings.enable_siglip),
+        str(settings.siglip_model),
+        str(settings.siglip_device),
+        str(settings.compute_device_mode),
+    )
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
     int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
@@ -4028,6 +4084,18 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     if previous_auto_fill != bool(settings.auto_fill_groups):
         _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
     save_config()
+    current_siglip_runtime = (
+        bool(settings.enable_siglip),
+        str(settings.siglip_model),
+        str(settings.siglip_device),
+        str(settings.compute_device_mode),
+    )
+    if current_siglip_runtime != previous_siglip_runtime:
+        try:
+            from app.services.siglip import siglip_encoder
+            siglip_encoder.unload()
+        except Exception:
+            logger.warning("Could not refresh SigLIP resources after settings change", exc_info=True)
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
@@ -4417,21 +4485,69 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         # (for example, when a library is connected to an older remote server).
         vector_filter=None
 
-    vector_scores={}
-    if search_mode != "strict":
-        try:
-            vector=await OllamaService().embed(core[:4000])
-            vector_limit=240 if search_mode == "wide" else 100
-            points=processor.vectors.search(vector,vector_limit,query_filter=vector_filter)
-            vector_scores={
-                int(point.id):float(getattr(point,'score',0) or 0)
-                for point in points
-                if str(point.id).isdigit() and float(getattr(point,'score',0) or 0) >= score_threshold
-            }
-        except Exception:
-            pass
+    async def _retrieve_text_vectors():
+        vector = await OllamaService().embed(core[:4000])
+        vector_limit = 240 if search_mode == "wide" else 100
+        points = await asyncio.to_thread(
+            processor.vectors.search,
+            vector,
+            vector_limit,
+            query_filter=vector_filter,
+        )
+        return {
+            int(point.id): float(getattr(point, "score", 0) or 0)
+            for point in points
+            if str(point.id).isdigit()
+            and float(getattr(point, "score", 0) or 0) >= score_threshold
+        }
 
-    # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and Qdrant all vote.
+    async def _retrieve_visual_vectors():
+        if not settings.enable_siglip:
+            return {}, "", False
+        from app.services.siglip import siglip_encoder
+        from app.services.resource_scheduler import scheduler
+
+        def _encode_visual_query():
+            with scheduler.inference_lock():
+                return siglip_encoder.text_vector(core[:512])
+
+        vector = await asyncio.to_thread(_encode_visual_query)
+        points = await asyncio.to_thread(
+            processor.vectors.search_visual,
+            vector,
+            limit=240,
+            query_filter=vector_filter,
+        )
+        scores = {
+            int(point.id): float(getattr(point, "score", 0) or 0)
+            for point in points
+            if str(point.id).isdigit()
+        }
+        return scores, "", True
+
+    # Run both embedding towers concurrently. A failure in either optional
+    # index is isolated and does not suppress lexical or the other vector source.
+    vector_scores = {}
+    visual_scores = {}
+    visual_error = ""
+    visual_enabled = False
+    if search_mode != "strict":
+        text_result, visual_result = await asyncio.gather(
+            _retrieve_text_vectors(),
+            _retrieve_visual_vectors(),
+            return_exceptions=True,
+        )
+        if isinstance(text_result, BaseException):
+            logger.warning("Text semantic search failed for %r: %s", q, text_result)
+        else:
+            vector_scores = text_result
+        if isinstance(visual_result, BaseException):
+            visual_error = f"{type(visual_result).__name__}: {visual_result}"
+            logger.warning("SigLIP visual search failed for %r: %s", q, visual_error)
+        else:
+            visual_scores, visual_error, visual_enabled = visual_result
+
+    # Reciprocal-rank fusion: exact SQLite/FTS, Whisper segments and both vector spaces vote.
     score_map={}
     def add_ranked(rows,weight=1.0):
         for index,item in enumerate(rows):
@@ -4464,6 +4580,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     add_ranked(fts_rows_by_source["vision"],source_weights["vision"])
     add_ranked([item.id for item in vision_rows],source_weights["vision"] * 0.6)
     add_ranked(sorted(vector_scores,key=vector_scores.get,reverse=True),source_weights["vision"])
+    add_ranked(sorted(visual_scores,key=visual_scores.get,reverse=True),1.25)
     graph_entity_ids=[]
     if search_mode != "strict":
         graph_entity_ids=processor.graph.search_media_by_entities(
@@ -4479,8 +4596,19 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     candidate_ids=set(score_map)
     if vector_scores:
         candidate_ids.update(vector_scores)
+    if visual_scores:
+        candidate_ids.update(visual_scores)
     if candidate_ids:
-        rows=db.scalars(stmt.where(MediaFile.id.in_(list(candidate_ids)[:1000]))).unique().all()
+        candidate_order = sorted(
+            candidate_ids,
+            key=lambda item: (
+                -score_map.get(item, 0.0),
+                -visual_scores.get(item, 0.0),
+                -vector_scores.get(item, 0.0),
+                item,
+            ),
+        )
+        rows=db.scalars(stmt.where(MediaFile.id.in_(candidate_order[:1000]))).unique().all()
         found.update({f.id:f for f in rows})
     seed_ids=list(found.keys())[:40]
     graph_ids=(processor.graph.related_media(seed_ids,limit=240 if search_mode == "wide" else 120)
@@ -4515,6 +4643,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     graph_set=set(graph_ids)
     visible.sort(key=lambda f:(
         -score_map.get(f.id,0.0),
+        -visual_scores.get(f.id,0.0),
         -vector_scores.get(f.id,0.0),
         -(f.taken_at.timestamp()/1e12 if f.taken_at else 0)
     ))
@@ -4525,6 +4654,7 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
         if state=='safe':
             row['graph_related']=media_item.id in graph_set
             row['semantic_score']=round(vector_scores.get(media_item.id,0.0),4)
+            row['visual_score']=round(visual_scores.get(media_item.id,0.0),4)
             segment=best_segments.get(media_item.id)
             if segment:
                 row['seek_to']=float(segment.start_seconds)
@@ -4539,6 +4669,8 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
     return {
         "items":payload,"query":q,"query_core":core,
         "semantic_enabled":bool(vector_scores),"fts_enabled":_fts_has_results(fts_rows_by_source),
+        "visual_enabled":visual_enabled,"visual_count":len(visual_scores),
+        "visual_error":visual_error,
         "lexical_count":len(lexical),"vector_count":len(vector_scores),
         "graph_count":len(graph_ids),"transcript_count":len(best_segments),
         "search_tuning":{"mode":search_mode,"score_threshold":score_threshold,"weights":source_weights},
@@ -5082,6 +5214,18 @@ def create_backup(payload: dict):
 def modules_status():
     return module_registry.scan()
 
+@router.get('/modules/siglip/status')
+def siglip_module_status(actor:User=Depends(require_user)):
+    from app.services.siglip import siglip_encoder
+    scan=module_registry.scan()
+    module=next((item for item in scan.get('modules',[]) if item.get('id')=='siglip'),{})
+    return {'module':module,'encoder':siglip_encoder.status(),'installation':module_registry.install_state.get('siglip',{})}
+
+@router.post('/modules/siglip/check', dependencies=[Depends(require_admin)])
+async def siglip_module_check():
+    from app.services.siglip import siglip_encoder
+    return await asyncio.to_thread(siglip_encoder.diagnose)
+
 @router.post('/modules/scan', dependencies=[Depends(require_admin)])
 def modules_scan():
     return module_registry.scan(deep=True)
@@ -5091,6 +5235,9 @@ def modules_update(module_id: str, payload: dict):
     try:
         result=module_registry.update(module_id, payload)
         if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
+        if module_id=='siglip' and payload.get('enabled') is False:
+            from app.services.siglip import siglip_encoder
+            siglip_encoder.unload()
         return result
     except ValueError as exc: raise HTTPException(400, str(exc))
 

@@ -315,7 +315,20 @@ async def startup():
     config_path = DATA_DIR / 'model_config.json'
     if config_path.exists():
         try:
-            for key, value in json.loads(config_path.read_text(encoding='utf-8')).items():
+            stored_config = json.loads(config_path.read_text(encoding='utf-8'))
+            # Migrate only the old built-in SigLIP identifiers. User-supplied custom
+            # model IDs remain untouched.
+            legacy_siglip_ids = {
+                "google/siglip-base-patch16-256",
+                "google/siglip-base-patch16-256-multilingual",
+            }
+            if stored_config.get("siglip_model") in legacy_siglip_ids:
+                stored_config["siglip_model"] = "google/siglip2-base-patch16-256"
+                config_path.write_text(
+                    json.dumps(stored_config, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            for key, value in stored_config.items():
                 if hasattr(settings, key):
                     setattr(settings, key, value)
         except Exception as exc:
@@ -370,6 +383,19 @@ async def startup():
         db.commit()
     await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
+    if settings.enable_siglip and module_registry.is_enabled('siglip'):
+        try:
+            queued_visual = visual_worker.enqueue_all()
+            if queued_visual:
+                _app_logger.info(
+                    "Queued %s missing or stale SigLIP visual embeddings at startup",
+                    queued_visual,
+                )
+        except Exception:
+            _app_logger.warning(
+                "SigLIP visual-index startup backfill could not be queued",
+                exc_info=True,
+            )
     visual_worker.start()
     nude_worker.start()
     face_worker.start(asyncio.get_running_loop())

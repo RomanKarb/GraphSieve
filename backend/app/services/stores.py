@@ -280,6 +280,29 @@ class VectorStore:
                 ))
         return points
 
+    def retrieve_visual_vectors(self, file_ids, batch_size: int = 256):
+        """Fetch stored SigLIP vectors for visual similarity and graph links."""
+        if not self.client:
+            return []
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return []
+        name = self.visual_collection_name
+        self.flush(name)
+        points = []
+        size = max(1, min(500, int(batch_size or 256)))
+        with self._lock:
+            if not self.client.collection_exists(name):
+                return []
+            for offset in range(0, len(ids), size):
+                points.extend(self.client.retrieve(
+                    collection_name=name,
+                    ids=ids[offset:offset + size],
+                    with_payload=True,
+                    with_vectors=True,
+                ))
+        return points
+
     def search(self, vector: list[float], limit=40, query_filter=None):
         if not self.client or not vector:
             return []
@@ -324,7 +347,7 @@ class VectorStore:
     def upsert_visual(self, file_id: int, vector: list[float], payload: dict):
         self._buffer_upsert(self.visual_collection_name, file_id, vector, payload)
 
-    def search_visual(self, vector: list[float], limit=40):
+    def search_visual(self, vector: list[float], limit=40, query_filter=None):
         if not self.client or not vector:
             return []
         name = self.visual_collection_name
@@ -332,7 +355,9 @@ class VectorStore:
         with self._lock:
             if not self.client.collection_exists(name):
                 return []
-            return self.client.query_points(name, query=vector, limit=limit).points
+            return self.client.query_points(
+                collection_name=name, query=vector, limit=limit, query_filter=query_filter
+            ).points
 
     def delete(self, file_id: int):
         if not self.client:

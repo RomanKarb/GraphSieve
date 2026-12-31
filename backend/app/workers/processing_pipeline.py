@@ -1861,6 +1861,18 @@ class ProcessingPipelineMixin:
                 vector=await self.ai.embed(enriched_text[:24000])
                 await self._pause_checkpoint()
                 self.vectors.upsert(file_id,vector,payload)
+                # Queue the cross-modal vector as part of stage 6/8. It runs in its
+                # own durable worker so a SigLIP/CUDA failure never destroys the
+                # already committed text embedding or blocks unrelated files.
+                if settings.enable_siglip and module_registry.is_enabled("siglip"):
+                    try:
+                        from app.workers.visual_worker import visual_worker
+                        visual_worker.enqueue_file(file_id)
+                    except Exception:
+                        logger.exception(
+                            "Could not queue SigLIP visual embedding for media_id=%s",
+                            file_id,
+                        )
                 await self._apply_semantic_groups(file_id,vector)
                 await self._pause_checkpoint()
             except ProcessingYield:
@@ -1962,12 +1974,21 @@ class ProcessingPipelineMixin:
         # Persist the three nearest semantic neighbours in Kùzu as real edges.
         # The Qdrant HNSW index already contains every file's text embedding.
         try:
-            stored_points = self.vectors.retrieve_vectors([file_id], batch_size=1)
+            stored_points = self.vectors.retrieve_visual_vectors([file_id], batch_size=1)
             source_vector = getattr(stored_points[0], "vector", None) if stored_points else None
             if isinstance(source_vector, dict):
                 source_vector = next(iter(source_vector.values()), None)
+            use_visual_similarity = isinstance(source_vector, (list, tuple)) and bool(source_vector)
+            if not use_visual_similarity:
+                stored_points = self.vectors.retrieve_vectors([file_id], batch_size=1)
+                source_vector = getattr(stored_points[0], "vector", None) if stored_points else None
+                if isinstance(source_vector, dict):
+                    source_vector = next(iter(source_vector.values()), None)
             if isinstance(source_vector, (list, tuple)) and source_vector:
-                nearest = self.vectors.search(list(source_vector), limit=12)
+                nearest = (
+                    self.vectors.search_visual(list(source_vector), limit=12)
+                    if use_visual_similarity else self.vectors.search(list(source_vector), limit=12)
+                )
                 neighbours = []
                 for match in nearest or []:
                     try:
@@ -1979,6 +2000,11 @@ class ProcessingPipelineMixin:
                         neighbours.append((neighbour_id, similarity))
                 neighbours.sort(key=lambda item: item[1], reverse=True)
                 self.graph.replace_similar_links(str(file_id), neighbours[:3])
+                logger.debug(
+                    "Persisted %s SIMILAR_TO neighbors for media_id=%s",
+                    "SigLIP" if use_visual_similarity else "text-vector",
+                    file_id,
+                )
         except Exception:
             # Missing embeddings must not invalidate an otherwise complete graph row.
             logger.warning(
