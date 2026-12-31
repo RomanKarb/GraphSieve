@@ -478,6 +478,25 @@ class FaceWorker:
                         or "Ошибка полного анализа лиц; требуется ручной повтор этапа 8."
                     )[:2000]
                     media.analysis_error = media.error
+                    if latest_job_id:
+                        if stage_record is None:
+                            stage_record = ProcessingStageRecord(
+                                job_id=latest_job_id,
+                                file_id=media.id,
+                                stage_index=8,
+                                stage_key="face_ai",
+                                status="failed",
+                                message=media.error,
+                                attempts=max(3, int(job.attempts or 0)) if job is not None else 3,
+                                completed_at=datetime.utcnow(),
+                            )
+                            db.add(stage_record)
+                            stage_records_by_job[latest_job_id] = stage_record
+                        else:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "failed"
+                            stage_record.message = media.error
+                            stage_record.completed_at = datetime.utcnow()
                 elif needs_stage8:
                     work_pending += 1
                     media.status = "processing"
