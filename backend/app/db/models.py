@@ -287,6 +287,7 @@ class FaceRegion(Base):
     detector_version: Mapped[str] = mapped_column(String(40), default="legacy")
     feature: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     feature_dim: Mapped[int] = mapped_column(Integer, default=0)
+    feature_model: Mapped[str] = mapped_column(String(100), default="")
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_single: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_single_passerby: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
