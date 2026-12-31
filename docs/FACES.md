@@ -21,7 +21,7 @@ The recognition model is **AdaFace IR-101 trained on WebFace12M**, using the off
 | SHA-256 | `0e7a3238d2a50f3fe3860782534928ac7cb2598977cf897f6869fd5ac2493fd0` |
 | Embedding | 512D float32, L2 normalized |
 
-Download uses a streaming `.part` file, checks exact byte length and SHA-256, then atomically renames the verified checkpoint. PyTorch is imported only on demand. CUDA is selected automatically when available (half precision); CPU fallback uses float32. If CUDA initialization or inference fails, the current inference batch is retried on CPU.
+Download uses a streaming `.part` file, checks exact byte length and SHA-256, then atomically renames the verified checkpoint. Before importing PyTorch, the stage uses GraphSieve's existing `pytorch_cuda` module manager: it verifies the current runtime, installs the compatible NVIDIA CUDA build when a GPU is available, and otherwise prepares the CPU build. PyTorch is imported only on demand, so YuNet detection stays lightweight. CUDA inference uses half precision; CPU fallback uses float32. If a CUDA batch does not fit, the stage retries with progressively smaller GPU batches and then falls back to CPU.
 
 AdaFace input is the cached 112×112 BGR crop normalized to [-1, 1]. Each batch includes the original and a horizontal flip. Both features are calculated under `torch.no_grad()`, averaged and L2-normalized. Default batch sizes are 32 on CUDA and 8 on CPU; the CUDA runtime retries on CPU if VRAM is insufficient.
 
