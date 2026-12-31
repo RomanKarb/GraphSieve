@@ -567,19 +567,20 @@ function SearchPage({query,setQuery}:any){
   const [fileBusy,setFileBusy]=useState(false);
   const [fileResults,setFileResults]=useState<any[]>([]);
   const [fileAnalysis,setFileAnalysis]=useState<any>(null);
+  const [fileSearched,setFileSearched]=useState(false);
   const [fileNotice,setFileNotice]=useState('');
   const [sensitivity,setSensitivity]=useState(55);
   const [options,setOptions]=useState({visualAi:true,audioAi:true,siglip:true,phash:false});
   const fileInputRef=useRef<HTMLInputElement|null>(null);
   const sampleType=sample?(sample.type.startsWith('image/')?'image':sample.type.startsWith('video/')?'video':sample.type.startsWith('audio/')?'audio':/\.(jpe?g|png|webp|bmp|gif|tiff?|heic|cr2|cr3|nef|arw|dng|orf|rw2|raf|pef|srw)$/i.test(sample.name)?'image':/\.(mp4|mov|mkv|avi|webm|m4v|3gp|mts|m2ts)$/i.test(sample.name)?'video':/\.(mp3|wav|flac|ogg|opus|m4a|aac|wma|aiff)$/i.test(sample.name)?'audio':'unknown'):null;
-  const chooseSample=(file?:File|null)=>{if(!file)return;setSample(file);setFileResults([]);setFileAnalysis(null);setFileNotice('');if(fileInputRef.current)fileInputRef.current.value='';};
+  const chooseSample=(file?:File|null)=>{if(!file)return;setSample(file);setFileResults([]);setFileAnalysis(null);setFileSearched(false);setFileNotice('');if(fileInputRef.current)fileInputRef.current.value='';};
   const run=async()=>{if(query.trim().length<2)return;setBusy(true);setNotice('');try{const r=await api.search(query);setItems(r.items||[]);setSemantic(!!r.semantic_enabled||!!r.visual_enabled);setVisualCount(Number(r.visual_count||0));setNotice(r.visual_error?String('SigLIP недоступен: '+r.visual_error):String(r.message||''))}catch(e:any){setItems([]);setNotice(String(e?.message||'Не удалось выполнить поиск.'))}finally{setBusy(false)}};
   const runFile=async()=>{
     if(!sample){setFileNotice('Сначала выбери фото, видео или аудио.');return}
     if(sampleType==='unknown'){setFileNotice('Формат файла не поддерживается.');return}
     if(sampleType==='image'&&!options.visualAi&&!options.siglip&&!options.phash){setFileNotice('Для изображения включи хотя бы один режим анализа.');return}
     if(sampleType!=='image'&&!options.visualAi&&!options.audioAi&&!options.siglip&&!options.phash){setFileNotice('Для файла включи хотя бы один режим анализа.');return}
-    setFileBusy(true);setFileNotice('Анализирую временный образец и ищу совпадения в библиотеке…');setFileResults([]);setFileAnalysis(null);
+    setFileBusy(true);setFileNotice('Анализирую временный образец и ищу совпадения в библиотеке…');setFileResults([]);setFileAnalysis(null);setFileSearched(false);
     try{
       const payload=new FormData();
       payload.append('file',sample);
@@ -591,10 +592,10 @@ function SearchPage({query,setQuery}:any){
       payload.append('limit','30');
       const result=await api.searchByFile(payload);
       const matches=Array.isArray(result.matches)?result.matches:[];
-      setFileResults(matches);setFileAnalysis(result.analysis||null);
+      setFileResults(matches);const analysis=result.analysis||{};setFileAnalysis([analysis.description,analysis.scene,analysis.audio_vibe,analysis.transcript,analysis.ocr_text,(analysis.tags||[]).length,(analysis.objects||[]).length].some(Boolean)?analysis:null);setFileSearched(true);
       const warnings=Array.isArray(result.warnings)?result.warnings:[];
       setFileNotice((matches.length?'Найдено совпадений: '+matches.length+'. ':'Совпадений не найдено. ')+(warnings.length?'Предупреждения: '+warnings.join(' · '):'Временный файл удаляется после завершения запроса.'));
-    }catch(error:any){setFileResults([]);setFileAnalysis(null);setFileNotice(error.message||'Не удалось выполнить поиск по файлу.')}
+    }catch(error:any){setFileResults([]);setFileAnalysis(null);setFileSearched(false);setFileNotice(error.message||'Не удалось выполнить поиск по файлу.')}
     finally{setFileBusy(false)}
   };
   const formatSeconds=(value:number)=>{const total=Math.max(0,Math.floor(Number(value)||0));return String(Math.floor(total/60)).padStart(2,'0')+':'+String(total%60).padStart(2,'0')};
@@ -615,7 +616,7 @@ function SearchPage({query,setQuery}:any){
       <div className="file-search-hero"><div className="eyebrow">MULTIMODAL SAMPLE SEARCH</div><h2>Найти похожие медиа по образцу</h2><p>Загрузи фото, видео или аудио. Образец анализируется во временной папке и не добавляется в медиатеку.</p></div>
       <div className={'file-search-dropzone '+(dragging?'dragging':'')+(sample?' has-file':'')} onDragOver={e=>{e.preventDefault();setDragging(true)}} onDragLeave={e=>{e.preventDefault();setDragging(false)}} onDrop={e=>{e.preventDefault();setDragging(false);chooseSample(e.dataTransfer.files?.[0])}}>
         <input ref={fileInputRef} type="file" accept="image/*,video/*,audio/*,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.raf,.pef,.srw" onChange={e=>chooseSample(e.target.files?.[0])}/>
-        {sample?<><div className="file-search-file-icon">{sampleType==='audio'?<Music2 size={26}/>:sampleType==='video'?<Video size={26}/>:<ImageIcon size={26}/>}</div><b>{sample.name}</b><small>{sampleType?.toUpperCase()||'FILE'} · {formatSize(sample.size)}</small><button type="button" className="subtle-btn" onClick={()=>{setSample(null);setFileResults([]);setFileAnalysis(null);setFileNotice('')}}>Убрать образец</button></>:<><div className="file-search-file-icon"><UploadCloud size={28}/></div><b>Перетащи файл сюда</b><small>Фото, видео или аудио · либо выбери файл на диске</small><button type="button" className="primary-btn" onClick={()=>fileInputRef.current?.click()}>Выбрать файл</button></>}
+        {sample?<><div className="file-search-file-icon">{sampleType==='audio'?<Music2 size={26}/>:sampleType==='video'?<Video size={26}/>:<ImageIcon size={26}/>}</div><b>{sample.name}</b><small>{sampleType?.toUpperCase()||'FILE'} · {formatSize(sample.size)}</small><button type="button" className="subtle-btn" onClick={()=>{setSample(null);setFileResults([]);setFileAnalysis(null);setFileSearched(false);setFileNotice('')}}>Убрать образец</button></>:<><div className="file-search-file-icon"><UploadCloud size={28}/></div><b>Перетащи файл сюда</b><small>Фото, видео или аудио · либо выбери файл на диске</small><button type="button" className="primary-btn" onClick={()=>fileInputRef.current?.click()}>Выбрать файл</button></>}
       </div>
       <div className="section-row"><div><h3>Опции анализа перед поиском</h3><p>Можно комбинировать несколько независимых способов поиска.</p></div></div>
       <div className="panel file-search-options">
@@ -629,7 +630,7 @@ function SearchPage({query,setQuery}:any){
       {fileNotice&&<div className="hint-box" role="status">{fileNotice}</div>}
       {fileAnalysis&&<div className="panel file-search-analysis"><div className="section-row"><div><h3>Что удалось извлечь из образца</h3><p>{fileAnalysis.filename} · {fileAnalysis.frames_analyzed||0} ключевых кадров</p></div></div>{fileAnalysis.description&&<p><b>Сцена и вайб:</b> {fileAnalysis.description}</p>}{fileAnalysis.scene&&<p><b>Сюжет:</b> {fileAnalysis.scene}</p>}{fileAnalysis.audio_vibe&&<p><b>Аудио:</b> {fileAnalysis.audio_vibe}</p>}{fileAnalysis.transcript&&<p><b>Whisper:</b> {String(fileAnalysis.transcript).slice(0,1600)}</p>}{fileAnalysis.ocr_text&&<p><b>OCR:</b> {String(fileAnalysis.ocr_text).slice(0,1200)}</p>}{(fileAnalysis.tags||[]).length>0&&<div className="tag-list">{fileAnalysis.tags.map((tag:string)=><span key={tag}>{tag}</span>)}</div>}</div>}
       {fileResults.length>0&&<><div className="section-row"><div><h3>Результаты поиска по образцу</h3><p>{fileResults.length} совпадений · сигналы объединены по весам доступных режимов</p></div></div><div className="media-grid">{fileResults.map((match:any)=><a className="media-card search-result-card" href={match.media.content_url} onClick={e=>{e.preventDefault();openViewer(match.media,fileResults.map((row:any)=>row.media))}} key={match.media.id}><div className="media-thumb">{match.media.thumbnail_url?<img src={match.media.thumbnail_url} loading="lazy"/>:<div className="thumb-placeholder">{match.media.media_type==='video'?<Video/>:match.media.media_type==='audio'?<Music2/>:<ImageIcon/>}</div>}</div><div className="media-meta"><b>{match.media.name}</b><small><strong>{match.similarity_percent}% · {match.badges?.join(' · ')||'Похожее медиа'}</strong></small><small>{match.media.description||match.media.path}</small>{match.signals&&<small>{Object.entries(match.signals).map(([key,value]:any)=>key+': '+Math.round(Number(value)*100)+'%').join(' · ')}</small>}</div></a>)}</div></>}
-      {!fileResults.length&&fileAnalysis&&!fileBusy&&<Empty icon={Search} title="Совпадений не найдено" desc="Попробуй включить дополнительные сигналы или увеличить чувствительность."/>}
+      {fileSearched&&!fileResults.length&&!fileBusy&&<Empty icon={Search} title="Совпадений не найдено" desc="Попробуй включить дополнительные сигналы или увеличить чувствительность."/>}
     </>}
     {selected&&<PhotoViewer items={viewerItems} selected={selected} onClose={()=>setSelected(null)} onSelect={setSelected} onHide={()=>{}} canManage={false} formatBytes={formatSize}/>}
   </>;
