@@ -18,19 +18,19 @@ from app.services.face_engine import (
 
 
 class FaceEngineUnitTests(unittest.TestCase):
-    def test_feature_is_normalized_and_128_values_are_round_tripped(self):
-        raw = np.arange(1, 129, dtype=np.float32)
+    def test_feature_is_normalized_and_512_values_are_round_tripped(self):
+        raw = np.arange(1, 513, dtype=np.float32)
         normalized = normalized_feature(raw)
         self.assertAlmostEqual(float(np.linalg.norm(normalized)), 1.0, places=6)
         blob = feature_to_blob(normalized)
         restored = feature_from_blob(blob)
         self.assertIsNotNone(restored)
-        self.assertEqual(restored.shape, (128,))
+        self.assertEqual(restored.shape, (512,))
         np.testing.assert_allclose(restored, normalized, rtol=1e-6, atol=1e-7)
 
     def test_empty_or_wrong_size_embedding_is_rejected(self):
         with self.assertRaises(ValueError):
-            normalized_feature(np.zeros(128, dtype=np.float32))
+            normalized_feature(np.zeros(256, dtype=np.float32))
         self.assertIsNone(feature_from_blob(np.zeros(64, dtype=np.float32).tobytes()))
         self.assertIsNone(feature_from_blob(b""))
 
@@ -60,10 +60,12 @@ class FaceEngineUnitTests(unittest.TestCase):
             MODEL_MANIFEST["yunet"]["sha256"],
             "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
         )
-        self.assertEqual(MODEL_MANIFEST["sface"]["size"], 38696353)
+        from app.services.face_adaface import ADA_MODEL
+        self.assertEqual(ADA_MODEL["embedding_dim"], 512)
+        self.assertEqual(ADA_MODEL["size"], 1526801999)
         self.assertEqual(
-            MODEL_MANIFEST["sface"]["sha256"],
-            "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+            ADA_MODEL["sha256"],
+            "0e7a3238d2a50f3fe3860782534928ac7cb2598977cf897f6869fd5ac2493fd0",
         )
 
 
