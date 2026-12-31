@@ -593,7 +593,14 @@ class ModuleRegistry:
    if log: log(message)
   if key == 'adaface_ir101':
    target_python=self._module_python(key)
+   ci_offline=os.environ.get('CI','').lower() in {'1','true','yes'}
+   if ci_offline:
+    from app.services.face_adaface import model_status
+    if not model_status().get('installed'):
+     raise RuntimeError('CI/offline-режим запрещает скачивание AdaFace safetensors.')
    if not self._python_present(['safetensors'],target_python):
+    if ci_offline:
+     raise RuntimeError('CI/offline-режим: safetensors reader не установлен.')
     say('Устанавливаю safetensors reader (без PyTorch и без тренировочной головы)…')
     packages=meta.get('packages') or ['safetensors>=0.4,<1']
     p=_run_python_package_manager('install',packages,900,log,python_executable=target_python)
@@ -605,7 +612,7 @@ class ModuleRegistry:
     total=int(state.get('total_bytes') or 0)
     percent=int(state.get('progress') or 0)
     say(f"AdaFace safetensors: {percent}% ({downloaded} / {total} B)")
-   ensure_model(on_progress=report,allow_download=True)
+   ensure_model(on_progress=report,allow_download=not ci_offline)
    status=model_status(force_verify=True)
    if not status.get('installed'):
     raise RuntimeError('AdaFace завершила загрузку, но SHA-256 не подтверждён.')
