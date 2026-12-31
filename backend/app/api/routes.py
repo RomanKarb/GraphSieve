@@ -4963,7 +4963,7 @@ def _processing_stage_summary_impl(
         "eta_estimated_catalogs": album_eta_estimated,
         "eta_measured_catalogs": album_eta_measured,
         "eta_missing_catalogs": album_eta_missing,
-        "eta_coverage_percent": round(album_eta_measured * 100 / album_eta_estimated) if album_eta_estimated else (100 if album_eta_complete else 0),
+        "eta_coverage_percent": round(album_eta_measured * 100 / album_eta_estimated) if album_eta_estimated else (100 if eta_album_complete else 0),
         "eta_complete": eta_album_complete,
         "eta_overrun": album_eta_overrun,
         "eta_scope_details": album_eta_scopes[:20],
