@@ -47,12 +47,16 @@ def intentional_exit() -> bool:
     return STOP.exists() or RESTART.exists() or UPDATE.exists() or WATCHDOG_STOP.exists()
 
 
+def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if not use_windows_rules or python.name.lower() == "pythonw.exe":
+        return python
+    candidate = python.with_name("pythonw.exe")
+    return candidate if candidate.is_file() else python
+
+
 def start_manager() -> subprocess.Popen:
-    python = Path(sys.executable)
-    if os.name == "nt" and python.name.lower() != "pythonw.exe":
-        windowless = python.with_name("pythonw.exe")
-        if windowless.is_file():
-            python = windowless
+    python = _windowless_interpreter(Path(sys.executable))
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(ROOT)
     env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
