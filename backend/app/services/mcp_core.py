@@ -12,8 +12,9 @@ from typing import Any
 
 from sqlalchemy import Index, Integer, String, Text, DateTime, Boolean, delete, select, or_
 from sqlalchemy.orm import Mapped, mapped_column
+import threading
 
-from app.db.database import Base, SessionLocal
+from app.db.database import Base, SessionLocal, engine
 from app.db.models import MediaFile
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,23 @@ class MCPAuditLog(Base):
     execution_time_ms: Mapped[int] = mapped_column(Integer, default=0)
 
 
+
+_MCP_SCHEMA_LOCK = threading.Lock()
+_MCP_SCHEMA_READY = False
+
+
+def ensure_mcp_tables() -> None:
+    """Create only the two MCP-owned tables when the stdio process runs outside main.py."""
+    global _MCP_SCHEMA_READY
+    if _MCP_SCHEMA_READY:
+        return
+    with _MCP_SCHEMA_LOCK:
+        if _MCP_SCHEMA_READY:
+            return
+        MCPSettingsRecord.__table__.create(bind=engine, checkfirst=True)
+        MCPAuditLog.__table__.create(bind=engine, checkfirst=True)
+        _MCP_SCHEMA_READY = True
+
 def normalize_mcp_config(value: Any) -> dict[str, Any]:
     """Validate persisted/user-provided settings and fill every missing permission safely."""
     raw = value if isinstance(value, dict) else {}
@@ -136,6 +154,7 @@ def normalize_mcp_config(value: Any) -> dict[str, Any]:
 
 def get_mcp_config() -> dict[str, Any]:
     """Read the singleton MCP config, creating its default row on first access."""
+    ensure_mcp_tables()
     with SessionLocal() as db:
         row = db.get(MCPSettingsRecord, 1)
         if row is None:
@@ -229,6 +248,7 @@ def record_mcp_audit(
     """Persist an invocation and prune old rows so the audit table never exceeds 100 entries."""
     if status not in {"allowed", "denied", "error"}:
         status = "error"
+    ensure_mcp_tables()
     try:
         with SessionLocal() as db:
             db.add(
