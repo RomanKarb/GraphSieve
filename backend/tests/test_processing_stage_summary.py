@@ -15,6 +15,7 @@ from app.db.models import Catalog, Job, MediaFile, ProcessingStageRecord
 
 from app.db.processing_stage_migrations import ensure_processing_stage_file_ids
 from app.services.processing_stage_summary import processing_stage_rows_query
+from app.services.analytics import file_size_bucket, media_duration_bucket
 
 
 def _legacy_stage_summary_database():
@@ -150,12 +151,12 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                 db.add(catalog)
                 db.flush()
                 media = MediaFile(
-                    path="C:/TEST/photo.jpg",
-                    name="photo.jpg",
-                    extension=".jpg",
-                    media_type="image",
-                    size=2 * 1024 * 1024,
-                    duration=0,
+                    path="C:/TEST/photo.mp4",
+                    name="photo.mp4",
+                    extension=".mp4",
+                    media_type="video",
+                    size="invalid-size",
+                    duration="invalid-duration",
                     status="processing",
                     stage="metadata",
                     is_missing=False,
@@ -221,6 +222,63 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             self.assertEqual(result["stages"][7]["state"], "skipped")
             self.assertTrue(result["eta"]["enabled"])
             self.assertIsNotNone(result["eta"]["catalog_seconds"])
+            self.assertNotIn("summary_degraded", result)
+        finally:
+            Base.metadata.drop_all(engine)
+            engine.dispose()
+
+
+class ProcessingAnalyticsBucketInputTests(unittest.TestCase):
+    def test_invalid_or_non_finite_file_size_uses_smallest_bucket(self):
+        for value in ("not-a-size", float("nan"), float("inf"), None):
+            with self.subTest(value=value):
+                self.assertEqual(file_size_bucket(value), "0–10 KB")
+
+    def test_invalid_or_non_finite_duration_uses_zero_duration_bucket(self):
+        for value in ("not-a-duration", float("nan"), float("inf"), None):
+            with self.subTest(value=value):
+                self.assertEqual(media_duration_bucket(value), "0–30 с")
+
+
+class ProcessingStageSummaryFallbackTests(unittest.TestCase):
+    def test_unexpected_eta_failure_returns_real_queue_counters_instead_of_500(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/TEST", name="TEST")
+                db.add(catalog)
+                db.flush()
+                media = MediaFile(
+                    path="C:/TEST/queued.jpg", name="queued.jpg", extension=".jpg",
+                    media_type="image", size=1024, duration=0,
+                    status="queued", stage="queued", is_missing=False, is_hidden=False,
+                )
+                db.add(media)
+                db.flush()
+                db.add(Job(file_id=media.id, status="queued", stage="queued", error=""))
+                db.commit()
+
+                with patch.object(
+                    routes,
+                    "_processing_stage_summary_impl",
+                    side_effect=ValueError("simulated corrupted ETA sample"),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            self.assertTrue(result["summary_degraded"])
+            self.assertEqual(result["total_files"], 1)
+            self.assertEqual(len(result["stages"]), 8)
+            self.assertEqual(result["stages"][0]["queued"], 1)
         finally:
             Base.metadata.drop_all(engine)
             engine.dispose()
