@@ -115,8 +115,17 @@ def face_models_status() -> dict:
         "embedding_dim": 512,
     }
     snapshot = dict(_model_progress)
-    if detector_ready and snapshot["status"] != "downloading":
-        snapshot.update({"status": "ready", "progress": 100, "phase": "ready", "error": ""})
+    if adaface.get("status") == "downloading":
+        snapshot = {
+            **adaface,
+            "current_model": "AdaFace IR-101 WebFace12M",
+            "phase": "downloading_adaface",
+        }
+    elif detector_ready and snapshot["status"] != "downloading":
+        snapshot.update({"status": "ready" if adaface["installed"] else adaface.get("status", "missing"),
+                         "progress": 100 if adaface["installed"] else 0,
+                         "phase": "ready" if adaface["installed"] else "adaface_missing",
+                         "error": adaface.get("error", "")})
     elif snapshot["status"] == "ready" and not detector_ready:
         snapshot.update({"status": "missing", "progress": 0, "phase": "not_started"})
     return {
