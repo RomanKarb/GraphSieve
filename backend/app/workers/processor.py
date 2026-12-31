@@ -358,7 +358,7 @@ class Processor(ProcessingPipelineMixin):
                     force_grouping and (stage_barrier is None or stage_target == 6)
                 ) or (
                     stage_barrier is not None
-                    and stage_target == 5
+                    and stage_target == 6
                     and bool(settings.auto_create_groups)
                     and self._last_archive_grouping_gate != gate_key
                 )
