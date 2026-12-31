@@ -36,6 +36,16 @@ def _dependency_state(import_modules: bool = False) -> tuple[list[str], dict[str
     return [name for name, installed in available.items() if not installed], available
 
 
+def _missing_tokenizer_dependencies() -> list[str]:
+    missing = []
+    for package, module_name in (("sentencepiece", "sentencepiece"), ("protobuf", "google.protobuf")):
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            missing.append(package)
+    return missing
+
+
 def _model_cache_location(model_id: str) -> Path:
     cache = os.environ.get("HF_HUB_CACHE")
     if not cache:
@@ -74,6 +84,7 @@ class SigLIPEncoder:
         from app.core.config import settings
 
         missing, dependencies = _dependency_state()
+        tokenizer_missing = _missing_tokenizer_dependencies()
         cached, cache_path = _model_is_cached(settings.siglip_model)
         device_name = None
         cuda_available = False
@@ -101,6 +112,7 @@ class SigLIPEncoder:
             "gpu_name": device_name,
             "dependencies": dependencies,
             "missing_dependencies": missing,
+            "tokenizer_dependencies_missing": tokenizer_missing,
             "requires_optional_dependencies": list(_REQUIRED_IMPORTS),
             "error": self._last_error,
         }
@@ -150,6 +162,11 @@ class SigLIPEncoder:
             if self._model is not None and self._loaded_name == settings.siglip_model:
                 return
 
+            tokenizer_missing = _missing_tokenizer_dependencies()
+            if tokenizer_missing:
+                error = self._tokenizer_install_hint(tokenizer_missing)
+                self._last_error = error
+                raise SigLIPDependencyError(error)
             missing, _available = _dependency_state(import_modules=True)
             if missing:
                 error = self._tokenizer_install_hint(missing)
