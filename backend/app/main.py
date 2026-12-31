@@ -260,7 +260,7 @@ def migrate_existing_database():
                 "CREATE INDEX IF NOT EXISTS ix_face_regions_is_single ON face_regions(is_single)",
             ):
                 conn.execute(text(index_sql))
-            # Legacy Haar detections are never fed into SFace or shown in the new UI.
+            # Legacy Haar detections are never fed into AdaFace or shown in the new UI.
             conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
 
 migrate_existing_database()
@@ -470,7 +470,7 @@ async def startup():
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
         if 'face_scan_jobs' in inspect(db.connection()).get_table_names():
             db.execute(text("UPDATE face_scan_jobs SET status='pending', error='' WHERE status='processing'"))
-        # YuNet/SFace may have been interrupted after claiming stage 8. Reset only
+        # YuNet/AdaFace may have been interrupted after claiming stage 8. Reset only
         # active journal records; terminal completed/failed records remain durable.
         if 'processing_stage_records' in inspect(db.connection()).get_table_names():
             db.execute(text(
