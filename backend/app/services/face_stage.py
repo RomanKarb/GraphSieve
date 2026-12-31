@@ -28,3 +28,12 @@ def resolve_face_stage_status(
     if state == "completed":
         return "completed"
     return "pending"
+
+
+def should_requeue_face_scan(scan_status: object, stage_status: object = None) -> bool:
+    """Only explicit cancellation is automatically resumable; failed rows stay terminal."""
+    scan_state = str(scan_status or "").strip().lower()
+    stage_state = str(stage_status or "").strip().lower()
+    if scan_state == "error" or stage_state == "failed":
+        return False
+    return scan_state == "cancelled"
