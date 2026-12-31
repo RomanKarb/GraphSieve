@@ -327,51 +327,50 @@ _GRAPH_TRANSACTION_STATE = threading.local()
 
 
 def _serialized_graph_write(method=None, *, transactional=True):
-    """Run a complete logical graph write under one process-wide lock and transaction.
+    """Run graph writes under one process-wide lock with fresh-transaction retries.
 
-    A retry always starts a fresh transaction. Nested graph writes reuse the
-    caller's transaction and let its outermost decorated operation own retries.
+    Nested writes reuse the active transaction. The outermost decorated write
+    owns rollback/retry so a failed multi-statement update is replayed completely.
     """
     def decorate(target):
         @wraps(target)
         def wrapped(self, *args, **kwargs):
-        with _GRAPH_WRITE_LOCK, self._lock:
-            for attempt in range(3):
-                try:
-                    if self._transaction_depth() > 0:
-                        return method(self, *args, **kwargs)
-                    if transactional:
-                        with self.transaction():
-                            result = method(self, *args, **kwargs)
-                    else:
-                        result = method(self, *args, **kwargs)
-                    self.error = ""
-                    return result
-                except Exception as exc:
-                    self.error = str(exc)
-                    message = str(exc).casefold()
-                    transient = any(marker in message for marker in (
-                        "write-write conflict",
-                        "write write conflict",
-                        "transaction conflict",
-                        "concurrent transaction",
-                        "transaction is aborted",
-                        "write conflict",
-                    ))
-                    if not transient or attempt >= 2:
-                        raise
-                    delay = random.uniform(0.05, 0.15)
-                    logger.warning(
-                        "Retrying Kùzu write %s after transient conflict "
-                        "(attempt %s/3, %.3fs): %s",
-                        target.__name__,
-                        attempt + 2,
-                        delay,
-                        exc,
-                    )
-                    # Keep the global lock: another in-process writer must not
-                    # race the retry while the failed transaction is discarded.
-                    time.sleep(delay)
+            with _GRAPH_WRITE_LOCK, self._lock:
+                for attempt in range(3):
+                    try:
+                        if self._transaction_depth() > 0:
+                            return target(self, *args, **kwargs)
+                        if transactional:
+                            with self.transaction():
+                                result = target(self, *args, **kwargs)
+                        else:
+                            result = target(self, *args, **kwargs)
+                        self.error = ""
+                        return result
+                    except Exception as exc:
+                        self.error = str(exc)
+                        message = str(exc).casefold()
+                        transient = any(marker in message for marker in (
+                            "write-write conflict",
+                            "write write conflict",
+                            "transaction conflict",
+                            "concurrent transaction",
+                            "transaction is aborted",
+                            "write conflict",
+                        ))
+                        if not transient or attempt >= 2:
+                            raise
+                        delay = random.uniform(0.05, 0.15)
+                        logger.warning(
+                            "Retrying Kùzu write %s after transient conflict "
+                            "(attempt %s/3, %.3fs): %s",
+                            target.__name__,
+                            attempt + 2,
+                            delay,
+                            exc,
+                        )
+                        # Keep the global lock while rolling back and retrying.
+                        time.sleep(delay)
             return None
         return wrapped
 
