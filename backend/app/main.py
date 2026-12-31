@@ -395,7 +395,7 @@ from update_recovery import (
     write_json_atomic as write_update_json_atomic,
 )
 
-UPDATE_CHECK_URL = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
+UPDATE_CHECK_URL = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main"
 UPDATE_CHECK_INTERVAL_SECONDS = 30 * 60
 update_monitor_task = None
 
@@ -435,7 +435,7 @@ def _write_update_version_state(patch: dict) -> dict:
 
 
 def _fetch_release_manifest() -> dict:
-    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"User-Agent": "GraphSieve-Updater"})
+    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"Accept": "application/vnd.github.raw", "User-Agent": "GraphSieve-Updater", "X-GitHub-Api-Version": "2022-11-28"})
     with urllib.request.urlopen(request, timeout=20) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
