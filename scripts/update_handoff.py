@@ -241,6 +241,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
     handoff_candidates = [
         service_dir / "update-handoff.json",
         service_dir / "rollback-handoff.json",
+        service_dir / "update-transaction.json",
     ]
     handoff_file = next((candidate for candidate in handoff_candidates if candidate.is_file()), handoff_candidates[0])
 
@@ -318,7 +319,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
 
     completed_at = datetime.now(timezone.utc).isoformat()
     if handoff_file.is_file():
-        archived_handoff = service_dir / f"update-handoff.recovered-{time.time_ns()}.json"
+        archived_handoff = service_dir / f"{handoff_file.stem}.recovered-{time.time_ns()}.json"
         handoff_file.replace(archived_handoff)
     else:
         repair_record = service_dir / f"rollback-repair.recovered-{time.time_ns()}.json"
@@ -331,7 +332,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     for name in (
-        "update.request", "update.json", "update.json.tmp",
+        "update.request", "update.json", "update.json.tmp", "update-transaction.json",
         "rollback.request", "manager.pid", "watchdog.pid",
     ):
         (service_dir / name).unlink(missing_ok=True)
