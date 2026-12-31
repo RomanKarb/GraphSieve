@@ -60,6 +60,12 @@ jobs:
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_processing_stage_barrier.py" -v
 
+      - name: Run processing stage summary legacy SQLite tests
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_processing_stage_summary.py" -v
+
       - name: Run FastMCP SDK registration and transport smoke tests
         env:
           PYTHONPATH: backend
