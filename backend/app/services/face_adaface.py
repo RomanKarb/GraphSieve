@@ -27,6 +27,7 @@ ADA_MODEL = {
     "url": "https://huggingface.co/minchul/cvlface_adaface_ir101_webface12m/resolve/027f6149a89100a21e599d38a5010c24968120be/model.safetensors",
     "repo_id": "minchul/cvlface_adaface_ir101_webface12m",
     "revision": "027f6149a89100a21e599d38a5010c24968120be",
+    "size": 260_980_552,
     "size_label": "261 MB",
     "sha256": "2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56",
     "architecture": "AdaFace IR-101",
@@ -99,7 +100,8 @@ def model_status(force_verify: bool = False) -> dict:
     result.update({
         "installed": installed, "verified": installed,
         "filename": ADA_MODEL["filename"],
-        "size": actual_size or None, "size_label": ADA_MODEL["size_label"],
+        "size": ADA_MODEL["size"], "expected_size": ADA_MODEL["size"],
+        "size_label": ADA_MODEL["size_label"],
         "actual_size": actual_size, "sha256": ADA_MODEL["sha256"],
         "architecture": ADA_MODEL["architecture"], "training": ADA_MODEL["training"],
         "embedding_dim": ADA_MODEL["embedding_dim"],
@@ -136,7 +138,7 @@ def ensure_model(
         temporary.unlink(missing_ok=True)
         digest = hashlib.sha256()
         downloaded = 0
-        total_bytes = 0
+        total_bytes = ADA_MODEL["size"]
         _model_status.update({
             "status": "downloading", "phase": "downloading",
             "progress": 0, "downloaded_bytes": 0, "total_bytes": 0, "error": "",
@@ -156,9 +158,15 @@ def ensure_model(
                     or 0
                 )
                 try:
-                    total_bytes = int(raw_total)
+                    advertised_size = int(raw_total)
                 except (TypeError, ValueError):
-                    total_bytes = 0
+                    advertised_size = 0
+                if advertised_size and advertised_size != ADA_MODEL["size"]:
+                    raise ValueError(
+                        f"HF сообщил размер AdaFace {advertised_size} байт, "
+                        f"ожидалось {ADA_MODEL['size']} байт."
+                    )
+                total_bytes = ADA_MODEL["size"]
                 _model_status["total_bytes"] = total_bytes
                 while True:
                     chunk = response.read(8 * 1024 * 1024)
@@ -174,8 +182,11 @@ def ensure_model(
                     })
                     if on_progress:
                         on_progress(dict(_model_status))
-            if total_bytes and downloaded != total_bytes:
-                raise ValueError(f"Размер AdaFace safetensors {downloaded}, сервер сообщил {total_bytes} байт.")
+            if downloaded != ADA_MODEL["size"]:
+                raise ValueError(
+                    f"Размер AdaFace safetensors {downloaded} байт, "
+                    f"ожидалось {ADA_MODEL['size']} байт."
+                )
             actual_hash = digest.hexdigest()
             if actual_hash != ADA_MODEL["sha256"]:
                 raise ValueError(f"SHA-256 AdaFace не совпадает: {actual_hash}")
@@ -187,7 +198,7 @@ def ensure_model(
             _verified_signature = (int(stat.st_size), int(stat.st_mtime_ns))
             _model_status.update({
                 "status": "ready", "progress": 100, "phase": "ready",
-                "downloaded_bytes": downloaded, "total_bytes": total_bytes or downloaded, "error": "",
+                "downloaded_bytes": downloaded, "total_bytes": ADA_MODEL["size"], "error": "",
             })
             if on_progress:
                 on_progress(dict(_model_status))
