@@ -1065,6 +1065,11 @@ class ProcessingPipelineMixin:
         # the cached model before loading Ollama Vision so GPU memory is available.
         self._whisper_model = None
         self._whisper_name = None
+    async def _release_whisper_model_safely(self):
+        """Release the cached Whisper engine while excluding concurrent transcriptions."""
+        async with _WHISPER_TRANSCRIBE_LOCK:
+            self._release_whisper_model()
+
         try:
             import gc
             gc.collect()
