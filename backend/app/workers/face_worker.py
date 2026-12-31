@@ -666,6 +666,27 @@ class FaceWorker:
                 .order_by(FaceRegion.id)
                 .limit(BATCH_SIZE)
             ).all()
+            # Existing YuNet detections may be ready for SFace even though their
+            # FaceScanJob is already completed. Mark their durable stage record
+            # as processing before releasing the DB session.
+            for media_id in {int(row.file_id) for row in rows}:
+                latest_job_id = db.scalar(
+                    select(func.max(Job.id)).where(Job.file_id == media_id)
+                )
+                if not latest_job_id:
+                    continue
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record:
+                    stage_record.stage_key = "face_ai"
+                    stage_record.status = "processing"
+                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                    stage_record.completed_at = None
+                    stage_record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
+            if rows:
+                db.commit()
             return [{"id": row.id} for row in rows]
 
     def _vectorize_and_cluster(self, region_ids: list[int]):
