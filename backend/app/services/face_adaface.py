@@ -301,18 +301,43 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
             del tensor, tta, features, original, flipped, averaged
         return values
 
-    try:
+    if device.type == "cuda":
+        active_batch_size = batch_size
+        last_cuda_error = None
+        while active_batch_size >= 1:
+            try:
+                output = run_batches(model, device, active_batch_size)
+                break
+            except RuntimeError as exc:
+                last_cuda_error = exc
+                # AdaFace IR-101 with doubled TTA can exceed a smaller GPU's VRAM.
+                # Retry from the start with a smaller batch before abandoning CUDA.
+                torch.cuda.empty_cache()
+                next_batch_size = max(1, active_batch_size // 2)
+                if next_batch_size == active_batch_size:
+                    break
+                logger.warning(
+                    "AdaFace CUDA batch %s did not fit; retrying with batch %s: %s",
+                    active_batch_size, next_batch_size, exc,
+                )
+                active_batch_size = next_batch_size
+        else:
+            last_cuda_error = last_cuda_error or RuntimeError("AdaFace CUDA batch could not be executed.")
+        if last_cuda_error is not None and active_batch_size == 1:
+            try:
+                output = run_batches(model, device, 1)
+                last_cuda_error = None
+            except RuntimeError as exc:
+                last_cuda_error = exc
+        if last_cuda_error is not None:
+            logger.warning("AdaFace CUDA inference failed after batch-size retries; falling back to CPU: %s", last_cuda_error)
+            torch.cuda.empty_cache()
+            with _lock:
+                model = model.float().to("cpu")
+                _model, _device = model, torch.device("cpu")
+            output = run_batches(model, torch.device("cpu"), max(8, min(16, batch_size)))
+    else:
         output = run_batches(model, device, batch_size)
-    except RuntimeError as exc:
-        # Keep the stage alive on GPUs that cannot fit the requested batch.
-        if device.type != "cuda":
-            raise
-        logger.warning("AdaFace CUDA inference failed; retrying the batch on CPU: %s", exc)
-        torch.cuda.empty_cache()
-        with _lock:
-            model = model.float().to("cpu")
-            _model, _device = model, torch.device("cpu")
-        output = run_batches(model, torch.device("cpu"), max(8, min(16, batch_size)))
     return output
 
 
