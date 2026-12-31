@@ -1193,6 +1193,77 @@ class GraphStore:
         self._execute("MATCH (g:AIGroupNode {id:$id}) SET g.name=$name", parameters)
         self._execute("MATCH (g:AlbumNode {id:$id}) SET g.name=$name", parameters)
 
+    def _delete_media_node_edges_batched(
+        self,
+        relation,
+        node_label,
+        node_ids,
+        *,
+        media_ids=None,
+        batch_size=500,
+    ):
+        """Delete selected media-to-node edges using at most 500 pairs per transaction."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        clean_node_ids = sorted({
+            str(value) for value in (node_ids or []) if str(value or "").strip()
+        })
+        if not clean_node_ids:
+            return 0
+        clean_media_ids = None if media_ids is None else sorted({
+            str(value) for value in (media_ids or []) if str(value or "").strip()
+        })
+        if clean_media_ids is not None and not clean_media_ids:
+            return 0
+
+        size = max(1, min(500, int(batch_size or 500)))
+        node_batches = (
+            clean_node_ids[offset:offset + size]
+            for offset in range(0, len(clean_node_ids), size)
+        )
+        deleted = 0
+        for node_batch in node_batches:
+            media_batches = (
+                [None] if clean_media_ids is None else
+                (
+                    clean_media_ids[offset:offset + size]
+                    for offset in range(0, len(clean_media_ids), size)
+                )
+            )
+            for media_batch in media_batches:
+                filters = ["n.id IN $node_ids"]
+                parameters = {"node_ids": node_batch}
+                if media_batch is not None:
+                    filters.append("m.id IN $media_ids")
+                    parameters["media_ids"] = media_batch
+                where_clause = " AND ".join(filters)
+                while True:
+                    query = (
+                        f"MATCH (m:Media)-[:{relation}]->(n:{node_label}) "
+                        f"WHERE {where_clause} RETURN m.id, n.id LIMIT {size}"
+                    )
+                    with _GRAPH_WRITE_LOCK, self._lock:
+                        result = self._execute(query, parameters)
+                        edge_pairs = []
+                        while result.has_next():
+                            row = result.get_next()
+                            if row and row[0] is not None and row[1] is not None:
+                                edge_pairs.append({
+                                    "media_id": str(row[0]),
+                                    "node_id": str(row[1]),
+                                })
+                    if not edge_pairs:
+                        break
+                    with self.transaction():
+                        self._execute(
+                            f"UNWIND $items AS item "
+                            f"MATCH (m:Media {{id:item.media_id}})-[r:{relation}]->"
+                            f"(n:{node_label} {{id:item.node_id}}) DELETE r",
+                            {"items": edge_pairs},
+                        )
+                    deleted += len(edge_pairs)
+        return deleted
+
     def sync_album_links_batch(self, album_id, album_name, media_ids, *, batch_size=500):
         """Idempotently upsert at most 500 album membership edges per Kùzu transaction."""
         if not self.conn:
@@ -1230,30 +1301,28 @@ class GraphStore:
         return written
 
     def remove_album_links_batch(self, media_ids, album_ids, *, batch_size=500):
-        """Remove only selected AI-album edges, bounded to 500 media per transaction."""
+        """Remove selected AI-album edges in batches of no more than 500 relationships."""
         if not self.conn:
             raise RuntimeError("Kùzu is not connected")
         clean_ids = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
         clean_albums = sorted({str(value) for value in (album_ids or []) if str(value or "").strip()})
         if not clean_ids or not clean_albums:
             return 0
-        size = max(1, min(250, int(batch_size or 250)))
-        changed = 0
-        for offset in range(0, len(clean_ids), size):
-            batch = clean_ids[offset:offset + size]
-            with self.transaction():
-                self._execute(
-                    "MATCH (m:Media)-[r:BELONGS_TO_ALBUM]->(a:AlbumNode) "
-                    "WHERE m.id IN $media_ids AND a.id IN $album_ids DELETE r",
-                    {"media_ids": batch, "album_ids": clean_albums},
-                )
-                self._execute(
-                    "MATCH (m:Media)-[r:IN_GROUP]->(g:GroupNode) "
-                    "WHERE m.id IN $media_ids AND g.id IN $album_ids DELETE r",
-                    {"media_ids": batch, "album_ids": clean_albums},
-                )
-            changed += len(batch)
-        return changed
+        deleted = self._delete_media_node_edges_batched(
+            "BELONGS_TO_ALBUM",
+            "AlbumNode",
+            clean_albums,
+            media_ids=clean_ids,
+            batch_size=batch_size,
+        )
+        deleted += self._delete_media_node_edges_batched(
+            "IN_GROUP",
+            "GroupNode",
+            clean_albums,
+            media_ids=clean_ids,
+            batch_size=batch_size,
+        )
+        return deleted
 
     @_serialized_graph_write
     def delete_album_nodes(self, album_ids):
@@ -1265,37 +1334,32 @@ class GraphStore:
         with self.transaction():
             self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": ids})
 
-    def delete_group_links_batch(self, group_ids, media_ids, *, batch_size=250):
-        """Remove album edges in bounded media batches, then delete the small node set."""
+    def delete_group_links_batch(self, group_ids, *, batch_size=500):
+        """Remove obsolete album edges in bounded pair batches, then delete album nodes."""
         if not self.conn:
             raise RuntimeError("Kùzu is not connected")
-        group_values = sorted({str(value) for value in (group_ids or []) if str(value or "").strip()})
-        media_values = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
-        if not group_values or not media_values:
+        ids = sorted({str(value) for value in (group_ids or []) if str(value or "").strip()})
+        if not ids:
             return 0
-        # Each media can carry both BELONGS_TO_ALBUM and compatibility IN_GROUP.
-        size = max(1, min(250, int(batch_size or 250)))
-        deleted = 0
-        for offset in range(0, len(media_values), size):
-            batch = media_values[offset:offset + size]
+        size = max(1, min(500, int(batch_size or 500)))
+        self._delete_media_node_edges_batched(
+            "IN_GROUP",
+            "GroupNode",
+            ids,
+            batch_size=size,
+        )
+        self._delete_media_node_edges_batched(
+            "BELONGS_TO_ALBUM",
+            "AlbumNode",
+            ids,
+            batch_size=size,
+        )
+        for offset in range(0, len(ids), size):
+            batch = ids[offset:offset + size]
             with self.transaction():
-                self._execute(
-                    "MATCH (m:Media)-[r:IN_GROUP]->(g:GroupNode) "
-                    "WHERE m.id IN $media_ids AND g.id IN $group_ids DELETE r",
-                    {"media_ids": batch, "group_ids": group_values},
-                )
-                self._execute(
-                    "MATCH (m:Media)-[r:BELONGS_TO_ALBUM]->(a:AlbumNode) "
-                    "WHERE m.id IN $media_ids AND a.id IN $group_ids DELETE r",
-                    {"media_ids": batch, "group_ids": group_values},
-                )
-            deleted += len(batch)
-        # Node count is bounded by the macro-album cap (45), so this tiny cleanup
-        # can safely use one transaction after every file-edge batch has succeeded.
-        with self.transaction():
-            self._execute("MATCH (g:GroupNode) WHERE g.id IN $ids DELETE g", {"ids": group_values})
-            self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": group_values})
-        return deleted
+                self._execute("MATCH (g:GroupNode) WHERE g.id IN $ids DELETE g", {"ids": batch})
+                self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": batch})
+        return len(ids)
 
     @_serialized_graph_write
     def delete_group_links(self, group_id):
