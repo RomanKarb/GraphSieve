@@ -2181,10 +2181,13 @@ class ProcessingPipelineMixin:
                     folder_counts[folder] += 1
                     for tag in clean_tags:
                         tag_counts[tag] += 1
-                    if clean_note:
-                        theme_counts[clean_note] += 1
-                    elif clean_description:
-                        theme_counts[clean_description[:180]] += 1
+                    file_themes = {
+                        value[:180]
+                        for value in (clean_note, clean_description, ocr_excerpt, transcript_excerpt)
+                        if value
+                    }
+                    for theme in file_themes:
+                        theme_counts[theme] += 1
 
                     term_source = " ".join((
                         folder,
