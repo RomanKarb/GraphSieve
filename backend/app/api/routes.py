@@ -3596,33 +3596,37 @@ def processing_stage_summary(
     stage8_status_by_file = {
         int(file_id): str(status) for file_id, status in stage8_record_states
     }
+    face_status = face_worker.status()
     scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
     record_error_file_ids = {
         file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
     }
-    face_processing_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
-    }
-    face_processing_file_ids.update(
-        file_id for file_id, status in stage8_status_by_file.items() if status == "processing"
-    )
-    # A completed scan and even clustered SFace vectors do not complete stage 8
-    # until the stage journal records the Vision review as successful.
     face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
     face_done_file_ids = {
         file_id for file_id, status in scan_status_by_file.items()
         if status == "completed"
-        and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
         and file_id not in detected_file_ids
-        and file_id not in region_error_file_ids
+        and file_id not in face_error_file_ids
     }
     face_done = len(face_done_file_ids)
-    face_processing_file_ids.update(detected_file_ids)
+
+    # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
+    # as "processing". Detected files not yet taken by SFace remain in the queue.
+    face_current = face_status.get("current") or {}
+    active_face_file_ids = {
+        int(value) for value in (face_current.get("file_ids") or [])
+        if str(value).isdigit()
+    }
+    if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
+        active_face_file_ids.add(int(face_current["file_id"]))
+    face_processing_file_ids = {
+        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
+    }
+    face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
     face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
     face_processing = len(face_processing_file_ids)
     face_errors = len(face_error_file_ids)
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
-    face_status = face_worker.status()
     face_disabled = not bool(settings.enable_face_detection)
     face_skipped = eligible_media_total if face_disabled else 0
     if face_disabled:
@@ -3713,14 +3717,29 @@ def processing_stage_jobs(
             .subquery()
         )
         error_files = (
-            select(FaceRegion.file_id.label("file_id"))
+            select(
+                FaceRegion.file_id.label("file_id"),
+                func.max(FaceRegion.error).label("message"),
+            )
             .where(FaceRegion.status == "error")
-            .distinct()
+            .group_by(FaceRegion.file_id)
             .subquery()
         )
+        active_face_ids = {
+            int(value) for value in ((face_worker.current or {}).get("file_ids") or [])
+            if str(value).isdigit()
+        }
+        active_file_id = (face_worker.current or {}).get("file_id")
+        if active_file_id is not None and str(active_file_id).isdigit():
+            active_face_ids.add(int(active_file_id))
+        active_condition = (
+            MediaFile.id.in_(sorted(active_face_ids))
+            if active_face_ids else MediaFile.id == -1
+        )
         stage_status = case(
-            (FaceScanJob.status == "processing", "processing"),
             (or_(FaceScanJob.status == "error", error_files.c.file_id.is_not(None)), "failed"),
+            (FaceScanJob.status == "processing", "processing"),
+            (active_condition, "processing"),
             (
                 and_(
                     FaceScanJob.status == "completed",
@@ -3732,14 +3751,17 @@ def processing_stage_jobs(
             else_="pending",
         ).label("stage_status")
         query = (
-            select(MediaFile, FaceScanJob, stage_status)
+            select(
+                MediaFile, FaceScanJob, stage_status,
+                error_files.c.message, detected_files.c.file_id,
+            )
             .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
             .outerjoin(detected_files, detected_files.c.file_id == MediaFile.id)
             .outerjoin(error_files, error_files.c.file_id == MediaFile.id)
             .where(*media_filters)
         )
         if status_filter == "completed":
-            query = query.where(stage_status.in_(("completed", "skipped")))
+            query = query.where(stage_status == "completed")
         elif status_filter:
             query = query.where(stage_status == status_filter)
         total = int(db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0)
@@ -3747,18 +3769,29 @@ def processing_stage_jobs(
             query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
         ).all()
         items = []
-        for media, scan, resolved_status in rows:
+        for media, scan, resolved_status, region_error_message, has_detected_faces in rows:
             access_state = media_adult_state(db, media, actor, _current_session(request))
             if access_state == "forbidden":
                 continue
+            active_face = int(media.id) in active_face_ids
+            stage_label = (
+                "Vision · проверка качества и групп"
+                if active_face and str((face_worker.current or {}).get("kind") or "") == "vision_review"
+                else "SFace · векторизация и группировка"
+                if active_face or has_detected_faces is not None
+                else "YuNet · обнаружение лиц"
+            )
             items.append({
                 "id": int(scan.id) if scan else -int(media.id),
                 "file_id": int(media.id),
                 "file": "Контент 18+" if access_state == "locked" else media.name,
                 "path": "" if access_state == "locked" else media.path,
                 "status": str(resolved_status),
-                "stage": "faces",
-                "error": "" if access_state == "locked" else str(scan.error or "") if scan else "",
+                "stage": stage_label,
+                "error": (
+                    "" if access_state == "locked"
+                    else str((scan.error if scan else "") or region_error_message or "")
+                ),
                 "attempts": int(scan.attempts or 0) if scan else 0,
                 "retryable": False,
             })
