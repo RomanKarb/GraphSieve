@@ -3036,11 +3036,23 @@ class ProcessingPipelineMixin:
         scope_key = archive_grouping_scope_key(catalog_id)
         scope_marker = f"ai-archive:{scope_key}:"
         with SessionLocal() as db:
+            completed_stage6_file_ids = (
+                select(ProcessingStageRecord.file_id)
+                .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .where(
+                    ProcessingStageRecord.stage_index == 6,
+                    ProcessingStageRecord.status.in_(("completed", "skipped")),
+                    Job.status.in_(("queued", "processing", "completed")),
+                )
+            )
             media_query = select(MediaFile.id).where(
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
                 MediaFile.is_adult.is_(False),
-                MediaFile.status == "completed",
+                or_(
+                    MediaFile.status == "completed",
+                    MediaFile.id.in_(completed_stage6_file_ids),
+                ),
                 or_(MediaFile.description != "", MediaFile.semantic_note != "", MediaFile.tags != "[]"),
             )
             scope_filter = catalog_path_filter(db, catalog_id)
@@ -3170,7 +3182,7 @@ class ProcessingPipelineMixin:
                     self.graph.add_group_link(str(file_id), str(group_id), group_name)
                 except Exception:
                     logger.debug(
-                        "Post-stage-8 semantic group graph link failed: group=%s media=%s",
+                        "Pre-graph semantic group graph link failed: group=%s media=%s",
                         group_id,
                         file_id,
                         exc_info=True,
@@ -3200,7 +3212,7 @@ class ProcessingPipelineMixin:
                     })
                 except Exception:
                     logger.debug(
-                        "Post-stage-8 semantic group Qdrant payload update failed: media=%s",
+                        "Semantic group Qdrant payload update failed: media=%s",
                         file_id,
                         exc_info=True,
                     )
