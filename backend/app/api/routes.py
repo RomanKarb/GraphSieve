@@ -1035,6 +1035,37 @@ def get_update_settings():
     except Exception:
         logger.warning("Could not read the last GraphSieve update result", exc_info=True)
 
+    # The durable version-state is committed before the short-lived handoff
+    # marker is removed. Reconcile from it if Windows stopped between those writes.
+    terminal_status = str(version_state.get("last_update_status") or "")
+    if terminal_status in {"completed", "rolled_back", "failed", "restored"}:
+        result_is_pending = not isinstance(last_update, dict) or last_update.get("status") in {"installing", "rolling_back"}
+        result_attempt = str((last_update or {}).get("attempt_id") or "")
+        state_attempt = str(version_state.get("last_attempt_id") or "")
+        if result_is_pending or (state_attempt and result_attempt and state_attempt != result_attempt):
+            installed_state_version = str(version_state.get("installed_version") or installed_version)
+            previous_state_version = str(version_state.get("previous_version") or "unknown")
+            attempted_state_version = str(version_state.get("attempted_version") or "unknown")
+            message_by_status = {
+                "completed": f"GraphSieve успешно запущен на версии {installed_state_version}. Резервная копия предыдущей рабочей версии сохранена.",
+                "rolled_back": f"Предыдущая рабочая версия {installed_state_version} восстановлена после ошибки обновления.",
+                "failed": "Обновление завершилось ошибкой; автоматическое восстановление требует внимания.",
+                "restored": f"По подтверждению восстановлена рабочая версия {installed_state_version}.",
+            }
+            last_update = {
+                "status": terminal_status,
+                "version": attempted_state_version if terminal_status == "rolled_back" else installed_state_version,
+                "installed_version": installed_state_version,
+                "previous_version": previous_state_version,
+                "attempted_version": attempted_state_version,
+                "server_version": str(version_state.get("server_version") or ""),
+                "attempt_id": state_attempt,
+                "rollback_completed": terminal_status in {"rolled_back", "restored"},
+                "message": message_by_status[terminal_status],
+                "completed_at": version_state.get("last_successful_update_at") or version_state.get("last_rollback_at"),
+                "error_log": _update_error_log() if terminal_status in {"failed", "rolled_back"} else [],
+            }
+
     return {
         "settings": preferences,
         "current_version": installed_version,
