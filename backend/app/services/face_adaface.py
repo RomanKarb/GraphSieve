@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Lazy PyTorch AdaFace IR-101/WebFace12M inference for aligned 112x112 faces.
+"""Verified Hugging Face AdaFace IR-101/WebFace12M inference runtime.
 
-The checkpoint is pinned and verified before torch.load. Importing this module does
-not import PyTorch, download weights, or initialize CUDA; YuNet detection therefore
-remains lightweight and independent from stage-8 recognition.
+Only the author's 261 MB backbone safetensors artifact is downloaded. The model
+architecture is implemented locally from the pinned CVLFace iResNet definition;
+no remote Python code, classifier head, optimizer state or training checkpoint
+is loaded. YuNet detection imports this module lazily and never initializes torch.
 """
 from __future__ import annotations
 
@@ -22,26 +23,30 @@ from app.core.config import resolve_data_path, settings
 logger = logging.getLogger(__name__)
 
 ADA_MODEL = {
-    "filename": "adaface_ir101_webface12m.ckpt",
-    "url": (
-        "https://huggingface.co/VishalMishraTss/AdaFace/resolve/"
-        "534fa44f9499437645bd18eee376e52fd60bd931/adaface_ir101_webface12m.ckpt"
-    ),
-    "size": 1_526_801_999,
-    "sha256": "0e7a3238d2a50f3fe3860782534928ac7cb2598977cf897f6869fd5ac2493fd0",
+    "filename": "adaface_ir101_webface12m.safetensors",
+    "url": "https://huggingface.co/minchul/cvlface_adaface_ir101_webface12m/resolve/027f6149a89100a21e599d38a5010c24968120be/model.safetensors",
+    "repo_id": "minchul/cvlface_adaface_ir101_webface12m",
+    "revision": "027f6149a89100a21e599d38a5010c24968120be",
+    "size_label": "261 MB",
+    "sha256": "2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56",
     "architecture": "AdaFace IR-101",
     "training": "WebFace12M",
     "embedding_dim": 512,
-    "revision": "534fa44f9499437645bd18eee376e52fd60bd931",
+    "input_color_space": "RGB",
+    "feature_version": "adaface-ir101-webface12m-hf-027f6149",
 }
 _lock = threading.RLock()
 _model = None
 _device = None
 _torch_runtime_checked = False
 _verified_signature = None
+_runtime_info = {
+    "initialized": False, "backend": "not_initialized",
+    "label": "PyTorch ещё не инициализирован", "device_name": "", "error": "",
+}
 _model_status = {
     "status": "missing", "progress": 0, "phase": "not_started",
-    "downloaded_bytes": 0, "total_bytes": ADA_MODEL["size"], "error": "",
+    "downloaded_bytes": 0, "total_bytes": 0, "error": "",
 }
 
 
@@ -57,16 +62,21 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def model_status() -> dict:
-    path = model_path()
+def runtime_status() -> dict:
+    with _lock:
+        return dict(_runtime_info)
+
+
+def model_status(force_verify: bool = False) -> dict:
     global _verified_signature
+    path = model_path()
     installed = False
     actual_size = path.stat().st_size if path.is_file() else 0
-    if path.is_file() and actual_size == ADA_MODEL["size"]:
+    if path.is_file() and actual_size > 0:
         try:
             stat = path.stat()
             signature = (int(stat.st_size), int(stat.st_mtime_ns))
-            if _verified_signature == signature:
+            if not force_verify and _verified_signature == signature:
                 installed = True
             else:
                 installed = _sha256(path) == ADA_MODEL["sha256"]
@@ -75,21 +85,28 @@ def model_status() -> dict:
             installed = False
     result = dict(_model_status)
     result.update({
-        "installed": installed,
+        "installed": installed, "verified": installed,
         "filename": ADA_MODEL["filename"],
-        "size": ADA_MODEL["size"],
-        "actual_size": actual_size,
-        "sha256": ADA_MODEL["sha256"],
-        "architecture": ADA_MODEL["architecture"],
-        "training": ADA_MODEL["training"],
+        "size": actual_size or None, "size_label": ADA_MODEL["size_label"],
+        "actual_size": actual_size, "sha256": ADA_MODEL["sha256"],
+        "architecture": ADA_MODEL["architecture"], "training": ADA_MODEL["training"],
         "embedding_dim": ADA_MODEL["embedding_dim"],
+        "input_color_space": ADA_MODEL["input_color_space"],
+        "revision": ADA_MODEL["revision"],
+        "feature_version": ADA_MODEL["feature_version"],
+        "runtime": runtime_status(),
     })
     if installed and result["status"] != "downloading":
         result.update({"status": "ready", "progress": 100, "phase": "ready", "error": ""})
     return result
 
 
-def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_download: bool | None = None) -> Path:
+def ensure_model(
+    on_progress: Callable[[dict], None] | None = None,
+    allow_download: bool | None = None,
+) -> Path:
+    """Stream the pinned safetensors file, then verify SHA-256 before use."""
+    global _verified_signature
     path = model_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if model_status()["installed"]:
@@ -97,7 +114,8 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
     if allow_download is None:
         allow_download = os.environ.get("CI", "").lower() not in {"1", "true", "yes"}
     if not allow_download:
-        raise RuntimeError("AdaFace IR-101 не установлена; в CI/offline-режиме загрузка отключена.")
+        raise RuntimeError("AdaFace IR-101 safetensors не установлена; в CI/offline-режиме загрузка отключена.")
+
     with _lock:
         if model_status()["installed"]:
             return path
@@ -105,13 +123,22 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
         temporary.unlink(missing_ok=True)
         digest = hashlib.sha256()
         downloaded = 0
-        _model_status.update({"status": "downloading", "phase": "downloading", "progress": 0, "downloaded_bytes": 0, "error": ""})
+        total_bytes = 0
+        _model_status.update({
+            "status": "downloading", "phase": "downloading",
+            "progress": 0, "downloaded_bytes": 0, "total_bytes": 0, "error": "",
+        })
         request = urllib.request.Request(
             ADA_MODEL["url"],
             headers={"User-Agent": "GraphSieve/AdaFace-installer", "Accept": "application/octet-stream"},
         )
         try:
             with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as stream:
+                try:
+                    total_bytes = int(response.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total_bytes = 0
+                _model_status["total_bytes"] = total_bytes
                 while True:
                     chunk = response.read(8 * 1024 * 1024)
                     if not chunk:
@@ -119,21 +146,25 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
                     stream.write(chunk)
                     digest.update(chunk)
                     downloaded += len(chunk)
+                    progress = min(99, int(downloaded * 100 / total_bytes)) if total_bytes else 0
                     _model_status.update({
-                        "downloaded_bytes": downloaded,
-                        "progress": min(99, int(downloaded * 100 / ADA_MODEL["size"])),
+                        "downloaded_bytes": downloaded, "total_bytes": total_bytes,
+                        "progress": progress,
                     })
                     if on_progress:
                         on_progress(dict(_model_status))
-            if downloaded != ADA_MODEL["size"]:
-                raise ValueError(f"Размер AdaFace checkpoint {downloaded}, ожидалось {ADA_MODEL['size']} байт.")
+            if total_bytes and downloaded != total_bytes:
+                raise ValueError(f"Размер AdaFace safetensors {downloaded}, сервер сообщил {total_bytes} байт.")
             actual_hash = digest.hexdigest()
             if actual_hash != ADA_MODEL["sha256"]:
                 raise ValueError(f"SHA-256 AdaFace не совпадает: {actual_hash}")
             temporary.replace(path)
             stat = path.stat()
             _verified_signature = (int(stat.st_size), int(stat.st_mtime_ns))
-            _model_status.update({"status": "ready", "progress": 100, "phase": "ready", "downloaded_bytes": downloaded, "error": ""})
+            _model_status.update({
+                "status": "ready", "progress": 100, "phase": "ready",
+                "downloaded_bytes": downloaded, "total_bytes": total_bytes or downloaded, "error": "",
+            })
             if on_progress:
                 on_progress(dict(_model_status))
             return path
@@ -146,46 +177,40 @@ def ensure_model(on_progress: Callable[[dict], None] | None = None, allow_downlo
 
 
 def _ensure_torch_runtime():
-    """Use GraphSieve's managed PyTorch installer before importing torch in this process.
-
-    The manager selects a verified CUDA 12.6 build when a compatible NVIDIA device
-    exists and otherwise installs/keeps its CPU build. It performs its probes in a
-    subprocess, so the active backend has not imported torch before a wheel upgrade.
-    """
+    """Use GraphSieve's managed PyTorch installer before importing torch."""
     global _torch_runtime_checked
     with _lock:
+        if not _torch_runtime_checked and os.environ.get("CI", "").lower() not in {"1", "true", "yes"}:
+            from app.services.modules import module_registry
+            module_registry.install(
+                "pytorch_cuda",
+                log=lambda line: logger.info("PyTorch runtime manager: %s", line),
+            )
+            module_registry.install(
+                "adaface_ir101",
+                log=lambda line: logger.info("AdaFace module manager: %s", line),
+            )
         try:
-            if not _torch_runtime_checked and os.environ.get("CI", "").lower() not in {"1", "true", "yes"}:
-                from app.services.modules import module_registry
-                try:
-                    module_registry.install(
-                        "pytorch_cuda",
-                        log=lambda line: logger.info("PyTorch runtime manager: %s", line),
-                    )
-                except Exception as exc:
-                    # An in-progress module installation or a package-manager outage
-                    # must not suppress a working existing CPU/CUDA installation.
-                    logger.warning("Managed PyTorch setup did not complete; checking existing runtime: %s", exc)
-            try:
-                import torch
-            except ImportError as exc:
-                raise RuntimeError(
-                    "PyTorch не установлен. Менеджер GraphSieve не смог подготовить "
-                    "CUDA/CPU backend; проверь раздел «Настройки → Модули → PyTorch GPU backend»."
-                ) from exc
-            _torch_runtime_checked = True
-            return torch
-        except Exception:
-            raise
+            import torch
+        except ImportError as exc:
+            _runtime_info.update({
+                "initialized": False, "backend": "unavailable",
+                "label": "PyTorch не установлен", "error": str(exc),
+            })
+            raise RuntimeError(
+                "PyTorch не установлен. Проверь «Настройки → Модули → PyTorch · CPU / CUDA»."
+            ) from exc
+        _torch_runtime_checked = True
+        return torch
 
 
 def _build_ir101():
-    """AdaFace's IR-101 backbone, keeping the official checkpoint key layout."""
+    """CVLFace author's IR-101 iResNet backbone (112px, 512D), without a head."""
     import torch
     from torch import nn
     from torch.nn import BatchNorm1d, BatchNorm2d, Conv2d, Dropout, Flatten, MaxPool2d, PReLU, Sequential
 
-    class Block(nn.Module):
+    class BasicBlockIR(nn.Module):
         def __init__(self, in_channel: int, depth: int, stride: int):
             super().__init__()
             if in_channel == depth:
@@ -210,63 +235,82 @@ def _build_ir101():
     class Backbone(nn.Module):
         def __init__(self):
             super().__init__()
-            self.input_layer = Sequential(Conv2d(3, 64, (3, 3), 1, 1, bias=False), BatchNorm2d(64), PReLU(64))
+            self.input_layer = Sequential(
+                Conv2d(3, 64, (3, 3), 1, 1, bias=False),
+                BatchNorm2d(64), PReLU(64),
+            )
             units = []
-            stage_specs = [(64, 64, 3), (64, 128, 13), (128, 256, 30), (256, 512, 3)]
+            stage_specs = ((64, 64, 3), (64, 128, 13), (128, 256, 30), (256, 512, 3))
             for in_channels, depth, count in stage_specs:
                 for index in range(count):
-                    units.append(Block(in_channels if index == 0 else depth, depth, 2 if index == 0 else 1))
+                    units.append(BasicBlockIR(
+                        in_channels if index == 0 else depth,
+                        depth,
+                        2 if index == 0 else 1,
+                    ))
             self.body = Sequential(*units)
             self.output_layer = Sequential(
                 BatchNorm2d(512), Dropout(0.4), Flatten(),
-                nn.Linear(512 * 7 * 7, 512), BatchNorm1d(512, affine=False),
+                nn.Linear(512 * 7 * 7, 512),
+                BatchNorm1d(512, affine=False),
             )
 
         def forward(self, x):
-            x = self.input_layer(x)
-            x = self.body(x)
-            x = self.output_layer(x)
-            norm = torch.norm(x, 2, 1, True)
-            return x / norm.clamp_min(1e-12), norm
+            return self.output_layer(self.body(self.input_layer(x)))
 
     return Backbone()
+
+
+def _normalize_checkpoint_keys(raw_state: dict, expected_keys: set[str]) -> dict:
+    """Map CVLFace PreTrainedModel keys to the inner iResNet backbone."""
+    mapped = {}
+    ignored = []
+    for raw_key, value in raw_state.items():
+        key = str(raw_key)
+        for prefix in ("module.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if key.startswith("net."):
+            key = key[4:]
+        if key in expected_keys:
+            mapped[key] = value
+        elif any(token in key.casefold() for token in ("head.", "classifier.", "optimizer", "scheduler")):
+            ignored.append(key)
+        else:
+            raise RuntimeError(f"Неизвестный тензор в AdaFace safetensors: {raw_key}")
+    if not mapped:
+        raise RuntimeError("AdaFace safetensors не содержит тензоров backbone.")
+    missing = expected_keys.difference(mapped)
+    if missing:
+        raise RuntimeError(
+            "AdaFace checkpoint неполный: отсутствуют веса backbone: "
+            + ", ".join(sorted(missing)[:10])
+        )
+    if ignored:
+        logger.info("AdaFace safetensors: отброшены не-backbone тензоры: %s", len(ignored))
+    return mapped
 
 
 def _load_runtime():
     global _model, _device
     torch = _ensure_torch_runtime()
-
     with _lock:
         if _model is not None:
             return _model, _device
         checkpoint_path = ensure_model()
+        from safetensors.torch import load_file
+
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model = _build_ir101()
-        try:
-            # The pinned file is the published state-dict checkpoint. weights_only
-            # prevents arbitrary pickle globals from being instantiated.
-            checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        except TypeError:
-            # Compatibility for older torch versions; only use the pinned, SHA-checked file.
-            checkpoint = torch.load(checkpoint_path, map_location="cpu")
-        state = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-        if not isinstance(state, dict):
-            raise RuntimeError("AdaFace checkpoint не содержит state_dict.")
-        model_state = {}
-        for key, value in state.items():
-            key = str(key)
-            if key.startswith("model."):
-                model_state[key[6:]] = value
-            elif key.startswith(("input_layer.", "body.", "output_layer.")):
-                model_state[key] = value
-        if not model_state:
-            raise RuntimeError("Не удалось найти веса backbone в AdaFace checkpoint.")
-        missing, unexpected = model.load_state_dict(model_state, strict=False)
-        critical_missing = [key for key in missing if key.startswith(("input_layer.", "body.", "output_layer."))]
-        if critical_missing:
-            raise RuntimeError("Неполный AdaFace checkpoint; отсутствуют веса: " + ", ".join(critical_missing[:8]))
-        if unexpected:
-            logger.debug("AdaFace ignored non-backbone checkpoint keys: %s", unexpected[:8])
+        state = load_file(str(checkpoint_path), device="cpu")
+        mapped_state = _normalize_checkpoint_keys(state, set(model.state_dict().keys()))
+        del state
+        missing, unexpected = model.load_state_dict(mapped_state, strict=True)
+        if missing or unexpected:
+            raise RuntimeError(
+                f"AdaFace backbone state_dict mismatch: missing={missing[:8]}, unexpected={unexpected[:8]}"
+            )
+        del mapped_state
         model.eval()
         try:
             model.to(device)
@@ -279,8 +323,20 @@ def _load_runtime():
             torch.cuda.empty_cache()
             device = torch.device("cpu")
             model = model.float().to(device)
+
         _model, _device = model, device
-        logger.info("AdaFace IR-101 loaded on %s.", device)
+        try:
+            device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+        except Exception:
+            device_name = "NVIDIA CUDA"
+        _runtime_info.update({
+            "initialized": True,
+            "backend": "cuda" if device.type == "cuda" else "cpu",
+            "label": "PyTorch CUDA" if device.type == "cuda" else "PyTorch CPU",
+            "device_name": str(device_name),
+            "error": "",
+        })
+        logger.info("AdaFace IR-101 WebFace12M loaded on %s.", device)
         return _model, _device
 
 
@@ -294,10 +350,12 @@ def _normalize_embedding(values: np.ndarray) -> np.ndarray:
     return (vector / norm).astype(np.float32)
 
 
-def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarray], batch_size: int | None = None) -> list[np.ndarray]:
-    """Embed aligned BGR 112x112 crops with flip TTA and L2-normalized 512D output."""
+def extract_embeddings(
+    crops: Sequence[bytes | bytearray | memoryview | np.ndarray],
+    batch_size: int | None = None,
+) -> list[np.ndarray]:
+    """Embed aligned BGR crops using the author's RGB input contract and flip TTA."""
     import cv2
-
     if not crops:
         return []
     torch = _ensure_torch_runtime()
@@ -315,8 +373,9 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
         else:
             image = np.asarray(crop)
         if image.shape[:2] != (112, 112) or image.ndim != 3 or image.shape[2] != 3:
-            raise ValueError(f"AdaFace ожидает BGR-кроп 112×112×3, получено {image.shape}.")
-        images.append(np.ascontiguousarray(image, dtype=np.uint8))
+            raise ValueError(f"AdaFace ожидает выровненный кроп 112×112×3, получено {image.shape}.")
+        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        images.append(np.ascontiguousarray(image_rgb, dtype=np.uint8))
 
     def run_batches(active_model, active_device, active_batch_size):
         values: list[np.ndarray] = []
@@ -324,14 +383,16 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
             batch = np.stack(images[offset:offset + active_batch_size], axis=0)
             tensor = torch.from_numpy(batch).to(device=active_device, dtype=torch.float32)
             tensor = tensor.permute(0, 3, 1, 2).contiguous()
-            tensor = (tensor / 127.5) - 1.0  # official AdaFace preprocessing: BGR, mean/std=0.5
+            tensor = ((tensor / 255.0) - 0.5) / 0.5
             if active_device.type == "cuda":
                 tensor = tensor.half()
-            tta = torch.cat((tensor, torch.flip(tensor, dims=(3,))), dim=0)
-            with torch.no_grad():
-                features, _norms = active_model(tta)
+            tta = torch.cat((tensor, torch.flip(tensor, dims=[3])), dim=0)
+            with torch.inference_mode():
+                features = active_model(tta)
+                if isinstance(features, (tuple, list)):
+                    features = features[0]
                 original, flipped = features.chunk(2, dim=0)
-                averaged = torch.nn.functional.normalize((original.float() + flipped.float()) * 0.5, p=2, dim=1)
+                averaged = torch.nn.functional.normalize(original.float() + flipped.float(), p=2, dim=1)
             values.extend(_normalize_embedding(row.detach().cpu().numpy()) for row in averaged)
             del tensor, tta, features, original, flipped, averaged
         return values
@@ -346,8 +407,6 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
                 break
             except RuntimeError as exc:
                 last_cuda_error = exc
-                # AdaFace IR-101 with doubled TTA can exceed a smaller GPU's VRAM.
-                # Retry from the start with a smaller batch before abandoning CUDA.
                 torch.cuda.empty_cache()
                 next_batch_size = max(1, active_batch_size // 2)
                 if next_batch_size == active_batch_size:
@@ -363,6 +422,11 @@ def extract_embeddings(crops: Sequence[bytes | bytearray | memoryview | np.ndarr
             with _lock:
                 model = model.float().to("cpu")
                 _model, _device = model, torch.device("cpu")
+                _runtime_info.update({
+                    "initialized": True, "backend": "cpu",
+                    "label": "PyTorch CPU", "device_name": "CPU",
+                    "error": str(last_cuda_error)[:500],
+                })
             output = run_batches(model, torch.device("cpu"), max(8, min(16, batch_size)))
     else:
         output = run_batches(model, device, batch_size)
