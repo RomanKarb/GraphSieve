@@ -221,7 +221,7 @@ export function MapPage(){
     </div>
     <div className="photo-map-selection-grid">
      {(selected.samples||[]).map((photo:any)=><button key={photo.id} type="button" className="photo-map-selection-item" title={photo.name} onClick={(e:any)=>{e.stopPropagation();window.dispatchEvent(new CustomEvent('rosh:open-media',{detail:{id:photo.id}}))}}>
-      {photo.thumbnail_url?<img src={photo.thumbnail_url} alt="" loading="lazy"/>:<div className="photo-map-selection-placeholder"><ImageIcon size={18}/></div>}
+      {photo.thumbnail_url?<img src={photo.thumbnail_url} alt="" loading="lazy"/>:<span className="photo-map-selection-placeholder"><ImageIcon size={18}/></span>}
       <span>{photo.name}</span>
       <small>{photo.taken_at?new Date(photo.taken_at).toLocaleDateString('ru-RU'):'Дата неизвестна'} · {photo.media_type==='video'?'Видео':'Фото'}</small>
      </button>)}
