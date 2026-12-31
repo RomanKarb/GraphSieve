@@ -91,6 +91,16 @@ def promote_last_good_snapshot(
     if not _inside(source, updates_root) or source == updates_root or not source.is_dir():
         raise RuntimeError("Временный rollback-снимок отсутствует или находится вне .runtime/updates.")
     stable = updates_root / BACKUP_NAME
+    # Recover the previous directory if power loss happened between the two
+    # Windows-safe renames used to replace a non-empty last-known-good folder.
+    if not stable.exists():
+        interrupted = sorted(
+            updates_root.glob(f".{BACKUP_NAME}-previous-*"),
+            key=lambda item: item.stat().st_mtime if item.is_dir() else 0,
+            reverse=True,
+        )
+        if interrupted and interrupted[0].is_dir():
+            interrupted[0].replace(stable)
     staging = updates_root / f".{BACKUP_NAME}-{time.time_ns()}.tmp"
     previous_stable = updates_root / f".{BACKUP_NAME}-previous-{time.time_ns()}"
     try:
@@ -182,20 +192,51 @@ def promote_last_good_snapshot(
 
 def load_last_good_snapshot(root: Path) -> tuple[dict, dict]:
     updates_root, _, stable = update_paths(root.resolve())
-    if not stable.is_dir() or not _inside(stable, updates_root):
-        raise FileNotFoundError("Сохранённая рабочая версия отсутствует.")
-    recovery = read_json(stable / "recovery.json")
-    snapshot = read_json(stable / "snapshot.json")
-    if not isinstance(recovery, dict) or int(recovery.get("schema_version") or 0) != SCHEMA_VERSION:
-        raise RuntimeError("Метаданные резервной копии отсутствуют или имеют неизвестную версию.")
-    if not isinstance(snapshot, dict) or Path(str(snapshot.get("backup_dir") or "")).resolve() != stable.resolve():
-        raise RuntimeError("Путь rollback-снимка не совпадает с сохранённой резервной копией.")
-    if not isinstance(snapshot.get("backed_up"), list) or not isinstance(snapshot.get("created"), list):
-        raise RuntimeError("Rollback-снимок имеет некорректный формат.")
-    for key in ("previous_version", "installed_version", "attempted_version"):
-        if not recovery.get(key):
-            raise RuntimeError(f"В метаданных резервной копии отсутствует {key}.")
-    return snapshot, recovery
+    candidates = [stable]
+    candidates.extend(sorted(
+        updates_root.glob(f".{BACKUP_NAME}-previous-*"),
+        key=lambda item: item.stat().st_mtime if item.is_dir() else 0,
+        reverse=True,
+    ))
+    errors: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_dir() or not _inside(candidate, updates_root):
+            continue
+        recovery = read_json(candidate / "recovery.json")
+        snapshot = read_json(candidate / "snapshot.json")
+        if not isinstance(recovery, dict) or int(recovery.get("schema_version") or 0) != SCHEMA_VERSION:
+            errors.append(f"{candidate.name}: recovery metadata is missing or unsupported")
+            continue
+        if not isinstance(snapshot, dict):
+            errors.append(f"{candidate.name}: snapshot metadata is missing")
+            continue
+        recorded_backup = Path(str(snapshot.get("backup_dir") or "")).resolve()
+        # If power failed after the old stable directory was renamed but before
+        # the new staged directory took its place, its metadata still references
+        # the canonical path. Rebind only this known atomic-rename recovery case.
+        if recorded_backup != candidate.resolve():
+            if candidate != stable and recorded_backup == stable.resolve():
+                snapshot["backup_dir"] = str(candidate.resolve())
+                freeze_file = snapshot.get("python_freeze_file")
+                if freeze_file:
+                    try:
+                        relative = Path(str(freeze_file)).resolve().relative_to(stable.resolve())
+                        snapshot["python_freeze_file"] = str(candidate / relative)
+                    except (OSError, ValueError):
+                        pass
+            else:
+                errors.append(f"{candidate.name}: snapshot path does not match the backup directory")
+                continue
+        if not isinstance(snapshot.get("backed_up"), list) or not isinstance(snapshot.get("created"), list):
+            errors.append(f"{candidate.name}: snapshot file lists are invalid")
+            continue
+        missing = [key for key in ("previous_version", "installed_version", "attempted_version") if not recovery.get(key)]
+        if missing:
+            errors.append(f"{candidate.name}: recovery metadata misses {', '.join(missing)}")
+            continue
+        return snapshot, recovery
+    detail = "; ".join(errors[-3:])
+    raise FileNotFoundError("Сохранённая рабочая версия отсутствует или повреждена." + (f" Детали: {detail}" if detail else ""))
 
 
 def detect_server_rollback(
