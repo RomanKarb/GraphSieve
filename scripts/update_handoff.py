@@ -837,7 +837,7 @@ def manager_health_snapshot(state_file: Path) -> dict:
 def wait_for_ready(
     proc: subprocess.Popen,
     state_file: Path,
-    timeout: float = 75.0,
+    timeout: float = 210.0,
     stable_seconds: float = 8.0,
     progress_callback=None,
     log=None,
