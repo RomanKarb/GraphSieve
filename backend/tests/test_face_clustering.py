@@ -10,6 +10,7 @@ from app.workers.face_worker import (
     SOFT_ASSIGNMENT_COSINE_THRESHOLD,
     SOFT_ASSIGNMENT_MIN_MARGIN,
     _best_centroid_match,
+    _core_centroids_from_rows,
     _is_core_face,
     _is_extreme_profile_pose,
     _split_cluster_by_cosine,
@@ -90,6 +91,19 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
                 SOFT_ASSIGNMENT_MIN_MARGIN,
             )
         )
+
+    def test_soft_observations_do_not_change_a_persons_core_centroid(self):
+        core = make_region(1, score=0.90)
+        soft = make_region(2, score=0.60, width=28, height=28)
+        core.profile_id = 7
+        soft.profile_id = 7
+        vectors = {
+            1: unit_vector(1.0, 0.0),
+            2: unit_vector(0.0, 1.0),
+        }
+        centroids = _core_centroids_from_rows([core, soft], vectors)
+        self.assertIn(7, centroids)
+        np.testing.assert_allclose(centroids[7], unit_vector(1.0, 0.0), atol=1e-6)
 
     def test_core_cluster_complete_link_guard_blocks_transitive_chain_merges(self):
         first = make_region(1)
