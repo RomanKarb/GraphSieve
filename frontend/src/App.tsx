@@ -759,7 +759,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           {complete?<CheckCircle2 size={19}/>:failed?<AlertCircle size={19}/>:<RefreshCw size={18} className="update-fullscreen-spinner"/>}
         </span>
         <div style={{minWidth:0,flex:1}}>
-          <b style={{display:'block',fontSize:14}}>{complete?'Обновление завершено':failed?'Проблема при обновлении':'Установка обновления'}</b>
+          <b style={{display:'block',fontSize:14}}>{complete?(flow.status==='recovered'?'Восстановление завершено':'Обновление успешно установлено'):failed?'Проблема при обновлении':'Установка обновления'}</b>
           <small style={{opacity:.72}}>{flow.version?'GraphSieve '+flow.version:'GraphSieve'}</small>
         </div>
         {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление">×</button>}
@@ -799,7 +799,12 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           <small>{flow.rollbackCompleted?'Предыдущая рабочая версия восстановлена.':'Откат не завершён. Не запускай обновление повторно, пока службы не восстановлены.'}</small>
         </details>
       </>}
-      {complete&&<small style={{display:'block',marginTop:8,opacity:.75}}>Новая версия готова. Страница обновится автоматически.</small>}
+      {complete&&<div style={{marginTop:14}}>
+        <div style={{display:'flex',justifyContent:'space-between',gap:10,alignItems:'center'}}><b style={{fontSize:13}}>{flow.status==='recovered'?'Рабочая версия восстановлена':'Обновление успешно установлено'}</b><strong style={{fontVariantNumeric:'tabular-nums'}}>100%</strong></div>
+        <div style={{height:7,marginTop:8,overflow:'hidden',borderRadius:99,background:'rgba(148,163,184,.18)'}}><i style={{display:'block',width:'100%',height:'100%',borderRadius:99,background:'#22c55e'}}/></div>
+        <p style={{fontSize:12,margin:'10px 0 0',opacity:.88}}>{flow.message||'Система GraphSieve готова к работе.'}</p>
+        <small style={{display:'block',marginTop:7,opacity:.75}}>Страница обновится автоматически один раз.</small>
+      </div>}
       <style>{'@keyframes update-progress-indeterminate{0%{transform:translateX(-130%)}100%{transform:translateX(470%)}}'}</style>
     </section>
   </div>;
