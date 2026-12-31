@@ -4428,6 +4428,7 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total))
     current = processor.current or {}
     return {
         "catalog_name": db.get(Catalog, catalog_id).name if catalog_id is not None else "Все доступные каталоги",
@@ -4457,7 +4458,7 @@ def _processing_stage_summary_impl(
             "current_file_id": current_file_eta_id,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
-            "model": "max(stage_1_to_7_worker, stage_8_face_worker)",
+            "model": "max(stage_1_to_7_worker, stage_8_face_worker, stage_9_album_builder)",
         },
         "unattributed_errors": {"count": unattributed_error_count, "items": unattributed_errors},
         "current": {key: value for key, value in current.items() if key not in {"resources"}},
@@ -4646,6 +4647,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "current": face_current,
         "error_samples": [],
     })
+    stage_output.append(_archive_album_stage_projection(db, catalog_id, total))
 
     return {
         "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
@@ -4745,7 +4747,7 @@ def processing_stage_summary(
 @router.get('/processing/stage-jobs')
 def processing_stage_jobs(
     catalog_id: int = Query(..., ge=1),
-    stage_index: int = Query(..., ge=1, le=8),
+    stage_index: int = Query(..., ge=1, le=9),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     status_filter: str | None = None,
