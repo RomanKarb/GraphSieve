@@ -65,9 +65,14 @@ def _inside(path: Path, parent: Path) -> bool:
 
 
 def append_log(log, message: str) -> None:
+    # Diagnostics must never turn a successfully committed backup into a failed
+    # transaction. The main supervisor/handoff log remains the primary record.
     if log is not None:
-        log.write(f"[{utc_now()}] [UPDATE-RECOVERY] {message}\n")
-        log.flush()
+        try:
+            log.write(f"[{utc_now()}] [UPDATE-RECOVERY] {message}\n")
+            log.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def promote_last_good_snapshot(
