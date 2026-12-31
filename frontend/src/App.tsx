@@ -103,6 +103,7 @@ function AppShell(){
       message:lastUpdate?.message||'Обновление не завершилось. Проверь журнал установки.',
       errorLog:Array.isArray(lastUpdate?.error_log)?lastUpdate.error_log:[],
       attemptId:lastUpdate?.attempt_id||activeAttempt||'',
+      rollbackCompleted:lastUpdate?.rollback_completed===true||lastUpdate?.status==='rolled_back',
       rollbackBackup:lastUpdate?.rollback_backup||'',
     };
     setUpdateFlow(next);updateFlowRef.current=next;
@@ -502,10 +503,14 @@ function UpdateFlowScreen({flow,onReturn}:any){
     ['Пытались установить',flow.attemptedVersion||flow.version||'—'],
     ['Версия GitHub',flow.serverVersion||'—'],
   ];
-  const remedies=[
-    'Предыдущие файлы GraphSieve были автоматически восстановлены, когда откат завершился успешно.',
-    'Не удаляй папку .runtime/updates: там хранится резервная копия последней рабочей версии.',
-    'Если службы не запустились, сохрани .runtime/service/service.log и backend.log для диагностики.',
+  const remedies=flow.rollbackCompleted?[
+    'Предыдущие файлы GraphSieve автоматически восстановлены и проверены.',
+    'Не удаляй .runtime/updates: там хранится последняя рабочая резервная копия.',
+    'Если приложение продолжает сбоить, сохрани .runtime/service/service.log и backend.log.',
+  ]:[
+    'Автоматический откат не завершился. Не запускай обновление повторно, пока не восстановлена рабочая версия.',
+    'Не удаляй .runtime/updates и показанную ниже резервную копию. В ней сохранены файлы для ручного восстановления.',
+    'Сохрани .runtime/service/service.log и backend.log. Если службы не запускаются, восстановление нужно продолжить из резервной копии.',
   ];
   return <div className="update-fullscreen" role="status" aria-live="polite">
     <div className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`} style={{maxHeight:'min(92vh, 960px)',overflowY:'auto'}}>
@@ -525,7 +530,7 @@ function UpdateFlowScreen({flow,onReturn}:any){
         <div style={{textAlign:'left',marginTop:16}}>
           <b>Журнал ошибки</b>
           <pre style={{maxHeight:240,overflow:'auto',whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:11,lineHeight:1.45,padding:12,borderRadius:10,background:'rgba(0,0,0,.24)',border:'1px solid var(--border, rgba(148,163,184,.2))'}}>{Array.isArray(flow.errorLog)&&flow.errorLog.length?flow.errorLog.join('\n'):'Подробный фрагмент журнала не сохранён. Полные журналы: .runtime/service/service.log и .runtime/service/backend.log.'}</pre>
-          <b>Что можно сделать</b>
+          <b>{flow.rollbackCompleted?'Откат выполнен':'Откат требует восстановления'}</b>
           <ul style={{textAlign:'left',paddingLeft:20,lineHeight:1.6}}>{remedies.map(item=><li key={item}>{item}</li>)}</ul>
           {flow.rollbackBackup&&<p><b>Резервная копия:</b> <code>{flow.rollbackBackup}</code></p>}
         </div>
