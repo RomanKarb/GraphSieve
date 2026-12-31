@@ -544,6 +544,34 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
 
 
 
+
+
+class StopAllLegacyWatchdogsTests(unittest.TestCase):
+    def test_update_handoff_enumerates_every_watchdog_not_just_pid_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            service_dir = root / ".runtime" / "service"
+            service_dir.mkdir(parents=True)
+            enumerated = []
+
+            def project_pids(script_name, project_root):
+                enumerated.append(script_name)
+                return {101, 202} if script_name == "watchdog.py" else set()
+
+            with (
+                mock.patch.object(update_handoff, "PROJECT_ROOT", root),
+                mock.patch.object(update_handoff, "_project_process_pids", side_effect=project_pids),
+                mock.patch.object(update_handoff, "process_alive", return_value=False) as alive,
+            ):
+                update_handoff.stop_update_supervision(service_dir, None, StringIO())
+
+            self.assertIn("watchdog.py", enumerated)
+            checked = {call.args[0] for call in alive.call_args_list}
+            self.assertTrue({101, 202}.issubset(checked))
+            self.assertTrue((service_dir / "watchdog.stop").exists())
+            self.assertTrue((service_dir / "state.json").exists())
+
+
 class WatchdogAwareHandoffReadinessTests(unittest.TestCase):
     def test_manager_health_snapshot_accepts_current_pid_restarted_by_watchdog(self):
         with tempfile.TemporaryDirectory() as tmp:
