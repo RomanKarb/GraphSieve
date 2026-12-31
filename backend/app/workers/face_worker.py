@@ -684,7 +684,7 @@ class FaceWorker:
             .subquery()
         )
         stage7 = aliased(ProcessingStageRecord)
-        media_rows = db.scalars(
+        media_query = (
             select(MediaFile)
             .join(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
             .join(Job, Job.id == latest_jobs.c.job_id)
@@ -703,7 +703,11 @@ class FaceWorker:
                     ),
                 ),
             )
-        ).all()
+        )
+        scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
+        if scope_filter is not None:
+            media_query = media_query.where(scope_filter)
+        media_rows = db.scalars(media_query).all()
         queued = 0
         for media in media_rows:
             job = db.scalar(select(FaceScanJob).where(FaceScanJob.file_id == media.id))
@@ -1115,19 +1119,21 @@ class FaceWorker:
             if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
                 return None
 
-            job = db.scalar(
+            scan_query = (
                 select(FaceScanJob)
-            .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
-            .where(
-                FaceScanJob.status == "pending",
-                MediaFile.stage == "face_detection",
-                MediaFile.media_type.in_(("image", "video")),
-                MediaFile.is_missing.is_(False),
-                MediaFile.is_hidden.is_(False),
+                .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+                .where(
+                    FaceScanJob.status == "pending",
+                    MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+                .order_by(FaceScanJob.id)
             )
-            .order_by(FaceScanJob.id)
-            .limit(1)
-            )
+            if scope_filter is not None:
+                scan_query = scan_query.where(scope_filter)
+            job = db.scalar(scan_query.limit(1))
             if not job:
                 return None
             job.status = "processing"
@@ -1270,7 +1276,7 @@ class FaceWorker:
 
             # Stage 3 may persist raw YuNet detections, but stage 8 must not
             # vectorize them until the file has completed the graph stage.
-            rows = db.scalars(
+            regions_query = (
                 select(FaceRegion)
                 .join(MediaFile, MediaFile.id == FaceRegion.file_id)
                 .where(
@@ -1281,8 +1287,10 @@ class FaceWorker:
                     MediaFile.is_hidden.is_(False),
                 )
                 .order_by(FaceRegion.id)
-                .limit(BATCH_SIZE)
-            ).all()
+            )
+            if scope_filter is not None:
+                regions_query = regions_query.where(scope_filter)
+            rows = db.scalars(regions_query.limit(BATCH_SIZE)).all()
             if not rows:
                 return []
 
