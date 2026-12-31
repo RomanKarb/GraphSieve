@@ -139,11 +139,54 @@ def ensure_float(value, default: float = 0.0, minimum: float | None = None, maxi
     return number
 
 
+def sanitize_llm_value(value, key: str = "", depth: int = 0):
+    """Recursively sanitize every JSON field while preserving nested object/list shape."""
+    field = ensure_str(key).casefold()
+    if depth > 10:
+        return ensure_str(value, max_length=4000)
+    if field in {"tags", "objects", "keywords", "names", "categories", "labels", "items"}:
+        return ensure_list_of_str(value, max_items=64, item_limit=500)
+    if field in {"adult_content", "is_adult", "is_nsfw", "enabled", "is_enabled", "voice_present"} or field.endswith(("_content", "_enabled", "_present")):
+        return ensure_bool(value)
+    if field in {"confidence", "adult_confidence", "nsfw_confidence", "threshold"} or field.endswith(("_confidence", "_threshold")):
+        return ensure_float(value, 0.0, 0.0, 1.0)
+    if field in {"score", "nsfw_score", "adult_score"} or field.endswith("_score"):
+        return ensure_float(value, 0.0, 0.0, 100.0)
+    if field in {"bpm", "tempo"}:
+        return ensure_float(value, 0.0, 0.0, 400.0)
+    if field in {
+        "description", "scene", "semantic_note", "media_type", "visible_text",
+        "adult_reason", "genre", "mood", "audio_type", "name", "label",
+        "title", "text", "content", "reason", "category", "summary",
+    }:
+        return ensure_str(value, max_length=12000)
+    if isinstance(value, dict):
+        clean = {}
+        for child_key, child_value in value.items():
+            safe_key = ensure_str(child_key, max_length=120)
+            if safe_key:
+                clean[safe_key] = sanitize_llm_value(child_value, safe_key, depth + 1)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [sanitize_llm_value(item, "", depth + 1) for item in list(value)[:256]]
+    if isinstance(value, str):
+        return ensure_str(value, max_length=12000)
+    if isinstance(value, float):
+        return ensure_float(value, 0.0)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    return ensure_str(value, max_length=12000)
+
+
 def normalize_llm_payload(payload, *, fallback_description: str = "") -> dict:
     """Canonical schema used by every media path before touching SQL/embeddings/graph."""
     if not isinstance(payload, dict):
         payload = {"description": payload}
-    result = dict(payload)
+    result = {
+        ensure_str(key, max_length=120): sanitize_llm_value(value, ensure_str(key, max_length=120))
+        for key, value in payload.items()
+        if ensure_str(key, max_length=120)
+    }
     result["description"] = ensure_str(result.get("description"), default=fallback_description, max_length=12000)
     result["objects"] = ensure_list_of_str(result.get("objects"), max_items=24, item_limit=160)
     result["tags"] = ensure_list_of_str(result.get("tags"), max_items=32, item_limit=100)
