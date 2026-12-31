@@ -49,8 +49,10 @@ def intentional_exit() -> bool:
 
 def start_manager() -> subprocess.Popen:
     python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe" and python.with_name("python.exe").is_file():
-        python = python.with_name("python.exe")
+    if os.name == "nt" and python.name.lower() != "pythonw.exe":
+        windowless = python.with_name("pythonw.exe")
+        if windowless.is_file():
+            python = windowless
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(ROOT)
     env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
