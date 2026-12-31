@@ -362,7 +362,7 @@ def _delete_registry_tree(winreg, root: str) -> None:
                     child = winreg.EnumKey(key, 0)
                 except OSError:
                     break
-                _delete_registry_tree(winreg, root + r"\" + child)
+                _delete_registry_tree(winreg, root + "\\" + child)
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, root)
     except OSError:
         pass
