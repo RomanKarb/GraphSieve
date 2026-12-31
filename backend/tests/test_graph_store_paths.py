@@ -239,6 +239,25 @@ class GraphStoreKuzuPathTests(unittest.TestCase):
         self.assertLess(group_merges[1], commit_index)
         self.assertEqual(statements[commit_index], "COMMIT")
 
+    def test_album_edges_are_written_in_at_most_500_record_transactions(self):
+        graph = GraphStore()
+        connection = _FakeConnection(None)
+        graph.conn = connection
+
+        written = graph.sync_album_links_batch(
+            "album-1",
+            "Пейзажи",
+            list(range(1, 601)),
+            batch_size=500,
+        )
+
+        statements = [statement for statement, _parameters in connection.statements]
+        self.assertEqual(written, 600)
+        self.assertEqual(statements.count("BEGIN TRANSACTION"), 2)
+        self.assertEqual(statements.count("COMMIT"), 2)
+        self.assertEqual(sum("BELONGS_TO_ALBUM" in statement for statement in statements), 600)
+        self.assertEqual(sum("IN_GROUP" in statement for statement in statements), 600)
+
     def test_write_conflict_stops_after_three_attempts(self):
         class AlwaysConflictingConnection(_FakeConnection):
             def __init__(self, database):
