@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import unittest
+
+from app.services.archive_grouping import (
+    archive_grouping_growth_threshold,
+    contains_grouping_phrase,
+    score_group_evidence,
+    should_regenerate_archive_groups,
+)
+
+
+class ArchiveGroupingRevisionTests(unittest.TestCase):
+    def test_same_signature_never_repeats_an_ollama_attempt(self):
+        should_run, reason = should_regenerate_archive_groups("same", 500, "same", 500)
+        self.assertFalse(should_run)
+        self.assertEqual(reason, "signature_unchanged")
+
+    def test_growth_requires_ten_files_and_fifteen_percent(self):
+        self.assertEqual(archive_grouping_growth_threshold(100), 15)
+        self.assertEqual(archive_grouping_growth_threshold(1000), 150)
+        self.assertEqual(archive_grouping_growth_threshold(20), 10)
+
+        should_run, reason = should_regenerate_archive_groups("new", 110, "old", 100)
+        self.assertFalse(should_run)
+        self.assertEqual(reason, "growth_below_threshold")
+
+        should_run, reason = should_regenerate_archive_groups("new", 115, "old", 100)
+        self.assertTrue(should_run)
+        self.assertEqual(reason, "archive_growth")
+
+    def test_first_generation_runs_as_soon_as_minimum_archive_size_is_reached(self):
+        should_run, reason = should_regenerate_archive_groups("rev-8", 8, "rev-7", 7)
+        self.assertTrue(should_run)
+        self.assertEqual(reason, "minimum_reached")
+
+    def test_manual_force_bypasses_signature_and_growth_cache(self):
+        should_run, reason = should_regenerate_archive_groups(
+            "same", 500, "same", 500, force=True
+        )
+        self.assertTrue(should_run)
+        self.assertEqual(reason, "forced")
+
+    def test_one_weak_keyword_does_not_assign_a_file_to_a_group(self):
+        score, supported, hits = score_group_evidence(
+            ["мжд", "путешествие", "поезд"],
+            "фото мжд на станции",
+            "",
+            "",
+        )
+        self.assertEqual(hits, 1)
+        self.assertFalse(supported)
+        self.assertLess(score, 0.5)
+
+    def test_single_keyword_needs_note_and_tag_corroboration(self):
+        score, supported, hits = score_group_evidence(
+            ["мжд", "путешествие", "поезд"],
+            "фото мжд на станции",
+            "поездка на мжд",
+            "мжд",
+        )
+        self.assertEqual(hits, 1)
+        self.assertTrue(supported)
+        self.assertGreater(score, 0.5)
+
+    def test_two_relevant_keywords_are_enough_to_be_considered(self):
+        score, supported, hits = score_group_evidence(
+            ["мжд", "путешествие", "поезд"],
+            "поездка мжд",
+            "",
+            "путешествие",
+        )
+        self.assertEqual(hits, 2)
+        self.assertTrue(supported)
+        self.assertGreater(score, 0.5)
+
+    def test_phrase_matching_uses_word_boundaries(self):
+        self.assertTrue(contains_grouping_phrase("мжд 2023 поезд", "мжд 2023"))
+        self.assertFalse(contains_grouping_phrase("поездка на море", "поезд"))
+
+
+if __name__ == "__main__":
+    unittest.main()
