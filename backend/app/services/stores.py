@@ -823,6 +823,76 @@ class GraphStore:
                     rows.append((str(row[0]), str(row[1]), float(row[2] or 0.0)))
         return rows
 
+    def album_context_for_media(self, media_ids, *, batch_size=500):
+        """Read existing Kùzu evidence for album dossiers in bounded ID batches."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected for final album evidence.")
+        ids = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
+        context = {
+            media_id: {"people": [], "events": [], "topics": [], "locations": [], "places": []}
+            for media_id in ids
+        }
+        size = max(1, min(500, int(batch_size or 500)))
+        queries = (
+            (
+                "MATCH (m:Media)-[:APPEARS_IN]->(p:PersonNode) "
+                "WHERE m.id IN $ids RETURN m.id, p.name",
+                "people",
+            ),
+            (
+                "MATCH (m:Media)-[:IN_EVENT]->(e:EventNode) "
+                "WHERE m.id IN $ids RETURN m.id, e.name",
+                "events",
+            ),
+            (
+                "MATCH (m:Media)-[:ABOUT]->(t:Topic) "
+                "WHERE m.id IN $ids RETURN m.id, t.name",
+                "topics",
+            ),
+            (
+                "MATCH (m:Media)-[:AT_LOCATION]->(l:LocationNode) "
+                "WHERE m.id IN $ids RETURN m.id, l.country, l.region, l.city, l.label, l.lat, l.lon",
+                "locations",
+            ),
+            (
+                "MATCH (m:Media)-[:AT_PLACE]->(p:PlaceNode) "
+                "WHERE m.id IN $ids RETURN m.id, p.lat, p.lon",
+                "places",
+            ),
+        )
+        for offset in range(0, len(ids), size):
+            batch = ids[offset:offset + size]
+            for query, key in queries:
+                result = self._execute(query, {"ids": batch})
+                while result.has_next():
+                    row = result.get_next()
+                    if not row or row[0] is None:
+                        continue
+                    media_id = str(row[0])
+                    target = context.get(media_id)
+                    if target is None:
+                        continue
+                    if key == "locations":
+                        item = {
+                            "country": str(row[1] or ""),
+                            "region": str(row[2] or ""),
+                            "city": str(row[3] or ""),
+                            "label": str(row[4] or ""),
+                            "lat": row[5],
+                            "lon": row[6],
+                        }
+                        if item not in target[key]:
+                            target[key].append(item)
+                    elif key == "places":
+                        item = {"lat": row[1], "lon": row[2]}
+                        if item not in target[key]:
+                            target[key].append(item)
+                    else:
+                        value = str(row[1] or "").strip()
+                        if value and value not in target[key]:
+                            target[key].append(value)
+        return context
+
     @_serialized_graph_write
     def add_group_link(self, media_id, group_id, group_name):
         if not self.conn:
