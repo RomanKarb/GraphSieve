@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Durable background stage 8 for SFace feature extraction and face clustering."""
+"""Durable background stage 8 for PyTorch AdaFace embeddings and global clustering."""
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +27,6 @@ from app.services.face_engine import (
     MANUAL_PROFILE_THRESHOLD,
     cosine_similarity,
     detect_faces_detailed,
-    extract_embedding,
     feature_from_blob,
     feature_to_blob,
     face_models_status,
@@ -129,7 +128,7 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
         return None
     vector = np.frombuffer(profile.centroid, dtype=np.float32).copy()
     norm = float(np.linalg.norm(vector))
-    return vector / norm if vector.size == 128 and norm > 1e-12 else None
+    return vector / norm if vector.size == 512 and norm > 1e-12 else None
 
 
 class FaceWorker:
@@ -611,7 +610,7 @@ class FaceWorker:
         return queued
 
     def progress_for_file_ids(self, file_ids) -> dict:
-        """Return stage-8 readiness, including the SFace vectorization backlog."""
+        """Return stage-8 readiness, including the AdaFace vectorization backlog."""
         ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
         if not ids:
             return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
@@ -654,7 +653,7 @@ class FaceWorker:
                 ) or 0)
 
         # A detected face is not automatically an active file: only IDs in the
-        # current SFace/Vision batch are "processing". The rest stay queued.
+        # current AdaFace/Vision batch are "processing". The rest stay queued.
         active = self.current or {}
         active_vector_ids = {
             int(value) for value in (active.get("file_ids") or [])
@@ -846,11 +845,11 @@ class FaceWorker:
             db.commit()
 
     def _fail_region_batch(self, region_ids: list[int], message: str) -> int:
-        """Persist a fatal SFace batch failure instead of retrying the same faces forever."""
+        """Persist a fatal AdaFace batch failure instead of retrying the same faces forever."""
         ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
         if not ids:
             return 0
-        safe_message = str(message or "Неизвестная ошибка SFace")[:1800]
+        safe_message = str(message or "Неизвестная ошибка AdaFace")[:1800]
         now = datetime.utcnow()
         with SessionLocal() as db:
             regions = db.scalars(select(FaceRegion).where(
@@ -902,7 +901,7 @@ class FaceWorker:
                 try:
                     model_status = await asyncio.to_thread(face_models_status)
                     if model_status.get("ready"):
-                        logger.info("[SYSTEM_EVENT] YuNet/SFace model files are verified and ready.")
+                        logger.info("[SYSTEM_EVENT] YuNet/AdaFace model files are verified and ready.")
                     else:
                         missing = [
                             str(item.get("filename") or key)
@@ -910,7 +909,7 @@ class FaceWorker:
                             if not item.get("installed")
                         ]
                         logger.warning(
-                            "Stage 8 model preflight: YuNet/SFace weights are not verified; "
+                            "Stage 8 model preflight: YuNet/AdaFace weights are not verified; "
                             "the worker will attempt the managed local download. Missing: %s",
                             ", ".join(missing) or "unknown",
                         )
@@ -1022,7 +1021,7 @@ class FaceWorker:
                                     self._fail_region_batch, region_ids, str(exc)
                                 )
                                 logger.error(
-                                    "[SYSTEM_EVENT] SFace batch failed and was isolated: failed_files=%s.",
+                                    "[SYSTEM_EVENT] AdaFace batch failed and was isolated: failed_files=%s.",
                                     failed_files,
                                 )
                                 continue
@@ -1040,12 +1039,12 @@ class FaceWorker:
                                     "batch_size": len(region_ids),
                                 }
                                 logger.info(
-                                    "[SYSTEM_EVENT] Stage 8 Vision review started: regions=%s files=%s.",
+                                    "[SYSTEM_EVENT] Stage 8 Ollama VLM review started: regions=%s files=%s.",
                                     len(region_ids), len(active_file_ids),
                                 )
                                 if self.ai is not None:
                                     self.ai.trace(
-                                        "-> Этап 8: начата Vision-проверка качества и схожести лиц",
+                                        "-> Этап 8: начата Ollama VLM-проверка качества и схожести лиц",
                                         media_id=first_region.get("file_id"),
                                         file_name=first_region.get("name"),
                                     )
@@ -1060,10 +1059,10 @@ class FaceWorker:
                                     raise
                                 except Exception as exc:
                                     logger.exception(
-                                        "Stage-8 Vision review failed or timed out; keeping AdaFace clusters."
+                                        "Stage-8 Ollama VLM review failed or timed out; keeping AdaFace clusters."
                                     )
                                     self.last_error = (
-                                        "Vision-проверка лиц не завершилась; сохранены результаты SFace: "
+                                        "Ollama VLM-проверка лиц не завершилась; сохранены результаты AdaFace: "
                                         + str(exc)[:500]
                                     )
                             # Reconsider the global singleton backlog against only
@@ -1089,7 +1088,7 @@ class FaceWorker:
                                     regions=len(region_ids),
                                     files=len(active_file_ids),
                                 )
-                            if not self.last_error.startswith("Vision-проверка"):
+                            if not self.last_error.startswith("Ollama VLM-проверка"):
                                 self.last_error = ""
                         except asyncio.CancelledError:
                             raise
@@ -1224,7 +1223,7 @@ class FaceWorker:
                     stage_record.status = "processing"
                     stage_record.started_at = stage_record.started_at or datetime.utcnow()
                     stage_record.completed_at = None
-                    stage_record.message = "YuNet: обнаружение и SFace: векторизация/группировка."
+                    stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 stage_one = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 1,
@@ -1311,7 +1310,7 @@ class FaceWorker:
 
     def _pending_regions(self):
         with SessionLocal() as db:
-            # SFace has its own queue, so it must obey the same catalog barrier
+            # AdaFace has its own queue, so it must obey the same catalog barrier
             # as YuNet. Otherwise stale detections could vectorize during stages 1–7.
             active_catalog_id = processing_scope.get_active_catalog_id()
             latest_jobs = (
@@ -1430,7 +1429,7 @@ class FaceWorker:
                 record.message = "AdaFace PyTorch: построение 512D эмбеддингов и глобальная кластеризация."
 
             # The dashboard needs timing details for only the first active file in
-            # this vectorization batch. All region IDs remain available to SFace.
+            # this vectorization batch. All region IDs remain available to AdaFace.
             first_file_id = int(rows[0].file_id)
             first_media = db.get(MediaFile, first_file_id)
             first_job_id = job_id_by_media.get(first_file_id)
@@ -1538,7 +1537,7 @@ class FaceWorker:
 
         with SessionLocal() as db:
             # Include every valid embedding from every completed/partial scan.
-            # Old 128D SFace blobs are rejected by feature_from_blob and lazily rebuilt.
+            # Old 128D AdaFace blobs are rejected by feature_from_blob and lazily rebuilt.
             all_rows = db.scalars(
                 select(FaceRegion).where(
                     FaceRegion.status.in_(("detected", "clustered")),
@@ -1952,7 +1951,7 @@ class FaceWorker:
                             db.delete(profile)
                 db.commit()
 
-        # Compare only the few closest automatic profile centroids near the SFace
+        # Compare only the few closest automatic profile centroids near the AdaFace
         # decision boundary. Strong matches were already merged mathematically.
         with SessionLocal() as db:
             profiles = db.scalars(
