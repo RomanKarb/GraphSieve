@@ -256,5 +256,53 @@ class RuntimeInterpreterSelectionTests(unittest.TestCase):
             self.assertEqual(service._console_interpreter(pythonw, windows=True), pythonw)
 
 
+
+class FrozenDependencyRollbackTests(unittest.TestCase):
+    def _snapshot(self, root: Path):
+        backend = root / "backend"
+        python = backend / ".venv" / (Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (backend / "requirements.txt").write_text("fastapi==0.1\\n", encoding="utf-8")
+        backup = root / ".runtime" / "updates" / "rollback-test"
+        backup.mkdir(parents=True)
+        freeze_file = backup / "python-freeze.txt"
+        freeze_file.write_text("numpy==1.26.4\\ncontourpy==1.4.0\\n", encoding="utf-8")
+        snapshot = {
+            "backup_dir": str(backup),
+            "created": [],
+            "backed_up": [],
+            "dist_backed_up": False,
+            "python_dependencies_touched": True,
+            "python_freeze_file": str(freeze_file),
+            "frontend_dependencies_touched": False,
+        }
+        return backend, backup, freeze_file, snapshot
+
+    def test_service_rollback_restores_freeze_without_dependency_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            root.mkdir()
+            backend, _backup, freeze_file, snapshot = self._snapshot(root)
+            frontend = root / "frontend"
+            frontend.mkdir()
+            with mock.patch.object(service, "ROOT", root), mock.patch.object(service, "FRONTEND", frontend), mock.patch.object(service, "_run_hidden") as run_hidden:
+                service.restore_project_update(snapshot, StringIO())
+            args = run_hidden.call_args.args[0]
+            self.assertEqual(args[1:5], ["-m", "pip", "install", "--no-deps"])
+            self.assertEqual(args[-2:], ["-r", str(freeze_file)])
+
+    def test_handoff_rollback_restores_freeze_without_dependency_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            root.mkdir()
+            _backend, _backup, freeze_file, snapshot = self._snapshot(root)
+            with mock.patch.object(update_handoff, "run_hidden") as run_hidden:
+                update_handoff.restore_snapshot(snapshot, root, StringIO())
+            args = run_hidden.call_args.args[0]
+            self.assertEqual(args[1:5], ["-m", "pip", "install", "--no-deps"])
+            self.assertEqual(args[-2:], ["-r", str(freeze_file)])
+
+
 if __name__ == "__main__":
     unittest.main()

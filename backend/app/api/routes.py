@@ -44,6 +44,7 @@ from app.security.auth import require_user, require_admin, password_hasher, toke
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+_UPDATE_APPLY_LOCK = asyncio.Lock()
 
 
 
@@ -156,6 +157,17 @@ def _service_dir() -> Path:
         return Path(configured).expanduser().resolve()
     project_root = Path(os.environ.get('ROSH_PROJECT_ROOT') or Path(__file__).resolve().parents[3])
     return project_root / '.runtime' / 'service'
+
+
+def _write_update_result(payload: dict) -> Path:
+    """Atomically persist update lifecycle state for clients reconnecting after restart."""
+    service_dir = _service_dir()
+    service_dir.mkdir(parents=True, exist_ok=True)
+    target = service_dir / "update-result.json"
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(target)
+    return target
 
 
 def _project_root() -> Path:
@@ -938,7 +950,10 @@ def get_update_settings():
     try:
         candidate_result = json.loads((_service_dir() / "update-result.json").read_text(encoding="utf-8"))
         if isinstance(candidate_result, dict) and candidate_result.get("status"):
-            last_update = candidate_result
+            result_version = str(candidate_result.get("version") or "")
+            installed_version = str(current.get("version") or "")
+            if candidate_result.get("status") != "completed" or not result_version or _update_version_tuple(result_version) == _update_version_tuple(installed_version):
+                last_update = candidate_result
     except Exception:
         pass
     return {"settings": preferences, "current_version": current.get("version", "unknown"),
@@ -986,50 +1001,89 @@ def save_update_settings(payload: dict):
 
 
 @router.post('/system/updates/apply', dependencies=[Depends(require_admin)])
-def apply_available_update():
-    state = _read_service_state()
-    if not state.get("manager_alive"):
+async def apply_available_update():
+    if not _read_service_state().get("manager_alive"):
         raise HTTPException(409, "Фоновый диспетчер не найден. Запусти ЗАПУСТИТЬ.bat.")
-    try:
-        import urllib.request
-        url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
-        request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
-        with urllib.request.urlopen(request, timeout=15) as response:
-            manifest = json.loads(response.read().decode("utf-8"))
-        if not isinstance(manifest, dict) or not manifest.get("version"):
-            raise ValueError("Некорректный version.json.")
-        current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
-        latest_version = str(manifest["version"])
-        installed_version = str(current.get("version", "0.0.0"))
-        if _update_version_tuple(latest_version) <= _update_version_tuple(installed_version):
-            stale_cache = resolve_data_path(settings.data_dir) / "update_available.json"
-            stale_cache.unlink(missing_ok=True)
-            raise HTTPException(409, f"Обновление не требуется: установлена версия {installed_version}, доступна {latest_version}.")
-        service_dir = _service_dir()
-        service_dir.mkdir(parents=True, exist_ok=True)
-        request_marker = service_dir / "update.request"
-        if request_marker.exists():
-            raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
-        manifest_path = service_dir / "update.json"
-        temporary_manifest = service_dir / "update.json.tmp"
-        temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        temporary_manifest.replace(manifest_path)
+
+    async with _UPDATE_APPLY_LOCK:
         try:
-            # Exclusive create makes concurrent installation requests mutually exclusive.
-            with request_marker.open("x", encoding="ascii") as marker:
-                marker.write("requested\n")
-        except FileExistsError:
-            raise HTTPException(409, "Обновление уже запрошено. Дождись завершения текущего процесса.")
-        try:
-            processor.stop()
-        except Exception:
-            pass
-        return {"ok": True, "updating": True, "version": manifest["version"],
-                "message": f"Обновление до {manifest['version']} подготовлено. Служба перезапустится после установки."}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(502, f"Не удалось получить обновление с GitHub: {exc}")
+            import urllib.request
+            url = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+            request = urllib.request.Request(url, headers={"User-Agent": "RoSH-Memory-Updater"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                manifest = json.loads(response.read().decode("utf-8"))
+            if not isinstance(manifest, dict) or not manifest.get("version"):
+                raise ValueError("Некорректный version.json.")
+
+            current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+            latest_version = str(manifest["version"])
+            installed_version = str(current.get("version", "0.0.0"))
+            if _update_version_tuple(latest_version) <= _update_version_tuple(installed_version):
+                stale_cache = resolve_data_path(settings.data_dir) / "update_available.json"
+                stale_cache.unlink(missing_ok=True)
+                raise HTTPException(409, f"Обновление не требуется: установлена версия {installed_version}, доступна {latest_version}.")
+
+            service_dir = _service_dir()
+            service_dir.mkdir(parents=True, exist_ok=True)
+            request_marker = service_dir / "update.request"
+            if request_marker.exists():
+                raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
+
+            attempt_id = f"{latest_version}-{time.time_ns()}"
+            manifest_path = service_dir / "update.json"
+            temporary_manifest = service_dir / "update.json.tmp"
+            temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            temporary_manifest.replace(manifest_path)
+            _write_update_result({
+                "status": "installing",
+                "version": latest_version,
+                "attempt_id": attempt_id,
+                "started_at": time.time(),
+                "message": "Обновление принято. Установка и проверка запуска выполняются.",
+            })
+
+            # Await the broadcast before the supervisor sees update.request and
+            # shuts down Uvicorn. All connected admin tabs switch to the same overlay.
+            from app.services.realtime import hub
+            await hub.publish({
+                "type": "update.installing",
+                "version": latest_version,
+                "release_notes": str(manifest.get("release_notes") or ""),
+                "attempt_id": attempt_id,
+                "retain_key": "system.update.lifecycle",
+            })
+
+            try:
+                # Exclusive create prevents a second supervisor update request.
+                with request_marker.open("x", encoding="ascii") as marker:
+                    marker.write("requested\\n")
+            except FileExistsError:
+                _write_update_result({
+                    "status": "failed",
+                    "version": latest_version,
+                    "attempt_id": attempt_id,
+                    "message": "Обновление уже было запрошено другим процессом.",
+                    "completed_at": time.time(),
+                })
+                raise HTTPException(409, "Обновление уже запрошено. Дождись завершения текущего процесса.")
+
+            try:
+                processor.stop()
+            except Exception:
+                logger.warning("Could not stop active processor before update; supervisor will stop the stack.", exc_info=True)
+
+            return {
+                "ok": True,
+                "updating": True,
+                "version": latest_version,
+                "attempt_id": attempt_id,
+                "message": f"Обновление до {latest_version} подготовлено. Служба перезапустится после установки.",
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Could not queue GraphSieve update")
+            raise HTTPException(502, f"Не удалось получить или запустить обновление с GitHub: {exc}")
 
 
 @router.get('/system/context-menu')
