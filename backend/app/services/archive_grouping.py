@@ -24,6 +24,37 @@ def archive_grouping_scope_key(catalog_id: int | None) -> str:
     return f"catalog:{int(catalog_id)}" if catalog_id not in (None, "", 0) else "all"
 
 
+def archive_grouping_catalog_scopes(db, catalog_id: int | None) -> list[int | None]:
+    """Return one scope for every enabled catalog inside the selected processing root."""
+    import os
+    from sqlalchemy import select
+    from app.db.models import Catalog
+
+    enabled = db.scalars(
+        select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id)
+    ).all()
+    if catalog_id is None:
+        return [int(item.id) for item in enabled] or [None]
+
+    selected = db.get(Catalog, int(catalog_id))
+    if selected is None:
+        return [int(catalog_id)]
+    selected_root = os.path.normcase(os.path.abspath(str(selected.path or "")))
+    scopes: list[int] = []
+    for item in enabled:
+        candidate_root = os.path.normcase(os.path.abspath(str(item.path or "")))
+        if not candidate_root:
+            continue
+        try:
+            if os.path.commonpath((candidate_root, selected_root)) == selected_root:
+                scopes.append(int(item.id))
+        except (OSError, ValueError):
+            continue
+    if int(catalog_id) not in scopes:
+        scopes.insert(0, int(catalog_id))
+    return scopes
+
+
 def archive_grouping_growth_threshold(previous_count: int) -> int:
     """Require both a meaningful absolute and relative increase before auto-regeneration."""
     previous = max(0, int(previous_count or 0))
