@@ -50,7 +50,7 @@ class AdvancedMediaTests(unittest.TestCase):
     def test_siglip_is_opt_in(self):
         encoder=SigLIPEncoder()
         with patch("app.core.config.settings.enable_siglip", False):
-            with self.assertRaisesRegex(RuntimeError,'выключен'):
+            with self.assertRaisesRegex(RuntimeError,'отключён'):
                 encoder._load()
 
 if __name__=='__main__': unittest.main()
