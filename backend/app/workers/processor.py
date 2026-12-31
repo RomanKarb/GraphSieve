@@ -33,6 +33,8 @@ class Processor(ProcessingPipelineMixin):
         self.reset_target_job_id = None
         self.task = None
         self.ai = OllamaService()
+        # Stage 8 uses the same configured Ollama Vision client as the main pipeline.
+        face_worker.ai = self.ai
         self.vectors = VectorStore(); self.vectors.connect()
         self.graph = GraphStore(); self.graph.connect()
         self._group_vectors = {}
