@@ -337,9 +337,16 @@ def restore_project_update(snapshot: dict, log) -> None:
         raise RuntimeError(message)
     log.write(f"[{utc_now()}] previous application files and dependencies restored from update snapshot\n")
     log.flush()
+def tcp_port_open(port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, subprocess.Popen],
                          timeout: float = 180.0) -> tuple[bool, str]:
-    api_url = f"http://127.0.0.1:{api_port}/api/auth/status"
     client_url = f"http://127.0.0.1:{client_port}/"
     deadline = time.monotonic() + timeout
     last_error = "Службы не ответили до истечения тайм-аута."
@@ -347,7 +354,8 @@ def wait_for_stack_ready(api_port: int, client_port: int, children: dict[str, su
         dead = [(name, proc.returncode) for name, proc in children.items() if proc.poll() is not None]
         if dead:
             return False, f"Процесс завершился при запуске: {dead}"
-        api_ok = health_ok(api_url)
+        backend = children.get("backend")
+        api_ok = backend is not None and backend.poll() is None and tcp_port_open(api_port)
         client_ok = health_ok(client_url)
         if api_ok and client_ok:
             return True, ""
