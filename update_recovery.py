@@ -215,12 +215,19 @@ def load_last_good_snapshot(root: Path) -> tuple[dict, dict]:
         # the new staged directory took its place, its metadata still references
         # the canonical path. Rebind only this known atomic-rename recovery case.
         if recorded_backup != candidate.resolve():
-            if candidate != stable and recorded_backup == stable.resolve():
+            interrupted_staging_path = (
+                candidate == stable
+                and _inside(recorded_backup, updates_root)
+                and recorded_backup.name.startswith(f".{BACKUP_NAME}-")
+                and recorded_backup.suffix == ".tmp"
+            )
+            renamed_previous_path = candidate != stable and recorded_backup == stable.resolve()
+            if interrupted_staging_path or renamed_previous_path:
                 snapshot["backup_dir"] = str(candidate.resolve())
                 freeze_file = snapshot.get("python_freeze_file")
                 if freeze_file:
                     try:
-                        relative = Path(str(freeze_file)).resolve().relative_to(stable.resolve())
+                        relative = Path(str(freeze_file)).resolve().relative_to(recorded_backup)
                         snapshot["python_freeze_file"] = str(candidate / relative)
                     except (OSError, ValueError):
                         pass
