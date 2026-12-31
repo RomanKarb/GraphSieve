@@ -255,26 +255,37 @@ class FaceWorker:
         if not ids:
             return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
         scan_states = {}
+        scan_errors = {}
         detected_file_ids = set()
         error_file_ids = set()
+        error_details = {}
         detected_regions = 0
         with SessionLocal() as db:
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
-                for file_id, status in db.execute(
-                    select(FaceScanJob.file_id, FaceScanJob.status).where(FaceScanJob.file_id.in_(batch))
+                for file_id, status, error in db.execute(
+                    select(FaceScanJob.file_id, FaceScanJob.status, FaceScanJob.error).where(FaceScanJob.file_id.in_(batch))
                 ).all():
                     scan_states[int(file_id)] = str(status or "")
+                    if status == "error":
+                        scan_errors[int(file_id)] = str(error or "Ошибка обнаружения лиц.")[:2000]
                 detected_file_ids.update(int(value) for value in db.scalars(
                     select(FaceRegion.file_id).where(
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
                     ).distinct()
                 ).all())
-                error_file_ids.update(int(value) for value in db.scalars(
-                    select(FaceRegion.file_id).where(
+                region_error_rows = db.execute(
+                    select(FaceRegion.file_id, FaceRegion.error).where(
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "error"
-                    ).distinct()
-                ).all())
+                    )
+                ).all()
+                for region_file_id, region_error in region_error_rows:
+                    region_file_id = int(region_file_id)
+                    error_file_ids.add(region_file_id)
+                    error_details.setdefault(
+                        region_file_id,
+                        str(region_error or "Ошибка построения вектора лица.")[:2000],
+                    )
                 detected_regions += int(db.scalar(
                     select(func.count(FaceRegion.id)).where(
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
@@ -287,6 +298,8 @@ class FaceWorker:
         scan_completed_ids = {file_id for file_id, state in scan_states.items() if state == "completed"}
         missing_ids = set(ids) - set(scan_states)
         errors_ids = scan_error_ids | error_file_ids
+        for file_id, error in scan_errors.items():
+            error_details.setdefault(file_id, error)
         pending_ids = (
             missing_ids
             | scan_pending_ids
@@ -300,6 +313,8 @@ class FaceWorker:
             "processing": len(processing_ids),
             "errors": len(errors_ids),
             "detected": detected_regions,
+            "error_file_ids": sorted(errors_ids),
+            "error_details": error_details,
         }
 
     def enqueue_all(self, db) -> int:
@@ -406,8 +421,16 @@ class FaceWorker:
             job = db.get(FaceScanJob, job_id)
             if not job:
                 return
-            job.status = "error" if error else "completed"
-            job.error = str(error or "")[:2000]
+            if error and int(job.attempts or 0) < 3:
+                # A transient decoder / ONNX / filesystem failure gets two
+                # bounded retries before being isolated to this one media file.
+                job.status = "pending"
+                job.error = (
+                    f"Повтор {int(job.attempts or 0)}/3 после ошибки: {str(error)}"
+                )[:2000]
+            else:
+                job.status = "error" if error else "completed"
+                job.error = str(error or "")[:2000]
             job.updated_at = datetime.utcnow()
             db.commit()
 
