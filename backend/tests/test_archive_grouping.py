@@ -77,6 +77,16 @@ class ArchiveGroupingRevisionTests(unittest.TestCase):
         self.assertTrue(contains_grouping_phrase("мжд 2023 поезд", "мжд 2023"))
         self.assertFalse(contains_grouping_phrase("поездка на море", "поезд"))
 
+    def test_single_file_keyword_does_not_match_a_longer_word(self):
+        score, supported, hits = score_group_evidence(
+            ["поезд", "путешествие", "мжд"],
+            "поездка на море",
+            "",
+            "",
+        )
+        self.assertEqual(hits, 0)
+        self.assertFalse(supported)
+
 
 if __name__ == "__main__":
     unittest.main()
