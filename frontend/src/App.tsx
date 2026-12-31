@@ -1398,7 +1398,7 @@ function ModulesSettings({notify,currentUser}:any){
        <div className="face-model-file-head"><b>AdaFace IR-101 · WebFace12M</b><span className={faceModels?.models?.adaface?.installed?'badge completed':'badge'}>{faceModels?.models?.adaface?.installed?'Проверен':'Не установлен'}</span></div>
        <small>Этап 8 · 512D embeddings · global HDBSCAN · Ollama VLM arbitration</small>
        <div className="face-model-meta"><span>Файл</span><code>{faceModels?.models?.adaface?.filename||'adaface_ir101_webface12m.safetensors'}</code></div>
-       <div className="face-model-meta"><span>Размер</span><b>{faceModels?.models?.adaface?.size_label||'≈261 MB'}{faceModels?.models?.adaface?.actual_size?' · '+Number(faceModels.models.adaface.actual_size).toLocaleString('ru-RU')+' байт':''}</b></div>
+       <div className="face-model-meta"><span>Размер</span><b>{faceModels?.models?.adaface?.size_label||'261 MB'} · {Number(faceModels?.models?.adaface?.expected_size||faceModels?.models?.adaface?.size||260980552).toLocaleString('ru-RU')} байт{faceModels?.models?.adaface?.actual_size?' · скачано '+Number(faceModels.models.adaface.actual_size).toLocaleString('ru-RU')+' байт':''}</b></div>
        <div className="face-model-meta"><span>SHA-256</span><code className="face-model-sha">{faceModels?.models?.adaface?.sha256||'2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56'}</code></div>
        <div className="face-model-meta"><span>Вход</span><b>{faceModels?.models?.adaface?.input_color_space||'RGB'} · 112×112 · 5 landmarks</b></div>
       </div>
