@@ -505,11 +505,39 @@ class Processor(ProcessingPipelineMixin):
                 # hash queue. Hashing may continue, but it must not overwrite a
                 # blocked/retry-wait AI state in the controller.
                 active_catalog_id = processing_scope.get_active_catalog_id()
-                with SessionLocal() as gate_db:
-                    stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                try:
+                    with SessionLocal() as gate_db:
+                        stage_barrier = self._catalog_stage_barrier(gate_db, active_catalog_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Stage barrier failed; AI queue stays alive and retries after a short cooldown: catalog_id=%s",
+                        active_catalog_id,
+                    )
+                    self.current = {
+                        "stage": "queue_guard_retry",
+                        "stage_index": 0,
+                        "stage_total": 7,
+                        "stage_label": "Ошибка чтения очереди/журнала этапов · автоматический повтор",
+                        "catalog_id": active_catalog_id,
+                    }
+                    await asyncio.sleep(2.0)
+                    continue
 
                 if stage_barrier and stage_barrier.get("blocked"):
-                    repair_status = await self._self_heal_catalog_stage(stage_barrier, active_catalog_id)
+                    try:
+                        repair_status = await self._self_heal_catalog_stage(stage_barrier, active_catalog_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception(
+                            "Self-healing mechanism failed unexpectedly; keeping the failed rows durable and queue alive",
+                        )
+                        repair_status = {
+                            "scheduled": False,
+                            "reason": f"Сбой самого механизма восстановления: {ensure_str(exc, max_length=1000)}",
+                        }
                     if repair_status.get("scheduled"):
                         logger.warning("Self-healing queued continuation: %s", repair_status.get("reason"))
                         await asyncio.sleep(0.25)
