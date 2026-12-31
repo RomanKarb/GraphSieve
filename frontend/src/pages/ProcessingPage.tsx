@@ -58,11 +58,19 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const [ollamaNow,setOllamaNow]=useState(Date.now());
  const ollamaMediaIdRef=useRef<number|string|null>(null);
  const ollamaStartedRef=useRef<number|null>(null);
+ const hasActiveProcessingClock=(
+  !['catalog_completed','stage_9_failed'].includes(String(status.current?.stage||''))
+  &&!!(status.current?.file_started_at||status.current?.stage_started_at)
+ );
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
+  if(!hasActiveProcessingClock){
+   setClockNow(Date.now());
+   return;
+  }
   const timer=window.setInterval(()=>setClockNow(Date.now()),1000);
   return()=>window.clearInterval(timer);
- },[]);
+ },[hasActiveProcessingClock]);
  useEffect(()=>{
   const onOllamaEvent=(event:Event)=>{
    try{
