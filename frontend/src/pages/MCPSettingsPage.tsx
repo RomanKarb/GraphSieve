@@ -41,7 +41,7 @@ const defaultConfig:MCPConfig = {
 };
 
 function Switch({checked,onChange,disabled=false}:{checked:boolean;onChange:(value:boolean)=>void;disabled?:boolean}){
-  return <button type="button" className={\`mcp-switch \${checked?'is-on':''}\`} role="switch" aria-checked={checked} disabled={disabled} onClick={()=>onChange(!checked)}><i/></button>;
+  return <button type="button" className={`mcp-switch ${checked?'is-on':''}`} role="switch" aria-checked={checked} disabled={disabled} onClick={()=>onChange(!checked)}><i/></button>;
 }
 
 function statusLabel(status:string){
@@ -128,11 +128,11 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       'Ты настраиваешь локальную интеграцию Model Context Protocol для GraphSieve.',
       '',
       'Подключение GraphSieve:',
-      \`- SSE endpoint: \${info.sse_url}\`,
-      \`- Streamable HTTP endpoint: \${info.streamable_http_url}\`,
-      \`- Python: \${info.python_executable}\`,
-      \`- Backend / cwd: \${info.backend_root}\`,
-      \`- Project root: \${info.project_root}\`,
+      `- SSE endpoint: ${info.sse_url}`,
+      `- Streamable HTTP endpoint: ${info.streamable_http_url}`,
+      `- Python: ${info.python_executable}`,
+      `- Backend / cwd: ${info.backend_root}`,
+      `- Project root: ${info.project_root}`,
       '',
       'Сначала проверь существующую конфигурацию MCP-клиента. Добавь сервер с именем "graphsieve", не удаляя остальные серверы.',
       'Вариант SSE для mcp.json:',
@@ -158,7 +158,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       '',
       'Настрой подключение в поддерживаемом клиенте (Claude Desktop, Cursor, Copilot или другом MCP-клиенте). Сохрани текущие настройки клиента и проверь доступность инструмента get_library_stats.',
       'Важно: HTTP-транспорты GraphSieve принимают подключения только с localhost. Для удалённого агента используй stdio на компьютере с запущенным GraphSieve или настрой защищённый локальный туннель самостоятельно.'
-    ].join('\\n');
+    ].join('\n');
   },[info]);
 
   const setTool=(name:string,enabled:boolean)=>{
@@ -279,7 +279,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
     <section className="panel mcp-card mcp-audit-card">
       <div className="mcp-section-title"><div className="mcp-section-icon"><Activity size={17}/></div><div><h3>Журнал активности MCP</h3><p>Последние 100 вызовов инструментов. Автообновление каждые 4 секунды.</p></div><div className="mcp-audit-actions"><button className="subtle-btn" type="button" onClick={()=>void refresh(true)}><RefreshCw size={13}/> Обновить</button><button className="subtle-btn danger-hover" type="button" onClick={()=>void clearLogs()} disabled={busy==='clear'}><Trash2 size={13}/> Очистить журнал</button></div></div>
       <div className="mcp-log-table-wrap"><table className="mcp-log-table"><thead><tr><th>Время</th><th>Инструмент</th><th>Параметры</th><th>Статус</th><th>Время</th></tr></thead><tbody>
-        {logs.map(log=><tr key={log.id}><td>{log.timestamp?new Date(log.timestamp).toLocaleString():'—'}</td><td><code>{log.tool_name}</code></td><td><code className="mcp-log-args">{JSON.stringify(log.arguments||{})}</code></td><td><span className={\`mcp-log-status \${log.status}\`}>{statusLabel(log.status)}</span></td><td>{log.execution_time_ms} мс</td></tr>)}
+        {logs.map(log=><tr key={log.id}><td>{log.timestamp?new Date(log.timestamp).toLocaleString():'—'}</td><td><code>{log.tool_name}</code></td><td><code className="mcp-log-args">{JSON.stringify(log.arguments||{})}</code></td><td><span className={`mcp-log-status ${log.status}`}>{statusLabel(log.status)}</span></td><td>{log.execution_time_ms} мс</td></tr>)}
         {!logs.length&&<tr><td className="mcp-no-logs" colSpan={5}>Пока нет вызовов MCP. Здесь появятся разрешённые, заблокированные и завершившиеся ошибкой запросы.</td></tr>}
       </tbody></table></div>
     </section>
