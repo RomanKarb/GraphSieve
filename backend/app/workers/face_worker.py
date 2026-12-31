@@ -939,7 +939,13 @@ class FaceWorker:
                     candidate_pairs.append((score, pair))
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
-        for score, pair in candidate_pairs[:3]:
+        reviewed_now = 0
+        for score, pair in candidate_pairs:
+            if pair in self._vision_reviewed_pairs:
+                continue
+            if reviewed_now >= 3:
+                break
+            reviewed_now += 1
             left_id, right_id = pair
             with SessionLocal() as db:
                 left_profile = db.get(FaceProfile, left_id)
