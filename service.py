@@ -470,6 +470,8 @@ def apply_project_update(manifest: dict, log) -> dict:
                     snapshot["created"].append(rel)
                 shutil.copy2(src, dst)
 
+        # Keep rollback metadata on disk before dependency installation can fail.
+        write_json(backup_dir / "snapshot.json", snapshot)
         python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if python.is_file():
             requirements = ROOT / "backend" / "requirements.txt"
@@ -487,6 +489,7 @@ def apply_project_update(manifest: dict, log) -> dict:
                 snapshot["python_freeze_file"] = str(freeze_file)
                 log.write(f"[{utc_now()}] updating backend dependencies in background\n"); log.flush()
                 snapshot["python_dependencies_touched"] = True
+                write_json(backup_dir / "snapshot.json", snapshot)
                 _run_hidden([str(python), "-m", "ensurepip", "--upgrade"], cwd=ROOT / "backend", log=log, timeout=300)
                 _run_hidden([str(python), "-m", "pip", "install", "-r", str(requirements)],
                             cwd=ROOT / "backend", log=log, timeout=1800)
@@ -495,6 +498,7 @@ def apply_project_update(manifest: dict, log) -> dict:
             raise RuntimeError("Node.js/npm не найден. Обновление остановлено.")
         log.write(f"[{utc_now()}] installing frontend dependencies in background\n"); log.flush()
         snapshot["frontend_dependencies_touched"] = True
+        write_json(backup_dir / "snapshot.json", snapshot)
         _run_hidden([npm, "install", "--include=dev", "--no-audit", "--no-fund"],
                     cwd=FRONTEND, log=log, timeout=1800)
         log.write(f"[{utc_now()}] building updated production frontend in background\n"); log.flush()
