@@ -2387,12 +2387,25 @@ class ProcessingPipelineMixin:
                 state.last_signature = signature
                 db.commit()
 
+                existing_group_scope_conditions = [
+                    Group.auto_created_from.like(f"{scope_marker}%"),
+                    Group.auto_created_from.like(f"{legacy_scope_marker}%"),
+                ]
+                if scope_key == "all":
+                    # Preserve the unscoped legacy identifiers used by older
+                    # global album generators. They must be presented to Ollama
+                    # as protected context, never silently duplicated/replaced.
+                    existing_group_scope_conditions.extend([
+                        Group.auto_created_from == "ai",
+                        (
+                            Group.auto_created_from.like("ai-archive:%")
+                            & ~Group.auto_created_from.like("ai-archive:catalog:%")
+                            & ~Group.auto_created_from.like("ai-archive:all:%")
+                        ),
+                    ])
                 existing_groups = db.scalars(select(Group).where(
                     Group.is_auto_generated.is_(True),
-                    or_(
-                        Group.auto_created_from.like(f"{scope_marker}%"),
-                        Group.auto_created_from.like(f"{legacy_scope_marker}%"),
-                    ),
+                    or_(*existing_group_scope_conditions),
                 )).all()
                 protected_groups = [
                     group for group in existing_groups
