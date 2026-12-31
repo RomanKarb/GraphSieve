@@ -5334,7 +5334,7 @@ async def search_by_file(
                 # The catalog pipeline and upload search share one Whisper engine;
                 # always release its potentially large CUDA context after this request.
                 try:
-                    await asyncio.to_thread(processor._release_whisper_model)
+                    await processor._release_whisper_model_safely()
                 except Exception:
                     logger.debug('Could not release Whisper after uploaded-file search',exc_info=True)
             try:
