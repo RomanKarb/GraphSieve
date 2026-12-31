@@ -238,6 +238,32 @@ if ($pendingHandoffs.Count -gt 0 -and $startupManagerAlive) {
     exit 0
 }
 if ($pendingHandoffs.Count -gt 0) {
+    # If the manager died, stop the independent watchdog before touching files.
+    $watchdogPidFileForRecovery = Join-Path $serviceDir 'watchdog.pid'
+    if (Test-Path -LiteralPath $watchdogPidFileForRecovery) {
+        try {
+            $watchdogPidForRecovery = [int](Get-Content -LiteralPath $watchdogPidFileForRecovery -Raw)
+            $watchdogProcessForRecovery = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $watchdogPidForRecovery) -ErrorAction SilentlyContinue
+            if ($watchdogProcessForRecovery) {
+                Set-Content -LiteralPath (Join-Path $serviceDir 'watchdog.stop') -Value 'boot recovery owns update transaction' -Encoding ASCII
+                $watchdogDeadline = (Get-Date).AddSeconds(30)
+                while ((Get-Date) -lt $watchdogDeadline) {
+                    $stillRunning = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $watchdogPidForRecovery) -ErrorAction SilentlyContinue
+                    if (-not $stillRunning) { break }
+                    Start-Sleep -Seconds 1
+                }
+                $stillRunning = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $watchdogPidForRecovery) -ErrorAction SilentlyContinue
+                if ($stillRunning) {
+                    Show-UpdateRecoveryError -ProjectRoot $ProjectRoot -ServiceDir $serviceDir -FallbackMessage 'Watchdog ещё работает и может перезапустить старый supervisor. Восстановление файлов остановлено, чтобы не повредить библиотеку.'
+                    Stop-WithMessage 'Не удалось безопасно остановить watchdog. Не удаляй .runtime; повтори запуск после завершения фонового процесса.'
+                }
+            }
+        } catch {
+            Show-UpdateRecoveryError -ProjectRoot $ProjectRoot -ServiceDir $serviceDir -FallbackMessage ('Не удалось проверить watchdog: ' + $_.Exception.Message)
+            Stop-WithMessage 'Восстановление остановлено до проверки фоновых процессов.'
+        }
+    }
+
     Write-Host 'Обнаружена незавершённая операция обновления. Проверяю передачу управления…' -ForegroundColor Yellow
     $handoffDeadline = (Get-Date).AddSeconds(120)
     do {
@@ -274,6 +300,7 @@ if ($pendingHandoffs.Count -gt 0) {
             Show-UpdateRecoveryError -ProjectRoot $ProjectRoot -ServiceDir $serviceDir -FallbackMessage 'Автоматический откат не завершился. Резервная копия сохранена; восстановление нужно продолжить после проверки журналов.'
             Stop-WithMessage 'Не удалось автоматически восстановить прерванное обновление. Резервная копия сохранена; смотри .runtime\service\service.log. Не удаляй .runtime.'
         }
+        Remove-Item -LiteralPath (Join-Path $serviceDir 'watchdog.stop') -Force -ErrorAction SilentlyContinue
         Write-Host 'Проверка восстановления завершена. Диагностика появится в GraphSieve после запуска.' -ForegroundColor Green
     }
 }
