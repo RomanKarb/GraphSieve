@@ -5167,6 +5167,7 @@ async def search_by_file(
         duration=0.0
         if media_type=='image':
             image_paths=[str(source_path)]
+            analysis['frames_analyzed']=1
         elif media_type in ('video','audio'):
             try:
                 from app.services.metadata import extract_metadata
