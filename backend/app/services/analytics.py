@@ -184,7 +184,7 @@ def record_operation_in_session(
         "media_type": media_kind,
         "size_bucket": file_size_bucket(size_bytes),
         "duration_bucket": duration_bucket,
-        "hardware_key": settings_row.hardware_key or "local",
+        "hardware_key": (settings_row.hardware_key or "local") if settings_row.collect_hardware else "local",
         "sample_count": 1,
         "total_seconds": elapsed,
         "min_seconds": elapsed,
@@ -232,16 +232,17 @@ def record_operation(
 def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
         settings_row = _get_or_create_settings(db)
-        rows = db.scalars(
-            select(ProcessingAnalyticsBucket).where(
+        bucket_query = select(ProcessingAnalyticsBucket)
+        if settings_row.collect_hardware:
+            bucket_query = bucket_query.where(
                 ProcessingAnalyticsBucket.hardware_key == (settings_row.hardware_key or "local")
-            ).order_by(
-                ProcessingAnalyticsBucket.operation,
-                ProcessingAnalyticsBucket.media_type,
-                ProcessingAnalyticsBucket.size_bucket,
-                ProcessingAnalyticsBucket.duration_bucket,
             )
-        ).all()
+        rows = db.scalars(bucket_query.order_by(
+            ProcessingAnalyticsBucket.operation,
+            ProcessingAnalyticsBucket.media_type,
+            ProcessingAnalyticsBucket.size_bucket,
+            ProcessingAnalyticsBucket.duration_bucket,
+        )).all()
         buckets = [{
             "operation": row.operation,
             "media_type": row.media_type,
@@ -256,6 +257,8 @@ def analytics_summary() -> dict[str, Any]:
         } for row in rows]
         return {
             "enabled": bool(settings_row.enabled),
+            "collect_performance": bool(settings_row.collect_performance),
+            "collect_hardware": bool(settings_row.collect_hardware),
             "sample_count": sum(item["sample_count"] for item in buckets),
             "bucket_count": len(buckets),
             "buckets": buckets,
