@@ -1292,14 +1292,34 @@ def get_update_settings():
     }
 
 
+def _fetch_github_update_manifest(user_agent: str) -> dict:
+    """Fetch the latest manifest through GitHub's JSON Contents API with a cache-busting query."""
+    import base64
+    import urllib.request
+
+    url = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main&cachebust={time.time_ns()}"
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+        "User-Agent": user_agent,
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    manifest = payload
+    if isinstance(payload, dict) and payload.get("encoding") == "base64" and isinstance(payload.get("content"), str):
+        manifest = json.loads(base64.b64decode(payload["content"]).decode("utf-8"))
+
+    if not isinstance(manifest, dict) or not manifest.get("version"):
+        raise ValueError("GitHub вернул некорректный version.json.")
+    return manifest
+
+
 @router.post('/system/updates/check', dependencies=[Depends(require_admin)])
 def check_updates_now():
     try:
-        import urllib.request
-        url = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main"
-        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw", "User-Agent": "GraphSieve-Updater", "X-GitHub-Api-Version": "2022-11-28"})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            manifest = json.loads(response.read().decode("utf-8"))
+        manifest = _fetch_github_update_manifest("GraphSieve-Updater")
         if not isinstance(manifest, dict) or not manifest.get("version"):
             raise ValueError("GitHub вернул некорректный version.json.")
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
@@ -1479,11 +1499,7 @@ async def apply_available_update():
 
     async with _UPDATE_APPLY_LOCK:
         try:
-            import urllib.request
-            url = "https://api.github.com/repos/RomanKarb/GraphSieve/contents/version.json?ref=main"
-            request = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw", "User-Agent": "RoSH-Memory-Updater", "X-GitHub-Api-Version": "2022-11-28"})
-            with urllib.request.urlopen(request, timeout=15) as response:
-                manifest = json.loads(response.read().decode("utf-8"))
+            manifest = _fetch_github_update_manifest("RoSH-Memory-Updater")
             if not isinstance(manifest, dict) or not manifest.get("version"):
                 raise ValueError("Некорректный version.json.")
 
