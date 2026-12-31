@@ -968,7 +968,7 @@ def _write_update_state(payload: dict) -> dict:
     current = _read_update_state()
     current.update(payload)
     temporary = path.with_name(path.name + f".{time.time_ns()}.tmp")
-    temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
     return current
 
