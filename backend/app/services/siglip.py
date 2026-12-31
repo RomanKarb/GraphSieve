@@ -251,7 +251,9 @@ class SigLIPEncoder:
             image = None
             try:
                 image = open_media_image(path, "siglip")
-                return self._image_vector_from_image(image)
+                vector = self._image_vector_from_image(image)
+                self._last_error = ""
+                return vector
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 raise
@@ -268,17 +270,23 @@ class SigLIPEncoder:
             raise ValueError("Текстовый запрос SigLIP не может быть пустым.")
         with self._lock:
             self._load()
-            inputs = self._processor(
-                text=[clean[:512]],
-                padding="max_length",
-                truncation=True,
-                return_tensors="pt",
-            )
-            inputs = self._move_inputs(inputs, torch)
-            with torch.inference_mode():
-                features = self._model.get_text_features(**inputs)
-                features = torch.nn.functional.normalize(features.float(), dim=-1)
-            return features[0].detach().cpu().tolist()
+            try:
+                inputs = self._processor(
+                    text=[clean[:512]],
+                    padding="max_length",
+                    truncation=True,
+                    return_tensors="pt",
+                )
+                inputs = self._move_inputs(inputs, torch)
+                with torch.inference_mode():
+                    features = self._model.get_text_features(**inputs)
+                    features = torch.nn.functional.normalize(features.float(), dim=-1)
+                vector = features[0].detach().cpu().tolist()
+                self._last_error = ""
+                return vector
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                raise
 
     def diagnose(self) -> dict[str, Any]:
         """Run a real Russian text + image inference and return actionable diagnostics."""
