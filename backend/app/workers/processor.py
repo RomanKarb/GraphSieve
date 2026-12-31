@@ -1051,7 +1051,21 @@ class Processor(ProcessingPipelineMixin):
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self._notification_run_had_work = True
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":9,"stage_label":f"Продолжение с этапа {start_stage}/9"}
+                self.current = {
+                    "job_id": job_id,
+                    "file_id": file_id,
+                    "path": queued_path,
+                    "name": Path(queued_path).name if queued_path else "",
+                    "catalog_id": queued_catalog_id,
+                    "stage": "starting",
+                    "progress": 0,
+                    "stage_index": start_stage,
+                    "stage_total": 9,
+                    "stage_label": f"Продолжение с этапа {start_stage}/9",
+                    # Start elapsed timers when this worker actually dequeues the file.
+                    "file_started_at": time.time(),
+                    "stage_started_at": None,
+                }
                 self.ai.trace(
                     "-> Следующий файл выбран из очереди",
                     media_id=file_id,
