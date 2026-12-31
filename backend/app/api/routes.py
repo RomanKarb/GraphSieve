@@ -911,10 +911,60 @@ def ingest_frontend_log(payload: dict):
 
 def _update_version_tuple(value: str) -> tuple[int, int, int]:
     """Parse stable x.y.z versions consistently; reject malformed manifests."""
-    match = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(value or ""))
+    match = re.fullmatch(r"\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*", str(value or ""))
     if not match:
         raise ValueError(f"Некорректный номер версии: {value!r}")
     return tuple(int(part or 0) for part in match.groups())
+
+
+def _update_state_path() -> Path:
+    path = _service_dir() / "update-state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _read_update_state() -> dict:
+    try:
+        value = json.loads(_update_state_path().read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_update_state(payload: dict) -> dict:
+    path = _update_state_path()
+    current = _read_update_state()
+    current.update(payload)
+    temporary = path.with_name(path.name + f".{time.time_ns()}.tmp")
+    temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    temporary.replace(path)
+    return current
+
+
+def _server_rollback_offer(installed_version: str, server_version: str, state: dict | None = None) -> dict | None:
+    try:
+        from update_recovery import detect_server_rollback
+        current_state = state if isinstance(state, dict) else _read_update_state()
+        return detect_server_rollback(
+            _project_root(),
+            installed_version=str(installed_version or "unknown"),
+            server_version=str(server_version or "unknown"),
+            dismissed_server_version=str(current_state.get("dismissed_server_rollback_version") or ""),
+        )
+    except Exception:
+        logger.warning("Could not inspect last-known-good update rollback metadata", exc_info=True)
+        return None
+
+
+def _update_error_log(limit: int = 120) -> list[str]:
+    try:
+        from update_recovery import tail_log
+        service_dir = _service_dir()
+        service_lines = tail_log(service_dir / "service.log", limit)
+        backend_lines = tail_log(service_dir / "backend.log", min(60, limit))
+        return service_lines + (["--- backend.log ---"] + backend_lines if backend_lines else [])
+    except Exception:
+        return []
 
 
 def _update_preferences_path() -> Path:
@@ -942,17 +992,16 @@ def get_update_settings():
     try:
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
     except Exception:
-        current = {"version": "0.11.4"}
+        current = {"version": "unknown", "release_notes": ""}
+    installed_version = str(current.get("version") or "unknown")
     preferences = _update_preferences()
     available = None
     cached_manifest = resolve_data_path(settings.data_dir) / "update_available.json"
     try:
         candidate = json.loads(cached_manifest.read_text(encoding="utf-8"))
-        installed_version = str(current.get("version", "0.0.0"))
         candidate_version = str(candidate.get("version", ""))
-        if _update_version_tuple(candidate_version) > _update_version_tuple(installed_version):
-            if preferences["enabled"]:
-                available = candidate
+        if preferences["enabled"] and _update_version_tuple(candidate_version) > _update_version_tuple(installed_version):
+            available = candidate
         else:
             cached_manifest.unlink(missing_ok=True)
     except FileNotFoundError:
@@ -960,21 +1009,41 @@ def get_update_settings():
     except Exception:
         logger.warning("Ignoring invalid cached GraphSieve update manifest", exc_info=True)
         cached_manifest.unlink(missing_ok=True)
+
+    version_state = _read_update_state()
+    server_version = str(version_state.get("server_version") or version_state.get("last_checked_server_version") or "")
+    rollback_offer = _server_rollback_offer(installed_version, server_version, version_state) if server_version else None
+    if rollback_offer:
+        version_state["rollback_offer"] = rollback_offer
+    elif version_state.get("rollback_offer"):
+        version_state["rollback_offer"] = None
+
     last_update = None
     try:
         candidate_result = json.loads((_service_dir() / "update-result.json").read_text(encoding="utf-8"))
         if isinstance(candidate_result, dict) and candidate_result.get("status"):
             result_version = str(candidate_result.get("version") or "")
-            installed_version = str(current.get("version") or "")
             if candidate_result.get("status") != "completed" or not result_version or _update_version_tuple(result_version) == _update_version_tuple(installed_version):
                 last_update = candidate_result
+                if candidate_result.get("status") in {"failed", "rolled_back"} and not candidate_result.get("diagnostics_acknowledged_at"):
+                    if not candidate_result.get("error_log"):
+                        candidate_result["error_log"] = _update_error_log()
+                    last_update = candidate_result
     except Exception:
-        pass
-    return {"settings": preferences, "current_version": current.get("version", "unknown"),
-            "current_release_notes": current.get("release_notes", ""),
-            "last_update": last_update,
-            "available_update": available, "check_interval_hours": 1,
-            "source": "github.com/RomanKarb/GraphSieve"}
+        logger.warning("Could not read the last GraphSieve update result", exc_info=True)
+
+    return {
+        "settings": preferences,
+        "current_version": installed_version,
+        "current_release_notes": current.get("release_notes", ""),
+        "last_update": last_update,
+        "available_update": available,
+        "version_state": version_state,
+        "rollback_offer": rollback_offer,
+        "check_interval_minutes": 30,
+        "check_interval_hours": 0.5,
+        "source": "github.com/RomanKarb/GraphSieve",
+    }
 
 
 @router.post('/system/updates/check', dependencies=[Depends(require_admin)])
@@ -989,19 +1058,142 @@ def check_updates_now():
             raise ValueError("GitHub вернул некорректный version.json.")
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
         latest = str(manifest["version"])
-        installed = str(current.get("version", "0.0.0"))
+        installed = str(current.get("version", "unknown"))
         available = _update_version_tuple(latest) > _update_version_tuple(installed)
+        state = _write_update_state({
+            "installed_version": installed,
+            "server_version": latest,
+            "last_checked_server_version": latest,
+            "last_checked_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            "attempted_version": str(_read_update_state().get("attempted_version") or ""),
+        })
+        rollback_offer = _server_rollback_offer(installed, latest, state)
+        state = _write_update_state({"rollback_offer": rollback_offer})
         target = resolve_data_path(settings.data_dir) / "update_available.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        if available:
+        if available and _update_preferences()["enabled"]:
             target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
             target.unlink(missing_ok=True)
-        return {"ok": True, "available": available, "current_version": installed,
-                "latest_version": latest, "manifest": manifest if available else None,
-                "message": f"Доступно обновление {latest}." if available else f"Установлена последняя версия ({installed})."}
+        return {
+            "ok": True, "available": available, "current_version": installed,
+            "latest_version": latest, "manifest": manifest if available else None,
+            "rollback_offer": rollback_offer, "version_state": state,
+            "message": (
+                f"Доступно обновление {latest}." if available
+                else f"GitHub сообщает версию {latest}; установлена {installed}."
+            ),
+        }
     except Exception as exc:
         raise HTTPException(502, f"Не удалось проверить обновления GitHub: {exc}")
+
+
+@router.post('/system/updates/rollback', dependencies=[Depends(require_admin)])
+async def request_server_rollback(payload: dict):
+    if not _read_service_state().get("manager_alive"):
+        raise HTTPException(409, "Фоновый диспетчер не найден. Запусти ЗАПУСТИТЬ.bat.")
+    async with _UPDATE_APPLY_LOCK:
+        try:
+            from update_recovery import load_last_good_snapshot
+            current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
+            installed = str(current.get("version") or "unknown")
+            snapshot, recovery = load_last_good_snapshot(_project_root())
+            state = _read_update_state()
+            server_version = str(state.get("server_version") or state.get("last_checked_server_version") or "")
+            offer = _server_rollback_offer(installed, server_version, state)
+            requested = str(payload.get("restore_version") or "")
+            if not offer or requested != str(offer.get("restore_version") or ""):
+                raise HTTPException(409, "Предложение отката устарело или серверная версия уже изменилась. Проверь обновления заново.")
+            if _update_version_tuple(str(recovery.get("installed_version"))) != _update_version_tuple(installed):
+                raise HTTPException(409, "Текущая версия не совпадает с версией из резервной копии. Откат не запущен.")
+            service_dir = _service_dir()
+            rollback_marker = service_dir / "rollback.request"
+            if rollback_marker.exists() or (service_dir / "update.request").exists():
+                raise HTTPException(409, "Другой процесс обновления или отката уже выполняется.")
+            attempt_id = f"rollback-{time.time_ns()}"
+            marker_payload = {
+                "restore_version": requested,
+                "installed_version": installed,
+                "server_version": server_version,
+                "attempt_id": attempt_id,
+                "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            }
+            temporary_marker = rollback_marker.with_name(rollback_marker.name + f".{time.time_ns()}.tmp")
+            temporary_marker.write_text(json.dumps(marker_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary_marker.replace(rollback_marker)
+            _write_update_state({
+                "rollback_offer": offer,
+                "rollback_pending": True,
+                "rollback_attempt_id": attempt_id,
+            })
+            _write_update_result({
+                "status": "rolling_back",
+                "version": requested,
+                "installed_version": installed,
+                "previous_version": requested,
+                "attempted_version": str(recovery.get("attempted_version") or installed),
+                "server_version": server_version,
+                "attempt_id": attempt_id,
+                "message": f"Восстанавливается рабочая версия {requested} по твоему подтверждению.",
+                "started_at": time.time(),
+            })
+            await _broadcast_update_installing(requested, {
+                "release_notes": "Восстановление последней рабочей версии. База данных и оригиналы медиа не изменяются."
+            }, attempt_id, "rollback")
+            try:
+                processor.stop()
+            except Exception:
+                logger.warning("Could not stop active processor before rollback; supervisor will stop the stack.", exc_info=True)
+            return {
+                "ok": True, "rollback_requested": True,
+                "restore_version": requested, "attempt_id": attempt_id,
+                "message": f"Запрошено безопасное восстановление версии {requested}.",
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Could not queue last-known-good restore")
+            raise HTTPException(500, f"Не удалось запустить безопасный откат: {exc}")
+
+
+@router.post('/system/updates/rollback/dismiss', dependencies=[Depends(require_admin)])
+def dismiss_server_rollback(payload: dict):
+    server_version = str(payload.get("server_version") or "").strip()
+    if not server_version:
+        raise HTTPException(400, "Не указана версия GitHub.")
+    try:
+        _update_version_tuple(server_version)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    state = _read_update_state()
+    actual_server = str(state.get("server_version") or state.get("last_checked_server_version") or "")
+    if actual_server and actual_server != server_version:
+        raise HTTPException(409, "Версия GitHub уже изменилась. Обнови данные перед закрытием предложения.")
+    updated = _write_update_state({
+        "dismissed_server_rollback_version": server_version,
+        "rollback_offer": None,
+        "rollback_pending": False,
+    })
+    return {"ok": True, "version_state": updated}
+
+
+@router.post('/system/updates/diagnostics/dismiss', dependencies=[Depends(require_admin)])
+def dismiss_update_diagnostics(payload: dict | None = None):
+    result_path = _service_dir() / "update-result.json"
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict):
+            result = {}
+    except (OSError, ValueError):
+        result = {}
+    attempt_id = str((payload or {}).get("attempt_id") or "")
+    stored_attempt = str(result.get("attempt_id") or "")
+    if attempt_id and stored_attempt and attempt_id != stored_attempt:
+        raise HTTPException(409, "Диагностика относится к другой попытке обновления.")
+    result["diagnostics_acknowledged_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+    result["diagnostics_acknowledged_attempt_id"] = stored_attempt
+    _write_update_result(result)
+    return {"ok": True}
 
 
 @router.post('/system/updates', dependencies=[Depends(require_admin)])
@@ -1044,16 +1236,41 @@ async def apply_available_update():
                 raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
 
             attempt_id = f"{latest_version}-{time.time_ns()}"
+            manifest = {
+                **manifest,
+                "attempt_id": attempt_id,
+                "previous_version": installed_version,
+                "installed_version": installed_version,
+                "attempted_version": latest_version,
+                "server_version": latest_version,
+            }
             manifest_path = service_dir / "update.json"
-            temporary_manifest = service_dir / "update.json.tmp"
+            temporary_manifest = service_dir / f"update.json.{time.time_ns()}.tmp"
             temporary_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             temporary_manifest.replace(manifest_path)
+            previous_state = _read_update_state()
+            _write_update_state({
+                "installed_version": installed_version,
+                "previous_version": installed_version,
+                "attempted_version": latest_version,
+                "server_version": latest_version,
+                "last_checked_server_version": latest_version,
+                "last_checked_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                "last_attempt_id": attempt_id,
+                "last_update_status": "installing",
+                "rollback_pending": False,
+                "rollback_offer": None,
+            })
             _write_update_result({
                 "status": "installing",
                 "version": latest_version,
+                "installed_version": installed_version,
+                "previous_version": installed_version,
+                "attempted_version": latest_version,
+                "server_version": latest_version,
                 "attempt_id": attempt_id,
                 "started_at": time.time(),
-                "message": "Обновление принято. Установка и проверка запуска выполняются.",
+                "message": f"Обновление {installed_version} → {latest_version} принято. Установка и проверка запуска выполняются.",
             })
 
             # All admin/owner tabs receive this before update.request stops Uvicorn.
