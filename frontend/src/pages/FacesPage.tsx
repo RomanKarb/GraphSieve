@@ -554,7 +554,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                     <button type="button" className="faces-full-media" onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: region.file_id, seek_to: region.frame_time } }))}>
                       {region.media_thumbnail_url
                         ? <img src={region.media_thumbnail_url} alt={region.name} loading="lazy" />
-                        : <div className="faces-media-placeholder"><ImageIcon size={24} /></div>}
+                        : <span className="faces-media-placeholder"><ImageIcon size={24} /></span>}
                       <span className="faces-bbox" style={{
                         left: (Math.max(0, region.x / Math.max(1, region.media?.width || 1) * 100)) + '%',
                         top: (Math.max(0, region.y / Math.max(1, region.media?.height || 1) * 100)) + '%',
