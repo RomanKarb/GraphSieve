@@ -3683,6 +3683,61 @@ def processing_stage_summary(
         "completed" if face_done + face_skipped == eligible_media_total else
         "pending"
     )
+    face_error_samples = []
+    if face_error_file_ids:
+        sample_ids = sorted(face_error_file_ids)[:8]
+        sample_rows = db.execute(
+            select(MediaFile.id, MediaFile.name, FaceScanJob.error, FaceRegion.error)
+            .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
+            .outerjoin(
+                FaceRegion,
+                and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
+            )
+            .where(MediaFile.id.in_(sample_ids))
+            .order_by(MediaFile.id.asc(), FaceRegion.id.asc())
+            .limit(12)
+        ).all()
+        seen_sample_ids = set()
+        for media_id, name, scan_error, region_error in sample_rows:
+            media_id = int(media_id)
+            if media_id in seen_sample_ids:
+                continue
+            seen_sample_ids.add(media_id)
+            message = str(scan_error or region_error or "Этап 8 завершился ошибкой без подробного сообщения.")[:1200]
+            face_error_samples.append({"file": str(name or f"Media #{media_id}"), "message": message})
+            if len(face_error_samples) >= 3:
+                break
+        if len(face_error_samples) < 3:
+            latest_stage8_error_rows = db.execute(
+                select(MediaFile.id, MediaFile.name, ProcessingStageRecord.message)
+                .join(Job, Job.file_id == MediaFile.id)
+                .join(
+                    latest_stage_jobs,
+                    and_(latest_stage_jobs.c.job_id == Job.id, latest_stage_jobs.c.file_id == Job.file_id),
+                )
+                .join(
+                    ProcessingStageRecord,
+                    and_(
+                        ProcessingStageRecord.job_id == Job.id,
+                        ProcessingStageRecord.stage_index == 8,
+                        ProcessingStageRecord.status == "failed",
+                    ),
+                )
+                .where(MediaFile.id.in_(sample_ids))
+                .order_by(MediaFile.id.asc())
+                .limit(8)
+            ).all()
+            for media_id, name, message in latest_stage8_error_rows:
+                media_id = int(media_id)
+                if media_id in seen_sample_ids:
+                    continue
+                seen_sample_ids.add(media_id)
+                face_error_samples.append({
+                    "file": str(name or f"Media #{media_id}"),
+                    "message": str(message or "Полный анализ лиц завершился ошибкой.")[:1200],
+                })
+                if len(face_error_samples) >= 3:
+                    break
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
         "state": stage8_state,
@@ -3706,7 +3761,7 @@ def processing_stage_summary(
         "stage8_state": stage8_state,
         "models_ready": bool(face_status.get("models", {}).get("ready")),
         "worker_running": bool(face_status.get("running")),
-        "current": face_status.get("current"), "error_samples": [],
+        "current": face_status.get("current"), "error_samples": face_error_samples,
     })
     current = processor.current or {}
     return {
