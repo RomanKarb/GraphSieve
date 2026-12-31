@@ -189,6 +189,14 @@ def macro_cluster_vectors(
     valid = np.isfinite(norms) & (norms > 1e-12)
     valid_indices = np.flatnonzero(valid)
     matrix = matrix[valid]
+    if matrix.shape[0] == 0:
+        return {
+            "clusters": [],
+            "centroids": [],
+            "noise": np.arange(len(valid), dtype=np.int64),
+            "min_cluster_size": 15,
+            "algorithm": "spherical-kmeans",
+        }
     matrix = matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
     total = int(matrix.shape[0])
     minimum = max(15, int(total * 0.005))
@@ -230,15 +238,24 @@ def macro_cluster_vectors(
         }
 
     core_centroids = []
+    usable_core_buckets = []
     for bucket in core_buckets:
         center = matrix[bucket].mean(axis=0)
         norm = float(np.linalg.norm(center))
-        if norm > 1e-12:
-            core_centroids.append(center / norm)
-        else:
-            core_centroids.append(matrix[bucket[0]])
+        if norm <= 1e-12:
+            continue
+        usable_core_buckets.append(bucket)
+        core_centroids.append(center / norm)
+    if not usable_core_buckets:
+        return {
+            "clusters": [],
+            "centroids": [],
+            "noise": valid_indices,
+            "min_cluster_size": minimum,
+            "algorithm": "spherical-kmeans",
+        }
     centroids = np.stack(core_centroids).astype(np.float32, copy=False)
-    members = [bucket.astype(np.int64, copy=False).tolist() for bucket in core_buckets]
+    members = [bucket.astype(np.int64, copy=False).tolist() for bucket in usable_core_buckets]
 
     unattached = []
     for start in range(0, len(tail_indices), 2048):
