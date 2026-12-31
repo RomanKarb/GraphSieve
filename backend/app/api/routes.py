@@ -5110,6 +5110,7 @@ async def search_by_file(
         'media_type':media_type,
         'description':'',
         'scene':'',
+        'mood':'',
         'tags':[],
         'objects':[],
         'ocr_text':'',
@@ -5273,6 +5274,7 @@ async def search_by_file(
         if analyze_visual_ai and image_paths and media_type in ('image','video'):
             descriptions=[]
             scenes=[]
+            moods=[]
             objects=[]
             tags=[]
             visible_text=[]
@@ -5289,6 +5291,8 @@ async def search_by_file(
                             descriptions.append(str(result['description']))
                         if result.get('scene'):
                             scenes.append(str(result['scene']))
+                        if result.get('mood'):
+                            moods.append(str(result['mood']))
                         objects.extend(result.get('objects') or [])
                         tags.extend(result.get('tags') or [])
                         if result.get('visible_text'):
@@ -5297,6 +5301,7 @@ async def search_by_file(
                     warnings.append(f'Vision кадр {index+1}: {str(exc)[:220]}')
             analysis['description']=' '.join(dict.fromkeys(descriptions))[:8000]
             analysis['scene']='; '.join(dict.fromkeys(scenes))[:1800]
+            analysis['mood']='; '.join(dict.fromkeys(moods))[:1800]
             analysis['objects']=list(dict.fromkeys(str(value) for value in objects if str(value).strip()))[:30]
             analysis['tags']=list(dict.fromkeys(str(value) for value in tags if str(value).strip()))[:40]
             analysis['ocr_text']='\n'.join(dict.fromkeys(visible_text))[:8000]
@@ -5364,6 +5369,7 @@ async def search_by_file(
         semantic_text=' '.join(value for value in (
             analysis.get('description',''),
             analysis.get('scene',''),
+            analysis.get('mood',''),
             ' '.join(analysis.get('objects') or []),
             ' '.join(analysis.get('tags') or []),
             analysis.get('ocr_text',''),
