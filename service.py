@@ -915,6 +915,10 @@ def serve() -> int:
                             previous_version = str(read_recovery_json(SERVICE_DIR / "update-state.json", {}).get("previous_version") or project_version(ROOT))
                             installed_after_failure = project_version(ROOT)
                             failure_status = "failed" if rollback_failed else "rolled_back"
+                            rollback_backup = (
+                                str(exc).split("backup=", 1)[1].strip()
+                                if rollback_failed and "backup=" in str(exc) else ""
+                            )
                             write_json(SERVICE_DIR / "update-result.json", {
                                 "status": failure_status,
                                 "version": update_version or "unknown",
@@ -923,6 +927,8 @@ def serve() -> int:
                                 "attempted_version": update_version or "unknown",
                                 "server_version": update_version or "unknown",
                                 "attempt_id": update_attempt_id,
+                                "rollback_completed": not rollback_failed,
+                                "rollback_backup": rollback_backup,
                                 "message": str(exc)[:1000],
                                 "error_log": update_log_tail(SERVICE_DIR / "service.log", 120),
                                 "completed_at": utc_now(),
