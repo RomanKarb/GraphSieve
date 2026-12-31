@@ -184,6 +184,22 @@ def stop_update_supervision(service_dir: Path, original_process, log) -> None:
             _kill_process_tree(pid, log)
             wait_for_exit(pid, timeout=12.0)
 
+    try:
+        state_path = service_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        if not isinstance(state, dict):
+            state = {}
+        state.update({
+            "running": False,
+            "updating": False,
+            "stopping": True,
+            "updated_at": stamp(),
+            "handoff_recovery": True,
+        })
+        write_json_atomic(state_path, state)
+    except Exception as exc:
+        log_line(log, f"could not normalize stopped manager state after handoff: {exc!r}")
+
 
 def process_alive(pid: int) -> bool:
     if pid <= 0:
@@ -1364,9 +1380,16 @@ def main() -> int:
                 try:
                     if old_pid > 0 and not wait_for_exit(old_pid, timeout=1.0):
                         raise RuntimeError("Старый supervisor ещё работает; автоматическое восстановление не будет перезаписывать используемые файлы.")
-                    if proc is not None and proc.poll() is None:
-                        kill_tree(proc, log)
-                    restore_snapshot(snapshot, root, log)
+                    stop_update_supervision(service_dir, proc, log)
+                    run_with_progress_heartbeat(
+                        service_dir,
+                        attempt_id,
+                        lambda: restore_snapshot(snapshot, root, log),
+                        status="rolling_back",
+                        phase="rollback_files",
+                        phase_label="Восстановление файлов и зависимостей",
+                        progress_percent=94,
+                    )
                     previous_version = str(snapshot.get("previous_version") or project_version(root))
                     promote_last_good_snapshot(
                         snapshot, root, service_dir,
@@ -1378,8 +1401,20 @@ def main() -> int:
                         status="rolled_back",
                         log=log,
                     )
+                    report("rollback_startup", "Проверка восстановленной версии", "Запускаю предыдущую рабочую версию…", 96, status="rolling_back")
                     restored = start_manager(root, service_dir, log)
-                    if wait_for_ready(restored, service_dir / "state.json"):
+                    if wait_for_ready(
+                        restored,
+                        service_dir / "state.json",
+                        progress_callback=lambda snapshot: readiness_progress(
+                            snapshot,
+                            status="rolling_back",
+                            phase="rollback_health_check",
+                            label="Проверка восстановленной версии",
+                            percent=98,
+                        ),
+                        log=log,
+                    ):
                         (service_dir / "update-transaction.json").unlink(missing_ok=True)
                         handoff_file.unlink(missing_ok=True)
                         write_update_result(service_dir, {
@@ -1394,6 +1429,13 @@ def main() -> int:
                             "message": f"Ошибка передачи обновления: {exc!r}. Предыдущая рабочая версия {previous_version} восстановлена.",
                             "completed_at": datetime.now(timezone.utc).isoformat(),
                         }, log)
+                        report(
+                            "rolled_back",
+                            "Предыдущая версия восстановлена",
+                            f"Предыдущая рабочая версия {previous_version} восстановлена после ошибки handoff.",
+                            100,
+                            status="rolled_back",
+                        )
                         log_line(log, "handoff exception recovered by restoring and relaunching the previous version")
                         rollback_attempted = True
                         return 2
@@ -1401,6 +1443,18 @@ def main() -> int:
                     raise RuntimeError("Предыдущая версия восстановлена на диске, но службы не прошли проверку запуска.")
                 except Exception as rollback_error:
                     log_line(log, f"CRITICAL: automatic rollback after handoff exception failed: {rollback_error!r}")
+                    stop_update_supervision(service_dir, locals().get("restored"), log)
+                    try:
+                        report(
+                            "rollback_failed",
+                            "Откат не завершён",
+                            "Не удалось восстановить и проверить предыдущую рабочую версию.",
+                            None,
+                            status="failed",
+                            detail=str(rollback_error)[:1000],
+                        )
+                    except Exception:
+                        pass
                     write_update_result(service_dir, {
                         "status": "failed",
                         "version": version,
