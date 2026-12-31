@@ -19,6 +19,19 @@ from app.db.database import SessionLocal
 from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket, SystemUpdateAnalytics
 
 
+def stage_sample_is_after_reset(
+    started_at: datetime | None,
+    finished_at: datetime | None,
+    reset_at: datetime | None,
+) -> bool:
+    """Only learn from complete stage runs that began and ended after the last reset."""
+    if started_at is None or finished_at is None:
+        return False
+    if reset_at is None:
+        return True
+    return started_at >= reset_at and finished_at >= reset_at
+
+
 def file_size_bucket(size_bytes: int | float | None) -> str:
     """Map malformed SQLite numeric values to a bounded, deterministic bucket."""
     try:
