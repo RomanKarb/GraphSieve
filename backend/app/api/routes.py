@@ -1996,28 +1996,74 @@ def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),reques
 def visual_duplicates(media_id:int,threshold:int=8,request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     threshold=max(0,min(16,int(threshold)))
     source=db.get(MediaFile,media_id)
-    if not source or not source.perceptual_hash:
-        raise HTTPException(404,'У материала пока нет perceptual hash. Включи эту функцию и повторно проиндексируй материал.')
-    value=str(source.perceptual_hash).lower()
-    if len(value)!=16: raise HTTPException(422,'Некорректный perceptual hash.')
-    # Exact Hamming scan over compact 64-bit hashes avoids false negatives from
-    # approximate bucket prefilters. The query reads only two small columns and is capped.
-    hash_rows=db.execute(select(MediaFile.id,MediaFile.perceptual_hash).where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None)).limit(500000)).all()
+    if not source or source.is_missing:
+        raise HTTPException(404,'Материал не найден.')
+
+    # Exact Hamming scan remains the inexpensive first source. SigLIP adds
+    # semantic visual similarity for related scenes, not just near-duplicates.
     scored=[]
-    source_value=int(value,16)
-    for candidate_id,candidate_hash in hash_rows:
-        try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
-        except Exception: continue
-        if distance<=threshold: scored.append((distance,int(candidate_id)))
-    scored.sort(key=lambda item:item[0])
-    ids=[item[1] for item in scored[:100]]
-    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
-    by_id={row.id:row for row in rows}; session_id=_current_session(request); matches=[]
+    hash_rows=[]
+    value=str(source.perceptual_hash or '').lower()
+    if value:
+        if len(value)!=16:
+            raise HTTPException(422,'Некорректный perceptual hash.')
+        hash_rows=db.execute(
+            select(MediaFile.id,MediaFile.perceptual_hash)
+            .where(MediaFile.id!=source.id,MediaFile.is_missing.is_(False),MediaFile.perceptual_hash.is_not(None))
+            .limit(500000)
+        ).all()
+        source_value=int(value,16)
+        for candidate_id,candidate_hash in hash_rows:
+            try: distance=(source_value^int(str(candidate_hash),16)).bit_count()
+            except Exception: continue
+            if distance<=threshold: scored.append((distance,int(candidate_id)))
+
+    siglip_scores={}
+    if settings.enable_siglip:
+        try:
+            stored=self_vectors=processor.vectors.retrieve_visual_vectors([source.id],batch_size=1)
+            source_vector=getattr(stored[0],'vector',None) if stored else None
+            if isinstance(source_vector,dict):
+                source_vector=next(iter(source_vector.values()),None)
+            if isinstance(source_vector,(list,tuple)) and source_vector:
+                visual_points=processor.vectors.search_visual(list(source_vector),limit=100)
+                siglip_scores={
+                    int(point.id):float(getattr(point,'score',0) or 0)
+                    for point in visual_points
+                    if str(point.id).isdigit() and int(point.id)!=source.id
+                }
+        except Exception:
+            logger.warning('SigLIP similar-media lookup failed for media_id=%s',source.id,exc_info=True)
+
+    by_id={}
     for distance,candidate_id in scored[:100]:
-        item=by_id.get(candidate_id)
+        by_id[candidate_id]={'distance':distance,'similarity':1.0-distance/64,'visual_similarity':0.0}
+    for candidate_id,visual_score in siglip_scores.items():
+        current=by_id.setdefault(candidate_id,{'distance':None,'similarity':0.0,'visual_similarity':0.0})
+        current['visual_similarity']=max(float(current['visual_similarity']),visual_score)
+        current['similarity']=max(float(current['similarity']),visual_score)
+    ranked=sorted(by_id.items(),key=lambda item:(-float(item[1]['similarity']),item[1]['distance'] if item[1]['distance'] is not None else 65))[:100]
+    ids=[candidate_id for candidate_id,_scores in ranked]
+    rows=db.scalars(select(MediaFile).where(MediaFile.id.in_(ids))).all() if ids else []
+    rows_by_id={row.id:row for row in rows}; session_id=_current_session(request); matches=[]
+    for candidate_id,scores in ranked:
+        item=rows_by_id.get(candidate_id)
         if item and media_adult_state(db,item,actor,session_id)!='forbidden':
-            matches.append({'distance':distance,'similarity':round(1-distance/64,4),'media':media_dict(item,media_adult_state(db,item,actor,session_id))})
-    return {'source':media_dict(source,media_adult_state(db,source,actor,session_id)),'matches':matches,'threshold':threshold,'candidate_count':len(hash_rows),'truncated':len(hash_rows)>=500000}
+            matches.append({
+                'distance':scores['distance'],
+                'similarity':round(float(scores['similarity']),4),
+                'visual_similarity':round(float(scores['visual_similarity']),4),
+                'media':media_dict(item,media_adult_state(db,item,actor,session_id)),
+            })
+    if not matches and not source.perceptual_hash and not siglip_scores:
+        raise HTTPException(404,'Для файла ещё нет pHash или готового SigLIP-вектора. Дождись завершения индексации.')
+    return {
+        'source':media_dict(source,media_adult_state(db,source,actor,session_id)),
+        'matches':matches,'threshold':threshold,
+        'candidate_count':len(hash_rows)+len(siglip_scores),
+        'visual_index_enabled':bool(siglip_scores),
+        'truncated':len(hash_rows)>=500000,
+    }
 
 
 @router.get('/duplicates')
