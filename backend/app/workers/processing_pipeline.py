@@ -2750,13 +2750,30 @@ class ProcessingPipelineMixin:
                 if len(media_ids) < int(clustering["min_cluster_size"]):
                     continue
                 cluster_identity = hashlib.sha1(
-                    ",".join(str(value) for value in media_ids[:1000]).encode("ascii")
+                    ",".join(str(value) for value in media_ids).encode("ascii")
                 ).hexdigest()[:14]
                 plans.append({
                     **plan,
                     "media_ids": media_ids,
                     "identity": f"{scope_marker}{signature}:{cluster_identity}",
                 })
+
+            if not plans:
+                # The current revision produced no safely publishable groups
+                # (for example, because pinned albums own most cluster members).
+                # Keep the last successful automatic albums available.
+                update_state(
+                    status="empty", progress=100,
+                    total_vectors=len(ordered_ids), processed_vectors=len(ordered_ids),
+                    group_count=len(protected_groups), cluster_count=len(dossiers),
+                    error="После защиты пользовательских альбомов не осталось достаточно крупных групп; прежние альбомы сохранены.",
+                    last_success_at=datetime.utcnow(),
+                )
+                return {
+                    "status": "empty", "groups": len(protected_groups),
+                    "files": len(ordered_ids), "clusters": len(dossiers),
+                    "signature": signature,
+                }
 
             # User-edited/pinned groups stay untouched. Existing generated group IDs
             # for this exact revision are reused, making a restart idempotent.
@@ -2826,11 +2843,27 @@ class ProcessingPipelineMixin:
                     db.commit()
 
             if obsolete_ids:
+                # Remove old graph nodes before their SQL identities disappear.
+                # If Kùzu fails, the SQL rows remain discoverable for a safe retry.
+                self.graph.delete_group_links_batch(
+                    sorted(obsolete_ids),
+                    batch_size=batch_size,
+                )
+                while True:
+                    with SessionLocal() as db:
+                        stale_ids = db.scalars(
+                            select(GroupFile.id).where(
+                                GroupFile.group_id.in_(sorted(obsolete_ids)),
+                                GroupFile.source == "ai_album",
+                            ).limit(batch_size)
+                        ).all()
+                        if not stale_ids:
+                            break
+                        db.query(GroupFile).filter(GroupFile.id.in_(stale_ids)).delete(
+                            synchronize_session=False
+                        )
+                        db.commit()
                 with SessionLocal() as db:
-                    db.query(GroupFile).filter(
-                        GroupFile.group_id.in_(sorted(obsolete_ids)),
-                        GroupFile.source == "ai_album",
-                    ).delete(synchronize_session=False)
                     db.query(Group).filter(Group.id.in_(sorted(obsolete_ids))).delete(
                         synchronize_session=False
                     )
@@ -2895,8 +2928,6 @@ class ProcessingPipelineMixin:
                     sorted(mutable_group_ids),
                     batch_size=batch_size,
                 )
-            if obsolete_ids:
-                self.graph.delete_group_links_batch(sorted(obsolete_ids), batch_size=batch_size)
             for plan in created:
                 self.graph.sync_album_links_batch(
                     plan["group_id"],
