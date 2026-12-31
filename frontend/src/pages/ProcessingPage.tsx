@@ -13,7 +13,7 @@ function formatEta(seconds:number){
  return `${hours} ч ${rest} мин`;
 }
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Пакетная генерация тематических групп',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty,Stat}:any){
@@ -488,7 +488,7 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
    </section>}
    {stageIsAi&&<div className="progress-track processing-stage-progress"><i style={{width:currentProgress+'%'}}/></div>}
    {stageIsAi&&<small className="muted">{stageIsBlocked?'Выполнение остановлено. Следующий этап не запустится до устранения ошибки.':'Полоса показывает прогресс текущего файла; сводка этапов отдельно показывает долю завершённых файлов каталога.'}</small>}
-   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'))&&<div className="ollama-live-widget">
+   {(stageIsAi&&(current.stage==='visual_analysis'||current.stage==='summarization'||current.stage==='archive_grouping_batch'))&&<div className="ollama-live-widget">
     <div className="ollama-live-heading">
      <div><b>{ollamaFileName||current.name||'Текущий файл'}</b><small>Потоковая генерация Ollama · {ollamaStartedAt!==null?'генерация выполняется':'ожидание генерации'}</small></div>
      <div className="ollama-live-stats">
