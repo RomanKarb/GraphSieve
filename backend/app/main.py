@@ -494,6 +494,10 @@ async def _queue_automatic_update(manifest: dict, installed_version: str) -> boo
                 "completed_at": time.time(),
             })
             return False
+        try:
+            processor.stop()
+        except Exception:
+            logger.warning("Could not stop active processor before automatic update; supervisor will stop the stack.", exc_info=True)
         return True
 
 
