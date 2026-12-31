@@ -178,7 +178,7 @@ class ProcessingPipelineMixin:
                 if previous_record is None or previous_record.status not in {"completed", "skipped"}:
                     previous_status = previous_record.status if previous_record is not None else "отсутствует"
                     raise RuntimeError(
-                        f"Этап {stage_index}/8 заблокирован: этап {required_index}/8 "
+                        f"Этап {stage_index}/9 заблокирован: этап {required_index}/9 "
                         f"не подтверждён (статус: {previous_status})."
                     )
             for record in db.scalars(select(ProcessingStageRecord).where(
@@ -264,7 +264,7 @@ class ProcessingPipelineMixin:
             "stage": stage,
             "progress": progress,
             "stage_index": stage_index,
-            "stage_total": 8,
+            "stage_total": 9,
             "stage_label": label,
             "file_started_at": file_started_at,
             "stage_started_at": stage_started_at,
@@ -519,7 +519,7 @@ class ProcessingPipelineMixin:
                     "failed_files": exhausted,
                     "failure_ratio": failure_ratio,
                     "stage_label": (
-                        f"Массовый сбой этапа {failed_stage}/8: {len(candidates)} из {total_files} файлов "
+                        f"Массовый сбой этапа {failed_stage}/9: {len(candidates)} из {total_files} файлов "
                         f"({failure_ratio:.0%}). Повторный проход остановлен, чтобы не запускать те же ошибки по кругу."
                     ),
                 }
@@ -581,7 +581,7 @@ class ProcessingPipelineMixin:
                     "failed_files": pending_recovery,
                     "total_files": total_files,
                     "failure_ratio": failure_ratio,
-                    "stage_label": f"ИИ-восстановление ошибок · этап {failed_stage}/8 · {len(pending_recovery)} файл(ов)",
+                    "stage_label": f"ИИ-восстановление ошибок · этап {failed_stage}/9 · {len(pending_recovery)} файл(ов)",
                 }
             if recovery_running:
                 return {
@@ -593,7 +593,7 @@ class ProcessingPipelineMixin:
                     "stage_by_job": stages,
                     "failed_files": recovery_running,
                     "total_files": total_files,
-                    "stage_label": f"Ожидание восстановления файлов на этапе {failed_stage}/8",
+                    "stage_label": f"Ожидание восстановления файлов на этапе {failed_stage}/9",
                 }
 
             if bool(getattr(settings, "block_analysis_on_stage_errors", True)):
@@ -607,7 +607,7 @@ class ProcessingPipelineMixin:
                     "failed_files": exhausted,
                     "failure_ratio": failure_ratio,
                     "stage_label": (
-                        f"Этап {failed_stage}/8 заблокирован: Chat-модель не смогла восстановить "
+                        f"Этап {failed_stage}/9 заблокирован: Chat-модель не смогла восстановить "
                         f"{len(exhausted)} файл(ов) после трёх попыток."
                     ),
                 }
@@ -723,7 +723,7 @@ class ProcessingPipelineMixin:
             **(self.current or {}),
             "stage": "self_healing",
             "stage_index": int(stage_index),
-            "stage_total": 8,
+            "stage_total": 9,
             "progress": 0,
             "catalog_id": catalog_id,
             "stage_label": f"ИИ-восстановление ошибок · {len(failed_files)} файл(ов) · Chat: {chat_model}",
@@ -1030,7 +1030,7 @@ class ProcessingPipelineMixin:
                 **(self.current or {}),
                 "stage": "self_healing",
                 "stage_index": int(stage_index),
-                "stage_total": 8,
+                "stage_total": 9,
                 "catalog_id": catalog_id,
                 "recovery_total": len(failed_files),
                 "recovery_completed": index,
@@ -1057,14 +1057,14 @@ class ProcessingPipelineMixin:
                 ProcessingStageRecord.stage_index == stage_index
             ))
             if record is None:
-                raise RuntimeError(f"Этап {stage_index}/8 не записан в журнал; следующий этап заблокирован.")
+                raise RuntimeError(f"Этап {stage_index}/9 не записан в журнал; следующий этап заблокирован.")
             if record.status == "processing":
                 record.status = "completed"
                 record.completed_at = datetime.utcnow()
                 record.message = record.message or "Этап завершён"
             elif record.status not in {"completed", "skipped"}:
                 raise RuntimeError(
-                    f"Этап {stage_index}/8 не завершён (статус: {record.status}). "
+                    f"Этап {stage_index}/9 не завершён (статус: {record.status}). "
                     "Переход к следующему этапу запрещён."
                 )
             next_stage = min(7, int(stage_index) + 1)
@@ -1362,11 +1362,11 @@ class ProcessingPipelineMixin:
                     if stage_media: self._stage(stage_db,job_id,stage_media,'ocr',32,stage_label=final_ocr_label)
                 await self._pause_checkpoint()
                 if ocr_status in {"error", "unavailable"}:
-                    raise RuntimeError(f"Этап 3/8 остановлен: {ocr_message}")
+                    raise RuntimeError(f"Этап 3/9 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
                     faces, face_status, face_message = await asyncio.to_thread(detect_faces_detailed, path, media_id=file_id, frame_time=None)
                     if face_status != "completed":
-                        raise RuntimeError(f"Этап 3/8 остановлен: обнаружение лиц не выполнено: {face_message}")
+                        raise RuntimeError(f"Этап 3/9 остановлен: обнаружение лиц не выполнено: {face_message}")
                 else:
                     faces = []
                 with SessionLocal() as evidence_db:
@@ -1944,7 +1944,7 @@ class ProcessingPipelineMixin:
                 vector=await self.ai.embed(enriched_text[:24000])
                 await self._pause_checkpoint()
                 self.vectors.upsert(file_id,vector,payload)
-                # Queue the cross-modal vector as part of stage 6/8. It runs in its
+                # Queue the cross-modal vector as part of stage 6/9. It runs in its
                 # own durable worker so a SigLIP/CUDA failure never destroys the
                 # already committed text embedding or blocks unrelated files.
                 if settings.enable_siglip and module_registry.is_enabled("siglip"):
@@ -1968,7 +1968,7 @@ class ProcessingPipelineMixin:
                             stage_db, job_id, stage_media, 'embedding', 78,
                             stage_label=f"Embeddings ошибка — {str(exc)[:300]}"
                         )
-                raise RuntimeError(f"Этап 6/8 не выполнен: семантический индекс не создан: {exc}") from exc
+                raise RuntimeError(f"Этап 6/9 не выполнен: семантический индекс не создан: {exc}") from exc
         if end_stage == 6:
             self._finish_stage_slice(file_id, job_id, 6)
             return
@@ -2052,7 +2052,7 @@ class ProcessingPipelineMixin:
                 audio_fields=audio_fields,
             )
         except Exception as exc:
-            raise RuntimeError(f"Этап 7/8 не выполнен: графовый индекс не обновлён: {exc}") from exc
+            raise RuntimeError(f"Этап 7/9 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
         # Persist the three nearest semantic neighbours in Kùzu as real edges.
         # The Qdrant HNSW index already contains every file's text embedding.
