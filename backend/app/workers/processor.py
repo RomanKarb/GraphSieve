@@ -22,6 +22,12 @@ VIDEO = VIDEO_EXT
 AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
+
+def _is_deterministic_worker_bug(error: BaseException) -> bool:
+    """Programming name-resolution failures must not be replayed against every file."""
+    return isinstance(error, NameError)
+
+
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.workers.face_worker import face_worker
@@ -1117,6 +1123,12 @@ class Processor(ProcessingPipelineMixin):
                                 ProcessingStageRecord.stage_index == stage_index
                             ))
                             stage_attempts = int(stage_record.attempts or 0) if stage_record else int(job.attempts or 0) if job else 0
+                            deterministic_worker_bug = _is_deterministic_worker_bug(exc)
+                            if deterministic_worker_bug:
+                                # Re-running a programming NameError cannot repair the file.
+                                # Preserve all completed stages and send this row directly
+                                # through the single self-healing/blocking path instead.
+                                stage_attempts = max(3, stage_attempts)
                             # Do not retry inline: mark this file failed and let the phase barrier
                             # finish every peer before it requeues failed files (max 3 total attempts).
                             if job:
@@ -1143,15 +1155,28 @@ class Processor(ProcessingPipelineMixin):
                                     stage_key=active_stage,
                                     status="failed",
                                     message=error_text,
-                                    attempts=1,
+                                    attempts=3 if deterministic_worker_bug else 1,
+                                    recovery_status="failed" if deterministic_worker_bug else "pending",
+                                    recovery_message=(
+                                        "Автовосстановление отключено: обнаружена ошибка кода NameError. "
+                                        "Исправь worker и повтори только этот этап."
+                                        if deterministic_worker_bug else ""
+                                    ),
                                     started_at=datetime.utcnow(),
                                     completed_at=datetime.utcnow(),
                                 )
                                 db.add(stage_record)
-                                stage_attempts = 1
+                                stage_attempts = 3 if deterministic_worker_bug else 1
                             elif stage_record is not None:
                                 stage_record.status = "failed"
                                 stage_record.message = error_text
+                                if deterministic_worker_bug:
+                                    stage_record.attempts = max(3, int(stage_record.attempts or 0))
+                                    stage_record.recovery_status = "failed"
+                                    stage_record.recovery_message = (
+                                        "Автовосстановление отключено: обнаружена ошибка кода NameError. "
+                                        "Исправь worker и повтори только этот этап."
+                                    )
                                 stage_record.completed_at = datetime.utcnow()
                             db.commit()
                             retryable = stage_attempts < 3

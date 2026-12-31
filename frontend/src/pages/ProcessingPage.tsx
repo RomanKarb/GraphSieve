@@ -656,7 +656,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <pre>{String(ollamaFullOutput||'Поток ещё не получен. Если Ollama вернула HTTP 400, текст ошибки появится здесь.')}</pre>
     </section>
    </div>,document.body)}
-  <div className="panel" style={{padding:18,marginBottom:18}}>
+  <div className="panel" style={{padding:18,marginTop:14,marginBottom:18}}>
    <div className="panel-title">
     <div><h3>Обработка по каталогам</h3><p>Запуск другого каталога возвращает текущий файл в очередь на ближайшей безопасной точке.</p></div>
     <button className="subtle-btn" onClick={load}><RefreshCw size={14}/> Обновить</button>

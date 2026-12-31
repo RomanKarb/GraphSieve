@@ -476,6 +476,39 @@ class ProcessingPipelineMixin:
             if target is not None and failed_stage >= target:
                 continue
             candidates = failures_by_stage[failed_stage]
+            exhausted = [
+                {
+                    "job_id": int(job.id),
+                    "file_id": int(job.file_id),
+                    "stage_index": failed_stage,
+                    "name": ensure_str(db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
+                    "path": ensure_str(db.get(MediaFile, job.file_id).path if db.get(MediaFile, job.file_id) else ""),
+                    "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
+                    "error": ensure_str(record.message if record is not None else job.error or "Ошибка этапа", max_length=4000),
+                }
+                for job, record in candidates
+            ]
+
+            # Detect a systemic stage outage BEFORE retrying. Otherwise a single
+            # programming/dependency failure can make the whole catalog churn
+            # through three identical passes before the mass-failure guard runs.
+            failure_ratio = len(candidates) / float(total_files)
+            if failure_ratio > 0.5:
+                return {
+                    "blocked": True,
+                    "mass_failure": True,
+                    "stage_index": failed_stage,
+                    "queued_ids": [],
+                    "processing_ids": [],
+                    "stage_by_job": stages,
+                    "failed_files": exhausted,
+                    "failure_ratio": failure_ratio,
+                    "stage_label": (
+                        f"Массовый сбой этапа {failed_stage}/8: {len(candidates)} из {total_files} файлов "
+                        f"({failure_ratio:.0%}). Повторный проход остановлен, чтобы не запускать те же ошибки по кругу."
+                    ),
+                }
+
             retry_candidates = [
                 (job, record) for job, record in candidates
                 if record is not None and int(record.attempts or 0) < 3
@@ -502,38 +535,6 @@ class ProcessingPipelineMixin:
                     failed_stage, len(retry_candidates),
                 )
                 return self._catalog_stage_barrier(db, catalog_id)
-
-            exhausted = [
-                {
-                    "job_id": int(job.id),
-                    "file_id": int(job.file_id),
-                    "stage_index": failed_stage,
-                    "name": ensure_str(db.get(MediaFile, job.file_id).name if db.get(MediaFile, job.file_id) else ""),
-                    "path": ensure_str(db.get(MediaFile, job.file_id).path if db.get(MediaFile, job.file_id) else ""),
-                    "attempts": int(record.attempts or 0) if record is not None else int(job.attempts or 0),
-                    "error": ensure_str(record.message if record is not None else job.error or "Ошибка этапа", max_length=4000),
-                }
-                for job, record in candidates
-            ]
-
-            # A large failure ratio is a service/storage outage, not bad media.
-            # Do not amplify it by sending hundreds of redundant Chat requests.
-            failure_ratio = len(failed_jobs) / float(total_files)
-            if failure_ratio > 0.5:
-                return {
-                    "blocked": True,
-                    "mass_failure": True,
-                    "stage_index": failed_stage,
-                    "queued_ids": [],
-                    "processing_ids": [],
-                    "stage_by_job": stages,
-                    "failed_files": exhausted,
-                    "failure_ratio": failure_ratio,
-                    "stage_label": (
-                        f"Массовый сбой этапа {failed_stage}/8: {len(failed_jobs)} из {total_files} файлов "
-                        f"({failure_ratio:.0%}). ИИ-восстановление отключено, чтобы не перегружать неработающий сервис."
-                    ),
-                }
 
             pending_recovery = []
             recovery_running = []
@@ -1484,7 +1485,9 @@ class ProcessingPipelineMixin:
                     path,context,file_id,duration=float(meta.get('duration') or 0),
                     transcript=transcript,job_id=job_id,
                     existing_ocr=media.ocr_text or "",skip_ocr=start_stage>3,
-                    run_vision=end_stage >= 4,end_stage=end_stage
+                    run_vision=end_stage >= 4,end_stage=end_stage,
+                    media_type=media.media_type,
+                    size_bytes=int(media.size or Path(path).stat().st_size),
                 )
                 await self._pause_checkpoint()
                 transcript=result.pop('transcript','')
@@ -3428,7 +3431,7 @@ class ProcessingPipelineMixin:
             "groups": len(group_vectors),
         }
 
-    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True,end_stage=7):
+    async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True,end_stage=7,media_type='video',size_bytes=0):
         """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
         frame_dir.mkdir(parents=True,exist_ok=True)
@@ -3676,7 +3679,7 @@ class ProcessingPipelineMixin:
                             file_name=Path(path).name, is_final=False,
                         )
                     finally:
-                        await self._record_analytics("ollama_vision", media.media_type, media.size, meta.get("duration"), vision_frame_started)
+                        await self._record_analytics("ollama_vision", media_type, size_bytes, duration, vision_frame_started)
                     description = normalize_llm_payload(
                         description,
                         file_name=Path(path).name,
@@ -3766,7 +3769,7 @@ class ProcessingPipelineMixin:
                     file_id, Path(path).name, len(descriptions), len(transcript or ""), len(ocr_context or ""),
                 )
             finally:
-                await self._record_analytics("ollama_summary", media.media_type, media.size, meta.get("duration"), ollama_summary_started)
+                await self._record_analytics("ollama_summary", media_type, size_bytes, duration, ollama_summary_started)
             await self._pause_checkpoint()
 
             retry_compact = summary_stream_context.get("done_reason") == "length"
@@ -3825,7 +3828,7 @@ class ProcessingPipelineMixin:
                         file_id, Path(path).name, retry_context.get("done_reason"),
                     )
                 finally:
-                    await self._record_analytics("ollama_summary_retry", media.media_type, media.size, meta.get("duration"), ollama_retry_started)
+                    await self._record_analytics("ollama_summary_retry", media_type, size_bytes, duration, ollama_retry_started)
 
             summary = normalize_llm_payload(
                 summary,
