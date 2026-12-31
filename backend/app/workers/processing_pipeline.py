@@ -233,10 +233,25 @@ class ProcessingPipelineMixin:
             ProcessingStageRecord.job_id == job_id,
             ProcessingStageRecord.stage_index == stage_index,
         )) if stage != "completed" else None
-        file_started_at = previous.get("file_started_at") if same_file else now.timestamp()
+        # Recover file start from the durable stage-1 journal after worker/API restarts.
+        # The in-memory current payload is only a cache and may be empty after a restart.
+        file_start_record = db.scalar(select(ProcessingStageRecord).where(
+            ProcessingStageRecord.job_id == job_id,
+            ProcessingStageRecord.stage_index == 1,
+        ))
+        durable_file_started_at = (
+            file_start_record.started_at.timestamp()
+            if file_start_record and file_start_record.started_at
+            else (job.created_at.timestamp() if job and job.created_at else now.timestamp())
+        )
+        file_started_at = (
+            previous.get("file_started_at")
+            if same_file and previous.get("file_started_at")
+            else durable_file_started_at
+        )
         stage_started_at = (
             previous.get("stage_started_at")
-            if same_file and int(previous.get("stage_index") or 0) == stage_index
+            if same_file and int(previous.get("stage_index") or 0) == stage_index and previous.get("stage_started_at")
             else (stage_record.started_at.timestamp() if stage_record and stage_record.started_at else now.timestamp())
         )
         db.commit()
@@ -2125,7 +2140,11 @@ class ProcessingPipelineMixin:
                 )
                 completed_media.status = "processing" if needs_face_stage else "completed"
                 completed_media.progress = 88 if needs_face_stage else 100
-                completed_media.stage = "face_detection" if needs_face_stage else "completed"
+                # Do not expose a file to the independent face worker until the
+                # catalog-wide stages 1–7 barrier has drained in Processor.
+                # Processor moves stage_7_wait -> face_detection atomically when
+                # it enqueues the completed catalog batch.
+                completed_media.stage = "stage_7_wait" if needs_face_stage else "completed"
                 completed_media.error=''
                 completed_media.analysis_fingerprint=model_fingerprint
                 completed_media.analyzed_at=datetime.utcnow()
