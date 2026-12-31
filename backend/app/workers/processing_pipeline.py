@@ -2858,7 +2858,7 @@ class ProcessingPipelineMixin:
             # current assignment. Pinned/user-edited album nodes remain untouched.
             if mutable_group_ids:
                 self.graph.remove_album_links_batch(
-                    ordered_ids,
+                    file_ids,
                     sorted(mutable_group_ids),
                     batch_size=batch_size,
                 )
