@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 import subprocess
 import sys
 import time
+import threading
+import urllib.request
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -507,32 +509,151 @@ def start_manager(root: Path, service_dir: Path, log):
     )
 
 
+def _parse_utc_timestamp(value: str | None) -> float | None:
+    try:
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _loopback_http_ok(url: str, timeout: float = 1.0) -> bool:
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(url, headers={"Cache-Control": "no-store", "User-Agent": "GraphSieve-Updater-Health"})
+        with opener.open(request, timeout=timeout) as response:
+            return int(response.status) == 200
+    except Exception:
+        return False
+
+
+def manager_health_snapshot(state_file: Path) -> dict:
+    """Find the currently active supervisor, including a watchdog-restarted PID."""
+    snapshot = {
+        "ready": False,
+        "manager_pid": 0,
+        "original_pid": None,
+        "state_fresh": False,
+        "api_ok": False,
+        "frontend_ok": False,
+        "detail": "",
+    }
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("state.json is not an object")
+    except Exception as exc:
+        snapshot["detail"] = f"state.json is unavailable: {exc!r}"
+        return snapshot
+
+    try:
+        manager_pid = int(state.get("manager_pid") or 0)
+    except (TypeError, ValueError, OverflowError):
+        manager_pid = 0
+    pid_file = state_file.parent / "manager.pid"
+    try:
+        pid_file_value = int(pid_file.read_text(encoding="ascii").strip())
+    except (OSError, ValueError, TypeError):
+        pid_file_value = 0
+
+    updated_epoch = _parse_utc_timestamp(state.get("updated_at"))
+    state_age = max(0.0, time.time() - updated_epoch) if updated_epoch else float("inf")
+    state_fresh = state_age <= 12.0
+    manager_alive = manager_pid > 0 and manager_pid == pid_file_value and process_alive(manager_pid)
+
+    try:
+        api_port = int(state.get("api_port") or 8000)
+        client_port = int(state.get("client_port") or 7261)
+    except (TypeError, ValueError, OverflowError):
+        api_port, client_port = 8000, 7261
+
+    api_ok = _loopback_http_ok(f"http://127.0.0.1:{api_port}/api/auth/status")
+    frontend_ok = _loopback_http_ok(f"http://127.0.0.1:{client_port}/")
+    ready = bool(state.get("running")) and manager_alive and state_fresh and api_ok and frontend_ok
+    detail = (
+        f"manager_pid={manager_pid} manager_alive={manager_alive} manager.pid={pid_file_value} "
+        f"state_age={state_age:.1f}s api={'OK' if api_ok else 'DOWN'} "
+        f"frontend={'OK' if frontend_ok else 'DOWN'}"
+    )
+    snapshot.update({
+        "ready": ready,
+        "manager_pid": manager_pid,
+        "original_pid": state.get("handoff_parent_pid"),
+        "state_fresh": state_fresh,
+        "state_age_seconds": round(state_age, 1) if math.isfinite(state_age) else None,
+        "manager_alive": manager_alive,
+        "api_ok": api_ok,
+        "frontend_ok": frontend_ok,
+        "detail": detail,
+    })
+    return snapshot
+
+
 def wait_for_ready(
     proc: subprocess.Popen,
     state_file: Path,
     timeout: float = 120.0,
     stable_seconds: float = 8.0,
+    progress_callback=None,
 ) -> bool:
-    """Require the new supervisor to stay healthy, not merely publish one ready state."""
+    """Wait for a healthy stack, not for the exact PID originally returned by Popen.
+
+    On Windows the independent watchdog can legitimately restart service.py while
+    this handoff process is waiting. The successor owns manager.pid and publishes
+    a fresh state.json; it is healthy only when API and frontend health checks pass.
+    """
     deadline = time.monotonic() + timeout
     ready_since: float | None = None
+    stable_pid: int | None = None
+    last_progress = 0.0
+    last_snapshot: dict = {}
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return False
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            ready = bool(state.get("running")) and int(state.get("manager_pid", 0)) == proc.pid
-        except Exception:
-            ready = False
-        if ready:
-            if ready_since is None:
+        snapshot = manager_health_snapshot(state_file)
+        last_snapshot = snapshot
+        candidate_pid = int(snapshot.get("manager_pid") or 0)
+        if snapshot.get("ready"):
+            if ready_since is None or stable_pid != candidate_pid:
                 ready_since = time.monotonic()
+                stable_pid = candidate_pid
+                log_detail = (
+                    f"stack health detected manager_pid={candidate_pid}; "
+                    f"original_popen_pid={proc.pid}; requiring {stable_seconds:.0f}s stability"
+                )
+                if candidate_pid != proc.pid:
+                    # This is expected when watchdog replaced the first manager.
+                    pass
             elif time.monotonic() - ready_since >= max(0.0, stable_seconds):
+                if progress_callback:
+                    try:
+                        progress_callback({**snapshot, "stable": True})
+                    except Exception:
+                        pass
                 return True
         else:
             ready_since = None
-        time.sleep(0.5)
+            stable_pid = None
+
+        now = time.monotonic()
+        if progress_callback and now - last_progress >= 1.5:
+            try:
+                progress_callback({**snapshot, "stable": False})
+            except Exception:
+                pass
+            last_progress = now
+        time.sleep(0.65)
+
+    log_line(
+        _handoff_log_handle,
+        "readiness timeout: " + str(last_snapshot.get("detail") or "manager state unavailable"),
+    ) if _handoff_log_handle is not None else None
     return False
+
+
+_handoff_log_handle = None
 
 
 def kill_tree(proc: subprocess.Popen, log) -> None:
