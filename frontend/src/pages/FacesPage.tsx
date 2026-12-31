@@ -80,6 +80,15 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   const allProfiles = useMemo(() => [...profiles, ...singles], [profiles, singles]);
   const filteredProfiles = useMemo(() => allProfiles.filter((profile) => profile.name.toLocaleLowerCase('ru').includes(profileSearch.trim().toLocaleLowerCase('ru'))), [allProfiles, profileSearch]);
   const worker = data.worker || {};
+  const stage8State = String(data.stage8_status?.state || worker.stage8_state || "pending");
+  const stage8Messages: Record<string, string> = {
+    pending: "Полный ИИ-анализ лиц ещё не начат",
+    processing: "Идёт полный ИИ-анализ и группировка лиц...",
+    completed: "Все лица проанализированы и сгруппированы ИИ",
+    failed: "Полный ИИ-анализ лиц завершился с ошибками. Повторите обработку ошибок.",
+  };
+  const stage8Message = String(data.stage8_status?.message || stage8Messages[stage8State] || stage8Messages.pending);
+  const faceAnalysisActive = stage8State === "processing" || !!worker.stage8_active;
   const faceErrorCount = Number(worker.regions?.error || 0) + Number(worker.scan?.error || 0);
   const modelsReady = !!(modelStatus?.ready ?? worker.models?.ready);
 
@@ -100,7 +109,15 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
     void load(true);
     const timer = window.setInterval(() => {
       api.faceWorkerStatus().then((status: any) => {
-        setData((current: any) => ({ ...current, worker: status }));
+        setData((current: any) => ({
+          ...current,
+          worker: status,
+          stage8_status: {
+            state: status.stage8_state || "pending",
+            active: !!status.stage8_active,
+            message: stage8Messages[String(status.stage8_state || "pending")] || stage8Messages.pending,
+          },
+        }));
         setModelStatus(status.models || null);
       }).catch(() => {});
     }, 2500);
@@ -152,7 +169,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const saveName = async () => {
-    if (!detail) return;
+    if (faceAnalysisActive || !detail) return;
     const clean = nameDraft.trim();
     if (!clean || clean.length > 120) {
       notify('Имя должно содержать от 1 до 120 символов.');
@@ -181,13 +198,14 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const selectVisible = () => {
+    if (faceAnalysisActive) return;
     setSelected((current) => current.size === regions.length
       ? new Set()
       : new Set(regions.map((region) => region.id)));
   };
 
   const confirmSelected = async () => {
-    if (!detail || !selected.size) return;
+    if (faceAnalysisActive || !detail || !selected.size) return;
     setBusy(true);
     try {
       const result = await api.verifyFaces(detail.id, [...selected]);
@@ -202,7 +220,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const applyMove = async () => {
-    if (!selected.size) return;
+    if (faceAnalysisActive || !selected.size) return;
     setBusy(true);
     try {
       const payload: any = { region_ids: [...selected] };
@@ -236,7 +254,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const ignoreSelected = async () => {
-    if (!selected.size) return;
+    if (faceAnalysisActive || !selected.size) return;
     if (!await askConfirm('Удалить выбранные ' + selected.size + ' лиц из профилей и навсегда добавить их координаты в список игнорирования?')) return;
     setBusy(true);
     try {
@@ -253,7 +271,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const mergeProfiles = async () => {
-    if (!detail || !mergeTarget) return;
+    if (faceAnalysisActive || !detail || !mergeTarget) return;
     const target = allProfiles.find((profile) => profile.id === Number(mergeTarget));
     if (!target) return;
     if (!await askConfirm('Объединить профиль «' + detail.name + '» с «' + target.name + '»? Все лица из текущего профиля будут перенесены в выбранный.')) return;
@@ -272,6 +290,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const downloadModels = async () => {
+    if (faceAnalysisActive) return;
     setBusy(true);
     try {
       await api.downloadFaceModels();
@@ -286,6 +305,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const reevaluate = async () => {
+    if (faceAnalysisActive) return;
     setBusy(true);
     try {
       const result = await api.reevaluateFaces();
@@ -300,6 +320,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const rescan = async () => {
+    if (faceAnalysisActive) return;
     if (!await askConfirm('Сбросить старые автоматические детекции лиц и пересканировать фотографии и ключевые кадры видео через YuNet? Подтверждённые вручную лица и список игнорирования сохранятся.')) return;
     setBusy(true);
     try {
@@ -315,6 +336,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   };
 
   const retryErrors = async () => {
+    if (faceAnalysisActive) return;
     setBusy(true);
     try {
       const result = await api.retryFaceErrors();
@@ -352,10 +374,10 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
           <p>GraphSieve объединяет похожие лица в профили. Имена и исправления, которые ты вносишь, сохраняются в локальной базе.</p>
         </div>
         <div className="faces-toolbar-actions">
-          <button className="subtle-btn" onClick={reevaluate} disabled={busy}>
+          <button className="subtle-btn" onClick={reevaluate} disabled={busy || faceAnalysisActive}>
             <RefreshCw size={15} /> Пересчитать группы
           </button>
-          <button className="primary-btn" onClick={rescan} disabled={busy || !data.enabled}>
+          <button className="primary-btn" onClick={rescan} disabled={busy || faceAnalysisActive || !data.enabled}>
             <RefreshCw size={15} /> Очистить старые данные и пересканировать
           </button>
         </div>
@@ -382,7 +404,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
           )}
         </div>
         {!modelsReady && (
-          <button className="subtle-btn" onClick={downloadModels} disabled={busy}>
+          <button className="subtle-btn" onClick={downloadModels} disabled={busy || faceAnalysisActive}>
             {busy ? <Loader2 className="spin" size={15} /> : <Download size={15} />}
             {modelStatus?.download?.status === 'downloading' ? (String(modelStatus.download.progress || 0) + '%') : 'Загрузить модели'}
           </button>
@@ -392,12 +414,16 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
       <div className="faces-stage-status">
         <div className="faces-stage-icon"><Users size={17} /></div>
         <div>
-          <b>Этап 8 · Векторизация и группировка</b>
-          <small>{worker.current?.name
-            ? worker.current.name + ' · ' + (worker.current.stage || 'Обработка')
-            : worker.paused ? 'Обработка лиц приостановлена'
-              : worker.running ? 'Фоновая обработка активна'
-                : 'Ожидание обнаруженных лиц'}</small>
+          <b>{stage8Message}</b>
+          <small>{faceAnalysisActive
+            ? 'Переименование, удаление, объединение и переназначение временно заблокированы до завершения пересборки.'
+            : worker.current?.name
+              ? worker.current.name + ' · ' + (worker.current.stage || 'Обработка')
+              : stage8State === 'failed'
+                ? 'Ошибочные файлы можно безопасно отправить на повторную обработку.'
+                : worker.paused ? 'Обработка лиц приостановлена'
+                  : stage8State === 'completed' ? 'Очередь этапа 8 полностью завершена.'
+                    : 'Ожидание, пока основные этапы обработки дойдут до этапа 8.'}</small>
         </div>
         <div className="faces-stage-stats">
           <span><b>{worker.pending_scan || 0}</b> файлов в очереди</span>
@@ -440,13 +466,13 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             <header className="faces-modal-header">
               <button className="faces-back-btn" onClick={() => setDetail(null)} aria-label="Закрыть"><ChevronLeft size={18} /></button>
               <div className="faces-modal-title">
-                <input value={nameDraft} maxLength={120} onChange={(event) => setNameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void saveName(); }} />
+                <input value={nameDraft} maxLength={120} onChange={(event) => setNameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void saveName(); }} disabled={faceAnalysisActive} />
                 <small>{detail.media_count} фото и видео · {detail.face_count} обнаружений</small>
               </div>
-              <button className="primary-btn" onClick={saveName} disabled={busy || !nameDraft.trim() || nameDraft.trim() === detail.name}>
+              <button className="primary-btn" onClick={saveName} disabled={busy || faceAnalysisActive || !nameDraft.trim() || nameDraft.trim() === detail.name}>
                 <Check size={15} /> Сохранить имя
               </button>
-              <button className="subtle-btn" onClick={() => setShowMerge((value) => !value)} disabled={busy}>
+              <button className="subtle-btn" onClick={() => setShowMerge((value) => !value)} disabled={busy || faceAnalysisActive}>
                 <Combine size={15} /> Объединить
               </button>
             </header>
@@ -454,12 +480,12 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             {showMerge && (
               <div className="faces-inline-panel">
                 <label>Объединить текущий профиль с</label>
-                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" />
-                <select value={mergeTarget} onChange={(event) => setMergeTarget(event.target.value)}>
+                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" disabled={faceAnalysisActive} />
+                <select value={mergeTarget} onChange={(event) => setMergeTarget(event.target.value)} disabled={faceAnalysisActive}>
                   <option value="">Выбери человека…</option>
                   {filteredProfiles.filter((profile) => profile.id !== detail.id).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
                 </select>
-                <button className="primary-btn" onClick={mergeProfiles} disabled={busy || !mergeTarget}>Объединить профили</button>
+                <button className="primary-btn" onClick={mergeProfiles} disabled={busy || faceAnalysisActive || !mergeTarget}>Объединить профили</button>
               </div>
             )}
 
@@ -468,7 +494,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
                 <button className={mode === 'faces' ? 'active' : ''} onClick={() => void switchMode('faces')}><UserRound size={14} /> Только лица</button>
                 <button className={mode === 'media' ? 'active' : ''} onClick={() => void switchMode('media')}><ImageIcon size={14} /> Фото и видео целиком</button>
               </div>
-              <button className="subtle-btn" onClick={selectVisible} disabled={!regions.length}>
+              <button className="subtle-btn" onClick={selectVisible} disabled={faceAnalysisActive || !regions.length}>
                 {selected.size === regions.length && regions.length ? 'Снять выделение' : 'Выбрать загруженные'}
               </button>
             </div>
@@ -476,14 +502,14 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             {showMove && (
               <div className="faces-inline-panel faces-move-panel">
                 <label>Перенести выбранные лица в</label>
-                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" />
-                <select value={moveTarget} onChange={(event) => setMoveTarget(event.target.value)}>
+                <input value={profileSearch} onChange={(event) => setProfileSearch(event.target.value)} placeholder="Поиск по именам…" disabled={faceAnalysisActive} />
+                <select value={moveTarget} onChange={(event) => setMoveTarget(event.target.value)} disabled={faceAnalysisActive}>
                   <option value="">Выбери человека…</option>
                   {filteredProfiles.filter((profile) => profile.id !== detail.id).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
                   <option value="new">＋ Новый человек</option>
                 </select>
-                {moveTarget === 'new' && <input value={newPersonName} onChange={(event) => setNewPersonName(event.target.value)} placeholder="Имя нового человека" maxLength={120} />}
-                <button className="primary-btn" onClick={applyMove} disabled={busy || !moveTarget || (moveTarget === 'new' && !newPersonName.trim())}>Переназначить</button>
+                {moveTarget === 'new' && <input value={newPersonName} onChange={(event) => setNewPersonName(event.target.value)} placeholder="Имя нового человека" maxLength={120} disabled={faceAnalysisActive} />}
+                <button className="primary-btn" onClick={applyMove} disabled={busy || faceAnalysisActive || !moveTarget || (moveTarget === 'new' && !newPersonName.trim())}>Переназначить</button>
                 <button className="subtle-btn" onClick={() => setShowMove(false)}>Отмена</button>
               </div>
             )}
@@ -491,7 +517,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             <div className={'faces-region-grid ' + (mode === 'media' ? 'media-mode' : '')}>
               {regions.map((region) => (
                 <article className={'faces-region-card ' + (selected.has(region.id) ? 'selected' : '')} key={region.id}>
-                  <label className="faces-select"><input type="checkbox" checked={selected.has(region.id)} onChange={() => toggleSelected(region.id)} /><span /></label>
+                  <label className="faces-select"><input type="checkbox" checked={selected.has(region.id)} onChange={() => toggleSelected(region.id)} disabled={faceAnalysisActive} /><span /></label>
                   {mode === 'faces' ? (
                     <img className="faces-region-image" src={region.thumbnail_url} alt={region.name} loading="lazy" />
                   ) : (
@@ -523,9 +549,9 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
             {selected.size > 0 && (
               <div className="faces-bulk-bar">
                 <b>{selected.size} выбрано</b>
-                <button className="subtle-btn" onClick={confirmSelected} disabled={busy}><CheckCircle2 size={15} /> Подтвердить</button>
-                <button className="subtle-btn" onClick={() => setShowMove((value) => !value)} disabled={busy}><Users size={15} /> Это другой человек</button>
-                <button className="subtle-btn danger-btn" onClick={ignoreSelected} disabled={busy}><Trash2 size={15} /> Ошибка / Лица нет</button>
+                <button className="subtle-btn" onClick={confirmSelected} disabled={busy || faceAnalysisActive}><CheckCircle2 size={15} /> Подтвердить</button>
+                <button className="subtle-btn" onClick={() => setShowMove((value) => !value)} disabled={busy || faceAnalysisActive}><Users size={15} /> Это другой человек</button>
+                <button className="subtle-btn danger-btn" onClick={ignoreSelected} disabled={busy || faceAnalysisActive}><Trash2 size={15} /> Ошибка / Лица нет</button>
                 <button className="faces-clear-selection" onClick={() => setSelected(new Set())} aria-label="Снять выделение"><X size={16} /></button>
               </div>
             )}
@@ -536,7 +562,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
       {!!faceErrorCount && (
         <div className="hint-box warning">
           <AlertCircle size={16} />
-          <span>Ошибок обработки лиц: {faceErrorCount}. <button className="text-btn" onClick={retryErrors}>Повторить</button></span>
+          <span>Ошибок обработки лиц: {faceErrorCount}. <button className="text-btn" onClick={retryErrors} disabled={faceAnalysisActive}>Повторить</button></span>
         </div>
       )}
     </section>

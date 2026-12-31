@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_, and_, func
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord, ArchiveGroupingState
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
@@ -33,6 +33,8 @@ class Processor(ProcessingPipelineMixin):
         self.reset_target_job_id = None
         self.task = None
         self.ai = OllamaService()
+        # Stage 8 uses the same configured Ollama Vision client as the main pipeline.
+        face_worker.ai = self.ai
         self.vectors = VectorStore(); self.vectors.connect()
         self.graph = GraphStore(); self.graph.connect()
         self._group_vectors = {}
@@ -126,8 +128,67 @@ class Processor(ProcessingPipelineMixin):
                         media.error = ""
                         media.analysis_error = ""
                         changed += 1
+                    latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+                    if latest_job_id:
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == latest_job_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ))
+                        if stage_record:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "completed"
+                            stage_record.completed_at = datetime.utcnow()
+                            stage_record.message = "Полный ИИ-анализ лиц завершён: YuNet + SFace + Vision."
             db.commit()
         return changed
+
+    def _sync_face_stage_graph(self, file_ids) -> None:
+        """Refresh Kùzu PersonNode/APPEARS_IN links and Qdrant people payload after stage 8."""
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        if not ids:
+            return
+        people_by_file = {media_id: [] for media_id in ids}
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(FaceRegion.file_id, FaceProfile.id, FaceProfile.name)
+                .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
+                .where(
+                    FaceRegion.file_id.in_(ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.profile_id.is_not(None),
+                    FaceProfile.name != "",
+                )
+                .distinct()
+                .order_by(FaceProfile.id)
+            ).all()
+            for media_id, profile_id, name in rows:
+                people_by_file.setdefault(int(media_id), []).append({
+                    "id": str(profile_id),
+                    "name": str(name or ""),
+                })
+
+        for media_id, people in people_by_file.items():
+            try:
+                # people=[] intentionally removes stale person edges from files
+                # where Vision rejected all detections.
+                self.graph.add_multimodal_context(str(media_id), people=people)
+            except Exception:
+                logger.warning(
+                    "Kùzu face/person graph synchronization failed for media_id=%s",
+                    media_id,
+                    exc_info=True,
+                )
+            try:
+                self.vectors.update_payload(media_id, {
+                    "people": people,
+                    "people_names": [item["name"] for item in people],
+                })
+            except Exception:
+                logger.warning(
+                    "Qdrant people payload synchronization failed for media_id=%s",
+                    media_id,
+                    exc_info=True,
+                )
 
     @staticmethod
     def _mark_face_stage_failed(file_ids, error_by_file=None) -> int:
@@ -147,6 +208,17 @@ class Processor(ProcessingPipelineMixin):
                     media.progress = 88
                     media.error = message
                     media.analysis_error = message
+                    latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+                    if latest_job_id:
+                        stage_record = db.scalar(select(ProcessingStageRecord).where(
+                            ProcessingStageRecord.job_id == latest_job_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ))
+                        if stage_record:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "failed"
+                            stage_record.completed_at = datetime.utcnow()
+                            stage_record.message = message[:2000]
                     changed += 1
             db.commit()
         return changed
@@ -471,6 +543,7 @@ class Processor(ProcessingPipelineMixin):
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
                         face_worker.wake()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        face_runtime_status = face_worker.status()
                         error_ids = [
                             int(value) for value in face_progress.get("error_file_ids", [])
                             if str(value).isdigit()
@@ -482,7 +555,11 @@ class Processor(ProcessingPipelineMixin):
                             )
                             stage8_errors_total += len(error_ids)
 
-                        if face_progress["pending"] or face_progress["processing"]:
+                        if (
+                            face_progress["pending"]
+                            or face_progress["processing"]
+                            or face_runtime_status.get("stage8_active")
+                        ):
                             stage8_pending = {
                                 "catalog_id": grouping_scope,
                                 "total": face_progress["total"],
@@ -496,6 +573,7 @@ class Processor(ProcessingPipelineMixin):
 
                         successful_ids = sorted(set(face_file_ids) - set(error_ids))
                         self._mark_face_stage_completed(successful_ids)
+                        self._sync_face_stage_graph(successful_ids)
 
                     if stage8_pending:
                         self.current = {
@@ -506,7 +584,7 @@ class Processor(ProcessingPipelineMixin):
                                 (stage8_pending["completed"] + stage8_pending["errors"])
                                 * 100 / max(1, stage8_pending["total"])
                             ),
-                            "stage_label": "Этап 8/8 · YuNet/SFace: обнаружение и векторизация лиц",
+                            "stage_label": "Этап 8/8 · YuNet + SFace + Vision: кластеризация и проверка лиц",
                             "catalog_id": stage8_pending["catalog_id"],
                             "face_pending": stage8_pending["pending"],
                             "face_processing": stage8_pending["processing"],
@@ -516,15 +594,18 @@ class Processor(ProcessingPipelineMixin):
                         await asyncio.sleep(1.0)
                         continue
 
-                # One catalog-level LLM request, only after graph + stage 8 + text embeddings.
+                # Vector-cluster AI group generation runs here, after stage 6 and before stage 7.
+                # Stage 6 has completed for the whole catalog when the phase barrier
+                # moves to stage 7. Create/assign AI groups here, before any stage-7
+                # file writes the final group/person/event links into Kùzu.
                 run_grouping_batch = (
-                    stage_barrier is None
+                    (stage_barrier is None or stage_target == 7)
                     and (
                         force_grouping
                         or (bool(settings.auto_create_groups) and self._last_archive_grouping_gate != gate_key)
                     )
                 )
-                if stage_barrier is not None:
+                if stage_barrier is not None and stage_target < 7:
                     self._last_archive_grouping_gate = None
 
                 if run_grouping_batch:
@@ -534,11 +615,11 @@ class Processor(ProcessingPipelineMixin):
                     if not allowed and settings.pause_heavy_on_pressure:
                         self.current = {
                             "stage": "waiting_for_resources",
-                            "stage_index": 8,
+                            "stage_index": 7,
                             "stage_total": 8,
                             "progress": 0,
                             "resources": resource_state,
-                            "stage_label": "Ожидание ресурсов перед финальной генерацией AI-групп",
+                            "stage_label": "Ожидание ресурсов перед векторной ИИ-группировкой",
                             "catalog_id": active_catalog_id,
                         }
                         await asyncio.sleep(wait_seconds)
@@ -562,14 +643,13 @@ class Processor(ProcessingPipelineMixin):
                             force_scope = bool(state and state.force_requested)
                         self.current = {
                             "stage": "archive_grouping_batch",
-                            "stage_index": 8,
+                            "stage_index": 7,
                             "stage_total": 8,
                             "progress": 0,
-                            "stage_label": f"Финальная пакетная генерация групп · {grouping_label}",
+                            "stage_label": f"ИИ-группировка по эмбеддингам перед графом · {grouping_label}",
                             "catalog_id": grouping_scope,
                         }
-                        grouping_result = await self._create_ai_groups(
-                            file_name=f"AI-группировка · {grouping_label}",
+                        grouping_result = await self._create_ai_groups_from_vectors(
                             catalog_id=grouping_scope,
                             force=force_scope,
                         )
@@ -598,7 +678,7 @@ class Processor(ProcessingPipelineMixin):
                             )
 
                     self._last_archive_grouping_gate = gate_key
-                    logger.info("Final catalog AI grouping completed: %s", batch_results)
+                    logger.info("Pre-graph vector-cluster AI grouping completed: %s", batch_results)
 
                 if stage_barrier is None:
                     self.current = {

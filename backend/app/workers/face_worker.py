@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import shutil
@@ -12,11 +13,11 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from sqlalchemy import func, select
+from sqlalchemy import func, select, or_, and_
 
 from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
-from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile
+from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
@@ -41,6 +42,18 @@ def _profile_count(db, profile_id: int) -> tuple[int, int]:
         .where(FaceRegion.profile_id == profile_id, FaceRegion.status == "clustered")
     ).one()
     return int(row[0] or 0), int(row[1] or 0)
+
+
+def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
+    """Decode and normalize a persisted FaceProfile centroid for cosine matching."""
+    vector = feature_from_blob(profile.centroid)
+    if vector is None:
+        return None
+    values = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if values.size == 0:
+        return None
+    norm = float(np.linalg.norm(values))
+    return (values / norm).astype(np.float32) if norm > 1e-12 else None
 
 
 def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
@@ -118,6 +131,9 @@ class FaceWorker:
         self.last_error = ""
         self._stop = False
         self._mutation_lock = threading.RLock()
+        self.ai = None
+        self._vision_reviewed_regions: set[int] = set()
+        self._vision_reviewed_pairs: set[tuple[int, int]] = set()
 
     def start(self, loop=None):
         if loop is not None:
@@ -172,16 +188,105 @@ class FaceWorker:
                     select(FaceRegion.status, func.count(FaceRegion.id)).group_by(FaceRegion.status)
                 ).all()
             }
+            latest_face_jobs = (
+                select(
+                    Job.file_id.label("file_id"),
+                    func.max(Job.id).label("job_id"),
+                )
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            latest_completed_stage8_files = (
+                select(ProcessingStageRecord.file_id)
+                .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .join(
+                    latest_face_jobs,
+                    and_(
+                        latest_face_jobs.c.job_id == Job.id,
+                        latest_face_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status == "completed",
+                )
+            )
+            stage8_scan_counts = {
+                str(state): int(count)
+                for state, count in db.execute(
+                    select(FaceScanJob.status, func.count(FaceScanJob.id))
+                    .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+                    .where(
+                        or_(
+                            MediaFile.stage == "face_detection",
+                            FaceScanJob.file_id.in_(latest_completed_stage8_files),
+                        )
+                    )
+                    .group_by(FaceScanJob.status)
+                ).all()
+            }
+            stage8_region_errors = int(db.scalar(
+                select(func.count(FaceRegion.id))
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "error",
+                    MediaFile.stage == "face_detection",
+                )
+            ) or 0)
         models = face_models_status()
         pending_scan = scan_counts.get("pending", 0) + scan_counts.get("processing", 0)
         pending_vector = region_counts.get("detected", 0)
+        with SessionLocal() as db:
+            stage8_vector_pending = int(db.scalar(
+                select(func.count(FaceRegion.id))
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "detected",
+                    MediaFile.stage == "face_detection",
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            ) or 0)
+            stage8_unqueued = int(db.scalar(
+                select(func.count(MediaFile.id))
+                .where(
+                    MediaFile.stage == "face_detection",
+                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                    ~MediaFile.id.in_(select(FaceScanJob.file_id)),
+                )
+            ) or 0)
+        stage8_pending_scan = stage8_scan_counts.get("pending", 0) + stage8_scan_counts.get("processing", 0)
+        stage8_active = bool(
+            self.current
+            or stage8_pending_scan
+            or stage8_vector_pending
+        )
+        stage8_failed = bool(stage8_scan_counts.get("error", 0) or stage8_region_errors)
+        stage8_complete = bool(
+            stage8_scan_counts.get("completed", 0)
+            and not stage8_active
+            and not stage8_unqueued
+            and not stage8_failed
+        )
+        stage8_state = (
+            "processing" if stage8_active else
+            "completed" if stage8_complete else
+            "failed" if stage8_failed else
+            "pending"
+        )
         return {
             "running": self.running,
             "paused": self.paused,
             "current": self.current,
             "last_error": self.last_error,
             "stage": "8",
-            "stage_label": "Векторизация и группировка лиц (SFace)",
+            "stage_label": "Полный ИИ-анализ и группировка лиц · YuNet + SFace + Vision",
+            "stage8_state": stage8_state,
+            "stage8_active": stage8_active,
+            "stage8_unqueued": stage8_unqueued,
+            "stage8_vector_pending": stage8_vector_pending,
             "scan": scan_counts,
             "regions": region_counts,
             "pending_scan": pending_scan,
@@ -202,6 +307,7 @@ class FaceWorker:
         if not ids:
             return 0
         queued = 0
+        work_pending = 0
         for offset in range(0, len(ids), 500):
             batch = ids[offset:offset + 500]
             media_rows = db.scalars(
@@ -225,27 +331,126 @@ class FaceWorker:
                     FaceRegion.status == "detected",
                 ).distinct()
             ).all())
+            latest_job_rows = db.execute(
+                select(Job.file_id, func.max(Job.id))
+                .where(Job.file_id.in_(batch_media_ids))
+                .group_by(Job.file_id)
+            ).all()
+            latest_job_id_by_media = {
+                int(file_id): int(job_id) for file_id, job_id in latest_job_rows if job_id
+            }
+            stage_records_by_job = {}
+            if latest_job_id_by_media:
+                stage_records_by_job = {
+                    int(record.job_id): record
+                    for record in db.scalars(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id.in_(list(latest_job_id_by_media.values())),
+                        ProcessingStageRecord.stage_index == 8,
+                    )).all()
+                }
+
+            legacy_media_ids = []
             for media in media_rows:
-                job = existing_jobs.get(int(media.id))
+                media_id = int(media.id)
+                scan_job = existing_jobs.get(media_id)
+                latest_job_id = latest_job_id_by_media.get(media_id)
+                stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
+                if (
+                    scan_job is not None
+                    and scan_job.status == "completed"
+                    and (stage_record is None or stage_record.status != "completed")
+                ):
+                    legacy_media_ids.append(media_id)
+
+            # Migrate legacy completed detections in one query per batch, not
+            # one query per file. Manual/verified profiles remain untouched.
+            affected_profile_ids = set()
+            if legacy_media_ids:
+                automatic_profiles = select(FaceProfile.id).where(
+                    FaceProfile.manual_name.is_(False)
+                )
+                legacy_regions = db.scalars(select(FaceRegion).where(
+                    FaceRegion.file_id.in_(legacy_media_ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.is_verified.is_(False),
+                    or_(
+                        FaceRegion.profile_id.in_(automatic_profiles),
+                        FaceRegion.profile_id.is_(None),
+                    ),
+                )).all()
+                for region in legacy_regions:
+                    if region.profile_id:
+                        affected_profile_ids.add(int(region.profile_id))
+                    region.profile_id = None
+                    region.status = "detected"
+                    region.is_single = True
+                    region.error = ""
+                for profile_id in affected_profile_ids:
+                    profile = db.get(FaceProfile, profile_id)
+                    if profile is None or profile.manual_name:
+                        continue
+                    remaining = db.scalar(select(FaceRegion.id).where(
+                        FaceRegion.profile_id == profile_id,
+                        FaceRegion.status == "clustered",
+                    ).limit(1))
+                    if remaining is None:
+                        db.delete(profile)
+                    else:
+                        recompute_profile_centroid(db, profile)
+
+            for media in media_rows:
+                media_id = int(media.id)
+                job = existing_jobs.get(media_id)
+                latest_job_id = latest_job_id_by_media.get(media_id)
+                stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
+                stage8_not_completed = (
+                    stage_record is None or stage_record.status != "completed"
+                )
+
                 if job is None:
-                    db.add(FaceScanJob(file_id=media.id, status="pending", attempts=0, error=""))
+                    # No scan journal exists: a real YuNet pass is required.
+                    job = FaceScanJob(file_id=media.id, status="pending", attempts=0, error="")
+                    db.add(job)
                     queued += 1
-                    needs_stage8 = True
-                elif job.status == "cancelled":
+                elif job.status == "cancelled" or (
+                    job.status == "error" and stage8_not_completed
+                ):
                     job.status = "pending"
                     job.attempts = 0
                     job.error = ""
                     job.updated_at = datetime.utcnow()
                     queued += 1
-                    needs_stage8 = True
-                else:
-                    needs_stage8 = job.status in {"pending", "processing"} or int(media.id) in unvectorized_ids
+
+                needs_stage8 = (
+                    stage8_not_completed
+                    or job.status in {"pending", "processing"}
+                    or media_id in unvectorized_ids
+                )
                 if needs_stage8:
+                    work_pending += 1
                     media.status = "processing"
                     media.stage = "face_detection"
                     media.progress = max(88, int(media.progress or 0))
+                    if latest_job_id:
+                        if stage_record is None:
+                            new_record = ProcessingStageRecord(
+                                job_id=latest_job_id,
+                                file_id=media.id,
+                                stage_index=8,
+                                stage_key="face_ai",
+                                status="pending",
+                                message="Ожидает полного анализа и группировки лиц.",
+                            )
+                            db.add(new_record)
+                            stage_records_by_job[latest_job_id] = new_record
+                        else:
+                            stage_record.stage_key = "face_ai"
+                            stage_record.status = "pending"
+                            stage_record.started_at = None
+                            stage_record.completed_at = None
+                            stage_record.message = "Повторный запуск полного анализа лиц после этапа 7."
         db.commit()
-        if queued:
+        if work_pending:
             self.wake()
         return queued
 
@@ -335,6 +540,26 @@ class FaceWorker:
                 job.attempts = 0
                 job.error = ""
                 job.updated_at = datetime.utcnow()
+            media.status = "processing"
+            media.stage = "face_detection"
+            media.progress = max(88, int(media.progress or 0))
+            latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            if latest_job_id:
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record is None:
+                    db.add(ProcessingStageRecord(
+                        job_id=latest_job_id, file_id=media.id, stage_index=8,
+                        stage_key="face_ai", status="pending",
+                        message="Ручной повторный запуск полного анализа лиц.",
+                    ))
+                else:
+                    stage_record.status = "pending"
+                    stage_record.started_at = None
+                    stage_record.completed_at = None
+                    stage_record.message = "Ручной повторный запуск полного анализа лиц."
             queued += 1
         db.commit()
         self.wake()
@@ -378,7 +603,23 @@ class FaceWorker:
                         "batch_size": len(pending),
                     }
                     try:
-                        await asyncio.to_thread(self._vectorize_and_cluster, [row["id"] for row in pending])
+                        region_ids = [row["id"] for row in pending]
+                        await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
+                        if self.ai is not None and settings.vision_model:
+                            self.current = {
+                                "kind": "vision_review",
+                                "stage": "8/8 · Vision: проверка качества и спорных кластеров",
+                                "processed_in_batch": len(region_ids),
+                                "batch_size": len(region_ids),
+                            }
+                            try:
+                                await self._review_faces_with_vision(region_ids)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                # Vision is a verifier, not a single point of failure:
+                                # the already persisted SFace result remains usable.
+                                logger.exception("Stage-8 Vision review failed; keeping SFace clusters")
                         self.last_error = ""
                     except asyncio.CancelledError:
                         raise
@@ -398,7 +639,16 @@ class FaceWorker:
     def _take_next_scan(self):
         with SessionLocal() as db:
             job = db.scalar(
-                select(FaceScanJob).where(FaceScanJob.status == "pending").order_by(FaceScanJob.id).limit(1)
+                select(FaceScanJob)
+            .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
+            .where(
+                FaceScanJob.status == "pending",
+                MediaFile.stage == "face_detection",
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            )
+            .order_by(FaceScanJob.id)
+            .limit(1)
             )
             if not job:
                 return None
@@ -413,6 +663,17 @@ class FaceWorker:
                 db.commit()
                 return None
             result = {"job_id": job.id, "file_id": media.id, "path": media.path, "media_type": media.media_type, "name": media.name, "duration": float(media.duration or 0)}
+            latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            if latest_job_id:
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record:
+                    stage_record.status = "processing"
+                    stage_record.started_at = datetime.utcnow()
+                    stage_record.completed_at = None
+                    stage_record.message = "YuNet: обнаружение и SFace: векторизация/группировка."
             db.commit()
             return result
 
@@ -484,9 +745,41 @@ class FaceWorker:
 
     def _pending_regions(self):
         with SessionLocal() as db:
+            # Stage 3 may persist raw YuNet detections, but stage 8 must not
+            # vectorize them until the file has completed the graph stage.
             rows = db.scalars(
-                select(FaceRegion).where(FaceRegion.status == "detected").order_by(FaceRegion.id).limit(BATCH_SIZE)
+                select(FaceRegion)
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "detected",
+                    MediaFile.stage == "face_detection",
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+                .order_by(FaceRegion.id)
+                .limit(BATCH_SIZE)
             ).all()
+            # Existing YuNet detections may be ready for SFace even though their
+            # FaceScanJob is already completed. Mark their durable stage record
+            # as processing before releasing the DB session.
+            for media_id in {int(row.file_id) for row in rows}:
+                latest_job_id = db.scalar(
+                    select(func.max(Job.id)).where(Job.file_id == media_id)
+                )
+                if not latest_job_id:
+                    continue
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record:
+                    stage_record.stage_key = "face_ai"
+                    stage_record.status = "processing"
+                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                    stage_record.completed_at = None
+                    stage_record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
+            if rows:
+                db.commit()
             return [{"id": row.id} for row in rows]
 
     def _vectorize_and_cluster(self, region_ids: list[int]):
@@ -603,6 +896,380 @@ class FaceWorker:
                 if profile:
                     recompute_profile_centroid(db, profile)
             db.commit()
+
+    async def _review_faces_with_vision(self, region_ids: list[int]) -> None:
+        """Validate real-face crops and reconcile only borderline automatic profile pairs."""
+        if self.ai is None or not settings.vision_model:
+            return
+
+        ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        if not ids:
+            return
+
+        with SessionLocal() as db:
+            changed_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceRegion.profile_id).where(
+                        FaceRegion.id.in_(ids),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.profile_id.is_not(None),
+                    ).distinct()
+                ).all()
+            }
+            if not changed_profile_ids:
+                return
+
+            changed_profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.id.in_(changed_profile_ids),
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                )
+            ).all()
+            all_profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                ).order_by(FaceProfile.id)
+            ).all()
+            profiles_by_id = {int(profile.id): profile for profile in all_profiles}
+            changed_profiles = [
+                profile for profile in changed_profiles
+                if int(profile.id) in profiles_by_id
+            ]
+
+            # Review only crops produced/vectorized in this worker batch. Do not
+            # materialize every FaceRegion in a 100k-media archive just to choose samples.
+            sample_rows = db.scalars(
+                select(FaceRegion).where(
+                    FaceRegion.id.in_(ids),
+                    FaceRegion.profile_id.in_(list(profiles_by_id)),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.aligned_path.is_not(None),
+                    FaceRegion.is_verified.is_(False),
+                ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+            ).all() if profiles_by_id else []
+            samples_by_profile: dict[int, list[dict]] = {}
+            for region in sample_rows:
+                profile_id = int(region.profile_id)
+                samples = samples_by_profile.setdefault(profile_id, [])
+                if len(samples) >= 2:
+                    continue
+                samples.append({
+                    "id": int(region.id),
+                    "file_id": int(region.file_id),
+                    "path": str(region.aligned_path or ""),
+                    "thumbnail": str(region.thumbnail_path or ""),
+                })
+
+            centroids = {}
+            for profile in all_profiles:
+                vector = _normalized_centroid(profile)
+                if vector is not None:
+                    centroids[int(profile.id)] = vector
+
+        data_root = resolve_data_path(settings.data_dir)
+
+        def encode_sample(sample):
+            for value in (sample.get("path"), sample.get("thumbnail")):
+                if not value:
+                    continue
+                try:
+                    path = (data_root / Path(value)).resolve()
+                    if path.is_file():
+                        return base64.b64encode(path.read_bytes()).decode("ascii")
+                except (OSError, ValueError):
+                    continue
+            return ""
+
+        # First reject obvious non-human detections (statues, posters, drawings,
+        # and crops without a usable face). Four provisional people fit one prompt.
+        quality_candidates = []
+        for profile in changed_profiles:
+            profile_id = int(profile.id)
+            for sample in samples_by_profile.get(profile_id, [])[:2]:
+                if sample["id"] in self._vision_reviewed_regions:
+                    continue
+                encoded = encode_sample(sample)
+                if encoded:
+                    quality_candidates.append((profile_id, sample, encoded))
+        quality_candidates = quality_candidates[:8]
+
+        invalid_region_ids: set[int] = set()
+        if quality_candidates:
+            quality_images = [item[2] for item in quality_candidates]
+            quality_prompt = (
+                "Проверь отдельные кропы автоматического детектора лиц. Каждый кадр может "
+                "быть настоящим человеческим лицом, статуей, портретом на плакате/экране, "
+                "рисунком, частью предмета или размытым пятном. Не устанавливай личность и "
+                "не делай выводов о чувствительных признаках. Для каждого индекса верни, "
+                "видно ли на изображении настоящее лицо живого человека и достаточно ли "
+                "чётко оно различимо. Верни только JSON вида "
+                '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}. '
+                "Используй confidence от 0 до 1. Не исключай реального человека только "
+                "из-за очков, поворота головы, освещения или необычного ракурса."
+            )
+            quality_raw = await self.ai.generate(
+                quality_prompt,
+                settings.vision_model,
+                images=quality_images,
+                thinking_role="vision",
+                thinking_override=False,
+                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
+                response_format="json",
+                stream_context={
+                    "media_id": "faces:quality-review",
+                    "file_name": "Проверка качества обнаруженных лиц",
+                    "is_final": True,
+                },
+            )
+            try:
+                quality_result = self.ai.parse_json(quality_raw, strict=True)
+            except Exception:
+                quality_result = None
+                logger.warning("Vision quality response is not valid JSON", exc_info=True)
+            if isinstance(quality_result, dict) and isinstance(quality_result.get("items"), list):
+                for item in quality_result["items"]:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        index = int(item.get("index"))
+                        confidence = float(item.get("confidence") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= index < len(quality_candidates):
+                        sample_id = int(quality_candidates[index][1]["id"])
+                        self._vision_reviewed_regions.add(sample_id)
+                        if item.get("valid_human_face") is False and confidence >= 0.85:
+                            invalid_region_ids.add(sample_id)
+            else:
+                logger.warning("Vision quality response did not contain an items array")
+
+        if invalid_region_ids:
+            with self._mutation_lock, SessionLocal() as db:
+                invalid_rows = db.scalars(
+                    select(FaceRegion).where(
+                        FaceRegion.id.in_(sorted(invalid_region_ids)),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.is_verified.is_(False),
+                    )
+                ).all()
+                affected_profiles = set()
+                for region in invalid_rows:
+                    if region.profile_id:
+                        affected_profiles.add(int(region.profile_id))
+                    duplicate = db.scalar(select(IgnoredFace.id).where(
+                        IgnoredFace.file_id == region.file_id,
+                        IgnoredFace.frame_time == region.frame_time,
+                        IgnoredFace.x == region.x,
+                        IgnoredFace.y == region.y,
+                        IgnoredFace.width == region.width,
+                        IgnoredFace.height == region.height,
+                    ).limit(1))
+                    if duplicate is None:
+                        db.add(IgnoredFace(
+                            file_id=region.file_id,
+                            frame_time=region.frame_time,
+                            x=region.x,
+                            y=region.y,
+                            width=region.width,
+                            height=region.height,
+                        ))
+                    region.profile_id = None
+                    region.status = "ignored"
+                    region.error = "Vision: исключено как не являющееся реальным лицом человека."
+                for profile_id in affected_profiles:
+                    profile = db.get(FaceProfile, profile_id)
+                    if profile and not profile.manual_name:
+                        recompute_profile_centroid(db, profile)
+                        remaining = db.scalar(select(FaceRegion.id).where(
+                            FaceRegion.profile_id == profile_id,
+                            FaceRegion.status == "clustered",
+                        ).limit(1))
+                        if remaining is None:
+                            db.delete(profile)
+                db.commit()
+
+        # Compare only the few closest automatic profile centroids near the SFace
+        # decision boundary. Strong matches were already merged mathematically.
+        with SessionLocal() as db:
+            profiles = db.scalars(
+                select(FaceProfile).where(
+                    FaceProfile.manual_name.is_(False),
+                    FaceProfile.centroid.is_not(None),
+                ).order_by(FaceProfile.id)
+            ).all()
+            current_centroids = {
+                int(profile.id): _normalized_centroid(profile)
+                for profile in profiles
+            }
+            current_centroids = {
+                profile_id: vector for profile_id, vector in current_centroids.items()
+                if vector is not None
+            }
+
+        candidate_pairs = []
+        lower_bound = max(0.18, AUTOMATIC_PROFILE_THRESHOLD - 0.16)
+        for profile_id in changed_profile_ids:
+            left = current_centroids.get(profile_id)
+            if left is None:
+                continue
+            for other_id, right in current_centroids.items():
+                if other_id == profile_id:
+                    continue
+                pair = tuple(sorted((profile_id, other_id)))
+                if pair in self._vision_reviewed_pairs:
+                    continue
+                score = float(np.dot(left, right))
+                if lower_bound <= score < AUTOMATIC_PROFILE_THRESHOLD + 0.08:
+                    candidate_pairs.append((score, pair))
+        candidate_pairs.sort(key=lambda item: item[0], reverse=True)
+
+        reviewed_now = 0
+        for score, pair in candidate_pairs:
+            if pair in self._vision_reviewed_pairs:
+                continue
+            if reviewed_now >= 3:
+                break
+            reviewed_now += 1
+            left_id, right_id = pair
+            with SessionLocal() as db:
+                left_profile = db.get(FaceProfile, left_id)
+                right_profile = db.get(FaceProfile, right_id)
+                if (
+                    not left_profile or not right_profile
+                    or left_profile.manual_name or right_profile.manual_name
+                ):
+                    self._vision_reviewed_pairs.add(pair)
+                    continue
+                rows = db.scalars(
+                    select(FaceRegion).where(
+                        FaceRegion.profile_id.in_([left_id, right_id]),
+                        FaceRegion.status == "clustered",
+                        FaceRegion.aligned_path.is_not(None),
+                        FaceRegion.is_verified.is_(False),
+                    ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+                    .limit(8)
+                ).all()
+                left_samples = [row for row in rows if int(row.profile_id or 0) == left_id][:2]
+                right_samples = [row for row in rows if int(row.profile_id or 0) == right_id][:2]
+                sample_objects = left_samples + right_samples
+                encoded_pair = []
+                for region in sample_objects:
+                    sample = {"path": region.aligned_path, "thumbnail": region.thumbnail_path}
+                    encoded_pair.append((int(region.id), encode_sample(sample)))
+            encoded_pair = [(region_id, encoded) for region_id, encoded in encoded_pair if encoded]
+            if len(encoded_pair) < 2:
+                self._vision_reviewed_pairs.add(pair)
+                continue
+
+            pair_prompt = (
+                "Сравни две предварительные группы лиц. Первые изображения принадлежат "
+                "профилю A, следующие — профилю B. Это может быть один и тот же человек "
+                "в очках, при другом освещении, повороте головы или с разницей в ракурсе. "
+                "Объединяй только при уверенном визуальном совпадении. Не считай одинаковые "
+                "плакаты, статуи или рисунки одним человеком. Верни только JSON: "
+                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true]}. '
+                "valid_human_face содержит один boolean для каждого переданного изображения."
+            )
+            pair_raw = await self.ai.generate(
+                pair_prompt,
+                settings.vision_model,
+                images=[item[1] for item in encoded_pair],
+                thinking_role="vision",
+                thinking_override=False,
+                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
+                response_format="json",
+                stream_context={
+                    "media_id": f"faces:compare:{left_id}:{right_id}",
+                    "file_name": f"Vision-сравнение профилей {left_id} и {right_id}",
+                    "is_final": True,
+                },
+            )
+            try:
+                pair_result = self.ai.parse_json(pair_raw, strict=True)
+            except Exception:
+                self._vision_reviewed_pairs.add(pair)
+                logger.warning("Vision face-pair response is not valid JSON for %s", pair, exc_info=True)
+                continue
+            if not isinstance(pair_result, dict):
+                self._vision_reviewed_pairs.add(pair)
+                continue
+            try:
+                confidence = float(pair_result.get("confidence") or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            valid_values = pair_result.get("valid_human_face")
+            pair_invalid_ids = set()
+            if isinstance(valid_values, list):
+                for index, valid in enumerate(valid_values[:len(encoded_pair)]):
+                    if valid is False:
+                        pair_invalid_ids.add(encoded_pair[index][0])
+
+            self._vision_reviewed_pairs.add(pair)
+            with self._mutation_lock, SessionLocal() as db:
+                left_profile = db.get(FaceProfile, left_id)
+                right_profile = db.get(FaceProfile, right_id)
+                if (
+                    not left_profile or not right_profile
+                    or left_profile.manual_name or right_profile.manual_name
+                ):
+                    continue
+                for region_id in pair_invalid_ids:
+                    region = db.get(FaceRegion, region_id)
+                    if region and not region.is_verified and region.status == "clustered":
+                        if region.profile_id:
+                            affected_id = int(region.profile_id)
+                            affected = db.get(FaceProfile, affected_id)
+                            if affected and not affected.manual_name:
+                                recompute_profile_centroid(db, affected)
+                        db.add(IgnoredFace(
+                            file_id=region.file_id,
+                            frame_time=region.frame_time,
+                            x=region.x,
+                            y=region.y,
+                            width=region.width,
+                            height=region.height,
+                        ))
+                        region.profile_id = None
+                        region.status = "ignored"
+                        region.error = "Vision: исключено как ложное обнаружение."
+                if pair_result.get("same_person") is True and confidence >= 0.78:
+                    # Preserve the larger centroid as the target; both profiles must
+                    # be automatic so a user's manually named identity is immutable.
+                    left_count = db.scalar(select(func.count(FaceRegion.id)).where(
+                        FaceRegion.profile_id == left_id,
+                        FaceRegion.status == "clustered",
+                    )) or 0
+                    right_count = db.scalar(select(func.count(FaceRegion.id)).where(
+                        FaceRegion.profile_id == right_id,
+                        FaceRegion.status == "clustered",
+                    )) or 0
+                    target_id, source_id = (
+                        (left_id, right_id) if left_count >= right_count else (right_id, left_id)
+                    )
+                    source = db.get(FaceProfile, source_id)
+                    target = db.get(FaceProfile, target_id)
+                    if source and target and not source.manual_name and not target.manual_name:
+                        db.query(FaceRegion).filter(
+                            FaceRegion.profile_id == source_id,
+                            FaceRegion.status == "clustered",
+                        ).update(
+                            {"profile_id": target_id, "is_verified": False, "is_single": False},
+                            synchronize_session=False,
+                        )
+                        recompute_profile_centroid(db, target)
+                        db.delete(source)
+                        logger.info(
+                            "Vision merged automatic face profiles %s -> %s (similarity=%.3f confidence=%.2f)",
+                            source_id, target_id, score, confidence,
+                        )
+                else:
+                    for profile_id in pair:
+                        profile = db.get(FaceProfile, profile_id)
+                        if profile and not profile.manual_name:
+                            recompute_profile_centroid(db, profile)
+                db.commit()
 
     def recompute_and_reevaluate(self, profile_ids: list[int] | None = None) -> int:
         with self._mutation_lock:

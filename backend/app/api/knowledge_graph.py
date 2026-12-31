@@ -117,7 +117,9 @@ def graph_network(
         select(MediaFile)
         .where(
             or_(*path_filters),
-            MediaFile.status == "completed",
+            # Stage 7 is durable before the independent stage-8 face queue
+            # marks image/video media fully completed.
+            or_(MediaFile.status == "completed", MediaFile.stage == "face_detection"),
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
             MediaFile.is_adult.is_(False),
@@ -351,7 +353,7 @@ def graph_network(
                 batch_size=180,
             )
             vector_pairs: dict[tuple[int, int], float] = {}
-            vector_threshold = {2: 0.84, 3: 0.78, 4: 0.72}.get(depth, 0.78)
+            vector_threshold = 0.72
             for point in vector_points:
                 try:
                     point_id = int(point.id)
@@ -360,17 +362,20 @@ def graph_network(
                         vector = next(iter(vector.values()), None)
                     if point_id not in media_id_set or not isinstance(vector, (list, tuple)) or not vector:
                         continue
-                    nearest = processor.vectors.search(list(vector), limit=14)
+                    nearest = processor.vectors.search(list(vector), limit=4)
                 except Exception:
                     continue
+                point_matches = []
                 for match in nearest or []:
                     try:
                         match_id = int(match.id)
                         score = float(match.score or 0.0)
                     except (AttributeError, TypeError, ValueError):
                         continue
-                    if match_id not in media_id_set or match_id == point_id or score < vector_threshold:
+                    if match_id not in media_id_set or match_id == point_id or score <= vector_threshold:
                         continue
+                    point_matches.append((match_id, score))
+                for match_id, score in sorted(point_matches, key=lambda item: item[1], reverse=True)[:3]:
                     pair = (point_id, match_id) if point_id < match_id else (match_id, point_id)
                     vector_pairs[pair] = max(vector_pairs.get(pair, 0.0), score)
 
@@ -385,6 +390,26 @@ def graph_network(
                 )
         except Exception:
             # Missing/offline Qdrant must not break the Kùzu-backed graph.
+            pass
+
+        # Prefer the persisted Kùzu relation as well as the live Qdrant fallback.
+        # This makes the graph API expose the same SIMILAR_TO edges written by stage 7.
+        try:
+            for left, right, score in _graph().similar_media_links(
+                media_ids,
+                limit=min(5000, limit * 3),
+            ):
+                try:
+                    left_id, right_id = int(left), int(right)
+                except (TypeError, ValueError):
+                    continue
+                if left_id in media_id_set and right_id in media_id_set and score > 0.72:
+                    put_link(
+                        f"media:{left_id}", f"media:{right_id}", "similar",
+                        min(1.0, max(0.0, score)), "Kùzu SIMILAR_TO",
+                    )
+        except Exception:
+            # An unavailable Kùzu similarity relation must not hide base graph data.
             pass
 
     node_values = list(nodes.values())

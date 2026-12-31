@@ -413,11 +413,13 @@ class GraphStore:
         self._lock = threading.RLock()
 
     def _execute(self, query, parameters=None):
-        if not self.conn:
-            raise RuntimeError("Kùzu is not connected")
-        if parameters is None:
-            return self.conn.execute(query)
-        return self.conn.execute(query, parameters=parameters)
+        """Serialize every Kùzu read/write on the shared connection."""
+        with _GRAPH_WRITE_LOCK, self._lock:
+            if not self.conn:
+                raise RuntimeError("Kùzu is not connected")
+            if parameters is None:
+                return self.conn.execute(query)
+            return self.conn.execute(query, parameters=parameters)
 
     def _scalar(self, query, parameters=None, default=0):
         result = self._execute(query, parameters)
@@ -561,6 +563,7 @@ class GraphStore:
                     "CREATE NODE TABLE IF NOT EXISTS AICluster(id STRING, name STRING, summary STRING, level INT64, parent_id STRING, catalog_path STRING, PRIMARY KEY(id))",
                     "CREATE REL TABLE IF NOT EXISTS CONTAINS_CLUSTER(FROM AICluster TO AICluster)",
                     "CREATE REL TABLE IF NOT EXISTS CONTAINS_MEDIA(FROM AICluster TO Media)",
+                    "CREATE REL TABLE IF NOT EXISTS SIMILAR_TO(FROM Media TO Media, score DOUBLE)",
                 ]
                 for statement in statements:
                     self._execute(statement)
@@ -688,6 +691,58 @@ class GraphStore:
                     **dict(audio_fields),
                 )
 
+
+    @_serialized_graph_write
+    def replace_similar_links(self, media_id, neighbors):
+        """Replace one media node's directed top-k cosine edges atomically."""
+        if not self.conn:
+            raise RuntimeError("Kùzu is not connected")
+        source = str(media_id)
+        clean = []
+        seen = set()
+        for item in neighbors or []:
+            try:
+                target = str(item[0])
+                score = float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not target or target == source or target in seen or not (0.0 <= score <= 1.0):
+                continue
+            seen.add(target)
+            clean.append((target, score))
+        with self.transaction():
+            self._execute(
+                "MATCH (m:Media {id:$id})-[r:SIMILAR_TO]->() DELETE r",
+                {"id": source},
+            )
+            for target, score in clean[:3]:
+                self._execute("MERGE (m:Media {id:$id})", {"id": source})
+                self._execute("MERGE (n:Media {id:$id})", {"id": target})
+                self._execute(
+                    "MATCH (m:Media {id:$source}), (n:Media {id:$target}) "
+                    "MERGE (m)-[r:SIMILAR_TO]->(n) SET r.score=$score",
+                    {"source": source, "target": target, "score": score},
+                )
+        return len(clean[:3])
+
+    def similar_media_links(self, media_ids, limit=1800):
+        """Read persisted Kùzu similarity edges for the currently visible media set."""
+        ids = sorted({str(value) for value in (media_ids or []) if str(value or "").strip()})
+        if not self.conn or len(ids) < 2:
+            return []
+        rows = []
+        with _GRAPH_WRITE_LOCK, self._lock:
+            result = self._execute(
+                "MATCH (a:Media)-[r:SIMILAR_TO]->(b:Media) "
+                "WHERE a.id IN $ids AND b.id IN $ids AND r.score >= $threshold "
+                "RETURN a.id, b.id, r.score ORDER BY r.score DESC LIMIT $limit",
+                {"ids": ids, "threshold": 0.72, "limit": max(1, min(5000, int(limit)))},
+            )
+            while result.has_next():
+                row = result.get_next()
+                if row and len(row) >= 3:
+                    rows.append((str(row[0]), str(row[1]), float(row[2] or 0.0)))
+        return rows
 
     @_serialized_graph_write
     def add_group_link(self, media_id, group_id, group_name):
