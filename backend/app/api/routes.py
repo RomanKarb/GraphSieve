@@ -884,7 +884,7 @@ def ingest_frontend_log(payload: dict):
 
 def _update_version_tuple(value: str) -> tuple[int, int, int]:
     """Parse stable x.y.z versions consistently; reject malformed manifests."""
-    match = re.match(r"^\\s*v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?", str(value or ""))
+    match = re.match(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(value or ""))
     if not match:
         raise ValueError(f"Некорректный номер версии: {value!r}")
     return tuple(int(part or 0) for part in match.groups())
