@@ -125,6 +125,21 @@ def run_with_progress_heartbeat(
         thread.join(timeout=3.0)
 
 
+def _is_graphsieve_process(pid: int, script_name: str, root: Path) -> bool:
+    """Never taskkill a recycled PID from a stale service marker."""
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+        process = psutil.Process(pid)
+        command = " ".join(process.cmdline()).casefold()
+        normalized_root = str(root.resolve()).casefold()
+        normalized_script = str((root / script_name).resolve()).casefold()
+        return normalized_root in command and normalized_script in command
+    except Exception:
+        return False
+
+
 def _kill_process_tree(pid: int, log, timeout: int = 15) -> None:
     if pid <= 0 or not process_alive(pid):
         return
@@ -158,12 +173,15 @@ def stop_update_supervision(service_dir: Path, original_process, log) -> None:
         watchdog_pid = 0
 
     if watchdog_pid > 0 and watchdog_pid != os.getpid():
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline and process_alive(watchdog_pid):
-            time.sleep(0.25)
-        if process_alive(watchdog_pid):
-            _kill_process_tree(watchdog_pid, log)
-            wait_for_exit(watchdog_pid, timeout=8.0)
+        if not _is_graphsieve_process(watchdog_pid, "watchdog.py", PROJECT_ROOT):
+            log_line(log, f"ignoring stale/non-GraphSieve watchdog PID marker: {watchdog_pid}")
+        else:
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline and process_alive(watchdog_pid):
+                time.sleep(0.25)
+            if process_alive(watchdog_pid):
+                _kill_process_tree(watchdog_pid, log)
+                wait_for_exit(watchdog_pid, timeout=8.0)
     watchdog_pid_file.unlink(missing_ok=True)
 
     pids: set[int] = set()
@@ -180,9 +198,14 @@ def stop_update_supervision(service_dir: Path, original_process, log) -> None:
         pids.add(int(original_process.pid))
 
     for pid in sorted(pids):
-        if pid > 0 and pid != os.getpid() and process_alive(pid):
-            _kill_process_tree(pid, log)
-            wait_for_exit(pid, timeout=12.0)
+        if pid <= 0 or pid == os.getpid() or not process_alive(pid):
+            continue
+        direct_child = original_process is not None and pid == int(original_process.pid)
+        if not direct_child and not _is_graphsieve_process(pid, "service.py", PROJECT_ROOT):
+            log_line(log, f"ignoring stale/non-GraphSieve manager PID marker: {pid}")
+            continue
+        _kill_process_tree(pid, log)
+        wait_for_exit(pid, timeout=12.0)
 
     try:
         state_path = service_dir / "state.json"
