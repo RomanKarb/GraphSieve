@@ -213,7 +213,8 @@ def series_candidate_pairs(
     for values in folders.values():
         values.sort(key=lambda item: (item[0], item[1]))
         for index, (left_time, left_id) in enumerate(values):
-            for right_time, right_id in values[index + 1:]:
+            for next_index in range(index + 1, len(values)):
+                right_time, right_id = values[next_index]
                 delta = (right_time - left_time).total_seconds()
                 if delta > window_seconds:
                     break
