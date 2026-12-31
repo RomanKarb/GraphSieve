@@ -326,21 +326,27 @@ _GRAPH_WRITE_LOCK = threading.RLock()
 _GRAPH_TRANSACTION_STATE = threading.local()
 
 
-def _serialized_graph_write(method):
+def _serialized_graph_write(method=None, *, transactional=True):
     """Run a complete logical graph write under one process-wide lock and transaction.
 
     A retry always starts a fresh transaction. Nested graph writes reuse the
     caller's transaction and let its outermost decorated operation own retries.
     """
-    @wraps(method)
-    def wrapped(self, *args, **kwargs):
+    def decorate(target):
+        @wraps(target)
+        def wrapped(self, *args, **kwargs):
         with _GRAPH_WRITE_LOCK, self._lock:
             for attempt in range(3):
                 try:
                     if self._transaction_depth() > 0:
                         return method(self, *args, **kwargs)
-                    with self.transaction():
-                        return method(self, *args, **kwargs)
+                    if transactional:
+                        with self.transaction():
+                            result = method(self, *args, **kwargs)
+                    else:
+                        result = method(self, *args, **kwargs)
+                    self.error = ""
+                    return result
                 except Exception as exc:
                     self.error = str(exc)
                     message = str(exc).casefold()
@@ -358,7 +364,7 @@ def _serialized_graph_write(method):
                     logger.warning(
                         "Retrying Kùzu write %s after transient conflict "
                         "(attempt %s/3, %.3fs): %s",
-                        method.__name__,
+                        target.__name__,
                         attempt + 2,
                         delay,
                         exc,
@@ -366,8 +372,10 @@ def _serialized_graph_write(method):
                     # Keep the global lock: another in-process writer must not
                     # race the retry while the failed transaction is discarded.
                     time.sleep(delay)
-        return None
-    return wrapped
+            return None
+        return wrapped
+
+    return decorate(method) if method is not None else lambda target: decorate(target)
 
 
 class GraphStore:
@@ -1291,7 +1299,7 @@ class GraphStore:
             "remaining_ai_clusters": int(after.get("ai_cluster_nodes", 0)),
         }
 
-    @_serialized_graph_write
+    @_serialized_graph_write(transactional=False)
     def prune_orphaned(self, valid_media_ids, valid_catalog_paths=()):
         """Remove graph data for deleted media and catalog paths using bound lists."""
         if not self.conn:
