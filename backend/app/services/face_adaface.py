@@ -177,19 +177,25 @@ def ensure_model(
 
 
 def _ensure_torch_runtime():
-    """Use GraphSieve's managed PyTorch installer before importing torch."""
+    """Use GraphSieve's managed PyTorch/safetensors installers before importing torch."""
     global _torch_runtime_checked
     with _lock:
         if not _torch_runtime_checked and os.environ.get("CI", "").lower() not in {"1", "true", "yes"}:
             from app.services.modules import module_registry
-            module_registry.install(
-                "pytorch_cuda",
-                log=lambda line: logger.info("PyTorch runtime manager: %s", line),
-            )
-            module_registry.install(
-                "adaface_ir101",
-                log=lambda line: logger.info("AdaFace module manager: %s", line),
-            )
+            # Another module may currently hold the shared installer lock. In that
+            # case keep using an already working runtime rather than failing merely
+            # because an unrelated optional package is being installed.
+            for module_id, label in (
+                ("pytorch_cuda", "PyTorch runtime manager"),
+                ("adaface_ir101", "AdaFace module manager"),
+            ):
+                try:
+                    module_registry.install(
+                        module_id,
+                        log=lambda line, prefix=label: logger.info("%s: %s", prefix, line),
+                    )
+                except Exception as exc:
+                    logger.warning("%s did not complete; checking existing local runtime: %s", label, exc)
         try:
             import torch
         except ImportError as exc:
@@ -199,6 +205,12 @@ def _ensure_torch_runtime():
             })
             raise RuntimeError(
                 "PyTorch не установлен. Проверь «Настройки → Модули → PyTorch · CPU / CUDA»."
+            ) from exc
+        try:
+            import safetensors.torch  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Не установлен safetensors. Открой Настройки → Модули и установи AdaFace IR-101 WebFace12M."
             ) from exc
         _torch_runtime_checked = True
         return torch
@@ -298,7 +310,10 @@ def _load_runtime():
         if _model is not None:
             return _model, _device
         checkpoint_path = ensure_model()
-        from safetensors.torch import load_file
+        try:
+            from safetensors.torch import load_file
+        except ImportError as exc:
+            raise RuntimeError("Для AdaFace IR-101 требуется локальный пакет safetensors.") from exc
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model = _build_ir101()
