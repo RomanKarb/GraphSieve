@@ -395,7 +395,7 @@ from update_recovery import (
     write_json_atomic as write_update_json_atomic,
 )
 
-UPDATE_CHECK_URL = "https://raw.githubusercontent.com/RomanKarb/GraphSieve/main/version.json"
+UPDATE_CHECK_URL = "https://github.com/RomanKarb/GraphSieve/raw/refs/heads/main/version.json"
 UPDATE_CHECK_INTERVAL_SECONDS = 30 * 60
 update_monitor_task = None
 
