@@ -22,12 +22,15 @@ _REQUIRED_IMPORTS = {
 }
 
 
-def _dependency_state() -> tuple[list[str], dict[str, bool]]:
+def _dependency_state(import_modules: bool = False) -> tuple[list[str], dict[str, bool]]:
     available: dict[str, bool] = {}
     for package, module_name in _REQUIRED_IMPORTS.items():
         try:
-            importlib.import_module(module_name)
-            available[package] = True
+            if import_modules:
+                importlib.import_module(module_name)
+            else:
+                importlib.util.find_spec(module_name)
+            available[package] = importlib.util.find_spec(module_name) is not None
         except Exception:
             available[package] = False
     return [name for name, installed in available.items() if not installed], available
@@ -147,7 +150,7 @@ class SigLIPEncoder:
             if self._model is not None and self._loaded_name == settings.siglip_model:
                 return
 
-            missing, _available = _dependency_state()
+            missing, _available = _dependency_state(import_modules=True)
             if missing:
                 error = self._tokenizer_install_hint(missing)
                 self._last_error = error
