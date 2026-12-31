@@ -1405,7 +1405,7 @@ class ProcessingPipelineMixin:
                 try:
                     result = await self.ai.describe_image(
                         path, context=image_context, media_id=file_id, file_name=name,
-                        is_final=(end_stage < 5 or not bool(settings.auto_create_groups)),
+                        is_final=True,
                     )
                 finally:
                     await self._record_analytics("ollama_vision", media.media_type, media.size, meta.get("duration"), vision_started)
@@ -1826,7 +1826,8 @@ class ProcessingPipelineMixin:
                         db.add(MediaEvent(event_id=event.id,file_id=file_id,confidence=0.55))
                     event_id=event.id; event_name=event.name; event_date=day
                 tags=ensure_list_of_str(result.get("tags"))
-                self._apply_rule_groups(db,media,all_text,tags)
+                # Stage 5 is data preparation only. Rule-derived semantic groups and
+                # archive albums are deferred until the Qdrant + Kùzu + face barriers.
                 self._apply_folder_group_membership(db, media)
                 group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
                 db.commit()
@@ -1842,8 +1843,7 @@ class ProcessingPipelineMixin:
                         event_name=event.name
                         event_date=event.date_start.strftime('%Y-%m-%d') if event.date_start else ''
                 group_links=[(row.group_id,db.get(Group,row.group_id).name) for row in db.scalars(select(GroupFile).where(GroupFile.file_id==file_id)).all() if db.get(Group,row.group_id)]
-        # Stage 5 is intentionally local-only. Archive-level AI grouping is
-        # dispatched once by Processor after the catalog-wide stage-4 barrier.
+        # Stage 5 is local-only; archive-wide smart albums are created at stage 9.
         await self._pause_checkpoint()
         if end_stage == 5:
             self._finish_stage_slice(file_id, job_id, 5)
@@ -2198,100 +2198,96 @@ class ProcessingPipelineMixin:
                         media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='group'
                         media.adult_confidence=1.0; media.adult_reason='Материал входит в защищённую группу 18+.'
 
-    async def _create_ai_groups(
-        self,
-        file_id=None,
-        context="",
-        description="",
-        tags=None,
-        file_name="",
-        catalog_id=None,
-        force=False,
-    ):
-        """Generate one archive-level grouping batch for a catalog revision, never per file."""
+    async def _create_ai_groups_from_vectors(self, catalog_id=None, force=False):
+        """Create archive-wide AI albums after stages 1-8 have completed.
+
+        Vectors are retrieved from Qdrant in bounded batches and clustered in RAM
+        with an O(N*K) spherical macro-clustering pass. No N-by-N distance matrix
+        or per-file Ollama call is used. SQL membership and Kùzu graph edges are
+        written in resumable batches of at most 500 records.
+        """
         if not settings.auto_create_groups and not force:
-            return {"status": "disabled", "groups": 0}
+            return {"status": "disabled", "groups": 0, "files": 0}
 
         import hashlib
-        import math
         import os
         from collections import Counter
-        from app.db.models import Group, GroupFile, Catalog, ArchiveGroupingState
+        from difflib import SequenceMatcher
+        import numpy as np
+        from app.db.models import Group, GroupFile, Catalog, ArchiveGroupingState, FaceRegion
         from app.services.archive_grouping import (
             archive_grouping_scope_key,
             compact_grouping_excerpt,
             extract_grouping_terms,
+            macro_cluster_vectors,
             normalize_group_text,
-            score_group_evidence,
-            should_regenerate_archive_groups,
         )
 
-        adult_markers = ("18+", "18 plus", "nsfw", "adult", "xxx", "эротик", "порно", "для взрослых")
         scope_key = archive_grouping_scope_key(catalog_id)
-        scope_marker = f"ai-archive:{scope_key}:"
-        minimum_files_for_generation = 8
-        evidence = []
-        folder_counts = Counter()
-        tag_counts = Counter()
-        theme_counts = Counter()
-        text_term_counts = Counter()
-        category_counts = Counter()
-        ocr_samples = []
-        transcript_samples = []
-        catalog_label = "Вся библиотека"
-        total = 0
+        scope_marker = f"ai-album:{scope_key}:"
+        legacy_scope_marker = f"ai-archive:{scope_key}:"
+        batch_size = 500
 
-        category_patterns = {
-            "Скриншоты": ("скриншот", "screenshot", "screen capture", "игровой экран"),
-            "Портреты и люди": ("портрет", "люди", "человек", "семья", "персона", "portrait", "people"),
-            "Документы и чеки": ("документ", "чек", "квитанц", "паспорт", "договор", "скан", "document", "receipt"),
-            "Природа и пейзажи": ("лес", "пейзаж", "море", "пляж", "река", "горы", "природа", "landscape", "forest"),
-            "Поездки и транспорт": ("поезд", "ржд", "жд", "вокзал", "станция", "путешествие", "поездка", "train", "railway"),
-        }
+        def update_state(**values):
+            with SessionLocal() as state_db:
+                state = state_db.get(ArchiveGroupingState, scope_key)
+                if state is None:
+                    state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
+                    state_db.add(state)
+                for key, value in values.items():
+                    setattr(state, key, value)
+                state_db.commit()
 
-        signature_hasher = hashlib.sha256()
         try:
+            # Snapshot only files whose stage-6 vectorization is durably complete.
             with SessionLocal() as db:
-                if catalog_id is not None:
-                    selected_catalog = db.get(Catalog, int(catalog_id))
-                    if selected_catalog is None:
-                        return {"status": "missing_catalog", "groups": 0}
-                    catalog_label = ensure_str(selected_catalog.name, "Каталог", 255)
-
+                catalog = db.get(Catalog, int(catalog_id)) if catalog_id is not None else None
+                if catalog_id is not None and catalog is None:
+                    return {"status": "missing_catalog", "groups": 0, "files": 0}
+                catalog_label = ensure_str(catalog.name if catalog else "Вся библиотека", "Вся библиотека", 255)
+                latest_jobs = (
+                    select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+                    .group_by(Job.file_id).subquery()
+                )
+                stage6_ready_ids = (
+                    select(ProcessingStageRecord.file_id)
+                    .join(Job, ProcessingStageRecord.job_id == Job.id)
+                    .join(
+                        latest_jobs,
+                        and_(
+                            latest_jobs.c.file_id == Job.file_id,
+                            latest_jobs.c.job_id == Job.id,
+                        ),
+                    )
+                    .where(
+                        ProcessingStageRecord.stage_index == 6,
+                        ProcessingStageRecord.status.in_(("completed", "skipped")),
+                    )
+                )
                 query = select(
-                    MediaFile.id,
-                    MediaFile.path,
-                    MediaFile.name,
-                    MediaFile.tags,
-                    MediaFile.semantic_note,
-                    MediaFile.ai_media_type,
-                    MediaFile.is_adult,
-                    MediaFile.description,
-                    MediaFile.ocr_text,
-                    MediaFile.transcript,
-                    MediaFile.content_fingerprint,
+                    MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.media_type,
+                    MediaFile.description, MediaFile.semantic_note, MediaFile.tags,
+                    MediaFile.ocr_text, MediaFile.transcript, MediaFile.content_fingerprint,
+                    MediaFile.taken_at, MediaFile.location_city, MediaFile.gps_lat, MediaFile.gps_lon,
                 ).where(
                     MediaFile.is_missing.is_(False),
-                    or_(
-                        MediaFile.semantic_note != "",
-                        MediaFile.description != "",
-                        MediaFile.tags != "[]",
-                        MediaFile.transcript != "",
-                        MediaFile.ocr_text != "",
-                    ),
+                    MediaFile.is_hidden.is_(False),
+                    MediaFile.is_adult.is_(False),
+                    or_(MediaFile.status == "completed", MediaFile.id.in_(stage6_ready_ids)),
                 )
                 scope_filter = catalog_path_filter(db, catalog_id)
                 if scope_filter is not None:
                     query = query.where(scope_filter)
-                    # A nested catalog owns its files independently. Exclude its
-                    # subtree from the parent batch so each media item belongs to
-                    # exactly one catalog grouping revision.
-                    selected_root = db.get(Catalog, int(catalog_id))
-                    parent_root = os.path.normcase(os.path.abspath(str(selected_root.path or ""))) if selected_root else ""
-                    for child in db.scalars(select(Catalog).where(
+
+                # A nested catalog owns its files independently. Do not duplicate its
+                # media in the parent catalog's album run.
+                if catalog_id is not None and catalog is not None:
+                    parent_root = os.path.normcase(os.path.abspath(str(catalog.path or "")))
+                    children = db.scalars(select(Catalog).where(
                         Catalog.enabled.is_(True),
                         Catalog.id != int(catalog_id),
-                    )).all():
+                    )).all()
+                    for child in children:
                         child_root = os.path.normcase(os.path.abspath(str(child.path or "")))
                         if not child_root or child_root == parent_root:
                             continue
@@ -2301,553 +2297,10 @@ class ProcessingPipelineMixin:
                         except (OSError, ValueError):
                             continue
                         query = query.where(MediaFile.path != child_root)
-                        for separator in {os.sep, "/", "\\\\"}:
+                        for separator in {os.sep, "/", "\\"}:
                             prefix = child_root if child_root.endswith(separator) else child_root + separator
                             query = query.where(~MediaFile.path.startswith(prefix, autoescape=True))
 
-                catalog_roots = []
-                for catalog in db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all():
-                    try:
-                        root = os.path.normcase(os.path.abspath(str(catalog.path or "")))
-                        if root:
-                            catalog_roots.append((len(root), root, str(catalog.name or Path(root).name)))
-                    except (OSError, TypeError, ValueError):
-                        continue
-                catalog_roots.sort(reverse=True)
-
-                result = db.execute(query.order_by(MediaFile.id)).yield_per(1000)
-                for row in result:
-                    (
-                        media_id, path, name, raw_tags, note, media_type, is_adult,
-                        old_description, raw_ocr, raw_transcript, content_fingerprint,
-                    ) = row
-                    if bool(is_adult):
-                        continue
-
-                    media_path = str(path or "")
-                    normalized_path = os.path.normcase(os.path.abspath(media_path)) if media_path else ""
-                    parent_path = os.path.dirname(normalized_path) if normalized_path else ""
-                    folder = Path(media_path).parent.name or "Без папки"
-                    for _root_length, root_path, root_name in catalog_roots:
-                        try:
-                            if normalized_path and os.path.commonpath((normalized_path, root_path)) == root_path:
-                                relative_parent = os.path.relpath(parent_path, root_path)
-                                folder = (
-                                    root_name
-                                    if relative_parent in ("", ".")
-                                    else f"{root_name}/{Path(relative_parent).as_posix()}"
-                                )
-                                break
-                        except (OSError, ValueError):
-                            continue
-
-                    try:
-                        parsed_tags = json.loads(raw_tags or "[]")
-                        if not isinstance(parsed_tags, list):
-                            parsed_tags = []
-                    except (TypeError, ValueError):
-                        parsed_tags = []
-                    clean_tags = [
-                        value.casefold()
-                        for value in ensure_list_of_str(parsed_tags, max_items=24, max_length=100)
-                    ]
-                    clean_note = compact_grouping_excerpt(note, 200)
-                    clean_description = compact_grouping_excerpt(old_description, 400)
-                    # OCR and Whisper are sampled from every eligible file; aggregate
-                    # terms are counted across the whole catalog, not just sample rows.
-                    ocr_excerpt = compact_grouping_excerpt(raw_ocr, 200)
-                    transcript_excerpt = compact_grouping_excerpt(raw_transcript, 200)
-                    tags_text = " ".join(clean_tags)
-                    searchable = normalize_group_text(" ".join((
-                        folder,
-                        str(name or ""),
-                        clean_description,
-                        clean_note,
-                        ocr_excerpt,
-                        transcript_excerpt,
-                        tags_text,
-                    )))
-
-                    total += 1
-                    folder_counts[folder] += 1
-                    for tag in clean_tags:
-                        tag_counts[tag] += 1
-                    file_themes = {
-                        value[:180]
-                        for value in (clean_note, clean_description, ocr_excerpt, transcript_excerpt)
-                        if value
-                    }
-                    for theme in file_themes:
-                        theme_counts[theme] += 1
-
-                    term_source = " ".join((
-                        folder,
-                        str(name or ""),
-                        clean_note,
-                        clean_description,
-                        ocr_excerpt,
-                        transcript_excerpt,
-                        tags_text,
-                    ))
-                    for term in extract_grouping_terms(term_source):
-                        text_term_counts[term] += 1
-
-                    for category, markers in category_patterns.items():
-                        if any(marker in searchable for marker in markers):
-                            category_counts[category] += 1
-
-                    if ocr_excerpt and len(ocr_samples) < 12:
-                        ocr_samples.append({
-                            "folder": folder,
-                            "file": str(name or "")[:120],
-                            "excerpt": ocr_excerpt,
-                        })
-                    if transcript_excerpt and len(transcript_samples) < 12:
-                        transcript_samples.append({
-                            "folder": folder,
-                            "file": str(name or "")[:120],
-                            "excerpt": transcript_excerpt,
-                        })
-
-                    evidence.append({
-                        "id": int(media_id),
-                        "text": searchable,
-                        "semantic_note": normalize_group_text(clean_note),
-                        "tags_text": normalize_group_text(tags_text),
-                    })
-                    signature_payload = json.dumps(
-                        [
-                            int(media_id),
-                            media_path,
-                            str(content_fingerprint or ""),
-                            clean_description,
-                            clean_note,
-                            clean_tags,
-                            hashlib.sha256(str(old_description or "").encode("utf-8", errors="replace")).hexdigest(),
-                            hashlib.sha256(str(note or "").encode("utf-8", errors="replace")).hexdigest(),
-                            hashlib.sha256(str(raw_ocr or "").encode("utf-8", errors="replace")).hexdigest(),
-                            hashlib.sha256(str(raw_transcript or "").encode("utf-8", errors="replace")).hexdigest(),
-                            ocr_excerpt,
-                            transcript_excerpt,
-                        ],
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                    signature_hasher.update(signature_payload.encode("utf-8"))
-                    signature_hasher.update(b"\n")
-
-                signature = signature_hasher.hexdigest()
-                minimum_group_size = min(15, max(8, math.ceil(total * 0.005)))
-                state = db.get(ArchiveGroupingState, scope_key)
-                if state is None:
-                    state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
-                    db.add(state)
-                    db.flush()
-
-                force = bool(force or state.force_requested)
-                if total < minimum_files_for_generation:
-                    # Cache the first insufficient snapshot. When it crosses eight
-                    # analysed files, should_regenerate_archive_groups allows the
-                    # first real batch immediately.
-                    if not state.last_signature or int(state.last_media_count or 0) < minimum_files_for_generation:
-                        state.last_signature = signature
-                        state.last_media_count = total
-                    state.status = "insufficient"
-                    state.error = (
-                        f"Для генерации нужно минимум {minimum_files_for_generation} "
-                        f"проанализированных файлов; сейчас {total}."
-                    )
-                    state.force_requested = False
-                    db.commit()
-                    return {"status": "insufficient", "groups": 0, "files": total}
-
-                if state.status == "processing" and not force:
-                    # At-most-once after a worker crash: do not silently repeat a
-                    # slow Ollama request. The operator can force a new attempt.
-                    state.status = "failed"
-                    state.error = (
-                        "Предыдущая генерация была прервана после фиксации попытки. "
-                        "Нажми «Перегенерировать AI-группы» для явного повтора."
-                    )
-                    db.commit()
-                    return {"status": "interrupted", "groups": 0, "files": total}
-
-                should_run, reason = should_regenerate_archive_groups(
-                    signature,
-                    total,
-                    state.last_signature,
-                    int(state.last_media_count or 0),
-                    force=force,
-                    minimum_files=minimum_files_for_generation,
-                )
-                if not should_run:
-                    if reason == "growth_below_threshold":
-                        required = max(1, min(10, math.ceil(int(state.last_media_count or 0) * 0.15)))
-                        state.status = "waiting_growth"
-                        state.error = (
-                            f"Нужно ещё {max(0, required - (total - int(state.last_media_count or 0)))} "
-                            "проанализированных файлов для следующей авто-генерации."
-                        )
-                    elif reason == "signature_unchanged" and state.status not in {"failed", "empty"}:
-                        state.status = "cached"
-                        state.error = ""
-                    db.commit()
-                    return {"status": reason, "groups": 0, "files": total}
-
-                # Persist the attempted revision BEFORE contacting Ollama. Empty
-                # output, malformed JSON and transport errors therefore cannot
-                # trigger another request for every following media file.
-                state.last_signature = signature
-                state.last_media_count = total
-                state.status = "processing"
-                state.last_attempt_at = datetime.utcnow()
-                state.error = ""
-                state.force_requested = False
-                state.catalog_id = catalog_id
-                db.commit()
-
-            statistics = {
-                "catalog": catalog_label,
-                "total_analysed_media": total,
-                "folders": [
-                    {"name": name, "files": count}
-                    for name, count in folder_counts.most_common(30)
-                ],
-                "top_tags": [
-                    {"tag": tag, "count": count}
-                    for tag, count in tag_counts.most_common(40)
-                    if count >= 2
-                ],
-                "top_themes": [
-                    {"theme": theme, "count": count}
-                    for theme, count in theme_counts.most_common(25)
-                    if theme
-                ],
-                "top_text_keywords": [
-                    {"keyword": term, "count": count}
-                    for term, count in text_term_counts.most_common(60)
-                ],
-                "ocr_examples": ocr_samples,
-                "transcript_examples": transcript_samples,
-                "evidence_based_categories": [
-                    {"name": name, "files": count}
-                    for name, count in category_counts.most_common()
-                    if count >= max(minimum_group_size, math.ceil(total * 0.025))
-                ],
-                "target_groups": min(20, max(1, total // 10)),
-                "minimum_files_per_group": minimum_group_size,
-            }
-            # Keep the entire catalog statistics packet small enough for a 4K model context.
-            statistics_json = json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
-            for key in (
-                "transcript_examples",
-                "ocr_examples",
-                "top_text_keywords",
-                "top_themes",
-                "top_tags",
-                "folders",
-                "evidence_based_categories",
-            ):
-                while len(statistics_json) > 6500 and statistics.get(key):
-                    statistics[key].pop()
-                    statistics_json = json.dumps(statistics, ensure_ascii=False, separators=(",", ":"))
-            prompt = (
-                "Ты архитектор смысловой структуры личного медиаархива. Пиши строго на русском языке. "
-                "Создай компактные, массовые и "
-                "действительно полезные тематические группы только по статистике реальных файлов ниже. "
-                "Сначала используй реальные названия каталогов и повторяющиеся темы OCR/Whisper/semantic_note. "
-                "Предпочитай конкретные группы по событиям, поездкам, местам и коллекциям, например «МЖД 2023», "
-                "«РЖД и поезда», «Пляжи», «Скриншоты», но создавай их только если доказательства это подтверждают. "
-                "Не выдумывай места, события и содержимое. Не создавай абстрактные группы вроде «Разное» или "
-                "«Интересные фотографии». Не смешивай несвязанные сюжеты и не дублируй группы с одинаковым смыслом. "
-                f"Верни не более {statistics['target_groups']} групп; каждая должна покрывать минимум "
-                f"{minimum_group_size} файлов. Не создавай маленькие группы. Для каждой группы верни JSON-поля: "
-                "name, description, keywords (5–12 коротких фраз, подтверждённых статистикой), "
-                "threshold (0.25–0.75), estimated_count (целое число, только оценка). "
-                "Верни только JSON вида {\"groups\":[...]}.\n"
-                + statistics_json[:6500]
-            )
-
-            stream_media_id = f"archive-groups:{scope_key}"
-            stream_file_name = f"AI-группировка архива · {catalog_label}"
-            raw = await self.ai.generate(
-                prompt,
-                thinking_role="grouping",
-                thinking_override=False,
-                keep_alive=-1,
-                options={
-                    "temperature": 0.2,
-                    "num_ctx": 4096,
-                    "num_predict": 760,
-                    "repeat_penalty": 1.2,
-                    "repeat_last_n": 128,
-                },
-                response_format="json",
-                stream_context={
-                    "media_id": stream_media_id,
-                    "file_name": stream_file_name,
-                    "is_final": True,
-                },
-            )
-            data = self.ai.parse_json(raw, strict=True)
-            suggestions = data.get("groups") if isinstance(data, dict) else None
-            if not isinstance(suggestions, list):
-                raise ValueError("LLM вернула JSON без массива groups.")
-
-            archive_terms = set(text_term_counts)
-            plans = []
-            for item in suggestions[:statistics["target_groups"]]:
-                if not isinstance(item, dict):
-                    continue
-                group_name = ensure_str(item.get("name"), max_length=120)
-                group_description = ensure_str(item.get("description"), max_length=1200)
-                if not group_name or not group_description:
-                    continue
-                if any(marker in (group_name + " " + group_description).casefold() for marker in adult_markers):
-                    continue
-
-                keywords = ensure_list_of_str(item.get("keywords"), max_items=12, max_length=80)
-                normalized_keywords = []
-                seen_keywords = set()
-                for keyword in keywords:
-                    value = normalize_group_text(keyword)
-                    if len(value) < 3 or value in seen_keywords:
-                        continue
-                    seen_keywords.add(value)
-                    normalized_keywords.append(value)
-                if len(normalized_keywords) < 2:
-                    continue
-
-                # A model-suggested keyword is relevant only when all its
-                # meaningful tokens occur somewhere in the actual archive.
-                relevant_keywords = [
-                    keyword for keyword in normalized_keywords
-                    if (tokens := extract_grouping_terms(keyword))
-                    and all(token in archive_terms for token in tokens)
-                ]
-                if len(relevant_keywords) < 2:
-                    continue
-
-                threshold = ensure_float(item.get("threshold"), 0.38, minimum=0.25, maximum=0.75)
-                matches = []
-                for media in evidence:
-                    if any(marker in media["text"] for marker in adult_markers):
-                        continue
-                    score, supported, _hits = score_group_evidence(
-                        relevant_keywords,
-                        media["text"],
-                        media["semantic_note"],
-                        media["tags_text"],
-                    )
-                    if supported and score >= threshold:
-                        matches.append(media["id"])
-
-                if len(matches) >= minimum_group_size:
-                    plans.append({
-                        "name": group_name,
-                        "description": group_description,
-                        "keywords": normalized_keywords,
-                        "threshold": threshold,
-                        "matches": matches,
-                    })
-
-            created = []
-            old_group_ids = []
-            with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if plans:
-                    legacy_scope_filter = []
-                    if scope_key == "all":
-                        # Replace legacy global groups without deleting any
-                        # catalog-specific groups generated by this version.
-                        legacy_scope_filter = [
-                            Group.auto_created_from == "ai",
-                            (
-                                Group.auto_created_from.like("ai-archive:%")
-                                & ~Group.auto_created_from.like("ai-archive:catalog:%")
-                                & ~Group.auto_created_from.like("ai-archive:all:%")
-                            ),
-                        ]
-                    scope_conditions = [Group.auto_created_from.like(f"{scope_marker}%"), *legacy_scope_filter]
-                    existing_archive_groups = db.scalars(
-                        select(Group).where(
-                            Group.kind == "semantic",
-                            Group.is_auto_generated.is_(True),
-                            or_(*scope_conditions),
-                        )
-                    ).all()
-                    old_group_ids = [int(group.id) for group in existing_archive_groups]
-                    for old_group in existing_archive_groups:
-                        db.query(GroupFile).filter(
-                            GroupFile.group_id == old_group.id
-                        ).delete(synchronize_session=False)
-                        db.delete(old_group)
-                    db.flush()
-
-                    for plan in plans:
-                        group = Group(
-                            name=plan["name"],
-                            description=plan["description"],
-                            kind="semantic",
-                            rules=" ".join(plan["keywords"]),
-                            auto_enabled=True,
-                            threshold=plan["threshold"],
-                            is_auto_generated=True,
-                            auto_created_from=f"{scope_marker}{signature}",
-                        )
-                        db.add(group)
-                        db.flush()
-                        if settings.auto_fill_groups:
-                            for matched_id in plan["matches"]:
-                                db.add(GroupFile(
-                                    group_id=group.id,
-                                    file_id=matched_id,
-                                    source="archive-ai",
-                                ))
-                        created.append({
-                            "id": int(group.id),
-                            "name": plan["name"],
-                            "files": len(plan["matches"]) if settings.auto_fill_groups else 0,
-                            "file_ids": plan["matches"] if settings.auto_fill_groups else [],
-                        })
-
-                if state:
-                    state.status = "completed" if created else "empty"
-                    state.error = "" if created else (
-                        "Модель ответила корректно, но ни одна группа не прошла проверку доказательств "
-                        f"и минимум {minimum_group_size} файлов. Предыдущие рабочие группы сохранены."
-                    )
-                    state.last_success_at = datetime.utcnow()
-                    db.commit()
-
-            # Keep the separate graph store consistent with replaced/generated links.
-            for old_group_id in old_group_ids:
-                try:
-                    self.graph.delete_group_links(str(old_group_id))
-                except Exception:
-                    logger.warning("Could not remove graph links for old archive group %s", old_group_id, exc_info=True)
-            for group in created:
-                for matched_id in group["file_ids"]:
-                    try:
-                        self.graph.add_group_link(str(matched_id), str(group["id"]), group["name"])
-                    except Exception:
-                        logger.debug(
-                            "Could not add graph link for archive group=%s media=%s",
-                            group["id"], matched_id, exc_info=True,
-                        )
-
-            group_details = [
-                {"name": group["name"], "files": group["files"]}
-                for group in created
-            ]
-            self.ai.trace(
-                "-> Архивные смысловые группы созданы одной пакетной генерацией",
-                media_id=stream_media_id,
-                file_name=stream_file_name,
-                catalog_id=catalog_id,
-                archive_files=total,
-                groups=len(created),
-                groups_detail=group_details,
-                signature=signature,
-                forced=bool(force),
-            )
-            return {
-                "status": "completed" if created else "empty",
-                "groups": len(created),
-                "files": total,
-                "signature": signature,
-                "details": group_details,
-            }
-
-        except asyncio.CancelledError:
-            with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if state:
-                    state.status = "failed"
-                    state.error = "Пакетная генерация групп отменена оператором. Для повтора нажми «Перегенерировать AI-группы»."
-                    db.commit()
-            raise
-        except Exception as exc:
-            with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if state:
-                    state.status = "failed"
-                    state.error = ensure_str(exc, max_length=4000)
-                    db.commit()
-            logger.exception(
-                "Archive semantic group generation failed: scope=%s catalog_id=%s media=%s signature=%s",
-                scope_key, catalog_id, file_id, locals().get("signature", ""),
-            )
-            return {"status": "failed", "groups": 0, "error": str(exc)[:1000]}
-
-    async def _create_ai_groups_from_vectors(self, catalog_id=None, force=False):
-        """Cluster ready Qdrant vectors, name compact evidence-backed clusters with Ollama,
-        then let _apply_semantic_groups_catalog assign every matching file by cosine score.
-        """
-        if not settings.auto_create_groups and not force:
-            return {"status": "disabled", "groups": 0, "files": 0}
-
-        import hashlib
-        import math
-        import numpy as np
-        from app.db.models import Group, GroupFile, Catalog, ArchiveGroupingState
-        from app.services.archive_grouping import archive_grouping_scope_key
-
-        scope_key = archive_grouping_scope_key(catalog_id)
-        scope_marker = f"ai-archive:{scope_key}:"
-        try:
-            with SessionLocal() as db:
-                catalog = db.get(Catalog, int(catalog_id)) if catalog_id is not None else None
-                if catalog_id is not None and catalog is None:
-                    return {"status": "missing_catalog", "groups": 0, "files": 0}
-                catalog_label = ensure_str(catalog.name if catalog else "Вся библиотека", "Вся библиотека", 255)
-                latest_grouping_jobs = (
-                    select(
-                        Job.file_id.label("file_id"),
-                        func.max(Job.id).label("job_id"),
-                    )
-                    .group_by(Job.file_id)
-                    .subquery()
-                )
-                completed_stage6_file_ids = (
-                    select(ProcessingStageRecord.file_id)
-                    .join(Job, ProcessingStageRecord.job_id == Job.id)
-                    .join(
-                        latest_grouping_jobs,
-                        and_(
-                            latest_grouping_jobs.c.job_id == Job.id,
-                            latest_grouping_jobs.c.file_id == Job.file_id,
-                        ),
-                    )
-                    .where(
-                        ProcessingStageRecord.stage_index == 6,
-                        ProcessingStageRecord.status.in_(("completed", "skipped")),
-                        Job.status.in_(("queued", "processing", "completed")),
-                    )
-                )
-                query = select(
-                    MediaFile.id, MediaFile.path, MediaFile.name, MediaFile.description,
-                    MediaFile.semantic_note, MediaFile.tags, MediaFile.ocr_text,
-                    MediaFile.transcript, MediaFile.content_fingerprint,
-                ).where(
-                    MediaFile.is_missing.is_(False),
-                    MediaFile.is_hidden.is_(False),
-                    MediaFile.is_adult.is_(False),
-                    or_(
-                        MediaFile.status == "completed",
-                        MediaFile.id.in_(completed_stage6_file_ids),
-                    ),
-                    or_(
-                        MediaFile.description != "",
-                        MediaFile.semantic_note != "",
-                        MediaFile.tags != "[]",
-                        MediaFile.ocr_text != "",
-                        MediaFile.transcript != "",
-                    ),
-                )
-                scope_filter = catalog_path_filter(db, catalog_id)
-                if scope_filter is not None:
-                    query = query.where(scope_filter)
                 rows = db.execute(query.order_by(MediaFile.id)).all()
                 state = db.get(ArchiveGroupingState, scope_key)
                 if state is None:
@@ -2855,24 +2308,40 @@ class ProcessingPipelineMixin:
                     db.add(state)
                     db.flush()
 
-                signature_source = "|".join(
-                    f"{int(row.id)}:{str(row.content_fingerprint or '')}"
-                    for row in rows
-                )
-                signature = hashlib.sha256(
-                    f"{settings.embedding_model}|{signature_source}".encode("utf-8", "ignore")
-                ).hexdigest()
+                signature_hasher = hashlib.sha256()
+                signature_hasher.update(str(settings.embedding_model).encode("utf-8", "ignore"))
+                signature_hasher.update(b"|archive-albums-v2|")
+                for row in rows:
+                    payload = [
+                        int(row.id), str(row.content_fingerprint or ""),
+                        str(row.description or "")[:300], str(row.semantic_note or "")[:200],
+                        str(row.ocr_text or "")[:250], str(row.transcript or "")[:250],
+                        row.taken_at.isoformat() if row.taken_at else "",
+                        str(row.location_city or ""),
+                    ]
+                    signature_hasher.update(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    signature_hasher.update(b"\n")
+                signature = signature_hasher.hexdigest()
+                force = bool(force or state.force_requested)
+
+                # A killed worker can safely resume. The same signature is not
+                # considered complete until SQL and Kùzu membership writes finish.
                 if (
-                    not force and not state.force_requested
+                    not force
                     and state.last_signature == signature
-                    and state.status in {"completed", "empty", "cached"}
+                    and state.status in {"completed", "empty", "cached", "disabled"}
+                    and int(state.progress or 0) >= 100
                 ):
-                    return {
-                        "status": "cached", "groups": 0,
-                        "files": len(rows), "signature": signature,
-                    }
+                    return {"status": "cached", "groups": int(state.group_count or 0),
+                            "files": len(rows), "signature": signature}
+
                 state.status = "processing"
                 state.error = ""
+                state.progress = 3
+                state.total_vectors = 0
+                state.processed_vectors = 0
+                state.group_count = 0
+                state.cluster_count = 0
                 state.last_attempt_at = datetime.utcnow()
                 state.force_requested = False
                 state.catalog_id = catalog_id
@@ -2880,21 +2349,49 @@ class ProcessingPipelineMixin:
                 state.last_signature = signature
                 db.commit()
 
-            if len(rows) < 8:
-                with SessionLocal() as db:
-                    state = db.get(ArchiveGroupingState, scope_key)
-                    if state:
-                        state.status = "empty"
-                        state.error = "Для смысловой группы требуется не менее 8 файлов."
-                        state.last_success_at = datetime.utcnow()
-                        db.commit()
+                existing_groups = db.scalars(select(Group).where(
+                    Group.is_auto_generated.is_(True),
+                    or_(
+                        Group.auto_created_from.like(f"{scope_marker}%"),
+                        Group.auto_created_from.like(f"{legacy_scope_marker}%"),
+                    ),
+                )).all()
+                protected_groups = [
+                    group for group in existing_groups
+                    if bool(group.is_user_modified or group.is_pinned)
+                ]
+                mutable_existing = [group for group in existing_groups if group not in protected_groups]
+                protected_album_context = [
+                    {
+                        "name": ensure_str(group.name, max_length=100),
+                        "description": compact_grouping_excerpt(group.description, 140),
+                        "keywords": compact_grouping_excerpt(group.rules, 120),
+                    }
+                    for group in protected_groups
+                ]
+
+                recognized_file_ids = {
+                    int(value) for value in db.scalars(
+                        select(FaceRegion.file_id).where(
+                            FaceRegion.status == "clustered",
+                            FaceRegion.profile_id.is_not(None),
+                        ).distinct()
+                    ).all()
+                }
+
+            if len(rows) < 15:
+                update_state(
+                    status="empty", progress=100, total_vectors=0, processed_vectors=0,
+                    group_count=0, cluster_count=0,
+                    error=f"Для макро-альбомов нужно минимум 15 файлов; найдено {len(rows)}.",
+                    last_success_at=datetime.utcnow(),
+                )
                 return {"status": "empty", "groups": 0, "files": len(rows), "signature": signature}
 
             file_ids = [int(row.id) for row in rows]
-            points = self.vectors.retrieve_vectors(file_ids, batch_size=256)
+            points = self.vectors.retrieve_vectors(file_ids, batch_size=500)
             row_by_id = {int(row.id): row for row in rows}
             vectors_by_id = {}
-            payloads_by_id = {}
             for point in points:
                 try:
                     media_id = int(point.id)
@@ -2903,291 +2400,443 @@ class ProcessingPipelineMixin:
                 vector = getattr(point, "vector", None)
                 if isinstance(vector, dict):
                     vector = next(iter(vector.values()), None)
-                if not isinstance(vector, (list, tuple)) or not vector:
+                if not isinstance(vector, (list, tuple)) or not vector or media_id not in row_by_id:
                     continue
                 try:
                     values = np.asarray(vector, dtype=np.float32)
                 except (TypeError, ValueError):
                     continue
+                if values.ndim != 1 or not np.all(np.isfinite(values)):
+                    continue
                 norm = float(np.linalg.norm(values))
-                if values.ndim == 1 and norm > 1e-12 and media_id in row_by_id:
+                if norm > 1e-12:
                     vectors_by_id[media_id] = values / norm
-                    payloads_by_id[media_id] = dict(getattr(point, "payload", None) or {})
 
-            if len(vectors_by_id) < 8:
-                raise RuntimeError(
-                    f"В Qdrant найдено только {len(vectors_by_id)} готовых эмбеддингов из {len(rows)} файлов."
+            if len(vectors_by_id) < 15:
+                update_state(
+                    status="empty", progress=100, total_vectors=len(vectors_by_id),
+                    processed_vectors=len(vectors_by_id), group_count=0, cluster_count=0,
+                    error=f"В Qdrant найдено только {len(vectors_by_id)} векторов; макро-альбомы не созданы.",
+                    last_success_at=datetime.utcnow(),
                 )
+                return {"status": "empty", "groups": 0, "files": len(vectors_by_id), "signature": signature}
 
             ordered_ids = sorted(vectors_by_id)
             matrix = np.stack([vectors_by_id[item] for item in ordered_ids]).astype(np.float32, copy=False)
-            def spherical_kmeans(values, count, seed, iterations=4):
-                """Bounded-memory cosine K-Means; assignments are chunked for 100k+ media."""
-                count = max(1, min(int(count), len(values)))
-                local_rng = np.random.default_rng(seed)
-                centers = values[local_rng.choice(len(values), size=count, replace=False)].copy()
-                assigned = np.zeros(len(values), dtype=np.int32)
-                for _ in range(max(1, int(iterations))):
-                    for chunk_start in range(0, len(values), 512):
-                        chunk_end = min(len(values), chunk_start + 512)
-                        assigned[chunk_start:chunk_end] = np.argmax(
-                            values[chunk_start:chunk_end] @ centers.T,
-                            axis=1,
-                        )
-                    sums = np.zeros_like(centers)
-                    counts = np.bincount(assigned, minlength=count).astype(np.float32)
-                    np.add.at(sums, assigned, values)
-                    nonempty = counts > 0
-                    centers[nonempty] = sums[nonempty] / counts[nonempty, None]
-                    norms = np.linalg.norm(centers, axis=1)
-                    valid = norms > 1e-12
-                    centers[valid] /= norms[valid, None]
-                    if not np.all(valid):
-                        empty = np.flatnonzero(~valid)
-                        centers[empty] = values[
-                            local_rng.choice(len(values), size=len(empty), replace=False)
-                        ]
-                return assigned
-
-            # Hierarchical spherical K-Means. First cap the coarse pass to ~180
-            # files per bucket, then split each bucket into final clusters of ~12.
-            # This keeps assignment memory bounded and avoids an N x (N/12) matrix
-            # on 100k+ archives while still producing the requested small clusters.
-            coarse_count = min(512, max(1, int(math.ceil(len(ordered_ids) / 180))))
-            coarse_labels = spherical_kmeans(matrix, coarse_count, 42, iterations=4)
-            cluster_members = []
-            for coarse_index in range(coarse_count):
-                coarse_members = np.flatnonzero(coarse_labels == coarse_index)
-                if len(coarse_members) < 8:
-                    continue
-                local_count = max(1, int(math.ceil(len(coarse_members) / 12)))
-                if local_count == 1:
-                    cluster_members.append(coarse_members)
-                    continue
-                local_matrix = matrix[coarse_members]
-                local_labels = spherical_kmeans(
-                    local_matrix,
-                    local_count,
-                    1009 + coarse_index,
-                    iterations=3,
+            clustering = macro_cluster_vectors(matrix, max_clusters=45, tail_similarity=0.72, seed=42)
+            clusters = clustering["clusters"]
+            if not clusters:
+                update_state(
+                    status="empty", progress=100, total_vectors=len(ordered_ids),
+                    processed_vectors=len(ordered_ids), group_count=0, cluster_count=0,
+                    error="Не удалось сформировать ни одного макро-кластера минимального размера.",
+                    last_success_at=datetime.utcnow(),
                 )
-                for local_index in range(local_count):
-                    local_members = coarse_members[np.flatnonzero(local_labels == local_index)]
-                    if len(local_members) >= 8:
-                        cluster_members.append(local_members)
-            cluster_members.sort(key=lambda member_indices: (-len(member_indices), int(member_indices[0])))
+                return {"status": "empty", "groups": 0, "files": len(ordered_ids), "signature": signature}
 
-            plans = []
-            for cluster_number, member_indices in enumerate(cluster_members, start=1):
-                cluster_vectors = matrix[member_indices]
-                center = np.mean(cluster_vectors, axis=0)
-                center_norm = float(np.linalg.norm(center))
-                if center_norm <= 1e-12:
-                    continue
-                center /= center_norm
-                central_scores = cluster_vectors @ center
-                selected_positions = np.argsort(central_scores)[-min(5, len(member_indices)):][::-1]
-                evidence = []
-                for position in selected_positions:
-                    row = row_by_id[ordered_ids[int(member_indices[int(position)])]]
+            update_state(
+                progress=22, total_vectors=len(ordered_ids), processed_vectors=len(ordered_ids),
+                cluster_count=len(clusters), error="",
+            )
+
+            # Build compact dossiers. The LLM sees representative medoids and
+            # aggregate metadata, never every file's raw transcript or OCR dump.
+            dossiers = []
+            cluster_files = {}
+            for cluster_number, member_indices in enumerate(clusters, start=1):
+                indices = np.asarray(member_indices, dtype=np.int64)
+                cluster_vectors = matrix[indices]
+                centroid = np.asarray(clustering["centroids"][cluster_number - 1], dtype=np.float32)
+                centrality = cluster_vectors @ centroid
+                medoid_positions = np.argsort(centrality)[-min(5, len(indices)):][::-1]
+                members = [ordered_ids[int(index)] for index in indices]
+                cluster_files[cluster_number] = members
+                cluster_rows = [row_by_id[item] for item in members]
+                years = Counter()
+                seasons = Counter()
+                cities = Counter()
+                geo_points = Counter()
+                keywords = Counter()
+                for row in cluster_rows:
+                    taken_at = getattr(row, "taken_at", None)
+                    if taken_at:
+                        years[str(taken_at.year)] += 1
+                        month = int(taken_at.month)
+                        seasons[("зима", "весна", "лето", "осень")[(month % 12) // 3]] += 1
+                    city = compact_grouping_excerpt(getattr(row, "location_city", ""), 60)
+                    if city:
+                        cities[city] += 1
+                    lat, lon = getattr(row, "gps_lat", None), getattr(row, "gps_lon", None)
+                    if lat is not None and lon is not None:
+                        try:
+                            geo_points[f"{float(lat):.2f},{float(lon):.2f}"] += 1
+                        except (TypeError, ValueError):
+                            pass
+                    text_source = " ".join((
+                        getattr(row, "ocr_text", "") or "",
+                        getattr(row, "transcript", "") or "",
+                    ))
+                    keywords.update(extract_grouping_terms(text_source))
+
+                temporal = []
+                if years:
+                    year, year_count = years.most_common(1)[0]
+                    temporal.append(year if year_count / max(1, len(cluster_rows)) >= 0.45 else f"период {year}")
+                if seasons:
+                    season, season_count = seasons.most_common(1)[0]
+                    if season_count / max(1, len(cluster_rows)) >= 0.40:
+                        temporal.append(season)
+
+                medoids = []
+                for position in medoid_positions:
+                    row = row_by_id[ordered_ids[int(indices[int(position)])]]
                     try:
                         tags_value = json.loads(row.tags or "[]") if isinstance(row.tags, str) else row.tags
                     except (TypeError, ValueError):
                         tags_value = []
-                    tags_text = ", ".join(ensure_list_of_str(tags_value, max_items=12, max_length=80))
-                    folder = Path(str(row.path or "")).parent.name
-                    evidence.append({
-                        "name": ensure_str(row.name, max_length=140),
-                        "folder": ensure_str(folder, max_length=100),
-                        "description": ensure_str(row.description, max_length=240),
-                        "semantic_note": ensure_str(row.semantic_note, max_length=240),
-                        "tags": tags_text[:240],
-                        "ocr": ensure_str(row.ocr_text, max_length=180),
-                        "transcript": ensure_str(row.transcript, max_length=180),
+                    medoids.append({
+                        "file": ensure_str(row.name, max_length=90),
+                        "description": compact_grouping_excerpt(row.description, 150),
+                        "note": compact_grouping_excerpt(row.semantic_note, 100),
+                        "tags": ensure_list_of_str(tags_value, max_items=5, max_length=40),
+                        "ocr": compact_grouping_excerpt(row.ocr_text, 100),
+                        "whisper": compact_grouping_excerpt(row.transcript, 100),
                     })
-                if not evidence:
-                    continue
 
-                prompt = (
-                    "Ты формируешь одну тематическую группу личного медиаархива. "
-                    "Все примеры ниже выбраны математически как центральные элементы одного "
-                    "кластера близких векторных эмбеддингов. Назови реальную общую тему, событие, "
-                    "место, коллекцию или тип материалов. Используй названия папок как важные "
-                    "доказательства. Не выдумывай людей, города, даты и события. Не создавай "
-                    "пустые категории вроде «Разное», «Фотографии» или «Интересное». "
-                    "Если общей темы недостаточно, верни keep=false. "
-                    "Ответь строго JSON: "
-                    '{"keep":true,"name":"...","description":"...","keywords":["..."],"threshold":0.42}. '
-                    "Пиши по-русски, name до 80 символов, description до 400 символов, "
-                    "keywords 5–10 точных фраз из примеров.\n"
-                    + json.dumps({"catalog": catalog_label, "cluster": cluster_number, "examples": evidence},
-                                 ensure_ascii=False, separators=(",", ":"))[:5000]
-                )
-                raw = await self.ai.generate(
-                    prompt,
-                    thinking_role="grouping",
-                    thinking_override=False,
-                    keep_alive=-1,
-                    options={"temperature": 0.15, "num_ctx": 4096, "num_predict": 220, "repeat_penalty": 1.15},
-                    response_format="json",
-                    stream_context={
-                        "media_id": f"archive-groups:{scope_key}:cluster:{cluster_number}",
-                        "file_name": f"AI-группа · {catalog_label} · кластер {cluster_number}",
-                        "is_final": True,
-                    },
-                )
-                try:
-                    suggestion = self.ai.parse_json(raw, strict=True)
-                except Exception:
-                    logger.warning("Ignoring malformed AI group suggestion for cluster %s", cluster_number, exc_info=True)
-                    continue
-                if not isinstance(suggestion, dict) or suggestion.get("keep") is False:
-                    continue
-                group_name = ensure_str(suggestion.get("name"), max_length=120).strip()
-                group_description = ensure_str(suggestion.get("description"), max_length=800).strip()
-                keywords = ensure_list_of_str(suggestion.get("keywords"), max_items=12, max_length=100)
-                if not group_name or not group_description or len(keywords) < 2:
-                    continue
-                if group_name.casefold() in {"разное", "прочее", "фотографии", "интересное", "медиа"}:
-                    continue
-                threshold = ensure_float(suggestion.get("threshold"), 0.42, minimum=0.30, maximum=0.72)
-                plans.append({
-                    "name": group_name,
-                    "description": group_description,
-                    "keywords": keywords,
-                    "threshold": threshold,
+                people_share = sum(1 for media_id in members if media_id in recognized_file_ids) / max(1, len(members))
+                dossiers.append({
+                    "cluster_id": cluster_number,
+                    "files": len(members),
+                    "time": ", ".join(temporal) if temporal else "дата не определена",
+                    "people_share": round(people_share, 3),
+                    "cities": [name for name, _count in cities.most_common(4)],
+                    "geo": [point for point, _count in geo_points.most_common(3)],
+                    "keywords": [word for word, _count in keywords.most_common(12)],
+                    "medoids": medoids,
                 })
 
+            update_state(progress=34, cluster_count=len(dossiers), error="")
+
+            prompt_payload = {
+                "catalog": catalog_label,
+                "macro_clusters": dossiers,
+                "protected_user_albums": protected_album_context,
+            }
+            prompt = (
+                "Ты — модуль организации личного медиаархива GraphSieve. "
+                "Перед тобой досье макро-кластеров, уже полученных из cosine-векторов. "
+                "Каждый cluster_id — отдельный кластер, его можно объединить с другими, "
+                "если они явно относятся к одной теме (например, все скриншоты или все пейзажи "
+                "должны стать одним альбомом). Не объединяй разные поездки/людей/события без доказательств. "
+                "Используй даты, города, координаты, OCR, Whisper, долю распознанных людей и медоиды. "
+                "Создавай короткие живые русские названия строго из 1–3 слов, например "
+                "«МЖД 2023», «Пейзажи», «Скриншоты», «Друзья», «Поездка», «Природа», «Документы». "
+                "Не выдумывай факты. Не дублируй и не переименовывай альбомы из protected_user_albums: "
+                "это коллекции, изменённые или закреплённые человеком. Кластеры, которые к ним относятся, "
+                "можно не включать в ответ. Не создавай мелких категорий и «Разное». "
+                "Верни только валидный JSON, объединив похожие кластеры в один объект: "
+                '{"albums":[{"name":"Название 1-3 слова","description":"Краткое описание",'
+                '"cluster_ids":[1,2],"keywords":["слово1","слово2"]}]}. '
+                "Каждый cluster_id допускается только в одном альбоме; слабые кластеры пропусти.\n"
+                + json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))[:26000]
+            )
+            update_state(progress=42, error="Ollama формирует названия и объединяет похожие темы.")
+            raw = await self.ai.generate(
+                prompt,
+                thinking_role="grouping",
+                thinking_override=False,
+                keep_alive=-1,
+                options={"temperature": 0.12, "num_ctx": 16384, "num_predict": 1800, "repeat_penalty": 1.12},
+                response_format="json",
+                stream_context={
+                    "media_id": f"archive-albums:{scope_key}",
+                    "file_name": f"ИИ-альбомы · {catalog_label}",
+                    "is_final": True,
+                },
+            )
+            try:
+                response = self.ai.parse_json(raw, strict=True)
+            except Exception as exc:
+                raise RuntimeError(f"Ollama вернула некорректный JSON при генерации альбомов: {exc}") from exc
+            suggestions = response.get("albums", []) if isinstance(response, dict) else []
+            if not isinstance(suggestions, list):
+                raise RuntimeError("Ollama вернула albums не в виде массива.")
+
+            # Validate model output and merge duplicate names again locally. This
+            # protects against malformed IDs or duplicate categories in the response.
+            normalized_plans = []
+            assigned_cluster_ids = set()
+            protected_texts = [
+                normalize_group_text(" ".join((item["name"], item["description"], item["keywords"])))
+                for item in protected_album_context
+            ]
+            for suggestion in suggestions[:60]:
+                if not isinstance(suggestion, dict):
+                    continue
+                name = ensure_str(suggestion.get("name"), max_length=120).strip()
+                words = name.split()
+                if not words:
+                    continue
+                name = " ".join(words[:3])
+                description = ensure_str(suggestion.get("description"), max_length=600).strip()
+                keywords = ensure_list_of_str(suggestion.get("keywords"), max_items=10, max_length=80)
+                try:
+                    candidate_ids = sorted({
+                        int(value) for value in suggestion.get("cluster_ids", [])
+                        if str(value).isdigit() and int(value) in cluster_files
+                    })
+                except (TypeError, ValueError):
+                    candidate_ids = []
+                candidate_ids = [value for value in candidate_ids if value not in assigned_cluster_ids]
+                if not candidate_ids:
+                    continue
+
+                name_norm = normalize_group_text(name)
+                candidate_text = normalize_group_text(" ".join((name, description, " ".join(keywords))))
+                protected_match = False
+                for protected_text in protected_texts:
+                    if not protected_text:
+                        continue
+                    ratio = SequenceMatcher(None, name_norm, protected_text[:len(name_norm) + 60]).ratio()
+                    left = set(name_norm.split())
+                    right = set(protected_text.split())
+                    overlap = len(left & right) / max(1, len(left | right))
+                    if ratio >= 0.82 or overlap >= 0.65 or (
+                        name_norm and name_norm in protected_text
+                    ):
+                        protected_match = True
+                        break
+                if protected_match:
+                    assigned_cluster_ids.update(candidate_ids)
+                    continue
+
+                # Fold accidental duplicate names into one album even if Ollama
+                # returned separate objects for the same semantic theme.
+                duplicate = next((
+                    item for item in normalized_plans
+                    if SequenceMatcher(None, normalize_group_text(item["name"]), name_norm).ratio() >= 0.86
+                ), None)
+                if duplicate:
+                    duplicate["cluster_ids"] = sorted(set(duplicate["cluster_ids"] + candidate_ids))
+                    duplicate["keywords"] = list(dict.fromkeys(duplicate["keywords"] + keywords))[:12]
+                    if len(description) > len(duplicate["description"]):
+                        duplicate["description"] = description
+                else:
+                    normalized_plans.append({
+                        "name": name,
+                        "description": description or name,
+                        "keywords": keywords,
+                        "cluster_ids": candidate_ids,
+                    })
+                assigned_cluster_ids.update(candidate_ids)
+
+            if not normalized_plans:
+                # A weak LLM result must never erase the last usable albums.
+                update_state(
+                    status="empty", progress=100, total_vectors=len(ordered_ids),
+                    processed_vectors=len(ordered_ids), group_count=0,
+                    cluster_count=len(dossiers),
+                    error="Ollama не нашла достаточно сильных тем; ранее созданные альбомы сохранены.",
+                    last_success_at=datetime.utcnow(),
+                )
+                return {"status": "empty", "groups": 0, "files": len(ordered_ids),
+                        "clusters": len(dossiers), "signature": signature}
+
+            plans = []
+            for plan in normalized_plans:
+                media_ids = sorted({
+                    media_id
+                    for cluster_id in plan["cluster_ids"]
+                    for media_id in cluster_files.get(cluster_id, [])
+                })
+                if not media_ids:
+                    continue
+                cluster_identity = hashlib.sha1(
+                    ",".join(str(value) for value in media_ids[:1000]).encode("ascii")
+                ).hexdigest()[:14]
+                plans.append({
+                    **plan,
+                    "media_ids": media_ids,
+                    "identity": f"{scope_marker}{signature}:{cluster_identity}",
+                })
+
+            # User-edited/pinned groups stay untouched. Existing generated group IDs
+            # for this exact revision are reused, making a restart idempotent.
+            protected_ids = {int(group.id) for group in protected_groups}
+            existing_by_identity = {
+                str(group.auto_created_from): group
+                for group in mutable_existing
+            }
             created = []
-            old_group_ids = []
+            mutable_group_ids = {int(group.id) for group in mutable_existing}
+            obsolete_ids = set(mutable_group_ids)
             with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if plans:
-                    existing = db.scalars(select(Group).where(
-                        Group.kind == "semantic",
-                        Group.is_auto_generated.is_(True),
-                        Group.auto_created_from.like(f"{scope_marker}%"),
-                    )).all()
-                    old_group_ids = [int(group.id) for group in existing]
-                    for old_group in existing:
-                        db.query(GroupFile).filter(
-                            GroupFile.group_id == old_group.id
-                        ).delete(synchronize_session=False)
-                        db.delete(old_group)
-                    db.flush()
-                    for plan in plans:
+                for plan in plans:
+                    group = existing_by_identity.get(plan["identity"])
+                    if group is None:
                         group = Group(
                             name=plan["name"],
                             description=plan["description"],
                             kind="semantic",
                             rules=" ".join(plan["keywords"]),
-                            auto_enabled=True,
-                            threshold=plan["threshold"],
+                            auto_enabled=False,
+                            threshold=0.72,
                             is_auto_generated=True,
-                            auto_created_from=f"{scope_marker}{signature}",
+                            is_user_modified=False,
+                            is_pinned=False,
+                            auto_created_from=plan["identity"],
                         )
                         db.add(group)
                         db.flush()
-                        created.append({
-                            "id": int(group.id),
-                            "name": plan["name"],
-                            "files": 0,
-                        })
+                    else:
+                        group.name = plan["name"]
+                        group.description = plan["description"]
+                        group.rules = " ".join(plan["keywords"])
+                        group.kind = "semantic"
+                        group.auto_enabled = False
+                        group.threshold = 0.72
+                    plan["group_id"] = int(group.id)
+                    created.append(plan)
+                    mutable_group_ids.add(int(group.id))
+                    obsolete_ids.discard(int(group.id))
+                state = db.get(ArchiveGroupingState, scope_key)
                 if state:
-                    state.status = "completed" if created else "empty"
-                    state.error = "" if created else (
-                        "ИИ не нашёл достаточно сильных и подтверждённых тематик; прежние группы сохранены."
+                    state.status = "writing"
+                    state.progress = 55
+                    state.group_count = len(created) + len(protected_groups)
+                    state.cluster_count = len(dossiers)
+                    state.total_vectors = len(ordered_ids)
+                    state.processed_vectors = 0
+                    state.error = "Сохранение альбомов и связей в SQLite."
+                db.commit()
+
+            # Delete only AI-owned memberships, 500 rows per SQLite transaction.
+            # Manual rows are never removed; edited/pinned albums are never touched.
+            while True:
+                with SessionLocal() as db:
+                    stale_membership_ids = db.scalars(
+                        select(GroupFile.id).where(
+                            GroupFile.group_id.in_(sorted(mutable_group_ids)) if mutable_group_ids else False,
+                            GroupFile.source == "ai_album",
+                        ).limit(batch_size)
+                    ).all()
+                    if not stale_membership_ids:
+                        break
+                    db.query(GroupFile).filter(GroupFile.id.in_(stale_membership_ids)).delete(
+                        synchronize_session=False
                     )
-                    state.last_success_at = datetime.utcnow()
                     db.commit()
 
-            for old_group_id in old_group_ids:
-                try:
-                    self.graph.delete_group_links(str(old_group_id))
-                except Exception:
-                    logger.warning("Could not remove stale Kùzu group %s", old_group_id, exc_info=True)
+            if obsolete_ids:
+                with SessionLocal() as db:
+                    db.query(GroupFile).filter(
+                        GroupFile.group_id.in_(sorted(obsolete_ids)),
+                        GroupFile.source == "ai_album",
+                    ).delete(synchronize_session=False)
+                    db.query(Group).filter(Group.id.in_(sorted(obsolete_ids))).delete(
+                        synchronize_session=False
+                    )
+                    db.commit()
 
-            # Remove replaced group IDs from Qdrant payloads before adding the
-            # freshly generated groups. Keep manual and unrelated group links.
-            stale_group_ids = {str(value) for value in old_group_ids}
-            if stale_group_ids:
-                for media_id, payload in payloads_by_id.items():
-                    old_groups = payload.get("groups")
-                    if not isinstance(old_groups, list):
-                        continue
-                    retained_groups = [
-                        item for item in old_groups
-                        if not isinstance(item, dict)
-                        or str(item.get("id") or "") not in stale_group_ids
-                    ]
-                    if len(retained_groups) == len(old_groups):
-                        continue
-                    try:
-                        self.vectors.update_payload(media_id, {
-                            "groups": retained_groups,
-                            "group_names": [
-                                str(item.get("name") or "")
-                                for item in retained_groups
-                                if isinstance(item, dict)
-                            ],
-                            "ai_groups": [
-                                str(item.get("name") or "")
-                                for item in retained_groups
-                                if isinstance(item, dict) and item.get("kind") == "semantic"
-                            ],
-                        })
-                    except Exception:
-                        logger.warning(
-                            "Could not remove stale AI group payloads for media_id=%s",
-                            media_id,
-                            exc_info=True,
-                        )
+            # Persist membership rows in batches. Manual membership is preserved
+            # even if it happens to point at one of the same files.
+            membership_pairs = [
+                (int(plan["group_id"]), int(media_id))
+                for plan in created for media_id in plan["media_ids"]
+            ]
+            written_pairs = 0
+            for offset in range(0, len(membership_pairs), batch_size):
+                chunk = membership_pairs[offset:offset + batch_size]
+                with SessionLocal() as db:
+                    group_ids = sorted({pair[0] for pair in chunk})
+                    file_chunk_ids = sorted({pair[1] for pair in chunk})
+                    existing_pairs = {
+                        (int(group_id), int(file_id))
+                        for group_id, file_id in db.execute(
+                            select(GroupFile.group_id, GroupFile.file_id).where(
+                                GroupFile.group_id.in_(group_ids),
+                                GroupFile.file_id.in_(file_chunk_ids),
+                            )
+                        ).all()
+                    }
+                    for group_id, file_id in chunk:
+                        if (group_id, file_id) not in existing_pairs:
+                            db.add(GroupFile(group_id=group_id, file_id=file_id, source="ai_album"))
+                            existing_pairs.add((group_id, file_id))
+                    db.commit()
+                written_pairs += len(chunk)
+                update_state(
+                    progress=55 + int(22 * written_pairs / max(1, len(membership_pairs))),
+                    processed_vectors=min(len(ordered_ids), int(len(ordered_ids) * written_pairs / max(1, len(membership_pairs)))),
+                    error=f"Сохранение связей SQLite: {min(written_pairs, len(membership_pairs)):,} / {len(membership_pairs):,}.",
+                )
 
-            details = [{"name": item["name"], "files": 0} for item in created]
+            # Sync all generated and legacy album edges in bounded Kùzu transactions.
+            # Remove outgoing links for old unmodified album IDs before re-adding the
+            # current assignment. Pinned/user-edited album nodes remain untouched.
+            if mutable_group_ids:
+                self.graph.remove_album_links_batch(
+                    ordered_ids,
+                    sorted(mutable_group_ids),
+                    batch_size=batch_size,
+                )
+            if obsolete_ids:
+                self.graph.delete_group_links_batch(sorted(obsolete_ids), batch_size=batch_size)
+            for plan in created:
+                self.graph.sync_album_links_batch(
+                    plan["group_id"],
+                    plan["name"],
+                    plan["media_ids"],
+                    batch_size=batch_size,
+                )
+                update_state(
+                    progress=min(96, 78 + int(18 * created.index(plan) / max(1, len(created)))),
+                    error=f"Kùzu: сохранён альбом «{plan['name']}».",
+                )
+
+            update_state(
+                status="completed", progress=100,
+                total_vectors=len(ordered_ids), processed_vectors=len(ordered_ids),
+                group_count=len(created) + len(protected_groups),
+                cluster_count=len(dossiers), error="",
+                last_success_at=datetime.utcnow(),
+            )
             self.ai.trace(
-                "-> AI-группы созданы из центральных файлов векторных кластеров",
-                media_id=f"archive-groups:{scope_key}",
-                file_name=f"AI-группировка · {catalog_label}",
+                "-> Финальные ИИ-альбомы построены после Qdrant, Kùzu и этапа распознавания лиц",
+                media_id=f"archive-albums:{scope_key}",
+                file_name=f"ИИ-альбомы · {catalog_label}",
                 catalog_id=catalog_id,
-                embedded_files=len(vectors_by_id),
-                vector_clusters=len(cluster_members),
+                embedded_files=len(ordered_ids),
+                min_cluster_size=int(clustering["min_cluster_size"]),
+                vector_clusters=len(dossiers),
                 groups=len(created),
+                user_protected_groups=len(protected_groups),
                 signature=signature,
             )
             return {
-                "status": "completed" if created else "empty",
-                "groups": len(created),
-                "files": len(vectors_by_id),
-                "clusters": len(cluster_members),
+                "status": "completed", "groups": len(created) + len(protected_groups),
+                "files": len(ordered_ids), "clusters": len(dossiers),
                 "signature": signature,
-                "details": details,
             }
         except asyncio.CancelledError:
-            with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if state:
-                    state.status = "failed"
-                    state.error = "Генерация AI-групп отменена оператором."
-                    db.commit()
+            update_state(
+                status="failed", progress=0,
+                error="Генерация ИИ-альбомов остановлена; запуск безопасно продолжится при повторе.",
+            )
             raise
         except Exception as exc:
-            with SessionLocal() as db:
-                state = db.get(ArchiveGroupingState, scope_key)
-                if state:
-                    state.status = "failed"
-                    state.error = ensure_str(exc, max_length=4000)
-                    db.commit()
-            logger.exception(
-                "Vector-cluster AI group generation failed: catalog_id=%s",
-                catalog_id,
-            )
+            update_state(status="failed", progress=0, error=ensure_str(exc, max_length=4000))
+            logger.exception("Stage-9 AI album generation failed: catalog_id=%s", catalog_id)
             return {"status": "failed", "groups": 0, "error": str(exc)[:1000]}
 
     def _apply_rule_groups(self,db,media,text,tags):
         from app.db.models import Group, GroupFile
         if not settings.auto_fill_groups: return
         normalized=(text+' '+' '.join(tags)).casefold()
-        for group in db.scalars(select(Group).where(Group.auto_enabled.is_(True))).all():
+        for group in db.scalars(select(Group).where(
+            Group.auto_enabled.is_(True),
+            Group.is_auto_generated.is_(False),
+        )).all():
             if group.kind == 'folder':
                 folder_root=(group.rules or '').strip().strip('\"')
                 matches=bool(folder_root) and (os.path.normcase(media.path)==os.path.normcase(folder_root) or os.path.normcase(media.path).startswith(os.path.normcase(folder_root.rstrip('/\\')+os.sep)))
