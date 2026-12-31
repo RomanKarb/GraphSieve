@@ -17,6 +17,7 @@ from app.services.ai import (
     _OLLAMA_INFERENCE_LOCK,
     ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
     normalize_llm_payload,
+    safe_json_loads,
 )
 from app.services.modules import normalize_ollama_base_url, check_ollama_connection
 
@@ -827,6 +828,11 @@ class LLMNormalizationAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ensure_float({"unexpected": object()}, 0.25), 0.25)
         self.assertEqual(ensure_float("nan", 0.0, 0.0, 1.0), 0.0)
         self.assertEqual(ensure_float("2.7", 0.0, 0.0, 1.0), 1.0)
+
+    def test_corrupt_persisted_tag_json_is_preserved_for_list_sanitization(self):
+        raw = safe_json_loads("улица, вечер; автомобили", [])
+        self.assertEqual(ensure_list_of_str(raw), ["улица", "вечер", "автомобили"])
+        self.assertEqual(safe_json_loads("{broken audio json", {}), {})
 
     def test_parser_extracts_markdown_wrapped_json_with_extra_text(self):
         parsed = OllamaService.parse_json(
