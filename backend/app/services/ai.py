@@ -1271,14 +1271,15 @@ class OllamaService:
                         break
                     continue
 
-                objects = result.get("objects") if isinstance(result.get("objects"), list) else []
-                tags = result.get("tags") if isinstance(result.get("tags"), list) else []
+                result = normalize_llm_payload(result)
+                objects = result.get("objects") or []
+                tags = result.get("tags") or []
                 meaningful = any((
-                    str(result.get("description") or "").strip(),
-                    str(result.get("scene") or "").strip(),
-                    any(str(value).strip() for value in objects),
-                    any(str(value).strip() for value in tags),
-                    str(result.get("visible_text") or "").strip(),
+                    ensure_str(result.get("description")),
+                    ensure_str(result.get("scene")),
+                    bool(objects),
+                    bool(tags),
+                    ensure_str(result.get("visible_text")),
                 ))
                 parse_seconds = round(time.monotonic() - parse_started, 4)
                 self.trace(
@@ -1327,12 +1328,23 @@ class OllamaService:
                 elapsed_seconds=round(time.monotonic() - started_at, 3),
                 error=last_error or "invalid_or_empty_json",
             )
-            raise VisionAnalysisError(message)
+            fallback = fallback_media_payload(path, context, last_raw, message)
+            fallback["_raw_response"] = ensure_str(last_raw, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(message, max_length=2000)
+            self.trace(
+                "-> Vision завершила попытки; отдаю частичный результат и продолжаю индексацию",
+                media_id=media_id, file_name=file_label, quality="partial", error=last_error,
+            )
+            return fallback
 
         except asyncio.CancelledError:
             raise
-        except VisionAnalysisError:
-            raise
+        except VisionAnalysisError as exc:
+            logger.exception("VisionAnalysisError isolated for %s", file_label)
+            fallback = fallback_media_payload(path, context, getattr(exc, "raw_response", last_raw), str(exc))
+            fallback["_raw_response"] = ensure_str(getattr(exc, "raw_response", last_raw), max_length=20000)
+            fallback["_analysis_error"] = ensure_str(exc, max_length=2000)
+            return fallback
         except asyncio.TimeoutError as timeout_error:
             message = (
                 f"Ollama Vision превысила общий лимит {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд "
@@ -1346,16 +1358,16 @@ class OllamaService:
                 timeout_seconds=VISION_FILE_TIMEOUT_SECONDS,
                 error=last_error or str(timeout_error),
             )
-            raise VisionAnalysisError(message) from timeout_error
+            fallback = fallback_media_payload(path, context, last_raw, message)
+            fallback["_raw_response"] = ensure_str(last_raw, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(message, max_length=2000)
+            return fallback
         except Exception as exc:
-            self.trace(
-                "-> Ошибка подготовки или анализа изображения; фиксирую ошибку файла",
-                media_id=media_id,
-                file_name=file_label,
-                elapsed_seconds=round(time.monotonic() - started_at, 3),
-                error=str(exc)[:1000],
-            )
-            raise VisionAnalysisError(f"Ollama Vision: {str(exc)[:1000]}") from exc
+            logger.exception("Unexpected Vision failure isolated for media file %s", file_label)
+            fallback = fallback_media_payload(path, context, last_raw, str(exc))
+            fallback["_raw_response"] = ensure_str(last_raw, max_length=20000)
+            fallback["_analysis_error"] = ensure_str(exc, max_length=2000)
+            return fallback
         finally:
             if encoded is not None:
                 del encoded
