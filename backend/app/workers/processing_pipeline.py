@@ -1959,6 +1959,34 @@ class ProcessingPipelineMixin:
         except Exception as exc:
             raise RuntimeError(f"Этап 7/8 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
+        # Persist the three nearest semantic neighbours in Kùzu as real edges.
+        # The Qdrant HNSW index already contains every file's text embedding.
+        try:
+            stored_points = self.vectors.retrieve_vectors([file_id], batch_size=1)
+            source_vector = getattr(stored_points[0], "vector", None) if stored_points else None
+            if isinstance(source_vector, dict):
+                source_vector = next(iter(source_vector.values()), None)
+            if isinstance(source_vector, (list, tuple)) and source_vector:
+                nearest = self.vectors.search(list(source_vector), limit=12)
+                neighbours = []
+                for match in nearest or []:
+                    try:
+                        neighbour_id = str(int(match.id))
+                        similarity = float(match.score or 0.0)
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    if neighbour_id != str(file_id) and similarity > 0.72:
+                        neighbours.append((neighbour_id, similarity))
+                neighbours.sort(key=lambda item: item[1], reverse=True)
+                self.graph.replace_similar_links(str(file_id), neighbours[:3])
+        except Exception:
+            # Missing embeddings must not invalidate an otherwise complete graph row.
+            logger.warning(
+                "Could not persist Kùzu SIMILAR_TO edges for media_id=%s",
+                file_id,
+                exc_info=True,
+            )
+
         await self._pause_checkpoint()
         # AI inputs are prepared in memory. Remove any legacy sidecar from older builds.
         if ext in IMAGE:
