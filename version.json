@@ -3,7 +3,7 @@
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
   "published_at": "2027-01-01T00:45:00Z",
-  "release_notes": "Исправлена проверка доступности API во время передачи управления: увеличено время локального HTTP health-probe; сохранены полноэкранное окно установки и однократное обновление страницы после успеха.",
+  "release_notes": "Исправлена передача управления updater’ом: увеличено окно запуска служб, проверка готовности API использует подтверждённый PID и TCP-порт при перегрузке event loop, устранено повторное обновление страницы; окно установки блокирует интерфейс и показывает 100% перед единственной перезагрузкой.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
