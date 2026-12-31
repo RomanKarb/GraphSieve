@@ -15,6 +15,7 @@ from app.services.resource_scheduler import scheduler
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
+from app.services.analytics import record_operation_in_session
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -135,9 +136,15 @@ class Processor(ProcessingPipelineMixin):
                             ProcessingStageRecord.stage_index == 8,
                         ))
                         if stage_record:
+                            completed_at = datetime.utcnow()
+                            if stage_record.status == "processing" and stage_record.started_at:
+                                elapsed = max(0.0, (completed_at - stage_record.started_at).total_seconds())
+                                record_operation_in_session(
+                                    db, "stage_8", media.media_type, media.size, elapsed, media.duration
+                                )
                             stage_record.stage_key = "face_ai"
                             stage_record.status = "completed"
-                            stage_record.completed_at = datetime.utcnow()
+                            stage_record.completed_at = completed_at
                             stage_record.message = "Полный ИИ-анализ лиц завершён: YuNet + SFace + Vision."
             db.commit()
         return changed
