@@ -219,7 +219,9 @@ class ApplyUpdateGuardTests(unittest.TestCase):
             event = publish.await_args.args[0]
             self.assertEqual(event["type"], "update.installing")
             self.assertEqual(event["attempt_id"], result["attempt_id"])
-            self.assertEqual(event["retain_key"], "system.update.lifecycle")
+            self.assertTrue(1 <= event["update_status_ws"]["port"] <= 65535)
+            self.assertGreaterEqual(len(event["update_status_ws"]["token"]), 24)
+            self.assertNotIn("retain_key", event)
             self.assertTrue((service / "update.request").exists())
 
 
