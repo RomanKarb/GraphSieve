@@ -32,6 +32,290 @@ def _strip_thinking_blocks(raw: str) -> str:
     return value.strip()
 
 
+
+def ensure_str(value, default="", max_length=None) -> str:
+    """Convert arbitrary LLM values to a bounded, readable string without raising."""
+    try:
+        if value is None:
+            result = str(default or "")
+        elif isinstance(value, str):
+            result = value
+        elif isinstance(value, (bytes, bytearray)):
+            result = bytes(value).decode("utf-8", errors="replace")
+        elif isinstance(value, dict):
+            preferred = ("text", "value", "content", "description", "name", "label", "title", "reason")
+            picked = next((value.get(key) for key in preferred if value.get(key) is not None), None)
+            if picked is not None:
+                result = ensure_str(picked, default=default)
+            else:
+                pieces = [ensure_str(item) for item in value.values()]
+                result = "; ".join(piece for piece in pieces if piece)
+        elif isinstance(value, (list, tuple, set)):
+            pieces = [ensure_str(item) for item in value]
+            result = "; ".join(piece for piece in pieces if piece)
+        elif isinstance(value, bool):
+            result = "true" if value else "false"
+        else:
+            result = str(value)
+        result = " ".join(result.replace("\x00", " ").split())
+        if not result:
+            result = str(default or "")
+        return result[:max_length] if max_length is not None else result
+    except Exception:
+        return str(default or "")
+
+
+def ensure_list_of_str(value, *, max_items=24, max_length=160) -> list[str]:
+    """Accept comma-separated strings, scalar values, and lists of dicts/scalars."""
+    try:
+        if value is None:
+            values = []
+        elif isinstance(value, dict):
+            preferred = next((value.get(key) for key in ("items", "values", "tags", "objects", "names") if value.get(key) is not None), None)
+            if isinstance(preferred, (list, tuple, set)):
+                values = list(preferred)
+            elif isinstance(preferred, str):
+                values = re.split(r"[,;\n\r|]+", preferred) if preferred else []
+            elif preferred is not None:
+                values = [preferred]
+            else:
+                values = list(value.values())
+        elif isinstance(value, (list, tuple, set)):
+            values = list(value)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if raw.startswith(("[", "{")):
+                try:
+                    decoded = json.loads(raw)
+                    values = decoded if isinstance(decoded, list) else (
+                        list(decoded.values()) if isinstance(decoded, dict) else [decoded]
+                    )
+                except Exception:
+                    stripped = raw.strip("[](){}")
+                    stripped = re.sub(r"^\s*['\"]|['\"]\s*$", "", stripped)
+                    values = re.split(r"[,;\n\r|]+", stripped) if stripped else []
+            else:
+                values = re.split(r"[,;\n\r|]+", raw) if raw else []
+        else:
+            values = [value]
+        output, seen = [], set()
+        for item in values:
+            if isinstance(item, dict):
+                candidate = next(
+                    (item.get(key) for key in ("name", "label", "tag", "text", "value", "object", "title") if item.get(key) is not None),
+                    None,
+                )
+                if candidate is None:
+                    # Detector coordinates are not semantic objects/tags.
+                    coordinate_keys = {"position", "bbox", "bbox_2d", "coordinates", "center", "x", "y"}
+                    if coordinate_keys.intersection(item.keys()):
+                        continue
+                    candidate = next((part for part in item.values() if isinstance(part, str)), None)
+                    if candidate is None:
+                        continue
+            else:
+                candidate = item
+            text = ensure_str(candidate, max_length=max_length)
+            text = text.strip(" \t\r\n,;|")
+            key = text.casefold()
+            if text and key not in seen:
+                seen.add(key)
+                output.append(text)
+            if len(output) >= max(1, int(max_items)):
+                break
+        return output
+    except Exception:
+        return []
+
+
+def ensure_bool(value, default=False) -> bool:
+    """Normalize native booleans, numeric flags, and common localized model strings."""
+    try:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, dict):
+            for key in ("value", "enabled", "adult_content", "is_adult", "text"):
+                if key in value:
+                    return ensure_bool(value[key], default)
+            return bool(default)
+        text = ensure_str(value).casefold()
+        if text in {"1", "true", "yes", "y", "on", "да", "истина", "adult", "nsfw"}:
+            return True
+        if text in {"0", "false", "no", "n", "off", "нет", "ложь", "null", "none", ""}:
+            return False
+        return bool(default)
+    except Exception:
+        return bool(default)
+
+
+def ensure_float(value, default=0.0, *, minimum=None, maximum=None) -> float:
+    """Normalize scalar/dict numeric values and clamp them to an optional safe range."""
+    try:
+        if isinstance(value, dict):
+            value = next((value.get(key) for key in ("value", "score", "confidence", "probability", "text") if value.get(key) is not None), default)
+        if isinstance(value, str):
+            match = re.search(r"[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?", value.replace("%", ""))
+            value = match.group(0).replace(",", ".") if match else default
+        result = float(value if value is not None else default)
+        if result != result or result in (float("inf"), float("-inf")):
+            result = float(default)
+        if result > 1.0 and maximum == 1.0:
+            result /= 100.0
+        if minimum is not None:
+            result = max(float(minimum), result)
+        if maximum is not None:
+            result = min(float(maximum), result)
+        return result
+    except Exception:
+        return float(default)
+
+
+def fallback_media_description(file_name="", folder_name="", date_text="") -> str:
+    """Build a truthful non-empty placeholder from file metadata, never invented scene facts."""
+    filename = ensure_str(Path(ensure_str(file_name, "медиафайл")).stem, "медиафайл", 200)
+    folder = ensure_str(folder_name, "", 160)
+    date = ensure_str(date_text, "", 80)
+    parts = [f"Медиафайл «{filename}»."]
+    if folder:
+        parts.append(f"Он находится в каталоге «{folder}».")
+    if date:
+        parts.append(f"Дата в метаданных: {date}.")
+    parts.append("Автоматическое визуальное описание не удалось получить; содержимое требует повторного анализа.")
+    return " ".join(parts)
+
+
+def fallback_media_tags(file_name="", folder_name="") -> list[str]:
+    """Derive a few searchable folder/name tokens when no model text survived."""
+    candidates = []
+    for value in (ensure_str(folder_name), ensure_str(Path(ensure_str(file_name)).stem)):
+        candidates.extend(re.split(r"[_\-\s.,;()]+", value))
+    return ensure_list_of_str([item for item in candidates if len(ensure_str(item)) >= 3], max_items=8, max_length=60)
+
+
+def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text="", default_media_type="") -> dict:
+    """Canonicalize all fields consumed by media, video, audio, grouping, and graph stages."""
+    source = payload if isinstance(payload, dict) else {"description": payload}
+    result = dict(source)
+    raw_description = source.get("description", source.get("text", source.get("content", "")))
+    description = ensure_str(raw_description, max_length=8000)
+    quality = ensure_str(source.get("_quality", "complete"), "complete", 24)
+    if not description:
+        description = fallback_media_description(file_name, folder_name, date_text)
+        if quality in {"complete", "repaired", "recovered"}:
+            quality = "partial"
+
+    result.update({
+        "description": description,
+        "objects": ensure_list_of_str(source.get("objects"), max_items=12, max_length=120),
+        "tags": ensure_list_of_str(source.get("tags"), max_items=24, max_length=100),
+        "scene": ensure_str(source.get("scene"), max_length=255),
+        "semantic_note": ensure_str(source.get("semantic_note"), max_length=500),
+        "media_type": ensure_str(source.get("media_type", source.get("audio_type", default_media_type)), default_media_type, 80),
+        "visible_text": ensure_str(source.get("visible_text", source.get("ocr_text", "")), max_length=12000),
+        "adult_content": ensure_bool(source.get("adult_content", source.get("is_adult")), False),
+        "adult_confidence": ensure_float(source.get("adult_confidence", source.get("confidence")), 0.0, minimum=0.0, maximum=1.0),
+        "adult_reason": ensure_str(source.get("adult_reason", source.get("reason", "")), max_length=1000),
+        "genre": ensure_str(source.get("genre"), max_length=255),
+        "mood": ensure_str(source.get("mood"), max_length=255),
+        "audio_type": ensure_str(source.get("audio_type", source.get("media_type")), default_media_type, 80),
+        "_quality": quality,
+        "_parse_level": ensure_str(source.get("_parse_level", "normalized"), "normalized", 32),
+        "_raw_response": ensure_str(source.get("_raw_response"), max_length=24000),
+    })
+    return result
+
+
+def _repair_json_candidate(candidate: str) -> str:
+    """Conservatively close truncated JSON and escape quotes embedded in string values."""
+    text = ensure_str(candidate).strip()
+    if not text:
+        return ""
+    start = text.find("{")
+    if start >= 0:
+        text = text[start:]
+    output = []
+    stack = []
+    in_string = False
+    escaped = False
+    quote_char = '"'
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                output.append(char)
+                escaped = False
+                continue
+            if char == "\\":
+                output.append(char)
+                escaped = True
+                continue
+            if char == quote_char:
+                look = index + 1
+                while look < len(text) and text[look].isspace():
+                    look += 1
+                next_char = text[look] if look < len(text) else ""
+                if next_char in {",", ":", "}", "]", ""}:
+                    output.append('"')
+                    in_string = False
+                    quote_char = '"'
+                else:
+                    output.append('\\"')
+                continue
+            output.append(char)
+            continue
+        if char in {'"', "'"}:
+            in_string = True
+            quote_char = char
+            output.append('"')
+        elif char in "{[":
+            stack.append("}" if char == "{" else "]")
+            output.append(char)
+        elif char in "}]":
+            if stack and stack[-1] == char:
+                stack.pop()
+                output.append(char)
+            else:
+                # A stray closer is usually trailing model noise.
+                continue
+        else:
+            output.append(char)
+    if in_string:
+        output.append('"')
+    repaired = "".join(output)
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    while stack:
+        repaired += stack.pop()
+    return repaired
+
+
+def _regex_extract_llm_fields(raw_text: str) -> dict:
+    """Last-resort extraction for useful fields from JSON-like but unparseable text."""
+    text = ensure_str(raw_text, max_length=24000)
+    result = {}
+    desc_match = re.search(
+        r"""["']?description["']?\s*:\s*["'](.*?)(?=\s*,\s*["'](?:tags|objects|scene|semantic_note|media_type|visible_text)["']\s*:|\s*}\s*$)""",
+        text, re.IGNORECASE | re.DOTALL,
+    )
+    if desc_match:
+        description = desc_match.group(1).replace(r'\\"', '"').replace(r'\\n', ' ')
+        result["description"] = description.strip().strip('"\' ')
+    scene_match = re.search(r"""["']?scene["']?\s*:\s*["']([^"'\r\n}]*)""", text, re.IGNORECASE)
+    if scene_match:
+        result["scene"] = scene_match.group(1).strip()
+    tags_match = re.search(
+        r"""["']?tags["']?\s*:\s*(\[[\s\S]*?\]|"[^"]*"|'[^']*'|[^,\r\n}]+)""",
+        text, re.IGNORECASE,
+    )
+    if tags_match:
+        tag_text = tags_match.group(1).strip()
+        try:
+            result["tags"] = json.loads(tag_text)
+        except Exception:
+            result["tags"] = tag_text.strip("[]\"' ")
+    return result
+
+
 def _complete_json_object(raw: str) -> bool:
     """Return true as soon as the first complete top-level JSON object exists."""
     value = _strip_thinking_blocks(raw).lstrip()
@@ -46,7 +330,12 @@ def _complete_json_object(raw: str) -> bool:
 
 
 class VisionAnalysisError(RuntimeError):
-    """Terminal per-file Vision failure; the queue must continue with the next file."""
+    """Terminal per-file Vision failure carrying the original model output."""
+
+    def __init__(self, message, *, raw_response="", error_kind="vision"):
+        super().__init__(ensure_str(message, "Vision analysis failed", 4000))
+        self.raw_response = ensure_str(raw_response, max_length=24000)
+        self.error_kind = ensure_str(error_kind, "vision", 40)
 
 
 VISION_FILE_TIMEOUT_SECONDS = 45.0
@@ -377,7 +666,7 @@ class OllamaService:
         complete output is assembled transiently because callers need to parse it.
         """
         self.base = self.refresh_base()
-        selected_model = model or settings.text_model
+        selected_model = ensure_str(model or (getattr(settings, "chat_model", "") if thinking_role == "assistant" else "") or settings.text_model, "qwen2.5:7b", 160)
         role_fields = {
             "vision": "vision_thinking",
             "assistant": "assistant_thinking",
@@ -387,14 +676,16 @@ class OllamaService:
             bool(getattr(settings, role_fields.get(thinking_role, "assistant_thinking"), False))
             if thinking_override is None else bool(thinking_override)
         )
-        generation_options = dict(options or {})
+        generation_options = dict(options) if isinstance(options, dict) else {}
         generation_options["temperature"] = 0.2
         if thinking_role == "vision":
             generation_options["num_ctx"] = 8192
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
         else:
-            generation_options.setdefault("num_ctx", 2048)
+            generation_options["num_ctx"] = int(ensure_float(
+                generation_options.get("num_ctx"), 2048, minimum=1024, maximum=8192
+            ))
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
@@ -428,7 +719,7 @@ class OllamaService:
         def remember_stream_state():
             if stream_context is not None:
                 stream_context["done_reason"] = (
-                    stream_state["done_reason"]
+                    ensure_str(stream_state["done_reason"])
                     or ("json_complete" if stream_state["json_closed_early"] else None)
                 )
                 stream_context["eval_count"] = stream_state["eval_count"]
@@ -464,6 +755,7 @@ class OllamaService:
 
         async def on_fragment(fragment: str, is_thinking: bool = False):
             nonlocal first_token_at
+            fragment = ensure_str(fragment)
             if not fragment:
                 return
             if first_token_at is None:
@@ -516,19 +808,21 @@ class OllamaService:
                     if not isinstance(item, dict):
                         continue
                     if item.get("error"):
-                        raise RuntimeError(str(item["error"]))
+                        raise RuntimeError(ensure_str(item["error"], "Ollama stream returned an error", 2000))
                     if mode == "generate":
-                        await on_fragment(str(item.get("thinking") or ""), True)
-                        await on_fragment(str(item.get("response") or ""), False)
+                        await on_fragment(ensure_str(item.get("thinking")), True)
+                        await on_fragment(ensure_str(item.get("response")), False)
                     else:
                         message = item.get("message") or {}
-                        await on_fragment(str(message.get("thinking") or ""), True)
-                        await on_fragment(str(message.get("content") or ""), False)
+                        if not isinstance(message, dict):
+                            message = {"content": message}
+                        await on_fragment(ensure_str(message.get("thinking")), True)
+                        await on_fragment(ensure_str(message.get("content")), False)
 
-                    if item.get("done") is True:
+                    if ensure_bool(item.get("done"), False):
                         stream_state["done"] = True
-                        stream_state["done_reason"] = item.get("done_reason")
-                        stream_state["eval_count"] = int(item.get("eval_count") or stream_state["output_chunks"])
+                        stream_state["done_reason"] = ensure_str(item.get("done_reason"))
+                        stream_state["eval_count"] = int(ensure_float(item.get("eval_count"), stream_state["output_chunks"], minimum=0, maximum=100000000))
                         self.trace(
                             "-> Получен done=True",
                             media_id=media_id,
@@ -583,16 +877,23 @@ class OllamaService:
                         break
                     try:
                         item = json.loads(data)
-                        choice = (item.get("choices") or [{}])[0]
+                        if not isinstance(item, dict):
+                            raise ValueError("SSE payload root must be an object")
+                        choices = item.get("choices")
+                        choice = choices[0] if isinstance(choices, list) and choices else {}
+                        if not isinstance(choice, dict):
+                            choice = {}
                         delta = choice.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            delta = {"content": delta}
                     except (TypeError, ValueError, IndexError):
                         logger.warning("Ollama OpenAI stream returned malformed SSE data: %r", data[:500])
                         continue
-                    await on_fragment(str(delta.get("reasoning_content") or delta.get("thinking") or ""), True)
-                    await on_fragment(str(delta.get("content") or ""), False)
+                    await on_fragment(ensure_str(delta.get("reasoning_content") or delta.get("thinking")), True)
+                    await on_fragment(ensure_str(delta.get("content")), False)
                     if choice.get("finish_reason") is not None:
                         stream_state["done"] = True
-                        stream_state["done_reason"] = choice.get("finish_reason")
+                        stream_state["done_reason"] = ensure_str(choice.get("finish_reason"))
                         self.trace(
                             "-> Получен terminal finish_reason",
                             media_id=media_id,
@@ -633,7 +934,9 @@ class OllamaService:
                     else:
                         default_tokens = 512
                         max_tokens = 4096
-                    requested_tokens = int(generation_options.get("num_predict") or default_tokens)
+                    requested_tokens = int(ensure_float(
+                        generation_options.get("num_predict"), default_tokens, minimum=32, maximum=max_tokens
+                    ))
                     generation_options["num_predict"] = max(32, min(max_tokens, requested_tokens))
                     request_started_at = time.monotonic()
                     self.trace(
@@ -834,6 +1137,7 @@ class OllamaService:
         collect_large_image = False
         last_raw = ""
         last_error = ""
+        last_generation_error = ""
         last_done_reason = None
 
         def remaining_seconds() -> float:
@@ -946,6 +1250,7 @@ class OllamaService:
                     raise
                 except Exception as generation_error:
                     last_error = str(generation_error)[:1200]
+                    last_generation_error = last_error
                     last_raw = ""
                     self.trace(
                         "-> Ошибка генерации Vision",
@@ -1001,14 +1306,20 @@ class OllamaService:
                         break
                     continue
 
-                objects = result.get("objects") if isinstance(result.get("objects"), list) else []
-                tags = result.get("tags") if isinstance(result.get("tags"), list) else []
+                result = normalize_llm_payload(
+                    result,
+                    file_name=file_label,
+                    folder_name=Path(path).parent.name,
+                )
+                result["_raw_response"] = ensure_str(last_raw, max_length=24000)
+                objects = ensure_list_of_str(result.get("objects"))
+                tags = ensure_list_of_str(result.get("tags"))
                 meaningful = any((
-                    str(result.get("description") or "").strip(),
-                    str(result.get("scene") or "").strip(),
-                    any(str(value).strip() for value in objects),
-                    any(str(value).strip() for value in tags),
-                    str(result.get("visible_text") or "").strip(),
+                    ensure_str(result.get("description")),
+                    ensure_str(result.get("scene")),
+                    bool(objects),
+                    bool(tags),
+                    ensure_str(result.get("visible_text")),
                 ))
                 parse_seconds = round(time.monotonic() - parse_started, 4)
                 self.trace(
@@ -1024,10 +1335,14 @@ class OllamaService:
                 # Ollama may return a parseable prefix while still reporting that
                 # generation hit its token limit. Retry once to avoid accepting
                 # a response that was truncated after a misleading valid prefix.
-                if meaningful and (last_done_reason != "length" or is_retry):
+                is_partial = ensure_str(result.get("_quality"), "complete") == "partial"
+                if meaningful and (last_done_reason != "length" or is_retry) and (not is_partial or is_retry):
+                    result["_quality"] = ensure_str(result.get("_quality"), "complete")
                     return result
 
-                if not meaningful:
+                if is_partial:
+                    last_error = "Ответ содержит только частично восстановленные поля; выполняется компактный повтор."
+                elif not meaningful:
                     last_error = "JSON валиден, но не содержит описания, сцены, объектов, тегов или видимого текста."
                 elif last_done_reason == "length":
                     last_error = "Ollama завершила генерацию по лимиту токенов (done_reason=length)."
@@ -1044,20 +1359,49 @@ class OllamaService:
                     break
 
             message = (
-                f"Ollama Vision ({settings.vision_model}) не вернула содержательный валидный JSON "
+                f"Ollama Vision ({settings.vision_model}) не вернула полный ответ "
                 f"за {VISION_FILE_TIMEOUT_SECONDS:.0f} секунд или после одной повторной попытки "
-                f"(последний ответ: {len(str(last_raw or ''))} символов, "
+                f"(последний ответ: {len(ensure_str(last_raw))} символов, "
                 f"done_reason={last_done_reason or 'не указан'}). "
                 f"Причина: {last_error or 'пустой или неполный JSON'}"
             )
             self.trace(
-                "-> Vision исчерпала одну повторную попытку; фиксирую ошибку только текущего файла",
+                "-> Vision завершила попытки; применяю безопасное частичное восстановление",
                 media_id=media_id,
                 file_name=file_label,
                 elapsed_seconds=round(time.monotonic() - started_at, 3),
                 error=last_error or "invalid_or_empty_json",
             )
-            raise VisionAnalysisError(message)
+
+            # Transport/model failures are retained for the stage-level Chat healer.
+            # Bad-but-present model text is saved as a partial result and never kills
+            # the file's remaining indexing stages.
+            if not ensure_str(last_raw):
+                raise VisionAnalysisError(
+                    message,
+                    raw_response=last_raw,
+                    error_kind="generation" if last_generation_error else "empty_response",
+                )
+
+            salvage = self.parse_json(last_raw, strict=False) if ensure_str(last_raw) else {}
+            salvage = normalize_llm_payload(
+                salvage,
+                file_name=file_label,
+                folder_name=Path(path).parent.name,
+            )
+            if not ensure_str(salvage.get("description")):
+                salvage["description"] = fallback_media_description(
+                    file_label,
+                    Path(path).parent.name,
+                )
+            if not ensure_list_of_str(salvage.get("tags")):
+                salvage["tags"] = fallback_media_tags(file_label, Path(path).parent.name)
+            salvage["_quality"] = "partial"
+            salvage["_parse_level"] = ensure_str(salvage.get("_parse_level"), "vision_fallback")
+            salvage["_raw_response"] = ensure_str(last_raw, max_length=24000)
+            salvage["_warning"] = ensure_str(message, max_length=1200)
+            salvage["_analysis_error"] = ensure_str(message, max_length=2000)
+            return salvage
 
         except asyncio.CancelledError:
             raise
@@ -1123,21 +1467,21 @@ class OllamaService:
             if score is None:
                 if '"adult_content"' not in raw and "'adult_content'" not in raw:
                     raise RuntimeError("Ollama Vision не вернула nsfw_score.")
-                score = 90 if bool(data.get("adult_content")) else 0
-            confidence = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
-            try:
-                confidence = float(confidence or 0)
-                if confidence > 1:
-                    confidence /= 100.0
-            except (TypeError, ValueError):
-                confidence = 0.0
+                score = 90 if ensure_bool(data.get("adult_content"), False) else 0
+            score = ensure_float(score, 0.0, minimum=0.0, maximum=100.0)
+            confidence = ensure_float(
+                data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0))),
+                0.0,
+                minimum=0.0,
+                maximum=1.0,
+            )
             if not 0.0 < confidence <= 1.0:
                 raise RuntimeError("Ollama Vision не вернула корректную уверенность.")
             return {
-                "score": max(0.0, min(100.0, float(score))),
+                "score": score,
                 "confidence": confidence,
-                "category": str(data.get("category") or "unknown").strip().casefold(),
-                "reason": str(data.get("reason") or data.get("adult_reason") or "")[:500],
+                "category": ensure_str(data.get("category"), "unknown", 80).casefold(),
+                "reason": ensure_str(data.get("reason") or data.get("adult_reason"), max_length=500),
             }
         finally:
             del encoded
@@ -1145,88 +1489,113 @@ class OllamaService:
                 gc.collect()
 
     @staticmethod
-    def parse_json(raw: str, *, strict: bool = False):
-        text = _strip_thinking_blocks(raw)
-        if not text:
-            error = ValueError("Ollama вернула пустой ответ вместо JSON.")
+    def parse_json(raw, *, strict: bool = False):
+        """Four-level, non-throwing LLM JSON recovery with a strict empty-output guard."""
+        raw_text = ensure_str(raw, max_length=24000)
+        cleaned = _strip_thinking_blocks(raw_text)
+        cleaned = re.sub(r"(?is)```\s*(?:json|javascript|js)?\s*", "", cleaned)
+        cleaned = cleaned.replace("```", "").strip()
+        if not cleaned:
             if strict:
-                raise error
-            logger.warning("%s", error)
-            return {
-                "description": "", "objects": [], "tags": [], "scene": "",
-                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
-                "adult_confidence": 0.0, "adult_reason": "",
-            }
-        try:
-            start = text.find("{")
-            if start < 0:
-                raise ValueError("В ответе Ollama не найден JSON-объект.")
-            data, _end = json.JSONDecoder().raw_decode(text, start)
-            if not isinstance(data, dict):
-                raise ValueError("Корневой JSON-ответ Ollama должен быть объектом.")
-            for key, default in [
-                ("description", ""), ("objects", []), ("tags", []), ("scene", ""),
-                ("semantic_note", ""), ("media_type", ""), ("visible_text", ""), ("adult_content", False),
-                ("adult_confidence", 0.0), ("adult_reason", ""),
-            ]:
-                data.setdefault(key, default)
+                raise ValueError("Ollama вернула пустой ответ вместо JSON.")
+            return normalize_llm_payload({}, default_media_type="")
 
-            # The public archive schema intentionally stores object names only.
-            # Older/local models sometimes ignore the prompt and emit detector
-            # objects with bbox/position dictionaries; normalize them here so
-            # they cannot pollute SQLite, embeddings, or graph labels.
-            raw_objects = data.get("objects")
-            if not isinstance(raw_objects, list):
-                raw_objects = []
-            normalized_objects = []
-            seen_objects = set()
-            for item in raw_objects:
-                if isinstance(item, dict):
-                    value = item.get("name") or item.get("label") or item.get("object")
-                elif isinstance(item, (str, int, float)):
-                    value = item
-                else:
-                    value = None
-                label = " ".join(str(value or "").split())[:120]
-                key = label.casefold()
-                if label and key not in seen_objects:
-                    seen_objects.add(key)
-                    normalized_objects.append(label)
-                if len(normalized_objects) >= 12:
-                    break
-            data["objects"] = normalized_objects
+        parsed = None
+        parse_level = ""
+        errors = []
 
-            raw_tags = data.get("tags")
-            if not isinstance(raw_tags, list):
-                raw_tags = []
-            normalized_tags = []
-            seen_tags = set()
-            for item in raw_tags:
-                label = " ".join(str(item or "").split())[:80]
-                key = label.casefold()
-                if label and key not in seen_tags:
-                    seen_tags.add(key)
-                    normalized_tags.append(label)
-                if len(normalized_tags) >= 12:
-                    break
-            data["tags"] = normalized_tags
-            data["semantic_note"] = " ".join(str(data.get("semantic_note") or "").split())[:500]
-            return data
-        except Exception as exc:
-            logger.warning(
-                "Ollama JSON parsing failed (strict=%s, response_chars=%s): %s",
-                strict, len(text), exc, exc_info=True,
-            )
-            if strict:
-                raise
-            return {
-                "description": text, "objects": [], "tags": [], "scene": "",
-                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
-                "adult_confidence": 0.0, "adult_reason": "",
+        # Level 1: native JSON, including JSON in a Markdown fence or surrounded by prose.
+        candidates = [cleaned]
+        first = cleaned.find("{")
+        last = cleaned.rfind("}")
+        if first >= 0:
+            candidates.append(cleaned[first:last + 1] if last >= first else cleaned[first:])
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+                parse_level = "json"
+                break
+            except Exception as exc:
+                errors.append(str(exc))
+
+        # Level 2: repair trailing commas, escaped embedded quotes and truncated endings.
+        if parsed is None and first >= 0:
+            candidate = cleaned[first:last + 1] if last >= first else cleaned[first:]
+            try:
+                parsed = json.loads(_repair_json_candidate(candidate))
+                parse_level = "repaired"
+            except Exception as exc:
+                errors.append(str(exc))
+                try:
+                    # Optional dependency is used when installed, but the parser remains
+                    # fully functional without it (e.g. minimal CI/offline installs).
+                    from json_repair import repair_json
+                    parsed = repair_json(candidate, return_objects=True)
+                    parse_level = "json_repair"
+                except Exception as repair_error:
+                    errors.append(str(repair_error))
+
+        # A top-level array is not a schema-conforming response, but its values can
+        # still be converted into a useful partial description.
+        if isinstance(parsed, list):
+            parsed = {"description": parsed, "_quality": "partial"}
+            parse_level = "array_fallback"
+        if isinstance(parsed, dict):
+            parsed["_quality"] = "complete" if parse_level == "json" else "repaired"
+            parsed["_parse_level"] = parse_level
+            parsed["_raw_response"] = raw_text
+            return normalize_llm_payload(parsed)
+
+        # Level 3: recover the fields most useful for indexing from broken JSON.
+        extracted = _regex_extract_llm_fields(cleaned)
+        if extracted:
+            extracted["_quality"] = "partial"
+            extracted["_parse_level"] = "regex"
+            extracted["_raw_response"] = raw_text
+            return normalize_llm_payload(extracted)
+
+        # Level 4: graceful degradation. A non-JSON answer is still searchable text.
+        # Empty output remains an error in strict mode so the queue can distinguish
+        # a disconnected model from a bad-but-useful natural-language answer.
+        fallback_text = cleaned[:8000]
+        if fallback_text:
+            fallback = {
+                "description": fallback_text,
+                "tags": [],
+                "objects": [],
+                "_quality": "partial",
+                "_parse_level": "plain_text",
+                "_raw_response": raw_text,
             }
+            return normalize_llm_payload(fallback)
+        if strict:
+            raise ValueError("Ответ Ollama не содержит ни JSON, ни восстанавливаемого текста.")
+        logger.warning("Ollama returned no parseable content; returning empty partial payload")
+        return normalize_llm_payload({"_quality": "partial", "_parse_level": "empty"})
+
     async def embed(self, text: str, model: str | None = None):
         self.base = self.refresh_base()
-        selected_model = model or settings.embedding_model
+        selected_model = ensure_str(model or settings.embedding_model)
+        input_text = ensure_str(text, max_length=32000)
+        if not input_text:
+            raise RuntimeError("Пустой текст нельзя отправить в embedding-модель.")
+
+        def normalize_vector(value, source: str) -> list[float]:
+            if isinstance(value, dict):
+                value = value.get("embedding") or value.get("vector")
+            if not isinstance(value, (list, tuple)) or not value:
+                raise RuntimeError(f"{source}: embedding отсутствует или имеет неверный тип.")
+            vector = []
+            for item in value:
+                try:
+                    number = float(item)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise RuntimeError(f"{source}: embedding содержит нечисловое значение.") from exc
+                if number != number or number in (float("inf"), float("-inf")):
+                    raise RuntimeError(f"{source}: embedding содержит NaN/Infinity.")
+                vector.append(number)
+            return vector
+
         async with _ollama_inference_slot():
             timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
             async with self._http_client(timeout) as client:
@@ -1235,32 +1604,37 @@ class OllamaService:
                         f"{self.base}/api/embed",
                         json={
                             "model": selected_model,
-                            "input": text,
+                            "input": input_text,
                             "keep_alive": -1,
                             "options": {"num_ctx": 2048},
                         },
                     )
                     response.raise_for_status()
                     data = response.json()
-                    embeddings = data.get("embeddings") or []
-                    if not embeddings:
+                    if not isinstance(data, dict):
+                        raise RuntimeError("Ollama /api/embed вернула не JSON-объект.")
+                    embeddings = data.get("embeddings")
+                    if not isinstance(embeddings, list) or not embeddings:
                         raise RuntimeError("Ollama не вернула embedding. Проверь embedding-модель.")
                     self.api_compatibility = getattr(self, "api_compatibility", "native-api")
-                    return embeddings[0]
+                    return normalize_vector(embeddings[0], "Ollama /api/embed")
                 except httpx.HTTPStatusError as native_error:
                     if not self._is_missing_endpoint(native_error):
                         raise
 
                 response = await client.post(
                     f"{self.base}/v1/embeddings",
-                    json={"model": selected_model, "input": text},
+                    json={"model": selected_model, "input": input_text},
                 )
                 response.raise_for_status()
                 data = response.json()
-                items = data.get("data") or []
-                vector = items[0].get("embedding") if items and isinstance(items[0], dict) else None
-                if not vector:
+                if not isinstance(data, dict):
+                    raise RuntimeError("Ollama /v1/embeddings вернула не JSON-объект.")
+                items = data.get("data")
+                first_item = items[0] if isinstance(items, list) and items else None
+                if not isinstance(first_item, dict):
                     raise RuntimeError("Ollama OpenAI-compatible API не вернул embedding. Проверь embedding-модель.")
+                vector = normalize_vector(first_item.get("embedding"), "Ollama /v1/embeddings")
                 self.api_compatibility = "openai-embeddings-fallback"
                 return vector
 
@@ -1274,16 +1648,24 @@ class OllamaService:
         response_format: str | dict | None = None,
     ):
         self.base = self.refresh_base()
-        selected_model = model or settings.text_model
-        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **dict(options or {})}
+        selected_model = ensure_str(model or getattr(settings, "chat_model", "") or settings.text_model)
+        supplied_options = options if isinstance(options, dict) else {}
+        chat_options = {"temperature": 0.2, "num_ctx": 2048, "num_predict": 512, **supplied_options}
         chat_options["num_ctx"] = 2048
         default_tokens = 1200 if think is True else 400 if think is False else 512
         max_tokens = 1500 if think is True else 400 if think is False else 512
         chat_options["num_predict"] = max(
             32,
-            min(max_tokens, int(chat_options.get("num_predict") or default_tokens)),
+            min(max_tokens, int(ensure_float(chat_options.get("num_predict"), default_tokens))),
         )
-        chat_messages = [dict(message) for message in messages]
+        source_messages = messages if isinstance(messages, (list, tuple)) else [messages]
+        chat_messages = []
+        for message in source_messages:
+            if isinstance(message, dict):
+                chat_messages.append(dict(message))
+            else:
+                chat_messages.append({"role": "user", "content": ensure_str(message)})
+
         if think is not None:
             system_message = next(
                 (message for message in chat_messages if message.get("role") == "system"),
@@ -1329,14 +1711,18 @@ class OllamaService:
                     response = await client.post(f"{self.base}/api/chat", json=payload)
                     response.raise_for_status()
                     native_body = response.json()
+                    if not isinstance(native_body, dict):
+                        native_body = {}
                     native_message = native_body.get("message") or {}
-                    native_content = str(native_message.get("content") or "")
-                    if native_content.strip():
+                    if not isinstance(native_message, dict):
+                        native_message = {"content": native_message}
+                    native_content = ensure_str(native_message.get("content"))
+                    if native_content:
                         return native_content
                     native_empty = (
                         "HTTP 200, но поле message.content пустое "
-                        f"(done_reason={native_body.get('done_reason') or 'не указан'}, "
-                        f"eval_count={native_body.get('eval_count') or 0})"
+                        f"(done_reason={ensure_str(native_body.get('done_reason'), 'не указан')}, "
+                        f"eval_count={ensure_str(native_body.get('eval_count'), '0')})"
                     )
                     logger.warning(
                         "Ollama /api/chat вернула пустое message.content: model=%s; %s",
@@ -1346,19 +1732,46 @@ class OllamaService:
                     if not self._is_missing_endpoint(native_error):
                         raise
                     native_empty = f"HTTP {native_error.response.status_code} (endpoint отсутствует)"
+                except (ValueError, TypeError, AttributeError) as native_parse_error:
+                    native_empty = (
+                        "HTTP 200, но тело /api/chat имеет невалидную JSON-структуру: "
+                        + ensure_str(native_parse_error, max_length=400)
+                    )
+                    logger.warning(
+                        "Ollama /api/chat returned malformed JSON; trying OpenAI-compatible fallback: model=%s error=%s",
+                        selected_model, native_parse_error, exc_info=True,
+                    )
 
                 openai_messages = []
                 for message in chat_messages:
-                    message_content = message.get("content") or ""
-                    message_images = message.get("images") or []
-                    if message_images or isinstance(message_content, list):
+                    message_content = message.get("content")
+                    raw_images = message.get("images") or []
+                    if isinstance(raw_images, (str, bytes)):
+                        message_images = [ensure_str(raw_images)]
+                    elif isinstance(raw_images, (list, tuple)):
+                        message_images = [ensure_str(item) for item in raw_images if ensure_str(item)]
+                    else:
+                        message_images = []
+                    if message_images or isinstance(message_content, (list, dict)):
                         content_parts = []
                         if isinstance(message_content, list):
-                            content_parts.extend(message_content)
-                        elif str(message_content).strip():
-                            content_parts.append({"type": "text", "text": str(message_content)})
+                            for part in message_content:
+                                if isinstance(part, dict):
+                                    content_parts.append(part)
+                                else:
+                                    text_part = ensure_str(part)
+                                    if text_part:
+                                        content_parts.append({"type": "text", "text": text_part})
+                        elif isinstance(message_content, dict):
+                            text_part = ensure_str(message_content)
+                            if text_part:
+                                content_parts.append({"type": "text", "text": text_part})
+                        else:
+                            text_part = ensure_str(message_content)
+                            if text_part:
+                                content_parts.append({"type": "text", "text": text_part})
                         for encoded_image in message_images:
-                            image_value = str(encoded_image or "").strip()
+                            image_value = ensure_str(encoded_image)
                             if not image_value:
                                 continue
                             image_url = (
@@ -1367,8 +1780,10 @@ class OllamaService:
                             )
                             content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
                         message_content = content_parts
+                    else:
+                        message_content = ensure_str(message_content)
                     openai_messages.append({
-                        "role": message.get("role") or "user",
+                        "role": ensure_str(message.get("role"), "user"),
                         "content": message_content,
                     })
 
@@ -1376,7 +1791,7 @@ class OllamaService:
                     "model": selected_model,
                     "messages": openai_messages,
                     "stream": False,
-                    "temperature": float(chat_options.get("temperature", 0.2)),
+                    "temperature": ensure_float(chat_options.get("temperature"), 0.2, minimum=0.0, maximum=2.0),
                     "max_tokens": chat_options["num_predict"],
                     "stop": chat_options["stop"],
                 }
@@ -1393,10 +1808,24 @@ class OllamaService:
                     json=openai_payload,
                 )
                 response.raise_for_status()
-                openai_body = response.json()
-                openai_message = (openai_body.get("choices") or [{}])[0].get("message") or {}
-                openai_content = str(openai_message.get("content") or "")
-                if openai_content.strip():
+                try:
+                    openai_body = response.json()
+                except (ValueError, TypeError) as openai_parse_error:
+                    raise RuntimeError(
+                        "Ollama OpenAI-compatible Chat endpoint вернул невалидный JSON: "
+                        + ensure_str(openai_parse_error, max_length=400)
+                    ) from openai_parse_error
+                if not isinstance(openai_body, dict):
+                    openai_body = {}
+                choices = openai_body.get("choices") or []
+                first_choice = choices[0] if isinstance(choices, list) and choices else {}
+                if not isinstance(first_choice, dict):
+                    first_choice = {}
+                openai_message = first_choice.get("message") or {}
+                if not isinstance(openai_message, dict):
+                    openai_message = {"content": openai_message}
+                openai_content = ensure_str(openai_message.get("content"))
+                if openai_content:
                     return openai_content
                 raise RuntimeError(
                     f"Ollama chat вернула пустой ответ для модели {selected_model}: "

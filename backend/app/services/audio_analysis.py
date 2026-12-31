@@ -16,6 +16,31 @@ def _first(value):
     return str(value or "")
 
 
+def _metadata_tag_value(value, depth=0):
+    """Convert Mutagen/ID3/MP4 tag values to bounded JSON-safe text."""
+    if depth >= 3:
+        return str(value)[:500]
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return str(value)[:1200] if not isinstance(value, (bool, int, float)) else value
+    if isinstance(value, bytes):
+        return value[:1200].decode("utf-8", errors="replace")
+    if isinstance(value, (list, tuple)):
+        return [_metadata_tag_value(item, depth + 1) for item in list(value)[:20]]
+    if isinstance(value, dict):
+        return {
+            str(key)[:100]: _metadata_tag_value(item, depth + 1)
+            for key, item in list(value.items())[:50]
+        }
+    for attribute in ("text", "value", "data"):
+        try:
+            item = getattr(value, attribute, None)
+            if item is not None and item is not value:
+                return _metadata_tag_value(item, depth + 1)
+        except Exception:
+            pass
+    return str(value)[:500]
+
+
 def _cover_bytes(audio_file):
     tags = getattr(audio_file, "tags", None)
     if not tags:
@@ -80,7 +105,7 @@ def extract_audio_metadata(path: str, media_id: int | None = None) -> dict:
     result = {
         "duration": 0.0, "bitrate": 0, "sample_rate": 0, "channels": 0,
         "title": "", "artist": "", "album": "", "genre": "", "year": "",
-        "thumbnail": "",
+        "thumbnail": "", "source_metadata": {},
     }
     audio = None
     try:
@@ -92,6 +117,26 @@ def extract_audio_metadata(path: str, media_id: int | None = None) -> dict:
             result["bitrate"] = int(getattr(info, "bitrate", 0) or 0)
             result["sample_rate"] = int(getattr(info, "sample_rate", 0) or 0)
             result["channels"] = int(getattr(info, "channels", 0) or 0)
+            raw_tags = getattr(audio, "tags", None) or {}
+            try:
+                raw_items = list(raw_tags.items())[:100]
+            except Exception:
+                raw_items = []
+            result["source_metadata"] = {
+                "mutagen": {
+                    "container": type(audio).__name__,
+                    "info": {
+                        "length": result["duration"],
+                        "bitrate": result["bitrate"],
+                        "sample_rate": result["sample_rate"],
+                        "channels": result["channels"],
+                    },
+                    "tags": {
+                        str(key)[:100]: _metadata_tag_value(value)
+                        for key, value in raw_items
+                    },
+                }
+            }
             easy = MutagenFile(path, easy=True)
             tags = getattr(easy, "tags", None) or {}
             for field, candidates in {
@@ -130,7 +175,32 @@ def extract_audio_metadata(path: str, media_id: int | None = None) -> dict:
             )
             if completed.returncode == 0:
                 data = json.loads(completed.stdout or "{}")
+                if not isinstance(data, dict):
+                    data = {}
                 fmt = data.get("format") or {}
+                streams = data.get("streams") or []
+                if not isinstance(fmt, dict):
+                    fmt = {}
+                if not isinstance(streams, list):
+                    streams = []
+                result["source_metadata"]["ffprobe"] = {
+                    "format": {
+                        "duration": _metadata_tag_value(fmt.get("duration")),
+                        "bit_rate": _metadata_tag_value(fmt.get("bit_rate")),
+                        "tags": _metadata_tag_value(fmt.get("tags") or {}),
+                    },
+                    "streams": [
+                        {
+                            "codec_type": _metadata_tag_value(stream.get("codec_type")),
+                            "codec_name": _metadata_tag_value(stream.get("codec_name")),
+                            "sample_rate": _metadata_tag_value(stream.get("sample_rate")),
+                            "channels": _metadata_tag_value(stream.get("channels")),
+                            "bit_rate": _metadata_tag_value(stream.get("bit_rate")),
+                            "tags": _metadata_tag_value(stream.get("tags") or {}),
+                        }
+                        for stream in streams[:16] if isinstance(stream, dict)
+                    ],
+                }
                 result["duration"] = result["duration"] or float(fmt.get("duration") or 0)
                 result["bitrate"] = result["bitrate"] or int(fmt.get("bit_rate") or 0)
                 tags = fmt.get("tags") or {}

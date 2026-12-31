@@ -13,6 +13,11 @@ from app.services.ai import (
     ollama_model_matches,
     _complete_json_object,
     VisionAnalysisError,
+    ensure_str,
+    ensure_list_of_str,
+    ensure_bool,
+    ensure_float,
+    normalize_llm_payload,
     _ollama_inference_slot,
     _OLLAMA_INFERENCE_LOCK,
 )
@@ -300,6 +305,77 @@ class OllamaPreflightTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["health_endpoint"], "/api/tags")
         service.models.assert_not_awaited()
+
+
+class LLMResponseSanitizerTests(unittest.TestCase):
+    def test_description_dict_and_nested_lists_become_strings(self):
+        value = ensure_str({"text": ["Поезд", {"value": "на станции"}]})
+        self.assertIn("Поезд", value)
+        self.assertIn("на станции", value)
+
+    def test_comma_separated_and_dict_wrapped_tags_become_deduplicated_lists(self):
+        self.assertEqual(
+            ensure_list_of_str({"tags": "РЖД, поезд, РЖД"}),
+            ["РЖД", "поезд"],
+        )
+        self.assertEqual(
+            ensure_list_of_str('["вагон", {"label":"перрон"}, "вагон"]'),
+            ["вагон", "перрон"],
+        )
+
+    def test_adult_fields_accept_localized_boolean_and_percent_confidence(self):
+        self.assertTrue(ensure_bool("да"))
+        self.assertFalse(ensure_bool("нет", True))
+        self.assertAlmostEqual(ensure_float({"value": "87%"}, maximum=1.0), 0.87)
+
+    def test_normalize_payload_handles_every_untrusted_field_type(self):
+        result = normalize_llm_payload({
+            "description": {"text": "Поезд прибывает на станцию"},
+            "tags": "РЖД, вокзал, поезд",
+            "objects": ["вагон", {"label": "перрон", "bbox_2d": [1, 2, 3, 4]}, None],
+            "scene": ["железная дорога", "станция"],
+            "semantic_note": {"value": "Поездка МЖД 2023"},
+            "visible_text": {"text": "РЖД"},
+            "adult_content": "нет",
+            "adult_confidence": {"score": "12%"},
+        })
+        self.assertEqual(result["description"], "Поезд прибывает на станцию")
+        self.assertEqual(result["tags"], ["РЖД", "вокзал", "поезд"])
+        self.assertEqual(result["objects"], ["вагон", "перрон"])
+        self.assertEqual(result["scene"], "железная дорога; станция")
+        self.assertEqual(result["semantic_note"], "Поездка МЖД 2023")
+        self.assertEqual(result["visible_text"], "РЖД")
+        self.assertFalse(result["adult_content"])
+        self.assertAlmostEqual(result["adult_confidence"], 0.12)
+
+    def test_json_parser_handles_think_markdown_and_surrounding_prose(self):
+        raw = (
+            "<think>hidden chain</think>Вот результат:\\n"
+            "```json\\n"
+            '{"description":{"text":"Поезд на платформе"},"tags":"РЖД, вокзал",'
+            '"objects":[{"name":"вагон","bbox_2d":[0,1,2,3]}]}'
+            "\\n```"
+        )
+        result = OllamaService.parse_json(raw, strict=True)
+        self.assertEqual(result["description"], "Поезд на платформе")
+        self.assertEqual(result["tags"], ["РЖД", "вокзал"])
+        self.assertEqual(result["objects"], ["вагон"])
+
+    def test_json_parser_repairs_unescaped_quotes_and_truncated_tail(self):
+        raw = '{"description":"На вагоне надпись "РЖД" крупными буквами","tags":"поезд, железная дорога"'
+        result = OllamaService.parse_json(raw, strict=True)
+        self.assertIn("РЖД", result["description"])
+        self.assertEqual(result["tags"], ["поезд", "железная дорога"])
+        self.assertIn(result["_parse_level"], {"repaired", "json_repair", "regex"})
+
+    def test_plain_text_is_saved_as_partial_instead_of_raising(self):
+        result = OllamaService.parse_json("Обычный поезд стоит у пассажирской платформы.", strict=True)
+        self.assertEqual(result["_quality"], "partial")
+        self.assertIn("поезд", result["description"].casefold())
+
+    def test_empty_json_response_still_raises_for_stage_level_recovery(self):
+        with self.assertRaises(ValueError):
+            OllamaService.parse_json("   ", strict=True)
 
 
 class OllamaThinkingOutputTests(unittest.TestCase):

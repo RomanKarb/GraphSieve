@@ -344,7 +344,7 @@ def media_dict(f, adult_state: str = "safe"):
         timeline_date=f.created_at
         if timeline_date is not None: timeline_source='imported_at'
     return {"id":f.id,"path":f.path,"name":f.name,"extension":f.extension,"media_type":f.media_type,"size":f.size,
-        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"transcript":f.transcript,
+        "status":f.status,"stage":f.stage,"progress":f.progress,"description":f.description,"analysis_quality":getattr(f,"analysis_quality","complete"),"analysis_error":getattr(f,"analysis_error",""),"transcript":f.transcript,
         "ocr_text":f.ocr_text,"tags":json.loads(f.tags or '[]'),"objects":json.loads(f.objects or '[]'),"scene":f.scene,
         "nsfw_nudenet_score":float(getattr(f,"nsfw_nudenet_score",0) or 0),
         "nsfw_llm_score":float(getattr(f,"nsfw_llm_score",0) or 0),
@@ -3732,7 +3732,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
     int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive"}
+    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive"}
     owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
     for key,value in payload.items():
         if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue

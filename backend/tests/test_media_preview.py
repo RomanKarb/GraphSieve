@@ -65,6 +65,23 @@ class MediaImageProfileTests(unittest.TestCase):
             self.assertGreater(thumbnail.height, thumbnail.width)
             self.assertLessEqual(max(thumbnail.size), 640)
 
+    def test_image_metadata_keeps_named_exif_tags_for_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "camera.jpg"
+            exif = Image.Exif()
+            exif[271] = "GraphSieve Test Camera"
+            exif[306] = "2023:08:25 16:36:48"
+            Image.new("RGB", (64, 48), "white").save(source, "JPEG", exif=exif)
+
+            metadata = extract_image_metadata(str(source))
+            snapshot = metadata.get("source_metadata") or {}
+            exif_data = snapshot.get("exif") or {}
+            ifd0 = exif_data.get("ifd0") or {}
+
+            self.assertEqual(ifd0.get("Make"), "GraphSieve Test Camera")
+            self.assertEqual(ifd0.get("DateTime"), "2023:08:25 16:36:48")
+            self.assertEqual(metadata.get("date_source"), "exif_datetime")
+
     def test_prepare_bytes_uses_in_memory_jpeg_without_sidecar_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "photo.jpg"

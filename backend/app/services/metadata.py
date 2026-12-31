@@ -25,8 +25,72 @@ def _parse_date(value):
     try: return datetime.fromisoformat(value).replace(tzinfo=None)
     except Exception: return None
 
+
+def _metadata_primitive(value, depth=0):
+    """Convert Pillow/EXIF values to bounded JSON-safe primitives."""
+    if depth >= 5:
+        return str(value)[:500]
+    if value is None or isinstance(value, (str, bool, int)):
+        return value[:1200] if isinstance(value, str) else value
+    if isinstance(value, float):
+        return value if value == value and abs(value) != float("inf") else None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value[:1200]).decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {
+            str(key)[:120]: _metadata_primitive(item, depth + 1)
+            for key, item in list(value.items())[:80]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_metadata_primitive(item, depth + 1) for item in list(value)[:80]]
+    try:
+        # Pillow IFDRational and related numeric wrappers expose numerator/denominator.
+        numerator = getattr(value, "numerator", None)
+        denominator = getattr(value, "denominator", None)
+        if numerator is not None and denominator:
+            result = float(numerator) / float(denominator)
+            return result if result == result and abs(result) != float("inf") else None
+    except Exception:
+        pass
+    return str(value)[:500]
+
+
+def _exif_snapshot(exif):
+    """Capture named IFD0, EXIF, GPS and interoperability tags from Pillow."""
+    if not exif:
+        return {}
+    from PIL.ExifTags import TAGS, GPSTAGS
+
+    result = {"ifd0": {}}
+    try:
+        for tag_id, value in list(exif.items())[:160]:
+            name = TAGS.get(tag_id, str(tag_id))
+            result["ifd0"][str(name)] = _metadata_primitive(value)
+    except Exception:
+        pass
+
+    for ifd_id, label, name_map in (
+        (34665, "exif_ifd", TAGS),
+        (34853, "gps_ifd", GPSTAGS),
+        (40965, "interoperability_ifd", TAGS),
+    ):
+        try:
+            ifd = exif.get_ifd(ifd_id) if hasattr(exif, "get_ifd") else {}
+            if isinstance(ifd, dict) and ifd:
+                result[label] = {
+                    str(name_map.get(tag_id, tag_id)): _metadata_primitive(value)
+                    for tag_id, value in list(ifd.items())[:120]
+                }
+        except Exception:
+            continue
+    return result
+
+
 def extract_image_metadata(path: str):
-    result = {'taken_at': None, 'date_source': 'unknown', 'width': 0, 'height': 0, 'gps_lat': None, 'gps_lon': None}
+    result = {
+        'taken_at': None, 'date_source': 'unknown', 'width': 0, 'height': 0,
+        'gps_lat': None, 'gps_lon': None, 'source_metadata': {},
+    }
     if Path(path).suffix.lower() in RAW_EXT:
         try:
             import rawpy
@@ -41,6 +105,7 @@ def extract_image_metadata(path: str):
                     if thumb.format == rawpy.ThumbFormat.JPEG:
                         with Image.open(BytesIO(thumb.data)) as preview:
                             exif = preview.getexif()
+                            result["source_metadata"] = {"raw_embedded_exif": _exif_snapshot(exif)}
                             raw_orientation = int(exif.get(274) or 1)
                             raw_date = exif.get(36867) or exif.get(306)
                             if raw_date:
@@ -64,6 +129,7 @@ def extract_image_metadata(path: str):
         from PIL import Image, ImageOps
         with Image.open(path) as im:
             exif = im.getexif()
+            result["source_metadata"] = {"exif": _exif_snapshot(exif)}
             oriented = ImageOps.exif_transpose(im)
             try:
                 result['width'], result['height'] = oriented.size
@@ -85,19 +151,59 @@ def extract_image_metadata(path: str):
     return result
 
 def extract_video_metadata(path: str):
-    result = {'taken_at': None, 'date_source': 'unknown', 'duration': 0.0, 'width': 0, 'height': 0}
+    result = {
+        'taken_at': None, 'date_source': 'unknown', 'duration': 0.0,
+        'width': 0, 'height': 0, 'source_metadata': {},
+    }
     try:
         from app.services.modules import module_registry
-        p = subprocess.run([module_registry.binary_path('ffprobe','ffprobe'),'-v','error','-show_entries','format=duration:format_tags=creation_time:stream=width,height:stream_tags=creation_time','-of','json',path],capture_output=True,text=True,timeout=30)
+        p = subprocess.run(
+            [
+                module_registry.binary_path('ffprobe', 'ffprobe'),
+                '-v', 'error',
+                '-show_entries',
+                'format=duration,bit_rate:format_tags:'
+                'stream=codec_type,codec_name,width,height,duration:stream_tags',
+                '-of', 'json', path,
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
         if p.returncode == 0:
             data = json.loads(p.stdout or '{}')
-            fmt = data.get('format', {})
-            result['duration'] = float(fmt.get('duration') or 0)
+            fmt = data.get('format') or {}
             streams = data.get('streams') or []
+            source_metadata = {
+                "format": {
+                    "duration": fmt.get("duration"),
+                    "bit_rate": fmt.get("bit_rate"),
+                    "tags": _metadata_primitive(fmt.get("tags") or {}),
+                },
+                "streams": [
+                    {
+                        "codec_type": stream.get("codec_type"),
+                        "codec_name": stream.get("codec_name"),
+                        "width": stream.get("width"),
+                        "height": stream.get("height"),
+                        "duration": stream.get("duration"),
+                        "tags": _metadata_primitive(stream.get("tags") or {}),
+                    }
+                    for stream in streams[:16] if isinstance(stream, dict)
+                ],
+            }
+            result["source_metadata"] = source_metadata
+            try:
+                result['duration'] = float(fmt.get('duration') or 0)
+            except (TypeError, ValueError, OverflowError):
+                result['duration'] = 0.0
             for s in streams:
-                if s.get('width') and s.get('height'):
-                    result['width'], result['height'] = int(s['width']), int(s['height'])
-                    break
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    if s.get('width') and s.get('height'):
+                        result['width'], result['height'] = int(s['width']), int(s['height'])
+                        break
+                except (TypeError, ValueError, OverflowError):
+                    continue
             tags = fmt.get('tags') or {}
             if not tags:
                 for s in streams:
