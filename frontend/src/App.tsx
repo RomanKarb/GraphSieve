@@ -109,6 +109,15 @@ function AppShell(){
     setUpdateFlow(next);updateFlowRef.current=next;
   };
   const showUpdateRestored=(lastUpdate:any)=>{
+    const key='graphsieve:update-restored:'+String(lastUpdate?.attempt_id||lastUpdate?.version||'unknown')+':'+String(lastUpdate?.completed_at||'');
+    try{
+      if(window.sessionStorage.getItem(key)==='shown'){
+        const idle={status:'idle',version:'',message:'',attemptId:''};
+        setUpdateFlow(idle);updateFlowRef.current=idle;
+        return;
+      }
+      window.sessionStorage.setItem(key,'shown');
+    }catch{}
     const next={
       status:'recovered',
       version:lastUpdate?.installed_version||lastUpdate?.version||'unknown',
