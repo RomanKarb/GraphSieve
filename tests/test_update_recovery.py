@@ -62,8 +62,54 @@ class LastKnownGoodTests(unittest.TestCase):
             snapshot, recovery = load_last_good_snapshot(root)
             self.assertEqual(recovery["previous_version"], "0.14.27")
             self.assertEqual(recovery["installed_version"], "0.14.28")
-            self.assertEqual(Path(snapshot["backup_dir"]), stable)
+            self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
             self.assertEqual(len(list((root / ".runtime" / "updates").glob("last-known-good*"))), 1)
+
+    def test_recovers_previous_backup_if_power_fails_during_directory_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            source = self._snapshot(root, "0.14.27", "interrupted")
+            promote_last_good_snapshot(
+                source, root, service,
+                previous_version="0.14.27", installed_version="0.14.28",
+                attempted_version="0.14.28", server_version="0.14.28",
+                attempt_id="attempt-interrupted",
+            )
+            stable = root / ".runtime" / "updates" / "last-known-good"
+            previous = stable.with_name(".last-known-good-previous-interrupted")
+            stable.rename(previous)
+            snapshot, recovery = load_last_good_snapshot(root)
+            self.assertEqual(recovery["previous_version"], "0.14.27")
+            self.assertTrue(Path(snapshot["backup_dir"]).samefile(previous))
+            self.assertTrue(Path(snapshot["python_freeze_file"]).is_file())
+
+    def test_recovers_new_backup_if_power_fails_after_staged_directory_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            source = self._snapshot(root, "0.14.27", "staged")
+            staged_path = Path(source["backup_dir"])
+            promote_last_good_snapshot(
+                source, root, service,
+                previous_version="0.14.27", installed_version="0.14.28",
+                attempted_version="0.14.28", server_version="0.14.28",
+                attempt_id="attempt-staged",
+            )
+            stable = root / ".runtime" / "updates" / "last-known-good"
+            recovery = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
+            snapshot_data = json.loads((stable / "snapshot.json").read_text(encoding="utf-8"))
+            snapshot_data["backup_dir"] = str(staged_path)
+            if snapshot_data.get("python_freeze_file"):
+                snapshot_data["python_freeze_file"] = str(staged_path / "python-freeze.txt")
+            (stable / "snapshot.json").write_text(json.dumps(snapshot_data), encoding="utf-8")
+            (stable / "recovery.json").write_text(json.dumps(recovery), encoding="utf-8")
+            snapshot, loaded_recovery = load_last_good_snapshot(root)
+            self.assertEqual(loaded_recovery["attempt_id"], "attempt-staged")
+            self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
+            self.assertTrue(Path(snapshot["python_freeze_file"]).is_file())
 
     def test_detects_only_a_server_rollback_to_the_saved_predecessor(self):
         with tempfile.TemporaryDirectory() as tmp:
