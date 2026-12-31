@@ -1065,11 +1065,6 @@ class ProcessingPipelineMixin:
         # the cached model before loading Ollama Vision so GPU memory is available.
         self._whisper_model = None
         self._whisper_name = None
-    async def _release_whisper_model_safely(self):
-        """Release the cached Whisper engine while excluding concurrent transcriptions."""
-        async with _WHISPER_TRANSCRIBE_LOCK:
-            self._release_whisper_model()
-
         try:
             import gc
             gc.collect()
@@ -1081,6 +1076,11 @@ class ProcessingPipelineMixin:
                 torch.cuda.empty_cache()
         except Exception:
             logger.debug("CUDA cache cleanup after Whisper release failed.", exc_info=True)
+
+    async def _release_whisper_model_safely(self):
+        """Release the cached Whisper engine while excluding concurrent transcriptions."""
+        async with _WHISPER_TRANSCRIBE_LOCK:
+            self._release_whisper_model()
 
     def _thumbnail_image(self, path, file_id):
         return create_media_thumbnail(path, file_id, max_side=640, quality=82)
