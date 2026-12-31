@@ -898,7 +898,7 @@ function ModulesSettings({notify,currentUser}:any){
  const [data,setData]=useState<any>({modules:[],audio_engines:[],hardware:{}});const [busy,setBusy]=useState('');const [paths,setPaths]=useState<Record<string,string>>({});const [url,setUrl]=useState('http://127.0.0.1:11434');const [engine,setEngine]=useState('faster_whisper');const [installLogs,setInstallLogs]=useState<string[]>([]);const [modelCfg,setModelCfg]=useState<any>({whisper_model:'small'});
  const canManageModels=currentUser?.role==='owner'||currentUser?.role==='admin';
  const [faceModels,setFaceModels]=useState<any>(null);const [faceModelsBusy,setFaceModelsBusy]=useState(false);
- const [siglipStatus,setSiglipStatus]=useState<any>(null);const [siglipCheckBusy,setSiglipCheckBusy]=useState(false);const [visualRebuildBusy,setVisualRebuildBusy]=useState(false);
+ const [siglipStatus,setSiglipStatus]=useState<any>(null);const [siglipCheckBusy,setSiglipCheckBusy]=useState(false);const [visualRebuildBusy,setVisualRebuildBusy]=useState(false);const [siglipIndex,setSiglipIndex]=useState<any>(null);
  const catalog=[
   {id:'ollama',title:'Ollama',kind:'service',group:'AI runtime',hint:'Локальный сервер LLM и Vision-моделей.',external_install:true},
   {id:'tesseract',title:'Tesseract OCR',kind:'binary',group:'OCR',hint:'Резервный движок извлечения текста (rus+eng).',external_install:true},
@@ -923,6 +923,12 @@ function ModulesSettings({notify,currentUser}:any){
  const load=async(deep=false)=>{setBusy(deep?'scan':'');try{const r=deep?await api.scanModules():await api.modules();setData(r);const siglipModule=(r.modules||[]).find((m:any)=>m.id==='siglip');setSiglipStatus({module:siglipModule||{},encoder:siglipModule?.siglip_status||{}});const savedLogs=Object.entries(r.installations||{}).flatMap(([id,state]:any)=>(state.logs||[]).map((line:string)=>`[${id}] ${line}`));if(savedLogs.length)setInstallLogs(savedLogs.slice(-250));setUrl(r.ollama_url||'http://127.0.0.1:11434');setEngine(r.audio_engine||'faster_whisper');setPaths(Object.fromEntries((r.modules||[]).map((m:any)=>[m.id,m.path||''])));if(!r.modules?.length)notify('Сервер вернул пустой список модулей. Проверь API и журнал сервера.')}catch(e:any){notify('Не удалось получить статусы модулей: '+e.message)}finally{setBusy('')}};
  useEffect(()=>{load(false);api.modelConfig().then(setModelCfg).catch(()=>{});const onEvent=(event:any)=>{const e=event.detail||{};if(e.type==='module.install.log')setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.line}`]);if(e.type==='module.install.progress')setData((v:any)=>({...v,installations:{...(v.installations||{}),[e.module_id]:e.installation}}));if(e.type==='module.install.done'){setInstallLogs(v=>[...v.slice(-249),`[${e.module_id}] ${e.ok?'Установка завершена':'Ошибка установки'}`]);if(e.ok)load()}};window.addEventListener('rosh:module-event',onEvent);return()=>window.removeEventListener('rosh:module-event',onEvent)},[]);
  useEffect(()=>{api.faceModels().then(setFaceModels).catch(()=>{})},[]);
+ useEffect(()=>{
+  let active=true;
+  const poll=()=>api.visualIndexStatus().then((value:any)=>{if(active)setSiglipIndex(value)}).catch(()=>{});
+  void poll();const timer=window.setInterval(poll,2500);
+  return()=>{active=false;window.clearInterval(timer)};
+ },[]);
  useEffect(()=>{
   if(busy!=='siglip'&&!siglipCheckBusy)return;
   let active=true;
@@ -983,6 +989,7 @@ function ModulesSettings({notify,currentUser}:any){
     <div><b>Модель: </b>{siglipStatus?.encoder?.model||'google/siglip2-base-patch16-256'} · <b>Устройство: </b>{siglipStatus?.encoder?.device||data.hardware?.gpu||'не определено'} · <b>Тип: </b>{siglipStatus?.encoder?.dtype||'ожидает запуска'}</div>
     <div><b>Зависимости: </b>{siglipStatus?.encoder?.missing_dependencies?.length?siglipStatus.encoder.missing_dependencies.join(', '):'torch · transformers · sentencepiece · protobuf'}</div>
     {siglipStatus?.encoder?.model_cached&&<small>Checkpoint найден в локальном кэше: {siglipStatus.encoder.cache_path}</small>}
+    {siglipIndex?.counts&&<small>Визуальный индекс: готово {siglipIndex.counts.done||0} · в очереди {siglipIndex.counts.pending||0} · выполняется {siglipIndex.counts.processing||0} · ошибок {siglipIndex.counts.failed||0}{siglipIndex.current?.file_id?` · текущий файл #${siglipIndex.current.file_id}`:''}</small>}
     {data.installations?.siglip?.status==='running'&&<small>{data.installations.siglip.phase||'Установка'} · {Math.round(data.installations.siglip.progress||0)}%</small>}
    </div>
    <label className="check-line"><input type="checkbox" checked={modelCfg.enable_siglip??true} onChange={e=>setSiglipEnabled(e.target.checked)} disabled={!!busy||!canManageModels}/> Включить SigLIP для гибридного поиска и визуальной индексации</label>
