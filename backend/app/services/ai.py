@@ -1434,8 +1434,8 @@ class OllamaService:
                 if "adult_content" not in data:
                     raise RuntimeError("Ollama Vision не вернула nsfw_score.")
                 score_value = 90 if ensure_bool(data.get("adult_content"), False) else 0
-            score = ensure_float(score_value, -1.0, 0.0, 100.0)
-            if score < 0:
+            score = ensure_float(score_value, -1.0)
+            if score < 0 or score > 100:
                 raise RuntimeError("Ollama Vision вернула некорректный nsfw_score.")
             confidence_value = data.get("confidence", data.get("nsfw_confidence", data.get("adult_confidence", 0)))
             confidence = ensure_float(confidence_value, 0.0, 0.0, 100.0)
