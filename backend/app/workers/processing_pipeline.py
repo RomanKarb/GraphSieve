@@ -2607,8 +2607,9 @@ class ProcessingPipelineMixin:
                             batch_size=500,
                         )
                         for media_id, context in graph_context.items():
-                            if media_id in medoid_id_set:
-                                graph_medoid_context[int(media_id)] = context
+                            media_numeric_id = int(media_id)
+                            if media_numeric_id in medoid_id_set:
+                                graph_medoid_context[media_numeric_id] = context
                             for field in ("people", "events", "topics"):
                                 for value in context.get(field, []):
                                     for term in extract_grouping_terms(value):
