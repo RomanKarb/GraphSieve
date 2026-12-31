@@ -101,7 +101,7 @@ def perceptual_duplicate_groups(
     if len(rows) < 2:
         return [], 0, False
 
-    buckets: dict[tuple[str, int, int], list[int]] = defaultdict(list)
+    buckets: dict[tuple[str, int, int, int], list[int]] = defaultdict(list)
     for index, (_media, phash, dhash) in enumerate(rows):
         for label, value in (("p", phash), ("d", dhash)):
             if value is None:
