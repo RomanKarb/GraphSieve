@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-from app.services.analytics import file_size_bucket, media_duration_bucket
+from app.services.analytics import (
+    estimate_operation_seconds,
+    file_size_bucket,
+    media_duration_bucket,
+)
 
 
 def test_file_size_buckets_cover_requested_small_jpeg_ranges():
@@ -29,3 +33,81 @@ def test_bucket_functions_handle_missing_or_negative_metadata():
     assert file_size_bucket(-100) == "0–10 KB"
     assert media_duration_bucket(None) == "0–30 с"
     assert media_duration_bucket(-10) == "0–30 с"
+
+
+
+def test_eta_prefers_exact_local_media_bucket():
+    buckets = [
+        {
+            "operation": "stage_4",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 4,
+            "average_seconds": 12.0,
+            "total_seconds": 48.0,
+        },
+        {
+            "operation": "stage_4",
+            "media_type": "image",
+            "size_bucket": "20–100 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 2,
+            "average_seconds": 80.0,
+            "total_seconds": 160.0,
+        },
+    ]
+    estimate = estimate_operation_seconds(buckets, "stage_4", "image", 3 * 1024**2)
+    assert estimate == {
+        "average_seconds": 12.0,
+        "sample_count": 4,
+        "precision": "exact",
+    }
+
+
+def test_eta_falls_back_to_media_type_then_operation_average():
+    buckets = [
+        {
+            "operation": "stage_3",
+            "media_type": "video",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "0–30 с",
+            "sample_count": 2,
+            "average_seconds": 20.0,
+            "total_seconds": 40.0,
+        },
+        {
+            "operation": "stage_3",
+            "media_type": "video",
+            "size_bucket": "20–100 MB",
+            "duration_bucket": "5–15 мин",
+            "sample_count": 1,
+            "average_seconds": 100.0,
+            "total_seconds": 100.0,
+        },
+        {
+            "operation": "stage_3",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 1,
+            "average_seconds": 10.0,
+            "total_seconds": 10.0,
+        },
+    ]
+    media_type_fallback = estimate_operation_seconds(buckets, "stage_3", "video", 9 * 1024**2, 400)
+    assert media_type_fallback["precision"] == "media_type"
+    assert media_type_fallback["sample_count"] == 3
+    assert media_type_fallback["average_seconds"] == 46.667
+
+    operation_fallback = estimate_operation_seconds(buckets, "stage_3", "audio", 3 * 1024**2, 15)
+    assert operation_fallback["precision"] == "operation"
+    assert operation_fallback["average_seconds"] == 42.5
+
+
+def test_eta_without_any_samples_is_unknown_not_zero():
+    assert estimate_operation_seconds([], "stage_8", "image", 1024**2) == {
+        "average_seconds": None,
+        "sample_count": 0,
+        "precision": "none",
+    }
