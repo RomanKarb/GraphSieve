@@ -50,7 +50,11 @@ function AppShell(){
     if(!lastUpdate||lastUpdate.status!=='completed')return;
     const key='graphsieve:update-complete:'+String(lastUpdate.version||'unknown')+':'+String(lastUpdate.completed_at||'');
     try{
-      if(window.sessionStorage.getItem(key)==='shown')return;
+      if(window.sessionStorage.getItem(key)==='shown'){
+        const idle={status:'idle',version:'',message:''};
+        setUpdateFlow(idle);updateFlowRef.current=idle;
+        return;
+      }
       window.sessionStorage.setItem(key,'shown');
     }catch{}
     const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.'};
