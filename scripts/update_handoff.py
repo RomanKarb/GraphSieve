@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
+from datetime import datetime, timezone
 import subprocess
 import sys
 import time
@@ -68,6 +70,121 @@ def wait_for_exit(pid: int, timeout: float = 90.0) -> bool:
             return True
         time.sleep(0.25)
     return not process_alive(pid)
+
+
+
+def update_duration_seconds(started_at: float | str | None, finished_at: float | None = None) -> float | None:
+    """Return a bounded elapsed time across the supervisor/handoff process boundary."""
+    try:
+        started = float(started_at)
+        finished = time.time() if finished_at is None else float(finished_at)
+        elapsed = finished - started
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(elapsed) or elapsed <= 0 or elapsed > 7 * 24 * 60 * 60:
+        return None
+    return round(elapsed, 3)
+
+
+def record_update_analytics(root: Path, version: str, attempt_id: str, duration_seconds: float | None, log) -> None:
+    """Best-effort local telemetry; an analytics failure cannot invalidate a healthy update."""
+    if duration_seconds is None or not attempt_id:
+        log_line(log, "update duration not recorded: timer or attempt id is unavailable")
+        return
+    try:
+        backend_path = str((root / "backend").resolve())
+        if backend_path not in sys.path:
+            sys.path.insert(0, backend_path)
+        os.environ["ROSH_PROJECT_ROOT"] = str(root.resolve())
+        os.environ.setdefault("ROSH_SERVICE_DIR", str((root / ".runtime" / "service").resolve()))
+        from app.services.analytics import record_update_installation
+        saved = record_update_installation(version, attempt_id, duration_seconds)
+        log_line(
+            log,
+            f"successful update analytics {'saved' if saved else 'skipped (analytics disabled or unavailable)'}: "
+            f"version={version} duration_seconds={duration_seconds}",
+        )
+    except Exception as exc:
+        log_line(log, f"optional update analytics write failed and was ignored: {exc!r}")
+
+
+def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
+    """Manually restore the preserved pre-update snapshot after an interrupted rollback."""
+    root = root.resolve()
+    service_dir = service_dir.resolve()
+    handoff_file = service_dir / "update-handoff.json"
+    if not handoff_file.is_file():
+        raise FileNotFoundError(
+            "Не найден .runtime/service/update-handoff.json. Без метаданных снимка безопасный автоматический откат невозможен."
+        )
+
+    # Never overwrite files while the supervisor or its watchdog is still running.
+    for pid_name in ("manager.pid", "watchdog.pid"):
+        pid_file = service_dir / pid_name
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                pid = 0
+            if pid > 0 and process_alive(pid):
+                raise RuntimeError(
+                    f"Процесс из {pid_name} (PID {pid}) ещё работает. Полностью закрой GraphSieve и повтори команду."
+                )
+
+    payload = json.loads(handoff_file.read_text(encoding="utf-8"))
+    old_manager_pid = int(payload.get("old_manager_pid") or 0)
+    if old_manager_pid > 0 and process_alive(old_manager_pid):
+        raise RuntimeError(
+            f"Старый диспетчер GraphSieve (PID {old_manager_pid}) ещё работает. Сначала полностью останови GraphSieve."
+        )
+
+    snapshot = payload.get("snapshot")
+    if not isinstance(snapshot, dict) or not snapshot.get("backup_dir"):
+        raise RuntimeError("В update-handoff.json отсутствуют данные резервного снимка.")
+    backup_dir = Path(snapshot["backup_dir"]).resolve()
+    updates_root = (root / ".runtime" / "updates").resolve()
+    if updates_root not in backup_dir.parents or not backup_dir.is_dir():
+        raise RuntimeError("Rollback-снимок отсутствует или находится вне .runtime/updates; файлы не изменены.")
+
+    attempted_version = str(payload.get("version") or "unknown")
+    attempt_id = str(payload.get("attempt_id") or "")
+    log_line(log, f"manual repair: restoring preserved rollback snapshot for attempted version {attempted_version}")
+    restore_snapshot(snapshot, root, log)
+
+    installed_version = "unknown"
+    try:
+        installed = json.loads((root / "version.json").read_text(encoding="utf-8"))
+        installed_version = str(installed.get("version") or "unknown")
+    except Exception as exc:
+        raise RuntimeError(f"Файлы восстановлены, но version.json не удалось прочитать: {exc}") from exc
+
+    archived_handoff = service_dir / f"update-handoff.recovered-{time.time_ns()}.json"
+    handoff_file.replace(archived_handoff)
+    for name in ("update.request", "update.json", "update.json.tmp", "manager.pid", "watchdog.pid"):
+        (service_dir / name).unlink(missing_ok=True)
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    write_update_result(service_dir, {
+        "status": "rolled_back",
+        "version": attempted_version,
+        "installed_version": installed_version,
+        "attempt_id": attempt_id,
+        "message": f"Предыдущая версия {installed_version} восстановлена вручную из резервного снимка.",
+        "completed_at": completed_at,
+    }, log)
+    state_path = service_dir / "state.json"
+    temporary_state = state_path.with_suffix(".json.tmp")
+    temporary_state.write_text(json.dumps({
+        "running": False,
+        "recovered_previous_version": True,
+        "update_repair_completed_at": completed_at,
+        "updated_at": completed_at,
+        "message": f"Восстановлена версия {installed_version}. Запусти GraphSieve заново.",
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary_state.replace(state_path)
+
+    log_line(log, f"manual repair completed: installed_version={installed_version}; rollback backup retained at {backup_dir}")
+    return 0
 
 
 def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
@@ -257,6 +374,7 @@ def main() -> int:
     parser.add_argument("--handoff-file")
     parser.add_argument("--legacy-bootstrap", action="store_true")
     parser.add_argument("--old-manager-pid", type=int)
+    parser.add_argument("--repair-snapshot", action="store_true", help="restore the saved pre-update snapshot and stop")
     args = parser.parse_args()
     root = Path(args.project_root).resolve()
     service_dir = Path(args.service_dir).resolve()
@@ -268,6 +386,8 @@ def main() -> int:
         version = "unknown"
         attempt_id = ""
         try:
+            if args.repair_snapshot:
+                return repair_rollback_snapshot(root, service_dir, log)
             if args.legacy_bootstrap:
                 if args.old_manager_pid is None:
                     raise RuntimeError("--old-manager-pid is required for legacy bootstrap.")
@@ -278,6 +398,7 @@ def main() -> int:
             snapshot = payload["snapshot"]
             version = str(payload.get("version") or "unknown")
             attempt_id = str(payload.get("attempt_id") or "")
+            update_started_at = payload.get("update_started_at")
             old_pid = int(payload["old_manager_pid"])
             expected_handoff = (service_dir / "update-handoff.json").resolve()
             if handoff_file != expected_handoff:
@@ -301,6 +422,19 @@ def main() -> int:
                 updated_ready = False
                 log_line(log, f"updated supervisor launch/readiness raised an error: {start_error!r}")
             if updated_ready and proc is not None:
+                try:
+                    installed_payload = json.loads((root / "version.json").read_text(encoding="utf-8"))
+                    installed_version = str(installed_payload.get("version") or "")
+                    if installed_version != version:
+                        updated_ready = False
+                        log_line(log, f"version verification failed: expected={version}, installed={installed_version or 'unknown'}")
+                except Exception as version_error:
+                    updated_ready = False
+                    log_line(log, f"could not verify installed version.json: {version_error!r}")
+
+            if updated_ready and proc is not None:
+                duration_seconds = update_duration_seconds(update_started_at)
+                record_update_analytics(root, version, attempt_id, duration_seconds, log)
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 handoff_file.unlink(missing_ok=True)
                 log_line(log, f"updated supervisor is healthy pid={proc.pid}; rollback snapshot committed")
@@ -308,7 +442,8 @@ def main() -> int:
                     "status": "completed",
                     "version": version,
                     "attempt_id": attempt_id,
-                    "message": "Система GraphSieve успешно обновлена.",
+                    "duration_seconds": duration_seconds,
+                    "message": "Система GraphSieve успешно обновлена: backend и frontend прошли HTTP-проверки.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
                 show_notification(root, service_dir, version, log)
