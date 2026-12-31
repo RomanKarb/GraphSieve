@@ -1,9 +1,9 @@
 {
-  "version": "0.15.37",
+  "version": "0.15.38",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2026-12-31T17:24:00.050Z",
-  "release_notes": "Исправлена проверка обновлений через GitHub Contents API вместо CDN-кэшируемых raw URL. Ручная проверка версии, запуск установки и фоновая проверка используют один и тот же актуальный источник с Accept: application/vnd.github.raw. Проверен ответ API с ПК и актуальность ZIP-архива ветки main. Включает исправления watchdog, безопасной передачи управления updater и восстановления зависших транзакций.",
+  "published_at": "2026-12-31T17:25:49.273Z",
+  "release_notes": "Исправлена работа с кэшем GitHub: запрос version.json выполняется через Contents API с уникальным cache-buster и декодированием base64; ручная проверка, установка и фоновый монитор используют один источник. Загрузка ZIP-архива также получает уникальный cache-buster, чтобы updater не скачивал старый snapshot ветки main. Включает исправления watchdog, безопасной передачи управления updater и восстановления зависших транзакций.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
