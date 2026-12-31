@@ -176,6 +176,16 @@ def migrate_existing_database():
                     ))
         # Backfill file IDs on early stage journals without discarding history.
         ensure_processing_stage_file_ids(conn)
+        # Legacy archive AI groups predate explicit edit/pin flags. Preserve them
+        # rather than silently rename or replace collections whose history cannot
+        # reliably reveal whether a user customized them.
+        if "groups" in inspect(conn).get_table_names():
+            group_columns = {column["name"] for column in inspect(conn).get_columns("groups")}
+            if {"is_user_modified", "auto_created_from", "is_auto_generated"}.issubset(group_columns):
+                conn.execute(text(
+                    "UPDATE groups SET is_user_modified=1 "
+                    "WHERE is_auto_generated=1 AND auto_created_from LIKE 'ai-archive:%'"
+                ))
         # The feature_version is part of the vector identity: never mix vectors
         # produced by different AdaFace checkpoints in a global clustering run.
         ada_feature_version = "adaface-ir101-webface12m-hf-027f6149"
