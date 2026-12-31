@@ -262,24 +262,25 @@ def _read_service_state() -> dict:
     return state
 
 
-def _context_menu_definitions(pythonw: str, sender: str) -> list[tuple[str, str, str]]:
+def _context_menu_definitions(pythonw: str, sender: str, service_dir: str) -> list[tuple[str, str, str]]:
     """Build shell verbs with explicit argument names and correctly quoted paths."""
     py = '"' + str(pythonw) + '"'
     script = '"' + str(sender) + '"'
+    service_arg = '--service-dir "' + str(service_dir) + '"'
     return [
         (
             r"Software\Classes\Directory\shell\GraphSieve",
-            f'{py} {script} --folder "%1"',
+            f'{py} {script} {service_arg} --folder "%1"',
             "Добавить папку в GraphSieve",
         ),
         (
             r"Software\Classes\Directory\Background\shell\GraphSieve",
-            f'{py} {script} --folder "%V"',
+            f'{py} {script} {service_arg} --folder "%V"',
             "Добавить текущую папку в GraphSieve",
         ),
         (
             r"Software\Classes\*\shell\GraphSieve",
-            f'{py} {script} --path "%1"',
+            f'{py} {script} {service_arg} --path "%1"',
             "Добавить в GraphSieve",
         ),
     ]
@@ -402,7 +403,7 @@ def _install_context_menu() -> dict:
     except Exception:
         logger.warning("Could not tighten context integration key ACL.", exc_info=True)
 
-    for root, command, label in _context_menu_definitions(str(pythonw), str(sender)):
+    for root, command, label in _context_menu_definitions(str(pythonw), str(sender), str(service_dir)):
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_WRITE) as key:
             winreg.SetValueEx(key, None, 0, winreg.REG_SZ, label)
             winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, "shell32.dll,3")
