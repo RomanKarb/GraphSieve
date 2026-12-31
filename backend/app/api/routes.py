@@ -1744,7 +1744,7 @@ def hash_queue_audit(
     )
     perceptual_missing=and_(
         MediaFile.media_type=='image',
-        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash=='',func.length(MediaFile.perceptual_hash)<32),
     )
     base=select(MediaFile.id).where(MediaFile.is_missing.is_(False))
     if catalog_id is not None:
@@ -1800,7 +1800,7 @@ def rebuild_missing_hashes(
     )
     perceptual_missing=and_(
         MediaFile.media_type=='image',
-        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash==''),
+        or_(MediaFile.perceptual_hash.is_(None),MediaFile.perceptual_hash=='',func.length(MediaFile.perceptual_hash)<32),
     )
     needs_work=or_(core_missing,perceptual_missing) if queue_perceptual else core_missing
 
@@ -1840,7 +1840,8 @@ def rebuild_missing_hashes(
                 not row.content_fingerprint or row.hash_status!='done'
             )
             missing_p_hash=bool(
-                queue_perceptual and row.media_type=='image' and not row.perceptual_hash
+                queue_perceptual and row.media_type=='image'
+                and (not row.perceptual_hash or len(str(row.perceptual_hash))<32)
             )
             if not missing_core and not missing_p_hash:
                 continue
