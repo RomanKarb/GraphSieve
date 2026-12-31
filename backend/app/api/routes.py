@@ -3841,6 +3841,7 @@ def processing_stage_jobs(
             select(
                 ProcessingStageRecord.file_id.label("file_id"),
                 ProcessingStageRecord.status.label("status"),
+                ProcessingStageRecord.message.label("message"),
             )
             .join(
                 latest_face_jobs,
@@ -3894,7 +3895,7 @@ def processing_stage_jobs(
             select(
                 MediaFile, FaceScanJob, stage_status,
                 error_files.c.message, detected_files.c.file_id,
-                latest_stage8_records.c.status,
+                latest_stage8_records.c.status, latest_stage8_records.c.message,
             )
             .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
             .outerjoin(detected_files, detected_files.c.file_id == MediaFile.id)
@@ -3911,7 +3912,7 @@ def processing_stage_jobs(
             query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
         ).all()
         items = []
-        for media, scan, resolved_status, region_error_message, has_detected_faces, _stage8_journal_status in rows:
+        for media, scan, resolved_status, region_error_message, has_detected_faces, _stage8_journal_status, stage8_journal_message in rows:
             access_state = media_adult_state(db, media, actor, _current_session(request))
             if access_state == "forbidden":
                 continue
@@ -3932,7 +3933,7 @@ def processing_stage_jobs(
                 "stage": stage_label,
                 "error": (
                     "" if access_state == "locked"
-                    else str((scan.error if scan else "") or region_error_message or "")
+                    else str((scan.error if scan else "") or region_error_message or stage8_journal_message or "")
                 ),
                 "attempts": int(scan.attempts or 0) if scan else 0,
                 "retryable": False,
