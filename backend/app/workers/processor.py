@@ -82,6 +82,32 @@ class Processor(ProcessingPipelineMixin):
             scope_filter = catalog_path_filter(db, catalog_id)
             if scope_filter is not None:
                 query = query.where(scope_filter)
+            # Match archive grouping's catalog partitioning: a parent catalog
+            # never owns files assigned to an enabled nested catalog.
+            if catalog_id is not None:
+                selected_catalog = db.get(Catalog, int(catalog_id))
+                parent_root = (
+                    os.path.normcase(os.path.abspath(str(selected_catalog.path or "")))
+                    if selected_catalog else ""
+                )
+                if parent_root:
+                    children = db.scalars(select(Catalog).where(
+                        Catalog.enabled.is_(True),
+                        Catalog.id != int(catalog_id),
+                    )).all()
+                    for child in children:
+                        child_root = os.path.normcase(os.path.abspath(str(child.path or "")))
+                        if not child_root or child_root == parent_root:
+                            continue
+                        try:
+                            if os.path.commonpath((child_root, parent_root)) != parent_root:
+                                continue
+                        except (OSError, ValueError):
+                            continue
+                        query = query.where(MediaFile.path != child_root)
+                        for separator in {os.sep, "/", "\\\\"}:
+                            prefix = child_root if child_root.endswith(separator) else child_root + separator
+                            query = query.where(~MediaFile.path.startswith(prefix, autoescape=True))
             return [int(value) for value in db.scalars(query.order_by(MediaFile.id)).all()]
 
     @staticmethod
