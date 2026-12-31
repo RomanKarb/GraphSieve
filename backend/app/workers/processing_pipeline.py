@@ -2794,6 +2794,8 @@ class ProcessingPipelineMixin:
                 "Объедини кластеры, которые явно имеют одну и ту же тему или категорию: "
                 "например, все скриншоты в один альбом, все пейзажи в один альбом. "
                 "Не объединяй разные поездки, события или людей без доказательств. "
+                "Если совпадает общая тема, но отличаются год, город или люди и это разные события, "
+                "оставь их отдельными и уточни названия годом/городом/именем. "
                 "Не дублируй и не переименовывай альбомы из protected_user_albums: "
                 "они закреплены или изменены пользователем. Такие темы пропускай. "
                 "Название каждого результата — на русском, строго 1–3 слова. "
@@ -2875,9 +2877,23 @@ class ProcessingPipelineMixin:
 
                 # Fold accidental duplicate names into one album even if Ollama
                 # returned separate objects for the same semantic theme.
+                name_numbers = {
+                    token for token in name_norm.split()
+                    if token.isdigit()
+                }
                 duplicate = next((
                     item for item in normalized_plans
-                    if SequenceMatcher(None, normalize_group_text(item["name"]), name_norm).ratio() >= 0.86
+                    if (
+                        {
+                            token for token in normalize_group_text(item["name"]).split()
+                            if token.isdigit()
+                        } == name_numbers
+                        and SequenceMatcher(
+                            None,
+                            normalize_group_text(item["name"]),
+                            name_norm,
+                        ).ratio() >= 0.86
+                    )
                 ), None)
                 if duplicate:
                     duplicate["cluster_ids"] = sorted(set(duplicate["cluster_ids"] + candidate_ids))
