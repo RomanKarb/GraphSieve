@@ -13,7 +13,7 @@ from app.core.config import resolve_data_path, settings
 
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
-_DEFAULTS = {"analysis_complete": False}
+_DEFAULTS = {"enabled": False}
 
 
 def _preferences_path() -> Path:
@@ -29,22 +29,33 @@ def _state_path() -> Path:
 
 
 def get_notification_settings() -> dict[str, bool]:
+    """Return one master switch for every GraphSieve Windows toast.
+
+    Older releases stored only analysis_complete. Migrate that value to the
+    global switch so an existing opt-in is preserved.
+    """
     value: dict[str, Any] = dict(_DEFAULTS)
     try:
         stored = json.loads(_preferences_path().read_text(encoding="utf-8"))
         if isinstance(stored, dict):
             value.update(stored)
+            if "enabled" not in stored:
+                value["enabled"] = bool(stored.get("analysis_complete", False))
     except (OSError, ValueError, TypeError):
         pass
-    return {"analysis_complete": bool(value.get("analysis_complete", False))}
+    return {"enabled": bool(value.get("enabled", False))}
 
 
 def save_notification_settings(payload: dict[str, Any]) -> dict[str, bool]:
-    value = {"analysis_complete": bool(payload.get("analysis_complete", False))}
+    """Persist one global Windows-notifications preference."""
+    value = {"enabled": bool(payload.get("enabled", payload.get("analysis_complete", False)))}
     path = _preferences_path()
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return value
 
 
@@ -56,7 +67,7 @@ def notify_analysis_completed(
     message: str,
 ) -> bool:
     """Send one native toast for a completed run, even across backend restarts."""
-    if os.name != "nt" or not get_notification_settings()["analysis_complete"]:
+    if os.name != "nt" or not get_notification_settings()["enabled"]:
         return False
 
     safe_scope = str(scope_key or "library")[:160]
@@ -99,3 +110,61 @@ def notify_analysis_completed(
         except OSError:
             logger.exception("Could not persist the GraphSieve completion notification marker.")
         return True
+
+
+def notify_update_completed(version: str, attempt_id: str) -> str:
+    """Send one successful-update toast through the same global Windows switch."""
+    if os.name != "nt" or not get_notification_settings()["enabled"]:
+        return "disabled"
+
+    safe_version = str(version or "").strip()[:64]
+    safe_attempt = str(attempt_id or "").strip()[:160]
+    if not safe_version or not safe_attempt:
+        return "invalid"
+
+    with _lock:
+        try:
+            state_path = _update_state_path()
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+            if not isinstance(state, dict):
+                state = {}
+            if state.get(safe_attempt) == safe_version:
+                return "duplicate"
+        except (OSError, ValueError, TypeError):
+            state = {}
+
+        try:
+            from winotify import Notification
+
+            toast = Notification(
+                app_id="GraphSieve",
+                title="Обновление успешно установлено",
+                msg=f"GraphSieve успешно обновлена до версии {safe_version} и готова к работе.",
+            )
+            toast.show()
+        except Exception:
+            logger.exception("Could not display the GraphSieve Windows update notification.")
+            return "failed"
+
+        state[safe_attempt] = safe_version
+        try:
+            state_path = _update_state_path()
+            temporary = state_path.with_name(
+                state_path.name + f".{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(temporary, state_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except OSError:
+            # The toast was already submitted successfully. Do not send it twice
+            # merely because persisting the duplicate-suppression marker failed.
+            logger.exception("Could not persist the GraphSieve update-notification marker.")
+        return "shown"
+
+
+def _update_state_path() -> Path:
+    path = resolve_data_path(settings.data_dir) / "update_notification_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
