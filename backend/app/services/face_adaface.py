@@ -67,6 +67,18 @@ def runtime_status() -> dict:
         return dict(_runtime_info)
 
 
+def _cleanup_legacy_checkpoint() -> None:
+    """Remove only the exact old GraphSieve-managed 1.53 GB AdaFace checkpoint."""
+    legacy_path = model_path().with_name("adaface_ir101_webface12m.ckpt")
+    for candidate in (legacy_path, legacy_path.with_suffix(legacy_path.suffix + ".part")):
+        try:
+            if candidate.is_file():
+                candidate.unlink()
+                logger.info("Removed obsolete AdaFace checkpoint artifact: %s", candidate.name)
+        except OSError as exc:
+            logger.warning("Could not remove obsolete AdaFace artifact %s: %s", candidate.name, exc)
+
+
 def model_status(force_verify: bool = False) -> dict:
     global _verified_signature
     path = model_path()
@@ -110,6 +122,7 @@ def ensure_model(
     path = model_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if model_status()["installed"]:
+        _cleanup_legacy_checkpoint()
         return path
     if allow_download is None:
         allow_download = os.environ.get("CI", "").lower() not in {"1", "true", "yes"}
@@ -159,6 +172,9 @@ def ensure_model(
             if actual_hash != ADA_MODEL["sha256"]:
                 raise ValueError(f"SHA-256 AdaFace не совпадает: {actual_hash}")
             temporary.replace(path)
+            # The replacement has passed the pinned digest. Only now is it safe
+            # to remove the exact legacy .ckpt artifact from older GraphSieve builds.
+            _cleanup_legacy_checkpoint()
             stat = path.stat()
             _verified_signature = (int(stat.st_size), int(stat.st_mtime_ns))
             _model_status.update({
