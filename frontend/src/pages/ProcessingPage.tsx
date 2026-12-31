@@ -404,12 +404,11 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const ollamaEta=ollamaAverage>0&&ollamaRemaining>0?formatEta(ollamaAverage*ollamaRemaining):'—';
  const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
- const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||9);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
  const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hash.current?.path||hash.current?.file_id);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
-  &&currentStageIndex>0&&currentStageTotal===9
+  &&currentStageIndex>=1&&currentStageIndex<=9
  );
  // The four cards describe the selected stage, matching the progress line below.
  // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
@@ -417,7 +416,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const counts={
   queued:hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0),
   processing:hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0),
-  completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
+  completed:hasLiveStageCounts?Number(liveStage.completed||0):Number(jobCounts.completed||0),
   error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
  };
  const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked'||current.stage==='stage_9_failed';
@@ -432,7 +431,15 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const totalStageUnits=totalFilesForProgress*9;
  const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.estimated_processed??item.processed??0)),0);
  const overallProgress=totalStageUnits>0?Math.max(0,Math.min(100,completedStageUnits/totalStageUnits*100)):0;
- const elapsedSince=(timestamp:any)=>timestamp?Math.max(0,(clockNow-Number(timestamp)*1000)/1000):null;
+ const elapsedSince=(timestamp:any)=>{
+  if(timestamp===null||timestamp===undefined||timestamp==='')return null;
+  const numeric=Number(timestamp);
+  const startedAtMs=Number.isFinite(numeric)
+   ?(numeric>100_000_000_000?numeric:numeric*1000)
+   :Date.parse(String(timestamp));
+  if(!Number.isFinite(startedAtMs)||startedAtMs<=0||startedAtMs>clockNow+60_000)return null;
+  return Math.max(0,(clockNow-startedAtMs)/1000);
+ };
  const fileElapsed=elapsedSince(current.file_started_at);
  const stageElapsed=elapsedSince(current.stage_started_at);
  const currentSizeBucket=(()=>{
@@ -489,6 +496,13 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   :null;
  const etaCoverage=Number(etaSummary?.coverage_percent||0);
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
+ const currentFileLabel=String(
+  current.name||
+  (current.path?String(current.path).split(/[\\/]/).pop():'')||
+  activeCatalog?.current_file||
+  (current.stage==='archive_grouping_batch'?'Генерация ИИ-альбомов каталога':'')||
+  ''
+ ).trim();
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/9 остановлен`
   : stageIsFailureContinue
@@ -587,7 +601,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     <div className="progress-track processing-global-track" role="progressbar" aria-label="Общий прогресс всех файлов по девяти этапам" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overallProgress}>
      <i style={{width:overallProgress+'%'}}/>
     </div>
-    <small>{totalFilesForProgress>0?'Каждый файл учитывается девять раз — по одному разу за каждый этап. Финальный этап объединяет архивные альбомы после распознавания лиц.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
+    <small>{totalFilesForProgress>0?(currentFileLabel||'Ожидание файла'):'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
    </div>
 
    <div className="processing-queue-cards" aria-label={hasLiveStageCounts?'Состояние файлов текущего этапа':'Состояние очереди файлов'}>
