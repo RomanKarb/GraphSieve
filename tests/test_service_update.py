@@ -313,27 +313,23 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
         self.assertIsNone(update_handoff.update_duration_seconds(0.0, 8 * 24 * 60 * 60))
 
 
-    def test_legacy_handoff_recovers_timer_from_first_frontend_backend_stop_pair(self):
+    def test_legacy_handoff_does_not_use_pre_kill_log_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             service_dir = Path(tmp)
             start = 1_800_000_000.0
-            marker = {"started_at": start}
-            (service_dir / "update-result.json").write_text(json.dumps(marker), encoding="utf-8")
-
-            def line(timestamp, name):
-                value = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
-                return f"[{value}] stopping {name} pid=123"
-
-            (service_dir / "service.log").write_text("\n".join([
-                line(start + 2, "frontend"),
-                line(start + 3, "backend"),
-                # A second pair can occur when the staged stack is stopped for handoff.
-                line(start + 45, "frontend"),
-                line(start + 46, "backend"),
-            ]), encoding="utf-8")
-
-            recovered = update_handoff.resolve_update_start_time({}, service_dir, StringIO())
-            self.assertEqual(recovered, start + 3)
+            (service_dir / "update-result.json").write_text(
+                json.dumps({"started_at": start}), encoding="utf-8"
+            )
+            timestamp = datetime.fromtimestamp(start + 2, timezone.utc).isoformat()
+            (service_dir / "service.log").write_text(
+                f"[{timestamp}] stopping frontend pid=123\\n"
+                f"[{timestamp}] stopping backend pid=456\\n",
+                encoding="utf-8",
+            )
+            # Old logs are written before kill completion and cannot be a valid start time.
+            self.assertIsNone(
+                update_handoff.resolve_update_start_time({}, service_dir, StringIO())
+            )
 
 
     def test_legacy_handoff_omits_duration_when_shutdown_pair_is_missing(self):
