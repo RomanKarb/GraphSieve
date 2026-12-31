@@ -184,6 +184,28 @@ class FaceWorker:
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
             )
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            latest_jobs_for_barrier = (
+                select(func.max(Job.id).label("job_id"))
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            stage7_barrier_query = (
+                select(Job.id)
+                .join(latest_jobs_for_barrier, Job.id == latest_jobs_for_barrier.c.job_id)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+                .where(
+                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            )
+            stage7_scope_filter = catalog_path_filter(db, active_catalog_id)
+            if stage7_scope_filter is not None:
+                stage7_barrier_query = stage7_barrier_query.where(stage7_scope_filter)
+            stage7_barrier_pending = bool(
+                int(db.scalar(select(func.count()).select_from(stage7_barrier_query.subquery())) or 0)
+            )
             scan_counts = {
                 str(state): int(count)
                 for state, count in db.execute(
@@ -277,15 +299,21 @@ class FaceWorker:
                 )
             ) or 0)
         stage8_pending_scan = stage8_scan_counts.get("pending", 0) + stage8_scan_counts.get("processing", 0)
+        # Pending face rows may exist from an older/manual queue, but they
+        # are not "active stage 8" while the catalog-wide 1–7 barrier is open.
         stage8_active = bool(
             self.current
-            or stage8_pending_scan
-            or stage8_vector_pending
+            or (
+                not stage7_barrier_pending
+                and (stage8_pending_scan or stage8_vector_pending)
+            )
         )
         stage8_failed = bool(stage8_scan_counts.get("error", 0) or stage8_region_errors)
         stage8_complete = bool(
             stage8_scan_counts.get("completed", 0)
             and not stage8_active
+            and not stage8_pending_scan
+            and not stage8_vector_pending
             and not stage8_unqueued
             and not stage8_failed
         )
@@ -306,6 +334,7 @@ class FaceWorker:
             "stage8_active": stage8_active,
             "stage8_unqueued": stage8_unqueued,
             "stage8_vector_pending": stage8_vector_pending,
+            "stage7_barrier_pending": stage7_barrier_pending,
             "scan": scan_counts,
             "regions": region_counts,
             "pending_scan": pending_scan,
