@@ -1165,6 +1165,33 @@ class FaceWorker:
                 "duration": float(media.duration or 0), "size_bytes": int(media.size or 0),
             }
             latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            latest_ai_job = db.get(Job, latest_job_id) if latest_job_id else None
+            stage7_record = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == latest_job_id,
+                ProcessingStageRecord.stage_index == 7,
+            )) if latest_job_id else None
+            if (
+                latest_ai_job is None
+                or latest_ai_job.status != "completed"
+                or (
+                    stage7_record is not None
+                    and stage7_record.status not in {"completed", "skipped"}
+                )
+                or (
+                    stage7_record is None
+                    and not bool(media.analysis_fingerprint)
+                )
+            ):
+                job.status = "pending"
+                job.error = "Ожидает подтверждённого завершения этапа 7."
+                media.stage = "stage_7_wait"
+                media.status = "processing"
+                db.commit()
+                logger.info(
+                    "[SYSTEM_EVENT] Stage 8 scan deferred until stage 7 is complete: media_id=%s.",
+                    media.id,
+                )
+                return None
             if latest_job_id:
                 stage_record = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
