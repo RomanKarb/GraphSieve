@@ -5,6 +5,19 @@ import subprocess
 from app.services import modules
 
 
+
+def test_adaface_module_fails_closed_when_ci_weights_are_missing():
+    with patch.dict("os.environ", {"CI": "true"}):
+        with patch("app.services.face_adaface.model_status", return_value={"installed": False}):
+            with patch.object(modules, "_run_python_package_manager") as package_manager:
+                try:
+                    modules.module_registry._install_impl("adaface_ir101")
+                except RuntimeError as exc:
+                    assert "CI/offline" in str(exc)
+                else:
+                    raise AssertionError("AdaFace installer must not download weights in CI")
+                package_manager.assert_not_called()
+
 def test_uv_is_used_for_install_without_pip():
     fake = subprocess.CompletedProcess(args=['uv'], returncode=0, stdout='ok', stderr='')
     with patch.object(modules, '_uv_executable', return_value=r'D:\\project\\.runtime\\tools\\uv.exe'), \
