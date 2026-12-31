@@ -1564,8 +1564,16 @@ class FaceWorker:
                     row.feature = None
                     row.feature_dim = 0
                     row.feature_model = ""
-                    if row.status == "clustered":
+                    has_aligned_crop = bool(row.aligned_crop or row.aligned_path)
+                    if has_aligned_crop:
                         row.status = "detected"
+                        row.error = ""
+                    else:
+                        # Old detections without a persisted aligned crop cannot
+                        # be passed to AdaFace. Surface them as actionable errors
+                        # instead of queueing a job that can never be vectorized.
+                        row.status = "error"
+                        row.error = "Нет выровненного кропа 112×112 для текущей AdaFace-модели. Повторите YuNet-детекцию."
                     continue
                 vector = feature_from_blob(row.feature)
                 if vector is None:
