@@ -1102,6 +1102,43 @@ def main() -> int:
             version = str(payload.get("version") or "unknown")
             attempt_id = str(payload.get("attempt_id") or "")
             update_started_at = resolve_update_start_time(payload, service_dir, log)
+
+            def report(
+                phase: str,
+                phase_label: str,
+                message: str,
+                percent: int | None,
+                *,
+                status: str = "installing",
+                detail: str = "",
+                **extra,
+            ) -> None:
+                report_update_progress(
+                    service_dir,
+                    attempt_id,
+                    status=status,
+                    phase=phase,
+                    phase_label=phase_label,
+                    message=message,
+                    progress_percent=percent,
+                    detail=detail,
+                    **extra,
+                )
+
+            def readiness_progress(snapshot: dict, *, status: str, phase: str, label: str, percent: int) -> None:
+                report(
+                    phase,
+                    label,
+                    "Проверяю состояние менеджера, API и frontend…",
+                    percent,
+                    status=status,
+                    detail=str(snapshot.get("detail") or ""),
+                    manager_pid=snapshot.get("manager_pid"),
+                    api_ok=bool(snapshot.get("api_ok")),
+                    frontend_ok=bool(snapshot.get("frontend_ok")),
+                    state_fresh=bool(snapshot.get("state_fresh")),
+                )
+
             old_pid = int(payload["old_manager_pid"])
             expected_handoffs = {
                 (service_dir / "update-handoff.json").resolve(),
@@ -1117,15 +1154,41 @@ def main() -> int:
             updates_root = (root / ".runtime" / "updates").resolve()
             if updates_root not in backup_dir.parents:
                 raise RuntimeError("Rollback snapshot path is outside the GraphSieve update directory.")
-            log_line(log, f"waiting for old supervisor pid={old_pid} to exit")
-            if not wait_for_exit(old_pid):
+            report(
+                "waiting_old_manager",
+                "Остановка старого менеджера",
+                "Ожидаю завершения старого supervisor перед запуском обновлённой версии…",
+                87,
+            )
+            old_manager_exited = run_with_progress_heartbeat(
+                service_dir,
+                attempt_id,
+                lambda: wait_for_exit(old_pid),
+                status="installing",
+                phase="waiting_old_manager",
+                phase_label="Остановка старого менеджера",
+                progress_percent=87,
+            )
+            if not old_manager_exited:
                 raise RuntimeError("Old supervisor did not exit within 90 seconds; refusing to start a duplicate.")
             state_file = service_dir / "state.json"
             log_line(log, f"starting updated supervisor for version {version}")
+            report("starting_manager", "Запуск новой версии", f"Запускаю GraphSieve {version}…", 89)
             proc = None
             try:
                 proc = start_manager(root, service_dir, log)
-                updated_ready = wait_for_ready(proc, state_file)
+                updated_ready = wait_for_ready(
+                    proc,
+                    state_file,
+                    progress_callback=lambda snapshot: readiness_progress(
+                        snapshot,
+                        status="installing",
+                        phase="health_check",
+                        label="Проверка API и интерфейса",
+                        percent=92,
+                    ),
+                    log=log,
+                )
             except Exception as start_error:
                 updated_ready = False
                 log_line(log, f"updated supervisor launch/readiness raised an error: {start_error!r}")
@@ -1176,19 +1239,55 @@ def main() -> int:
                     if not result_saved:
                         log_line(log, "WARNING: update is healthy and backup is committed, but result marker could not be saved; handoff markers retained for next-start reconciliation")
                         return 4
+                    report(
+                        "completed",
+                        "Обновление успешно завершено",
+                        f"GraphSieve {version} запущен и проверен. Предыдущая рабочая версия сохранена.",
+                        100,
+                        status="completed",
+                        detail=f"manager_pid={proc.pid}",
+                    )
                     shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                     (service_dir / "update-transaction.json").unlink(missing_ok=True)
                     handoff_file.unlink(missing_ok=True)
                     show_notification(root, service_dir, version, attempt_id, log)
                     return 0
 
+            report(
+                "rollback",
+                "Восстановление предыдущей версии",
+                "Проверка новой версии не пройдена. Останавливаю watchdog и менеджер перед безопасным откатом…",
+                93,
+                status="rolling_back",
+                detail=str((locals().get("updated_ready_snapshot") or {}).get("detail") or ""),
+            )
             if proc is not None:
-                log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping and rolling back")
-                kill_tree(proc, log)
-            restore_snapshot(snapshot, root, log)
+                log_line(log, f"updated supervisor failed readiness check (pid={proc.pid}, rc={proc.poll()}); stopping active supervisor tree and rolling back")
+            stop_update_supervision(service_dir, proc, log)
+            run_with_progress_heartbeat(
+                service_dir,
+                attempt_id,
+                lambda: restore_snapshot(snapshot, root, log),
+                status="rolling_back",
+                phase="rollback_files",
+                phase_label="Восстановление файлов и зависимостей",
+                progress_percent=94,
+            )
             log_line(log, "starting restored previous supervisor")
+            report("rollback_startup", "Проверка восстановленной версии", "Запускаю предыдущую рабочую версию…", 96, status="rolling_back")
             restored = start_manager(root, service_dir, log)
-            if wait_for_ready(restored, state_file):
+            if wait_for_ready(
+                restored,
+                state_file,
+                progress_callback=lambda snapshot: readiness_progress(
+                    snapshot,
+                    status="rolling_back",
+                    phase="rollback_health_check",
+                    label="Проверка восстановленной версии",
+                    percent=98,
+                ),
+                log=log,
+            ):
                 previous_version = str(snapshot.get("previous_version") or project_version(root))
                 server_version = str(snapshot.get("server_version") or version)
                 promote_last_good_snapshot(
@@ -1217,11 +1316,30 @@ def main() -> int:
                 if not result_saved:
                     log_line(log, "WARNING: previous version is healthy but rollback result could not be saved; markers retained for next-start reconciliation")
                     return 4
+                report(
+                    "rolled_back",
+                    "Предыдущая версия восстановлена",
+                    f"Обновление {version} не прошло проверку. Рабочая версия {previous_version} восстановлена и проверена.",
+                    100,
+                    status="rolled_back",
+                    detail=f"manager_pid={restored.pid}",
+                )
                 shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                 (service_dir / "update-transaction.json").unlink(missing_ok=True)
                 handoff_file.unlink(missing_ok=True)
                 return 2
-            kill_tree(restored, log)
+            stop_update_supervision(service_dir, restored, log)
+            report(
+                "rollback_failed",
+                "Откат не прошёл проверку",
+                "Файлы восстановлены, но предыдущий стек не ответил на health-check. Резервная копия сохранена.",
+                None,
+                status="failed",
+                detail="; ".join(filter(None, [
+                    str(manager_health_snapshot(state_file).get("detail") or ""),
+                    str(snapshot.get("backup_dir") or ""),
+                ])),
+            )
             write_update_result(service_dir, {
                 "status": "failed",
                 "version": version,
