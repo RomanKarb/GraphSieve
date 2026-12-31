@@ -22,28 +22,39 @@ _REQUIRED_IMPORTS = {
 }
 
 
-def _dependency_state(import_modules: bool = False) -> tuple[list[str], dict[str, bool]]:
+def _dependency_state(
+    import_modules: bool = False,
+) -> tuple[list[str], dict[str, bool], dict[str, str]]:
     available: dict[str, bool] = {}
+    errors: dict[str, str] = {}
     for package, module_name in _REQUIRED_IMPORTS.items():
         try:
             if import_modules:
                 importlib.import_module(module_name)
+                available[package] = True
             else:
-                importlib.util.find_spec(module_name)
-            available[package] = importlib.util.find_spec(module_name) is not None
-        except Exception:
+                available[package] = importlib.util.find_spec(module_name) is not None
+        except Exception as exc:
             available[package] = False
-    return [name for name, installed in available.items() if not installed], available
+            errors[package] = f"{type(exc).__name__}: {exc}"
+    return [name for name, installed in available.items() if not installed], available, errors
+
+
+def _dependency_import_errors(packages: set[str] | None = None) -> dict[str, str]:
+    errors = {}
+    for package, module_name in _REQUIRED_IMPORTS.items():
+        if packages is not None and package not in packages:
+            continue
+        try:
+            importlib.import_module(module_name)
+        except Exception as exc:
+            errors[package] = f"{type(exc).__name__}: {exc}"
+    return errors
 
 
 def _missing_tokenizer_dependencies() -> list[str]:
-    missing = []
-    for package, module_name in (("sentencepiece", "sentencepiece"), ("protobuf", "google.protobuf")):
-        try:
-            importlib.import_module(module_name)
-        except Exception:
-            missing.append(package)
-    return missing
+    errors = _dependency_import_errors({"sentencepiece", "protobuf"})
+    return list(errors)
 
 
 def _model_cache_location(model_id: str) -> Path:
@@ -83,8 +94,9 @@ class SigLIPEncoder:
     def status(self) -> dict[str, Any]:
         from app.core.config import settings
 
-        missing, dependencies = _dependency_state()
+        missing, dependencies, dependency_errors = _dependency_state()
         tokenizer_missing = _missing_tokenizer_dependencies()
+        dependency_errors.update(_dependency_import_errors({"sentencepiece", "protobuf"}))
         cached, cache_path = _model_is_cached(settings.siglip_model)
         device_name = None
         cuda_available = False
@@ -113,6 +125,7 @@ class SigLIPEncoder:
             "dependencies": dependencies,
             "missing_dependencies": missing,
             "tokenizer_dependencies_missing": tokenizer_missing,
+            "dependency_errors": dependency_errors,
             "requires_optional_dependencies": list(_REQUIRED_IMPORTS),
             "error": self._last_error,
         }
@@ -170,12 +183,21 @@ class SigLIPEncoder:
 
             tokenizer_missing = _missing_tokenizer_dependencies()
             if tokenizer_missing:
+                details = _dependency_import_errors(set(tokenizer_missing))
                 error = self._tokenizer_install_hint(tokenizer_missing)
+                if details:
+                    error += " Подробности импорта: " + "; ".join(
+                        f"{name}: {detail}" for name, detail in details.items()
+                    )
                 self._last_error = error
                 raise SigLIPDependencyError(error)
-            missing, _available = _dependency_state(import_modules=True)
+            missing, _available, dependency_errors = _dependency_state(import_modules=True)
             if missing:
                 error = self._tokenizer_install_hint(missing)
+                if dependency_errors:
+                    error += " Подробности импорта: " + "; ".join(
+                        f"{name}: {detail}" for name, detail in dependency_errors.items()
+                    )
                 self._last_error = error
                 raise SigLIPDependencyError(error)
 
