@@ -172,17 +172,44 @@ def _service_dir() -> Path:
 
 
 
-async def _broadcast_update_installing(version: str, manifest: dict, attempt_id: str, source: str) -> None:
-    """Notify every connected admin client before the supervisor stops the old stack."""
+def _reserve_update_status_channel() -> dict:
+    """Reserve a LAN-reachable, per-attempt WebSocket channel for every authenticated client."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as status_socket:
+        status_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        status_socket.bind(("0.0.0.0", 0))
+        port = int(status_socket.getsockname()[1])
+    return {"port": port, "token": secrets.token_urlsafe(36), "path": "/ws"}
+
+
+async def _broadcast_update_installing(
+    version: str,
+    manifest: dict,
+    attempt_id: str,
+    source: str,
+    *,
+    update_status_ws: dict | None = None,
+) -> None:
+    """Notify every authenticated client and give it the same live progress channel."""
     from app.services.realtime import hub
-    await hub.publish({
+    event = {
         "type": "update.installing",
         "version": str(version),
         "release_notes": str(manifest.get("release_notes") or ""),
         "attempt_id": str(attempt_id),
         "source": "automatic" if source == "automatic" else "manual",
-        "retain_key": "system.update.lifecycle",
-    })
+    }
+    if isinstance(update_status_ws, dict):
+        port = int(update_status_ws.get("port") or 0)
+        token = str(update_status_ws.get("token") or "")
+        if 1 <= port <= 65535 and len(token) >= 24:
+            event["update_status_ws"] = {
+                "port": port,
+                "token": token,
+                "path": str(update_status_ws.get("path") or "/ws"),
+            }
+    await hub.publish(event)
+
+
 
 
 def _write_update_result(payload: dict) -> Path:
@@ -1152,6 +1179,36 @@ def _reconcile_orphaned_update_progress(progress: dict | None, installed_version
     return progress, result
 
 
+@router.get('/system/updates/progress')
+def get_update_progress_for_authenticated_user():
+    """Expose the current attempt and its short-lived progress socket to signed-in clients."""
+    service_dir = _service_dir()
+    progress = read_update_progress(service_dir)
+    result = None
+    status_ws = None
+    if isinstance(progress, dict):
+        status = str(progress.get("status") or "")
+        try:
+            port = int(progress.get("status_ws_port") or 0)
+        except (TypeError, ValueError, OverflowError):
+            port = 0
+        token = str(progress.get("status_ws_token") or "")
+        if status in UPDATE_ACTIVE_STATUSES and 1 <= port <= 65535 and len(token) >= 24:
+            status_ws = {"port": port, "token": token, "path": "/ws"}
+    try:
+        candidate = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
+        if isinstance(candidate, dict) and candidate.get("status"):
+            result = candidate
+    except (OSError, ValueError, TypeError):
+        pass
+    return {
+        "update_progress": public_update_progress(progress),
+        "update_status_ws": status_ws,
+        "last_update": result,
+        "current_version": str(json.loads((_project_root() / "version.json").read_text(encoding="utf-8")).get("version") or "unknown"),
+    }
+
+
 @router.get('/system/updates', dependencies=[Depends(require_admin)])
 def get_update_settings():
     try:
@@ -1518,13 +1575,10 @@ async def apply_available_update():
                 raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
 
             attempt_id = f"{latest_version}-{time.time_ns()}"
-            # Reserve a separate LAN-capable WebSocket port. This bridge is started
-            # by service.py before Uvicorn stops and survives the process handoff.
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as status_socket:
-                status_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                status_socket.bind(("0.0.0.0", 0))
-                status_ws_port = int(status_socket.getsockname()[1])
-            status_ws_token = secrets.token_urlsafe(36)
+            # This detached bridge survives Uvicorn and supervisor replacement.
+            status_ws = _reserve_update_status_channel()
+            status_ws_port = status_ws["port"]
+            status_ws_token = status_ws["token"]
             manifest = {
                 **manifest,
                 "attempt_id": attempt_id,
@@ -1579,7 +1633,9 @@ async def apply_available_update():
             })
 
             # All admin/owner tabs receive this before update.request stops Uvicorn.
-            await _broadcast_update_installing(latest_version, manifest, attempt_id, "manual")
+            await _broadcast_update_installing(
+                latest_version, manifest, attempt_id, "manual", update_status_ws=status_ws
+            )
 
             try:
                 # Exclusive create prevents a second supervisor update request.
