@@ -465,6 +465,33 @@ function AppShell(){
   if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onProgress={(progress:any)=>{
     const current=updateFlowRef.current;
     if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
+    if(progress?.status==='completed'){
+      showUpdateCompleted({
+        status:'completed',
+        version:progress.version||current.version,
+        installed_version:progress.installed_version||progress.version||current.version,
+        attempt_id:progress.attempt_id||current.attemptId,
+        completed_at:progress.completed_at||progress.updated_at,
+        message:progress.message||'Новая версия прошла проверки API и frontend и готова к работе.',
+      });
+      return;
+    }
+    if(progress?.status==='rolled_back'||progress?.status==='failed'){
+      showUpdateFailure({
+        status:progress.status,
+        version:progress.version||current.version,
+        installed_version:progress.installed_version||'unknown',
+        previous_version:progress.previous_version||'unknown',
+        attempted_version:progress.version||current.version,
+        server_version:progress.server_version||'unknown',
+        attempt_id:progress.attempt_id||current.attemptId,
+        rollback_completed:progress.status==='rolled_back'||progress.rollback_completed===true,
+        rollback_backup:progress.rollback_backup||'',
+        message:progress.message||'Updater завершил попытку с ошибкой.',
+        error_log:Array.isArray(progress.error_log)?progress.error_log:[],
+      });
+      return;
+    }
     const next={...current,progress,message:progress?.message||current.message};
     setUpdateFlow(next);updateFlowRef.current=next;
   }} onReturn={async()=>{
