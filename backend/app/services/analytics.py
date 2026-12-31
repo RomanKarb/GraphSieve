@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -19,7 +20,14 @@ from app.db.models import AnalyticsSettings, ProcessingAnalyticsBucket
 
 
 def file_size_bucket(size_bytes: int | float | None) -> str:
-    size = max(0, int(size_bytes or 0))
+    """Map malformed SQLite numeric values to a bounded, deterministic bucket."""
+    try:
+        numeric_size = float(size_bytes or 0)
+        if not math.isfinite(numeric_size):
+            numeric_size = 0.0
+        size = max(0, int(numeric_size))
+    except (TypeError, ValueError, OverflowError):
+        size = 0
     ranges = [
         (10 * 1024, "0–10 KB"),
         (50 * 1024, "10–50 KB"),
@@ -38,7 +46,14 @@ def file_size_bucket(size_bytes: int | float | None) -> str:
 
 
 def media_duration_bucket(duration_seconds: int | float | None) -> str:
-    duration = max(0.0, float(duration_seconds or 0))
+    """Bucket duration defensively; SQLite may contain TEXT/NaN in FLOAT columns."""
+    try:
+        duration = float(duration_seconds or 0)
+        if not math.isfinite(duration):
+            duration = 0.0
+        duration = max(0.0, min(24.0 * 60.0 * 60.0, duration))
+    except (TypeError, ValueError, OverflowError):
+        duration = 0.0
     if duration <= 30:
         return "0–30 с"
     if duration <= 120:
@@ -334,11 +349,19 @@ def fallback_operation_seconds(
         stage = 0
 
     try:
-        size_mb = max(0.0, min(2048.0, float(size_bytes or 0) / (1024.0 ** 2)))
+        parsed_size = float(size_bytes or 0)
+        size_mb = (
+            max(0.0, min(2048.0, parsed_size / (1024.0 ** 2)))
+            if math.isfinite(parsed_size) else 0.0
+        )
     except (TypeError, ValueError, OverflowError):
         size_mb = 0.0
     try:
-        duration = max(0.0, min(24.0 * 60.0 * 60.0, float(media_duration_seconds or 0.0)))
+        parsed_duration = float(media_duration_seconds or 0.0)
+        duration = (
+            max(0.0, min(24.0 * 60.0 * 60.0, parsed_duration))
+            if math.isfinite(parsed_duration) else 0.0
+        )
     except (TypeError, ValueError, OverflowError):
         duration = 0.0
 
