@@ -355,7 +355,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
  const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
- const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hashQueueFailed>0||hash.current?.path||hash.current?.file_id);
+ const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hash.current?.path||hash.current?.file_id);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
   &&Number(current.stage_index||0)>0&&Number(current.stage_total||8)===8
