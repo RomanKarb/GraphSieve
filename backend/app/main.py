@@ -387,6 +387,15 @@ async def startup():
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
         if 'face_scan_jobs' in inspect(db.connection()).get_table_names():
             db.execute(text("UPDATE face_scan_jobs SET status='pending', error='' WHERE status='processing'"))
+        # YuNet/SFace may have been interrupted after claiming stage 8. Reset only
+        # active journal records; terminal completed/failed records remain durable.
+        if 'processing_stage_records' in inspect(db.connection()).get_table_names():
+            db.execute(text(
+                "UPDATE processing_stage_records "
+                "SET status='pending', completed_at=NULL, "
+                "message='Этап 8 восстановлен после перезапуска; ожидает продолжения.' "
+                "WHERE stage_index=8 AND status='processing'"
+            ))
         # Recover every incomplete primary hash, not only a missing SHA-256.
         # This covers older databases where XXH3, the content fingerprint or the
         # hash_status flag was never committed after an interrupted worker run.
