@@ -3405,7 +3405,7 @@ def retry_job(job_id:int,db:Session=Depends(get_db)):
     db.commit()
     processor.resume()
     processor.start()
-    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/8."}
+    return {"ok":True,"resume_stage":resume_stage,"message":f"Повторный запуск с этапа {resume_stage}/9."}
 
 @router.post('/processing/restart-current')
 def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
@@ -3428,7 +3428,7 @@ def restart_current_processing(payload:dict,actor:User=Depends(require_admin)):
         'job_id':current['job_id'],
         'file_id':current['file_id'],
         'file':current['name'],
-        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/8."
+        'message':f"Запрошен безопасный сброс файла «{current['name']}». После завершения текущего вызова он будет поставлен в очередь заново с этапа 1/9."
     }
 
 
@@ -5297,7 +5297,7 @@ def restart_catalog_from_stage(
         "message": (
             f"Повторно поставлено {queued} файлов. "
             f"Задачи без достоверной истории этапов ({legacy_restarted_from_one}) запущены с этапа 1; "
-            f"остальные продолжаются с этапа {stage_index}/8. "
+            f"остальные продолжаются с этапа {stage_index}/9. "
             f"Свежая очередь ({left_at_stage_one}) остаётся на этапе 1."
         )
     }
@@ -5397,9 +5397,9 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
                 blocked_name=blocked[0][2].name
                 blocked_job_id=int(blocked[0][1].id)
                 blocked_error=str(blocked[0][1].error or "Ошибка этапа")[:1200]
-                stage_label=f"Этап {stage_index}/8 заблокирован ошибкой"
+                stage_label=f"Этап {stage_index}/9 заблокирован ошибкой"
             else:
-                stage_label=f"Этап {stage_index}/8: ожидает обработки"
+                stage_label=f"Этап {stage_index}/9: ожидает обработки"
         else:
             stage_index=1 if hash_counts.get('pending',0)>0 else 7
             stage_label='Подготовка файлов · хеширование' if stage_index==1 else 'Очередь завершена'
@@ -5442,7 +5442,7 @@ def processing_catalogs(request:Request,actor:User=Depends(require_user),db:Sess
             'is_hash_current':hash_is_current,'is_selected':is_selected,'paused':paused,
             'current_file':current_item.get('name') or (Path(current_item.get('path')).name if current_item.get('path') else ''),
             'current_path':current_item.get('path') or '',
-            'current_stage':current_stage,'stage_index':stage_index,'stage_total':8,'stage_label':stage_label,
+            'current_stage':current_stage,'stage_index':stage_index,'stage_total':9,'stage_label':stage_label,
             'stage_progress':int(current_item.get('progress') or 0) if is_current else 0,
             'ai_current_file':ai_current.get('name') if ai_is_current else '',
             'hash_current_file':Path(hash_current.get('path')).name if hash_is_current and hash_current.get('path') else '',
