@@ -179,6 +179,9 @@ def promote_last_good_snapshot(
             "last_update_status": status,
             "rollback_offer": None,
         })
+        if status == "completed":
+            # A new successful release starts a new server-rollback decision cycle.
+            current_state["dismissed_server_rollback_version"] = ""
         write_json_atomic(state_path, current_state)
         append_log(log, f"last-known-good snapshot committed: previous={previous_version}; installed={installed_version}; status={status}")
         return {"backup_dir": str(stable), "recovery": recovery, "snapshot": final_snapshot}
