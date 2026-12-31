@@ -3824,6 +3824,10 @@ def _archive_album_stage_projection(
     if total_files <= 0:
         state_name = "skipped"
         progress = processed = 0
+    elif not settings.auto_create_groups and not any(bool(item.force_requested) for item in states):
+        state_name = "skipped"
+        progress = 100
+        processed = total_files
     elif len(states) == len(scopes) and all(
         str(item.status or "") in {"completed", "empty", "cached", "disabled"}
         and int(item.progress or 0) >= 100
@@ -4907,6 +4911,8 @@ def _processing_stage_summary_impl(
                 current_file_fallback_stages += 1
             if active_face_stage_elapsed >= estimated_face_seconds:
                 current_file_overrun = True
+            if active_face_stage_elapsed >= estimated_face_seconds:
+                current_file_overrun = True
             current_file_eta_seconds = round(max(0.0, estimated_face_seconds - active_face_stage_elapsed), 1)
             current_file_eta_complete = True
 
@@ -4942,6 +4948,7 @@ def _processing_stage_summary_impl(
         "eta_estimated_files": eta_face_estimated,
         "eta_missing_files": eta_face_missing,
         "eta_coverage_percent": eta_stage_values[8]["coverage_percent"],
+        "eta_overrun": eta_face_overrun,
         "eta_complete": eta_face_complete,
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
