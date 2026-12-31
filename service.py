@@ -298,6 +298,11 @@ def restore_project_update(snapshot: dict, log) -> None:
             shutil.copytree(dist_backup, dist_target)
         except OSError as exc:
             errors.append(f"restore frontend/dist: {exc!r}")
+    elif snapshot.get("dist_existed") is False and dist_target.exists():
+        try:
+            shutil.rmtree(dist_target)
+        except OSError as exc:
+            errors.append(f"remove newly-created frontend/dist: {exc!r}")
 
     python = ROOT / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = ROOT / "backend" / "requirements.txt"
@@ -484,6 +489,7 @@ def apply_project_update(manifest: dict, log) -> dict:
         "backed_up": [],
         "created": [],
         "dist_backed_up": False,
+        "dist_existed": (FRONTEND / "dist").is_dir(),
         "python_dependencies_touched": False,
         "frontend_dependencies_touched": False,
         "previous_version": previous_version,
