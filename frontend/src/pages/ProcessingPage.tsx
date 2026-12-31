@@ -537,7 +537,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     <div><small>Текущий этап · прошло</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
     <div><small>До конца файла · ETA</small><b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b><span>По типу, размеру и длительности файла</span></div>
     <div><small>До конца этапа · ETA</small><b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b><span>{liveStage?String(liveStage.remaining)+' файлов остаётся · '+(liveStage.eta_coverage_percent??0)+'% статистики':'Нет статистики очереди этапа'}</span></div>
-    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.available?'Этапы 1–7 и параллельный Face Worker · прогноз по локальной статистике':'Накоплено '+etaCoverage+'% выборок для прогноза всего конвейера'):'Включи локальную аналитику для расчёта ETA'}</span></div>
+    <div><small>До завершения всего каталога · ETA</small><b>{formatDuration(catalogRemainingEstimate)}</b><span>{etaSummary?.enabled?(etaSummary.available?'Этапы 1–7 и параллельный Face Worker · прогноз по локальной статистике':Number(etaSummary.blocked_files||0)>0?String(etaSummary.blocked_files)+' файлов требуют повтора или проверки': 'Накоплено '+etaCoverage+'% выборок для прогноза всего конвейера'):'Включи локальную аналитику для расчёта ETA'}</span></div>
    </div>
 
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
