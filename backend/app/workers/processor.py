@@ -146,7 +146,7 @@ class Processor(ProcessingPipelineMixin):
             errors = int(snapshot["errors"])
             title = "Анализ завершён" if errors == 0 else "Анализ завершён с ошибками"
             message = (
-                f"{snapshot['catalog_name']} · 8/9 этапов · "
+                f"{snapshot['catalog_name']} · 9/9 этапов · "
                 f"задач: {snapshot['total_jobs']} · ошибок: {errors}"
             )
             from app.services.system_notifications import notify_analysis_completed
@@ -908,13 +908,21 @@ class Processor(ProcessingPipelineMixin):
                 if stage_barrier is None:
                     if stage9_failed:
                         self.current = {
-                            **(self.current or {}),
                             "stage": "stage_9_failed",
                             "stage_index": 9,
                             "stage_total": 9,
                             "progress": 0,
                             "stage_label": "Этап 9/9 · генерация ИИ-альбомов не завершена",
                             "catalog_id": active_catalog_id,
+                            "job_id": None,
+                            "file_id": None,
+                            "name": "",
+                            "path": "",
+                            "file_started_at": None,
+                            "stage_started_at": None,
+                            "media_type": "",
+                            "size_bytes": 0,
+                            "media_duration_seconds": 0,
                             "error": str(stage9_failed[0].get("error") or "Ошибка генерации альбомов."),
                             "failed_scopes": stage9_failed,
                         }
@@ -922,14 +930,25 @@ class Processor(ProcessingPipelineMixin):
                         if self._notification_run_had_work:
                             await self._notify_analysis_completion(active_catalog_id)
                             self._notification_run_had_work = False
+                        # Freeze all live elapsed-time counters when the catalog
+                        # reaches its terminal state. Completed stage timings have
+                        # already been committed to analytics by their own workers.
                         self.current = {
-                            **(self.current or {}),
                             "stage": "catalog_completed",
                             "stage_index": 9,
                             "stage_total": 9,
                             "progress": 100,
                             "stage_label": "Обработка каталога завершена · 9/9",
                             "catalog_id": active_catalog_id,
+                            "job_id": None,
+                            "file_id": None,
+                            "name": "",
+                            "path": "",
+                            "file_started_at": None,
+                            "stage_started_at": None,
+                            "media_type": "",
+                            "size_bytes": 0,
+                            "media_duration_seconds": 0,
                             "face_errors": stage8_errors_total,
                             "partial": bool(stage8_errors_total),
                         }
