@@ -13,7 +13,7 @@ function formatEta(seconds:number){
  return `${hours} ч ${rest} мин`;
 }
 function statusLabel(value:string){
- const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Пакетная генерация тематических групп',stage_8_wait:'Этап 8/8 · распознавание лиц',stage_8_blocked:'Ошибка этапа 8/8',catalog_completed:'Обработка каталога завершена',skipped_cached:'Уже обработан'};
+ const labels:Record<string,string>={queued:'В очереди',processing:'Выполняется',completed:'Завершено',done:'Завершено',error:'Ошибка',failed:'Ошибка',cancelled:'Отменено',pending:'Ожидает',skipped:'Пропущено',unverified:'Не подтверждено',hashing:'Хеширование',starting:'Подготовка',metadata:'Метаданные',visual_analysis:'AI-анализ изображения',video_frames:'Извлечение кадров',transcription:'Распознавание речи',ocr:'Распознавание текста',summarization:'Сводка и структурирование',grouping:'Тематические группы',embedding:'Векторизация',graph:'Связи и граф',retry_wait:'Повторная попытка',waiting_for_resources:'Ожидание ресурсов',waiting_for_hashes:'Подготовка файлов · хеширование',archive_grouping_batch:'Этап 9/9 · Финальная генерация ИИ-альбомов',stage_8_wait:'Этап 8/9 · глобальная кластеризация лиц',stage_8_blocked:'Ошибка этапа 8/9',stage_9_failed:'Ошибка этапа 9/9 · ИИ-альбомы',catalog_completed:'Обработка каталога завершена · 9/9',skipped_cached:'Уже обработан'};
  return labels[value]||value||'Неизвестно';
 }
 export function Processing({status,notify,askConfirm,Empty}:any){
@@ -404,12 +404,12 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const ollamaEta=ollamaAverage>0&&ollamaRemaining>0?formatEta(ollamaAverage*ollamaRemaining):'—';
  const queuedCatalogs=catalogs.filter((c:any)=>!c.is_current&&(c.has_queue||c.paused||c.has_errors));
  const currentStageIndex=Number(current.stage_index||activeCatalog?.stage_index||0);
- const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||8);
+ const currentStageTotal=Number(current.stage_total||activeCatalog?.stage_total||9);
  const stageIsHash=current.stage==='hashing'||current.stage==='waiting_for_hashes'||(!current.stage&&!!hash.running);
  const hashCardVisible=!!(hashBackfillBusy||hashAuditMissing>0||hashQueuePending>0||hashQueueProcessing>0||hash.current?.path||hash.current?.file_id);
  const stageIsAi=!!(
   current.stage&&current.stage!=='hashing'&&current.stage!=='waiting_for_hashes'
-  &&currentStageIndex>0&&currentStageTotal===8
+  &&currentStageIndex>0&&currentStageTotal===9
  );
  // The four cards describe the selected stage, matching the progress line below.
  // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
@@ -429,7 +429,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const stageIsOllama=current.stage==='waiting_for_ollama';
  const summaryStages=liveSummaryData?.stages||[];
  const totalFilesForProgress=Number(liveSummaryData?.total_files??activeCatalog?.total??0);
- const totalStageUnits=totalFilesForProgress*8;
+ const totalStageUnits=totalFilesForProgress*9;
  const completedStageUnits=summaryStages.reduce((sum:number,item:any)=>sum+Math.max(0,Number(item.estimated_processed??item.processed??0)),0);
  const overallProgress=totalStageUnits>0?Math.max(0,Math.min(100,completedStageUnits/totalStageUnits*100)):0;
  const elapsedSince=(timestamp:any)=>timestamp?Math.max(0,(clockNow-Number(timestamp)*1000)/1000):null;
@@ -474,7 +474,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const faceStageSkipped=(summaryStages||[]).some((item:any)=>Number(item.index)===8&&item.state==='skipped')
   ||!['image','video'].includes(String(current.media_type||''));
  const futureStageIndexes=Array.from(
-  {length:Math.max(0,8-currentStageIndex)},
+  {length:Math.max(0,9-currentStageIndex)},
   (_,offset)=>currentStageIndex+offset+1,
  ).filter(index=>index!==8||!faceStageSkipped);
  const futureStageAverages=futureStageIndexes.map(index=>stageAverage(index));
@@ -494,11 +494,11 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   : stageIsFailureContinue
    ? 'Ошибка Vision · перехожу к следующему файлу'
    : stageIsRetryWait
-   ? `Этап ${currentStageIndex||1}/8 · ожидается повтор`
+   ? `Этап ${currentStageIndex||1}/9 · ожидается повтор`
    : stageIsQueueWait
-    ? `Этап ${currentStageIndex||1}/8 · очередь следующего файла`
+    ? `Этап ${currentStageIndex||1}/9 · очередь следующего файла`
     : stageIsBarrierWait
-     ? `Этап ${currentStageIndex||1}/8 · ожидание остальных файлов`
+     ? `Этап ${currentStageIndex||1}/9 · ожидание остальных файлов`
      : stageIsCatalogCompleted
       ? 'AI-конвейер каталога завершён'
       : stageIsOllama
@@ -523,7 +523,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   try{
    const result=await api.processingStageSummary(catalogId);
    setStageSummary(result);
-   setSelectedStage((current:number)=>Math.min(8,Math.max(1,current)));
+   setSelectedStage((current:number)=>Math.min(9,Math.max(1,current)));
   }catch(e:any){notify(e.message||'Не удалось загрузить сводку этапов')}
   finally{setStageSummaryLoading(false)}
  };
@@ -543,9 +543,11 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   if(!stageCatalogId)return;
   const chosen=stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage);
   const candidates=Number(chosen?.processed??0)+Number(chosen?.unverified??0)+Number(chosen?.errors??0);
-  const prompt=selectedStage===8
-   ? `Повторно выполнить этап 8 — полный ИИ-анализ и группировку лиц (YuNet + SFace + Vision) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
-   : `Начать обработку с этапа ${selectedStage}/8 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1; этап 8 будет повторно поставлен в ожидание и запустится после этапа 7.`;
+  const prompt=selectedStage===9
+   ? 'Повторно выполнить финальный этап 9 — макро-кластеризацию по Qdrant и генерацию ИИ-альбомов через Ollama? Этапы 1–8 не перезапускаются; переименованные и закреплённые альбомы сохраняются.'
+   : selectedStage===8
+    ? `Повторно выполнить этап 8 — глобальную кластеризацию лиц (YuNet + SFace + Vision) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
+    : `Начать обработку с этапа ${selectedStage}/9 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1; этапы 8 и 9 запустятся после завершения этапа 7.`;
   if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
   try{
@@ -582,10 +584,10 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <span>Общий прогресс каталога · <b>{completedStageUnits.toLocaleString('ru-RU')} / {totalStageUnits.toLocaleString('ru-RU')} этапов-файлов</b></span>
      <strong>{overallProgress.toFixed(1)}%</strong>
     </div>
-    <div className="progress-track processing-global-track" role="progressbar" aria-label="Общий прогресс всех файлов по восьми этапам" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overallProgress}>
+    <div className="progress-track processing-global-track" role="progressbar" aria-label="Общий прогресс всех файлов по девяти этапам" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overallProgress}>
      <i style={{width:overallProgress+'%'}}/>
     </div>
-    <small>{totalFilesForProgress>0?'Каждый файл учитывается восемь раз — по одному разу за каждый этап.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
+    <small>{totalFilesForProgress>0?'Каждый файл учитывается девять раз — по одному разу за каждый этап. Финальный этап объединяет архивные альбомы после распознавания лиц.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
    </div>
 
    <div className="processing-queue-cards" aria-label={hasLiveStageCounts?'Состояние файлов текущего этапа':'Состояние очереди файлов'}>
@@ -674,7 +676,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     {queuedCatalogs.length===0?<Empty icon={FolderOpen} title="Очередь каталогов пуста" desc="Здесь отображаются только каталоги в очереди, на паузе или заблокированные ошибкой. Активно обрабатываемый каталог показан только в верхней карточке."/>:queuedCatalogs.map((c:any)=>{
      const queueCount=Number(c.hash_pending||0)+Number(c.hash_processing||0)+Number(c.ai_queued||0)+Number(c.ai_processing||0);
      const done=Number(c.ai_completed||0);
-     const stageIndex=Math.max(1,Math.min(8,Number(c.stage_index||1)));
+     const stageIndex=Math.max(1,Math.min(9,Number(c.stage_index||1)));
      const barWidth=stageIndex/8*100;
      const stateLabel=c.paused?'На паузе':c.is_blocked?'Ошибка этапа':'Ожидает запуска';
      return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
@@ -801,7 +803,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
       ))}
      </div>}
      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
-      <small className="muted">Порядок: 6 — векторизация/Qdrant → 7 — ИИ-группы по кластерам эмбеддингов и граф KùzuDB → 8 — полный ИИ-анализ лиц.</small>
+      <small className="muted">Порядок: 6 — векторизация/Qdrant → 7 — граф связей KùzuDB → 8 — глобальная кластеризация лиц → 9 — макро-кластеризация и ИИ-альбомы.</small>
       <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
        <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Начать с этапа ${selectedStage}`}
       </button>
@@ -815,7 +817,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <div>
       <div className="eyebrow">{errorKind==='stage'?'PIPELINE STAGE DETAILS':errorKind==='ai'?'AI TASK ERRORS':'HASH QUEUE ERRORS'}</div>
       <h2 id="processing-error-title">{errorTitle}</h2>
-      <p>{errorKind==='stage'?`Этап ${errorStageIndex}/8 · ${liveStageName}. `:errorKind==='ai'?`Каталог: ${activeCatalog?.name||'все доступные каталоги'} · статус: ${statusLabel(errorStatus)}. `:''}Всего файлов: {errorTotal}. Список обновляется из реальной очереди обработки.</p>
+      <p>{errorKind==='stage'?`Этап ${errorStageIndex}/9 · ${liveStageName}. `:errorKind==='ai'?`Каталог: ${activeCatalog?.name||'все доступные каталоги'} · статус: ${statusLabel(errorStatus)}. `:''}Всего файлов: {errorTotal}. Список обновляется из реальной очереди обработки.</p>
      </div>
      <button className="subtle-btn processing-error-close" onClick={()=>setErrorOpen(false)} aria-label="Закрыть окно ошибок"><X size={16}/></button>
     </header>
@@ -828,7 +830,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
         {item.path&&<small className="processing-error-path">{item.path}</small>}
         {(item.error||errorStatus==='error'||errorStatus==='failed')&&<pre>{item.error||'Worker не сохранил подробное сообщение ошибки.'}</pre>}
         <div className="processing-error-footer"><small>Этап: {statusLabel(item.stage||'hashing')} · попыток: {item.attempts??'—'} · ID задачи: {item.id}</small>
-         {(errorKind==='ai'&&errorStatus==='error'||errorKind==='stage'&&errorStatus==='failed'&&errorStageIndex!==8)&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
+         {(errorKind==='ai'&&errorStatus==='error'||errorKind==='stage'&&errorStatus==='failed'&&errorStageIndex!==8&&errorStageIndex!==9)&&<button className="subtle-btn" onClick={()=>retryError(item.id)}>Повторить</button>}
         </div>
        </article>)}
       </div>}
