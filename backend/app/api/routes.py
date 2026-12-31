@@ -178,9 +178,12 @@ def _write_update_result(payload: dict) -> Path:
     service_dir = _service_dir()
     service_dir.mkdir(parents=True, exist_ok=True)
     target = service_dir / "update-result.json"
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(target)
+    temporary = target.with_name(target.name + f".{time.time_ns()}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return target
 
 
