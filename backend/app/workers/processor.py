@@ -495,6 +495,7 @@ class Processor(ProcessingPipelineMixin):
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
                         face_worker.wake()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        face_runtime_status = face_worker.status()
                         error_ids = [
                             int(value) for value in face_progress.get("error_file_ids", [])
                             if str(value).isdigit()
@@ -506,7 +507,11 @@ class Processor(ProcessingPipelineMixin):
                             )
                             stage8_errors_total += len(error_ids)
 
-                        if face_progress["pending"] or face_progress["processing"]:
+                        if (
+                            face_progress["pending"]
+                            or face_progress["processing"]
+                            or face_runtime_status.get("stage8_active")
+                        ):
                             stage8_pending = {
                                 "catalog_id": grouping_scope,
                                 "total": face_progress["total"],
@@ -562,11 +567,11 @@ class Processor(ProcessingPipelineMixin):
                     if not allowed and settings.pause_heavy_on_pressure:
                         self.current = {
                             "stage": "waiting_for_resources",
-                            "stage_index": 8,
+                            "stage_index": 7,
                             "stage_total": 8,
                             "progress": 0,
                             "resources": resource_state,
-                            "stage_label": "Ожидание ресурсов перед финальной генерацией AI-групп",
+                            "stage_label": "Ожидание ресурсов перед векторной ИИ-группировкой",
                             "catalog_id": active_catalog_id,
                         }
                         await asyncio.sleep(wait_seconds)
