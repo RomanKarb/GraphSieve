@@ -32,6 +32,7 @@ from update_recovery import (
     tail_log as update_log_tail,
     write_json_atomic,
 )
+from update_progress import write_update_progress
 
 
 def stamp() -> str:
@@ -42,6 +43,146 @@ def stamp() -> str:
 def log_line(log, message: str) -> None:
     log.write(f"[{stamp()}] [UPDATE-HANDOFF] {message}\n")
     log.flush()
+
+
+def report_update_progress(
+    service_dir: Path,
+    attempt_id: str,
+    *,
+    status: str = "installing",
+    phase: str,
+    phase_label: str,
+    message: str,
+    progress_percent: int | None = None,
+    detail: str = "",
+    **extra,
+) -> None:
+    if not attempt_id:
+        return
+    try:
+        write_update_progress(service_dir, {
+            "attempt_id": attempt_id,
+            "status": status,
+            "phase": phase,
+            "phase_label": phase_label,
+            "message": message,
+            "progress_percent": progress_percent,
+            "detail": detail,
+            **extra,
+        })
+    except Exception as exc:
+        # A progress display must never invalidate a successful installation.
+        logger = getattr(extra, "logger", None)
+        if logger:
+            log_line(logger, f"optional update-progress write failed: {exc!r}")
+
+
+def run_with_progress_heartbeat(
+    service_dir: Path,
+    attempt_id: str,
+    operation,
+    *,
+    status: str,
+    phase: str,
+    phase_label: str,
+    progress_percent: int | None,
+):
+    """Keep the separate WebSocket bridge alive while rollback/install is blocking."""
+    started = time.monotonic()
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(2.0):
+            elapsed = int(time.monotonic() - started)
+            report_update_progress(
+                service_dir,
+                attempt_id,
+                status=status,
+                phase=phase,
+                phase_label=phase_label,
+                message=phase_label,
+                progress_percent=None,
+                detail=f"Операция продолжается {elapsed} с. Точный процент этой операции определить нельзя.",
+                elapsed_seconds=elapsed,
+                progress_determinate=False,
+            )
+
+    report_update_progress(
+        service_dir,
+        attempt_id,
+        status=status,
+        phase=phase,
+        phase_label=phase_label,
+        message=phase_label,
+        progress_percent=progress_percent,
+    )
+    thread = threading.Thread(target=heartbeat, name=f"update-handoff-{phase}", daemon=True)
+    thread.start()
+    try:
+        return operation()
+    finally:
+        stop.set()
+        thread.join(timeout=3.0)
+
+
+def _kill_process_tree(pid: int, log, timeout: int = 15) -> None:
+    if pid <= 0 or not process_alive(pid):
+        return
+    log_line(log, f"stopping stale update manager/watchdog pid={pid}")
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+                timeout=timeout,
+            )
+        else:
+            os.kill(pid, 15)
+    except Exception as exc:
+        log_line(log, f"could not stop pid={pid}: {exc!r}")
+
+
+def stop_update_supervision(service_dir: Path, original_process, log) -> None:
+    """Stop watchdog first, then every manager PID before replacing application files."""
+    service_dir = service_dir.resolve()
+    stop_file = service_dir / "watchdog.stop"
+    stop_file.write_text("update rollback owns supervisor", encoding="utf-8")
+    watchdog_pid_file = service_dir / "watchdog.pid"
+    try:
+        watchdog_pid = int(watchdog_pid_file.read_text(encoding="ascii").strip())
+    except (OSError, ValueError, TypeError):
+        watchdog_pid = 0
+
+    if watchdog_pid > 0 and watchdog_pid != os.getpid():
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline and process_alive(watchdog_pid):
+            time.sleep(0.25)
+        if process_alive(watchdog_pid):
+            _kill_process_tree(watchdog_pid, log)
+            wait_for_exit(watchdog_pid, timeout=8.0)
+    watchdog_pid_file.unlink(missing_ok=True)
+
+    pids: set[int] = set()
+    for path in (service_dir / "manager.pid", service_dir / "state.json"):
+        try:
+            if path.name == "manager.pid":
+                pids.add(int(path.read_text(encoding="ascii").strip()))
+            else:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                pids.add(int(state.get("manager_pid") or 0))
+        except (OSError, ValueError, TypeError):
+            pass
+    if original_process is not None and original_process.poll() is None:
+        pids.add(int(original_process.pid))
+
+    for pid in sorted(pids):
+        if pid > 0 and pid != os.getpid() and process_alive(pid):
+            _kill_process_tree(pid, log)
+            wait_for_exit(pid, timeout=12.0)
 
 
 def process_alive(pid: int) -> bool:
