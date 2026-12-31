@@ -59,7 +59,7 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
 
 
 def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
-    """Rebuild a 512D weighted profile centroid and its unique-frame passerby flag."""
+    """Rebuild a core-only, L2-normalized 512D identity centroid and passerby state."""
     regions = db.scalars(
         select(FaceRegion).where(
             FaceRegion.profile_id == profile.id,
@@ -67,25 +67,17 @@ def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
             FaceRegion.status == "clustered",
         )
     ).all()
-    weighted = []
+    # Soft-assigned crops are useful observations for the person card, but must
+    # never reshape the identity reference used for later matching.
+    core_vectors = []
     for region in regions:
         vector = feature_from_blob(region.feature)
-        if vector is not None:
-            weighted.append((vector, 2.5 if region.is_verified else 1.0))
-    if not weighted:
-        profile.centroid = None
-        profile.is_single = True
-        profile.is_single_passerby = True
-        profile.updated_at = datetime.utcnow()
-        return None
-    average = np.average(
-        np.stack([item[0] for item in weighted]),
-        axis=0,
-        weights=np.asarray([item[1] for item in weighted], dtype=np.float32),
-    )
-    norm = float(np.linalg.norm(average))
-    centroid = (average / norm).astype(np.float32) if norm > 1e-12 else None
+        if vector is not None and (region.is_verified or _is_core_face(region)):
+            core_vectors.append(vector)
+    centroid = _normalized_mean(core_vectors)
     profile.centroid = centroid.tobytes() if centroid is not None else None
+
+    # Passerby state is based on every assigned observation, not just core crops.
     unique_frames = {
         face_observation_key(region.file_id, region.frame_time)
         for region in regions
