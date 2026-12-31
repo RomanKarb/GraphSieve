@@ -1185,7 +1185,59 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
      </div>}
 
      <div className="section-row"><div><h3>Фоновая работа GraphSieve</h3><p>Управление службой приложения.</p></div></div>
-    <div className="settings-card update-settings-card"><div className="service-control-copy"><b>Обновления GraphSieve</b><p>Проверка GitHub выполняется автоматически раз в час. Версия установлена: {updatePrefs.current_version||'—'}.</p><small>Источник: RomanKarb/GraphSieve · version.json</small></div><div className="update-controls"><label className="update-toggle"><span>Проверять обновления</span><span className="switch-control"><input type="checkbox" checked={!!updatePrefs.enabled} onChange={e=>setUpdatePrefs((v:any)=>({...v,enabled:e.target.checked}))} aria-label="Проверять обновления"/><span/></span></label><label className="update-mode-control">Режим<select value={updatePrefs.mode||'ask'} onChange={e=>setUpdatePrefs((v:any)=>({...v,mode:e.target.value}))}><option value="ask">Спрашивать перед обновлением</option><option value="auto">Автообновление через 5 минут</option></select></label><div className="inline-actions"><button className="subtle-btn" onClick={async()=>{setUpdateBusy(true);try{const result=await api.checkUpdatesNow();setUpdateCheck(result);if(result.available){setUpdatePrefs((v:any)=>({...v,available_update:result.manifest,current_release_notes:result.manifest?.release_notes||v.current_release_notes||''}));notify(result.message)}else notify(result.message)}catch(e:any){notify(e.message)}finally{setUpdateBusy(false)}}} disabled={updateBusy}>{updateBusy?'Проверяю…':'Проверить сейчас'}</button><button className="primary-btn" onClick={saveUpdatePrefs} disabled={updateBusy}>{updateBusy?'Сохраняю…':'Сохранить'}</button>{updatePrefs.available_update&&<button className="primary-btn" onClick={async()=>{if(!await askConfirm('Установить обновление GraphSieve? Служба временно перезапустится.'))return;setUpdateBusy(false);startUpdate(updatePrefs.available_update)}} disabled={updateBusy}>Установить {updatePrefs.available_update.version}</button>}</div>{updateCheck&&<small>{updateCheck.message}</small>}</div><div className="update-release-card"><div className="update-release-heading"><RefreshCw size={16}/><b>{updatePrefs.available_update?'Что нового в версии '+updatePrefs.available_update.version:'Изменения установленной версии '+(updatePrefs.current_version||'')}</b></div><p>{updatePrefs.available_update?.release_notes||updatePrefs.current_release_notes||'Для этой версии описание изменений пока не опубликовано.'}</p>{updatePrefs.available_update&&<span className="badge queued">Доступно для установки</span>}</div></div>
+     <section className="update-hub">
+       <div className="update-hub-heading">
+         <span className="update-hub-icon"><RefreshCw size={18}/></span>
+         <div><b>Центр обновлений</b><p>Управление проверкой и установкой версий GraphSieve.</p></div>
+         <div className="update-installed-pill"><small>Установлена</small><b>{updatePrefs.current_version||'—'}</b></div>
+       </div>
+       <div className="update-hub-grid">
+         <div className="update-preferences">
+           <label className="update-setting-row">
+             <span><b>Проверять обновления</b><small>Проверка GitHub автоматически раз в час.</small></span>
+             <span className="switch-control"><input type="checkbox" checked={!!updatePrefs.enabled} onChange={e=>setUpdatePrefs((v:any)=>({...v,enabled:e.target.checked}))} aria-label="Проверять обновления"/><span/></span>
+           </label>
+           <label className="update-setting-mode">
+             <span><b>Режим установки</b><small>Что делать, когда найдена новая версия.</small></span>
+             <select value={updatePrefs.mode||'ask'} onChange={e=>setUpdatePrefs((v:any)=>({...v,mode:e.target.value}))}>
+               <option value="ask">Спрашивать перед обновлением</option>
+               <option value="auto">Автоустановка через 5 минут</option>
+             </select>
+           </label>
+           <div className={'update-save-state '+updateSaveState}>
+             <i/>{updateSaveState==='saving'?'Сохраняю настройки…':updateSaveState==='saved'?'Настройки автоматически сохранены':updateSaveState==='error'?'Не удалось сохранить настройки':'Автосохранение включено'}
+           </div>
+           <button className="subtle-btn update-check-button" onClick={async()=>{
+             setUpdateBusy(true);
+             try{
+               const result=await api.checkUpdatesNow();
+               setUpdateCheck(result);
+               setUpdatePrefs((v:any)=>({
+                 ...v,
+                 current_version:result.current_version||v.current_version,
+                 available_update:result.available&&isUpdateVersionNewer(result.manifest,result.current_version)?result.manifest:null,
+                 current_release_notes:result.available?(result.manifest?.release_notes||v.current_release_notes||''):v.current_release_notes,
+               }));
+               notify(result.message||'Проверка обновлений завершена.');
+             }catch(e:any){notify(e.message||'Не удалось проверить обновления')}
+             finally{setUpdateBusy(false)}
+           }} disabled={updateBusy||!updatePrefs.enabled}>
+             <RefreshCw size={14}/>{updateBusy?'Проверяю GitHub…':'Проверить сейчас'}
+           </button>
+           {updateCheck&&<small className="update-check-result">{updateCheck.message}</small>}
+         </div>
+         <div className={'update-release-card '+(isUpdateVersionNewer(updatePrefs.available_update)?'has-update':'')}>
+           <div className="update-release-heading">
+             <span><RefreshCw size={15}/></span>
+             <div><b>{isUpdateVersionNewer(updatePrefs.available_update)?'Доступно обновление':'Последние изменения'}</b><small>{isUpdateVersionNewer(updatePrefs.available_update)?'Версия '+updatePrefs.available_update.version:'Текущая версия '+(updatePrefs.current_version||'—')}</small></div>
+           </div>
+           <p>{(isUpdateVersionNewer(updatePrefs.available_update)?updatePrefs.available_update?.release_notes:updatePrefs.current_release_notes)||'Для этой версии описание изменений пока не опубликовано.'}</p>
+           {isUpdateVersionNewer(updatePrefs.available_update)
+             ?<div className="update-release-actions"><span className="badge queued">Доступно для установки</span><button className="primary-btn" onClick={async()=>{if(!await askConfirm('Установить обновление GraphSieve? Служба временно перезапустится.'))return;startUpdate(updatePrefs.available_update)}} disabled={updateBusy}>Установить {updatePrefs.available_update.version}</button></div>
+             :<span className="badge completed">Установлена актуальная версия</span>}
+         </div>
+       </div>
+     </section>
     <div className="settings-card service-control"><div className="service-control-copy"><b>Автоматическое восстановление</b><p>Отдельный watchdog-процесс следит за диспетчером. Диспетчер дополнительно перезапускает упавший backend или frontend.</p><small>Защита от бесконечного цикла: максимум 5 перезапусков за час.</small></div><div className="inline-actions"><label className="switch-control"><input type="checkbox" checked={!!recovery.auto_restart_after_crash} onChange={e=>setRecovery((v:any)=>({...v,auto_restart_after_crash:e.target.checked}))}/><span/></label><button className="primary-btn" disabled={recoveryBusy} onClick={async()=>{setRecoveryBusy(true);try{const saved=await api.saveRecoverySettings(recovery);setRecovery(saved);notify(saved.auto_restart_after_crash?'Автовосстановление включено. Watchdog запустится/обновит режим.':'Автовосстановление выключено.')}catch(e:any){notify(e.message)}finally{setRecoveryBusy(false)}}}>{recoveryBusy?'Сохраняю…':'Сохранить'}</button></div></div>
     <div className="settings-card service-control"><div className="service-control-copy"><b>Служба приложения</b><p>{serviceStopping||service?.stopping?'Получена команда остановки. Закрываю backend и веб-интерфейс…':service?.orphaned?'Диспетчер не найден, но процессы ещё работают.':(service?.running||service?.manager_alive)?'Backend и React работают в фоне.':'Фоновый диспетчер не найден или приложение уже остановлено.'}</p><small>{service?.manager_pid?`PID диспетчера: ${service.manager_pid}`:'После запуска здесь появится PID службы.'}</small>{service?.error&&<small className="service-error">{service.error}</small>}</div><div className="inline-actions"><span className={`badge ${service?.orphaned?'queued':(service?.running||service?.manager_alive)&&!serviceStopping?'completed':'queued'}`}>{serviceStopping||service?.stopping?'Остановка…':service?.orphaned?'Без диспетчера':(service?.running||service?.manager_alive)?'Работает':'Не запущена'}</span><button className="subtle-btn" onClick={restartServiceAction} disabled={busy||serviceStopping}><RefreshCw size={14}/> Перезапустить</button><button className="subtle-btn danger-btn" onClick={stopService} disabled={busy||serviceStopping}><Square size={14}/> {serviceStopping?'Останавливаю…':'Остановить систему'}</button></div></div>
     {serviceStopError&&<div className="hint-box warning"><AlertCircle size={17}/><span>{serviceStopError}</span></div>}
