@@ -337,7 +337,7 @@ class FaceWorker:
             "current": self.current,
             "last_error": self.last_error,
             "stage": "8",
-            "stage_label": "Полный ИИ-анализ и группировка лиц · YuNet + SFace + Vision",
+            "stage_label": "Полный ИИ-анализ лиц · YuNet + AdaFace PyTorch + HDBSCAN + Ollama",
             "stage8_state": stage8_state,
             "stage8_active": stage8_active,
             "stage8_unqueued": stage8_unqueued,
@@ -989,18 +989,21 @@ class FaceWorker:
                             "stage_index": 8,
                             "stage_total": 8,
                             "stage": "stage_8",
-                            "stage_label": "8/8 · SFace: векторизация и группировка",
+                            "stage_label": "8/8 · PyTorch AdaFace: векторизация 512D",
+                            "phase": "vectorization",
+                            "phase_label": "PyTorch AdaFace: векторизация 512D",
+                            "phase_progress": 0,
                             "processed_in_batch": 0,
                             "batch_size": len(region_ids),
                         }
                         try:
                             logger.info(
-                                "[SYSTEM_EVENT] SFace batch started: regions=%s files=%s.",
+                                "[SYSTEM_EVENT] AdaFace batch started: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
                             )
                             if self.ai is not None:
                                 self.ai.trace(
-                                    "-> Этап 8: начата векторизация и группировка SFace",
+                                    "-> Этап 8: начата PyTorch AdaFace векторизация 512D",
                                     media_id=first_region.get("file_id"),
                                     file_name=first_region.get("name"),
                                     regions=len(region_ids),
@@ -1014,7 +1017,7 @@ class FaceWorker:
                                 raise
                             except Exception as exc:
                                 self.last_error = str(exc)
-                                logger.exception("SFace vectorization batch failed; isolating affected files.")
+                                logger.exception("AdaFace vectorization batch failed; isolating affected files.")
                                 failed_files = await asyncio.to_thread(
                                     self._fail_region_batch, region_ids, str(exc)
                                 )
@@ -1029,7 +1032,10 @@ class FaceWorker:
                                     **self.current,
                                     "kind": "vision_review",
                                     "stage": "stage_8",
-                                    "stage_label": "8/8 · Vision: проверка качества и спорных кластеров",
+                                    "stage_label": "8/8 · Ollama VLM: проверка спорных кластеров",
+                                    "phase": "vlm_arbitration",
+                                    "phase_label": "Ollama VLM: проверка спорных кластеров",
+                                    "phase_progress": 0,
                                     "processed_in_batch": len(region_ids),
                                     "batch_size": len(region_ids),
                                 }
@@ -1048,12 +1054,13 @@ class FaceWorker:
                                         self._review_faces_with_vision(region_ids),
                                         timeout=120.0,
                                     )
-                                    logger.info("[SYSTEM_EVENT] Stage 8 Vision review completed.")
+                                    self._set_stage8_phase("vlm_arbitration", "Ollama VLM: спорные пары проверены", 100)
+                                    logger.info("[SYSTEM_EVENT] Stage 8 Ollama VLM review completed.")
                                 except asyncio.CancelledError:
                                     raise
                                 except Exception as exc:
                                     logger.exception(
-                                        "Stage-8 Vision review failed or timed out; keeping SFace clusters."
+                                        "Stage-8 Vision review failed or timed out; keeping AdaFace clusters."
                                     )
                                     self.last_error = (
                                         "Vision-проверка лиц не завершилась; сохранены результаты SFace: "
@@ -1071,12 +1078,12 @@ class FaceWorker:
                                     len(changed_profile_ids), moved,
                                 )
                             logger.info(
-                                "[SYSTEM_EVENT] SFace batch completed: regions=%s files=%s.",
+                                "[SYSTEM_EVENT] AdaFace batch completed: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
                             )
                             if self.ai is not None:
                                 self.ai.trace(
-                                    "<- Этап 8: векторизация SFace завершена",
+                                    "<- Этап 8: AdaFace/HDBSCAN глобальная группировка завершена",
                                     media_id=first_region.get("file_id"),
                                     file_name=first_region.get("name"),
                                     regions=len(region_ids),
@@ -1420,7 +1427,7 @@ class FaceWorker:
                 record.status = "processing"
                 record.started_at = record.started_at or datetime.utcnow()
                 record.completed_at = None
-                record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
+                record.message = "AdaFace PyTorch: построение 512D эмбеддингов и глобальная кластеризация."
 
             # The dashboard needs timing details for only the first active file in
             # this vectorization batch. All region IDs remain available to SFace.
