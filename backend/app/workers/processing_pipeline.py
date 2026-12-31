@@ -2092,6 +2092,22 @@ class ProcessingPipelineMixin:
                 scope_filter = catalog_path_filter(db, catalog_id)
                 if scope_filter is not None:
                     query = query.where(scope_filter)
+                    # A nested catalog owns its files independently. Exclude its
+                    # subtree from the parent batch so each media item belongs to
+                    # exactly one catalog grouping revision.
+                    selected_root = db.get(Catalog, int(catalog_id))
+                    parent_root = os.path.normcase(os.path.abspath(str(selected_root.path or ""))) if selected_root else ""
+                    for child in db.scalars(select(Catalog).where(
+                        Catalog.enabled.is_(True),
+                        Catalog.parent_catalog_id == int(catalog_id),
+                    )).all():
+                        child_root = os.path.normcase(os.path.abspath(str(child.path or "")))
+                        if not child_root or child_root == parent_root:
+                            continue
+                        query = query.where(MediaFile.path != child_root)
+                        for separator in {os.sep, "/", "\\\\"}:
+                            prefix = child_root if child_root.endswith(separator) else child_root + separator
+                            query = query.where(~MediaFile.path.startswith(prefix, autoescape=True))
 
                 catalog_roots = []
                 for catalog in db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all():
