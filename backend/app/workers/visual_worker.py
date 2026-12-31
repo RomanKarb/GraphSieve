@@ -42,6 +42,39 @@ class VisualEmbeddingWorker:
             db.commit()
         self.wake(); return count
 
+    def enqueue_file(self, file_id: int) -> bool:
+        """Queue one newly vectorized image/video without creating duplicate jobs."""
+        if not settings.enable_siglip:
+            return False
+        with SessionLocal() as db:
+            media = db.get(MediaFile, int(file_id))
+            if not media or media.is_missing or media.media_type not in ("image", "video"):
+                return False
+            fingerprint = hashlib.sha256(
+                f"{media.content_fingerprint}|{settings.siglip_model}".encode()
+            ).hexdigest()
+            job = db.scalar(
+                select(VisualEmbeddingJob).where(VisualEmbeddingJob.file_id == media.id)
+            )
+            if job and job.status == "done" and job.model_fingerprint == fingerprint:
+                return False
+            if job:
+                job.status = "pending"
+                job.error = ""
+                job.retry_after = None
+                job.attempts = 0
+                job.model_fingerprint = fingerprint
+            else:
+                db.add(VisualEmbeddingJob(
+                    file_id=media.id,
+                    status="pending",
+                    model_fingerprint=fingerprint,
+                ))
+            media.visual_embedding_status = "pending"
+            db.commit()
+        self.wake()
+        return True
+
     def status(self):
         with SessionLocal() as db:
             counts={row[0]:int(row[1]) for row in db.query(VisualEmbeddingJob.status,func.count(VisualEmbeddingJob.id)).group_by(VisualEmbeddingJob.status).all()}
@@ -78,7 +111,7 @@ class VisualEmbeddingWorker:
                     from app.services.advanced_media import scene_frames
                     import math
                     frame_dir=resolve_data_path(settings.data_dir)/'frames'/'siglip'/str(file_id)
-                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(settings.video_frame_interval)),max_frames=max(1,min(24,int(settings.video_max_frames))),min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
+                    frames=scene_frames(path,str(frame_dir),interval_seconds=max(1,int(duration/4)) if duration>0 else 1,max_frames=5,min_scene_seconds=float(settings.scene_min_seconds),threshold=float(settings.scene_detection_threshold),use_scenes=bool(settings.enable_scene_detection),duration_seconds=duration)
                     vectors=[]
                     try:
                         for frame_path,_stamp in frames:
