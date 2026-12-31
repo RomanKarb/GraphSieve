@@ -260,7 +260,7 @@ class RuntimeInterpreterSelectionTests(unittest.TestCase):
 class FrozenDependencyRollbackTests(unittest.TestCase):
     def _snapshot(self, root: Path):
         backend = root / "backend"
-        python = backend / ".venv" / ("Scripts" / "python.exe" if os.name == "nt" else "bin" / "python")
+        python = backend / ".venv" / (Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python")
         python.parent.mkdir(parents=True)
         python.touch()
         (backend / "requirements.txt").write_text("fastapi==0.1\\n", encoding="utf-8")
