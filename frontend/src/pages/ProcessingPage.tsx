@@ -588,7 +588,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     <small>{totalFilesForProgress>0?'Каждый файл учитывается восемь раз — по одному разу за каждый этап.':'Выбери каталог, чтобы увидеть общий прогресс.'}</small>
    </div>
 
-   <div className="processing-queue-cards" aria-label="Состояние файлов в очереди">
+   <div className="processing-queue-cards" aria-label={hasLiveStageCounts?'Состояние файлов текущего этапа':'Состояние очереди файлов'}>
     <button type="button" className="processing-queue-card is-queued" onClick={()=>openCounterDetails('queued','Файлы в очереди текущего этапа')}>
      <span className="processing-queue-card-icon"><FolderOpen size={17}/></span>
      <span className="processing-queue-card-content"><small>В очереди</small><b>{counts.queued.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'Ожидают текущий этап':'Открыть список файлов'}</em></span>
