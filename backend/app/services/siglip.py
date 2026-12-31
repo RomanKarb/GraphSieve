@@ -101,6 +101,7 @@ class SigLIPEncoder:
         device_name = None
         cuda_available = False
         cuda_version = None
+        runtime_error = ""
         try:
             import torch
 
@@ -108,8 +109,12 @@ class SigLIPEncoder:
             cuda_version = torch.version.cuda
             if cuda_available:
                 device_name = torch.cuda.get_device_name(0)
-        except Exception:
-            pass
+        except Exception as exc:
+            runtime_error = f"{type(exc).__name__}: {exc}"
+        dependency_detail = "; ".join(
+            f"{name}: {detail}" for name, detail in dependency_errors.items()
+        )
+        diagnostic_error = self._last_error or runtime_error or dependency_detail
         return {
             "enabled": bool(settings.enable_siglip),
             "loaded": self._model is not None,
@@ -127,7 +132,7 @@ class SigLIPEncoder:
             "tokenizer_dependencies_missing": tokenizer_missing,
             "dependency_errors": dependency_errors,
             "requires_optional_dependencies": list(_REQUIRED_IMPORTS),
-            "error": self._last_error,
+            "error": diagnostic_error,
         }
 
     @staticmethod
