@@ -284,7 +284,12 @@ def record_operation_in_session(
         # transaction. In particular, telemetry errors must never fail an AI worker.
         with db.begin_nested():
             settings_row = db.get(AnalyticsSettings, 1)
-            if settings_row is None or not settings_row.enabled or not settings_row.collect_performance:
+            if settings_row is None:
+                # The worker may start before any user opens the settings page.
+                # Create the default-on local analytics policy inside this savepoint.
+                settings_row = _get_or_create_settings(db)
+            _enable_untouched_legacy_default(settings_row)
+            if not settings_row.enabled or not settings_row.collect_performance:
                 return
 
             media_kind = str(media_type or "unknown").lower()[:20]
