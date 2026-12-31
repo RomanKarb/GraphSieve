@@ -420,26 +420,42 @@ class FaceWorker:
                     stage_record is None or stage_record.status != "completed"
                 )
 
+                terminal_failure = bool(
+                    (job is not None and job.status == "error")
+                    or (stage_record is not None and stage_record.status == "failed")
+                )
                 if job is None:
                     # No scan journal exists: a real YuNet pass is required.
                     job = FaceScanJob(file_id=media.id, status="pending", attempts=0, error="")
                     db.add(job)
+                    existing_jobs[media_id] = job
                     queued += 1
-                elif job.status == "cancelled" or (
-                    job.status == "error" and stage8_not_completed
-                ):
+                elif job.status == "cancelled" and not terminal_failure:
+                    # Cancellation is resumable. A real error is not: it must
+                    # remain visible until an operator explicitly retries stage 8.
                     job.status = "pending"
                     job.attempts = 0
                     job.error = ""
                     job.updated_at = datetime.utcnow()
                     queued += 1
 
-                needs_stage8 = (
+                needs_stage8 = not terminal_failure and (
                     stage8_not_completed
                     or job.status in {"pending", "processing"}
                     or media_id in unvectorized_ids
                 )
-                if needs_stage8:
+                if terminal_failure:
+                    # Do not let the next catalog barrier overwrite a terminal
+                    # stage-8 failure with "processing" and silently retry forever.
+                    media.status = "error"
+                    media.stage = "face_detection"
+                    media.error = (
+                        (job.error if job is not None else "")
+                        or (stage_record.message if stage_record is not None else "")
+                        or "Ошибка полного анализа лиц; требуется ручной повтор этапа 8."
+                    )[:2000]
+                    media.analysis_error = media.error
+                elif needs_stage8:
                     work_pending += 1
                     media.status = "processing"
                     media.stage = "face_detection"
@@ -697,18 +713,19 @@ class FaceWorker:
                     "[SYSTEM_EVENT] Stage 8 startup recovery: requeued=%s failed=%s.",
                     recovery["recovered"], recovery["failed"],
                 )
-            model_status = await asyncio.to_thread(face_models_status)
-            if not model_status.get("ready"):
-                missing = [
-                    str(item.get("filename") or key)
-                    for key, item in (model_status.get("models") or {}).items()
-                    if not item.get("installed")
-                ]
-                logger.warning(
-                    "Stage 8 model preflight: YuNet/SFace weights are not verified; "
-                    "the worker will attempt the managed local download. Missing: %s",
-                    ", ".join(missing) or "unknown",
-                )
+            if settings.enable_face_detection:
+                model_status = await asyncio.to_thread(face_models_status)
+                if not model_status.get("ready"):
+                    missing = [
+                        str(item.get("filename") or key)
+                        for key, item in (model_status.get("models") or {}).items()
+                        if not item.get("installed")
+                    ]
+                    logger.warning(
+                        "Stage 8 model preflight: YuNet/SFace weights are not verified; "
+                        "the worker will attempt the managed local download. Missing: %s",
+                        ", ".join(missing) or "unknown",
+                    )
             while not self._stop:
                 try:
                     if self.paused or not settings.enable_face_detection:
