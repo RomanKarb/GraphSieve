@@ -333,11 +333,27 @@ class Processor(ProcessingPipelineMixin):
                 # Run exactly one archive-level grouping batch after all active files
                 # have crossed stage 4. File-by-file stage 5 remains local-only.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
-                scope_key = archive_grouping_scope_key(active_catalog_id)
                 with SessionLocal() as grouping_state_db:
-                    grouping_state = grouping_state_db.get(ArchiveGroupingState, scope_key)
-                    force_grouping = bool(grouping_state and grouping_state.force_requested)
+                    if active_catalog_id is None:
+                        grouping_catalogs = grouping_state_db.scalars(
+                            select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id)
+                        ).all()
+                        grouping_scopes = [int(item.id) for item in grouping_catalogs] or [None]
+                    else:
+                        grouping_scopes = [int(active_catalog_id)]
+                    force_scopes = set()
+                    for grouping_scope in grouping_scopes:
+                        grouping_key = archive_grouping_scope_key(grouping_scope)
+                        state = grouping_state_db.get(ArchiveGroupingState, grouping_key)
+                        if state and state.force_requested:
+                            force_scopes.add(grouping_scope)
 
+                force_grouping = bool(force_scopes)
+                gate_key = (
+                    "global:" + ",".join(str(item) for item in grouping_scopes)
+                    if active_catalog_id is None else
+                    archive_grouping_scope_key(active_catalog_id)
+                )
                 if stage_target != 5:
                     self._last_archive_grouping_gate = None
 
@@ -347,7 +363,7 @@ class Processor(ProcessingPipelineMixin):
                     stage_barrier is not None
                     and stage_target == 5
                     and bool(settings.auto_create_groups)
-                    and self._last_archive_grouping_gate != scope_key
+                    and self._last_archive_grouping_gate != gate_key
                 )
                 if run_grouping_batch:
                     allowed, wait_seconds, resource_state = scheduler.allow_heavy_task(
@@ -366,46 +382,56 @@ class Processor(ProcessingPipelineMixin):
                         await asyncio.sleep(wait_seconds)
                         continue
 
-                    with SessionLocal() as grouping_label_db:
-                        grouping_catalog = (
-                            grouping_label_db.get(Catalog, active_catalog_id)
-                            if active_catalog_id is not None else None
+                    batch_results = []
+                    for grouping_scope in grouping_scopes:
+                        with SessionLocal() as grouping_label_db:
+                            grouping_catalog = (
+                                grouping_label_db.get(Catalog, grouping_scope)
+                                if grouping_scope is not None else None
+                            )
+                            grouping_label = (
+                                f"каталог «{grouping_catalog.name}»"
+                                if grouping_catalog else "вся библиотека"
+                            )
+                            state = grouping_label_db.get(
+                                ArchiveGroupingState,
+                                archive_grouping_scope_key(grouping_scope),
+                            )
+                            force_scope = bool(state and state.force_requested)
+                        self.current = {
+                            "stage": "archive_grouping_batch",
+                            "stage_index": 5,
+                            "stage_total": 8,
+                            "progress": 0,
+                            "stage_label": f"Пакетная генерация групп · {grouping_label}",
+                            "catalog_id": grouping_scope,
+                        }
+                        grouping_result = await self._create_ai_groups(
+                            file_name=f"AI-группировка · {grouping_label}",
+                            catalog_id=grouping_scope,
+                            force=force_scope,
                         )
-                        grouping_label = (
-                            f"каталог «{grouping_catalog.name}»"
-                            if grouping_catalog else "вся библиотека"
-                        )
-                    self.current = {
-                        "stage": "archive_grouping_batch",
-                        "stage_index": 5,
-                        "stage_total": 8,
-                        "progress": 0,
-                        "stage_label": f"Одна пакетная генерация тематических групп · {grouping_label}",
-                        "catalog_id": active_catalog_id,
-                    }
-                    grouping_result = await self._create_ai_groups(
-                        file_name=f"AI-группировка · {grouping_label}",
-                        catalog_id=active_catalog_id,
-                        force=force_grouping,
-                    )
-                    # Resource waits are the only non-terminal result. Keep the
-                    # gate open so this one batch can resume after memory pressure.
-                    if grouping_result.get("status") == "waiting_resources":
-                        await asyncio.sleep(1.0)
-                        continue
-                    self._last_archive_grouping_gate = scope_key
-                    if grouping_result.get("status") == "failed":
-                        logger.error(
-                            "Archive grouping batch failed; per-file stage 5 continues locally: %s",
-                            grouping_result.get("error", ""),
-                        )
+                        batch_results.append({
+                            "catalog_id": grouping_scope,
+                            "status": grouping_result.get("status"),
+                            "groups": grouping_result.get("groups", 0),
+                        })
+                        if grouping_result.get("status") == "failed":
+                            logger.error(
+                                "Archive grouping batch failed for catalog=%s; per-file stage 5 continues locally: %s",
+                                grouping_scope,
+                                grouping_result.get("error", ""),
+                            )
+
+                    self._last_archive_grouping_gate = gate_key
+                    logger.info("Catalog AI grouping batches completed: %s", batch_results)
                     if stage_barrier:
                         self.current = {
                             "stage": "stage_queue_wait",
                             "stage_index": stage_target,
                             "stage_total": 8,
                             "progress": 0,
-                            "stage_label": "Пакетная группировка завершена; продолжаю файлы каталога",
+                            "stage_label": "Пакетная группировка завершена для каталогов; продолжаю файлы",
                             "catalog_id": active_catalog_id,
                         }
                     else:
