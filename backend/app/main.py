@@ -109,6 +109,9 @@ def migrate_existing_database():
         'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'processing_stage_records': {
+            # file_id was added after the original stage journal table existed.
+            # Keep it additive for upgrades from those early journal schemas.
+            'file_id': 'INTEGER',
             'stage_key': "VARCHAR(50) DEFAULT ''", 'status': "VARCHAR(24) DEFAULT 'pending'",
             'message': "TEXT DEFAULT ''", 'attempts': 'INTEGER DEFAULT 0',
             'recovery_status': "VARCHAR(24) DEFAULT 'pending'", 'recovery_message': "TEXT DEFAULT ''",
@@ -164,6 +167,25 @@ def migrate_existing_database():
                     conn.execute(text(
                         f'UPDATE {table} SET {column}=CURRENT_TIMESTAMP WHERE {column} IS NULL'
                     ))
+        # Older processing-stage journals did not always have file_id. Rebuild
+        # that relationship from the durable Job row without dropping any stage
+        # history; the summary and stage-8 queries use it for per-file counters.
+        if (
+            'processing_stage_records' in inspect(conn).get_table_names()
+            and 'jobs' in inspect(conn).get_table_names()
+        ):
+            stage_columns = {
+                column['name']
+                for column in inspect(conn).get_columns('processing_stage_records')
+            }
+            if 'file_id' in stage_columns:
+                conn.execute(text(
+                    "UPDATE processing_stage_records "
+                    "SET file_id=(SELECT jobs.file_id FROM jobs "
+                    "WHERE jobs.id=processing_stage_records.job_id) "
+                    "WHERE file_id IS NULL"
+                ))
+
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
         # through triggers; a new index is populated once from the existing archive.
         try:
@@ -204,6 +226,7 @@ def migrate_existing_database():
             "CREATE INDEX IF NOT EXISTS ix_media_status_created ON media_files(status, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_nsfw_created ON media_files(is_nsfw, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_media_path_status ON media_files(path, status)",
+            "CREATE INDEX IF NOT EXISTS ix_processing_stage_records_file_id ON processing_stage_records(file_id)",
             "CREATE INDEX IF NOT EXISTS ix_group_files_group_file ON group_files(group_id, file_id)",
             "CREATE INDEX IF NOT EXISTS ix_media_events_file_event ON media_events(file_id, event_id)",
             "CREATE INDEX IF NOT EXISTS ix_transcript_media_start ON transcript_segments(media_id, start_seconds)",
