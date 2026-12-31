@@ -107,7 +107,8 @@ def migrate_existing_database():
             'location_city': "VARCHAR(160) DEFAULT ''", 'location_label': "VARCHAR(255) DEFAULT ''", 'adult_classification': "VARCHAR(30) DEFAULT 'unknown'", 'adult_confidence': 'FLOAT DEFAULT 0', 'adult_reason': "TEXT DEFAULT ''", 'adult_source': "VARCHAR(30) DEFAULT 'none'", 'is_missing': 'BOOLEAN DEFAULT 0', 'is_hidden': 'BOOLEAN DEFAULT 0', 'is_favorite': 'BOOLEAN DEFAULT 0'},
         'groups': {'auto_enabled': 'BOOLEAN DEFAULT 0', 'threshold': 'FLOAT DEFAULT 0.65', 'is_adult': 'BOOLEAN DEFAULT 0', 'adult_access_mode': "VARCHAR(30) DEFAULT 'owner_admin'", 'password_hash': 'VARCHAR(512)', 'is_auto_generated': 'BOOLEAN DEFAULT 0', 'auto_created_from': "VARCHAR(4096) DEFAULT ''"},
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
-        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
+        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
+        'face_profiles': {'is_single_passerby': 'BOOLEAN DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'processing_stage_records': {
             # file_id was added after the original stage journal table existed.
@@ -170,6 +171,23 @@ def migrate_existing_database():
                     ))
         # Backfill file IDs on early stage journals without discarding history.
         ensure_processing_stage_file_ids(conn)
+        # Migrate legacy 128D SFace data to the 512D AdaFace embedding pipeline.
+        # Keep profile_id/is_verified intact: user-confirmed assignments become anchors
+        # after the aligned crops have been re-vectorized.
+        conn.execute(text(
+            "UPDATE face_regions SET is_single_passerby=is_single "
+            "WHERE is_single_passerby=0 AND is_single=1"
+        ))
+        conn.execute(text(
+            "UPDATE face_profiles SET is_single_passerby=is_single "
+            "WHERE is_single_passerby=0 AND is_single=1"
+        ))
+        conn.execute(text(
+            "UPDATE face_regions SET status='detected', feature=NULL, feature_dim=0, error='' "
+            "WHERE status IN ('detected','clustered') "
+            "AND (feature IS NULL OR length(feature) != 2048) "
+            "AND (aligned_crop IS NOT NULL OR COALESCE(aligned_path,'') != '')"
+        ))
 
         # FTS5 is optional at the SQLite build level. When available, keep it in sync
         # through triggers; a new index is populated once from the existing archive.
