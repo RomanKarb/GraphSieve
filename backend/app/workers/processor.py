@@ -912,7 +912,7 @@ class Processor(ProcessingPipelineMixin):
                             "stage_total": 8,
                             "progress": 0,
                             "stage_label": (
-                                f"Этап {stage_index}/7: файл помечен ошибочным · продолжаю остальные файлы "
+                                f"Этап {stage_index}/8: файл помечен ошибочным · продолжаю остальные файлы "
                                 f"(попытка {attempt_number}/3)"
                             ),
                             "job_id": job_id,
@@ -925,7 +925,7 @@ class Processor(ProcessingPipelineMixin):
                             "retry_after_seconds": retry_delay,
                         }
                         logger.error(
-                            "Файл %s завершил неудачную попытку %s/3 на этапе %s/7; основной проход продолжится. "
+                            "Файл %s завершил неудачную попытку %s/3 на этапе %s/8; основной проход продолжится. "
                             "Полная ошибка и traceback сохранены в БД: %s",
                             Path(queued_path).name or file_id,
                             attempt_number,
