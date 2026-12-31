@@ -211,5 +211,43 @@ class SupervisorWindowlessTests(unittest.TestCase):
             self.assertEqual(watchdog._windowless_interpreter(python, windows=True), pythonw)
 
 
+class SingleInstanceLockTests(unittest.TestCase):
+    def test_only_one_supervisor_can_hold_project_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".runtime" / "service" / "manager.lock"
+            first = service.acquire_single_instance_lock(lock_path)
+            self.assertIsNotNone(first)
+            try:
+                second = service.acquire_single_instance_lock(lock_path)
+                self.assertIsNone(second)
+            finally:
+                first.close()
+            third = service.acquire_single_instance_lock(lock_path)
+            self.assertIsNotNone(third)
+            third.close()
+
+    def test_updater_handoff_does_not_acquire_supervisor_lock(self):
+        source = Path(update_handoff.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("acquire_single_instance_lock", source)
+        self.assertIn("def start_manager", source)
+
+
+class RuntimeInterpreterSelectionTests(unittest.TestCase):
+    def test_supervisor_uses_pythonw_and_uvicorn_uses_console_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            python = Path(tmp) / "python.exe"
+            pythonw = Path(tmp) / "pythonw.exe"
+            python.touch()
+            pythonw.touch()
+            self.assertEqual(service._windowless_interpreter(python, windows=True), pythonw)
+            self.assertEqual(service._console_interpreter(pythonw, windows=True), python)
+
+    def test_console_interpreter_falls_back_when_console_python_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pythonw = Path(tmp) / "pythonw.exe"
+            pythonw.touch()
+            self.assertEqual(service._console_interpreter(pythonw, windows=True), pythonw)
+
+
 if __name__ == "__main__":
     unittest.main()
