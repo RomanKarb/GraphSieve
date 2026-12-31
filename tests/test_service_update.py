@@ -429,7 +429,7 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
             self.assertEqual(marker["status"], "rolled_back")
             self.assertEqual(marker["installed_version"], "0.14.25")
-            self.assertTrue((service_dir / "rollback-repair.recovered-" + Path("x")).exists() is False)
+            self.assertEqual(len(list(service_dir.glob("rollback-repair.recovered-*.json"))), 1)
             self.assertTrue(backup.is_dir())
 
     def test_manual_repair_refuses_to_touch_files_while_manager_is_alive(self):
