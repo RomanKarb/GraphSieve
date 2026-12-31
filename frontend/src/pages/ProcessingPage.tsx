@@ -190,16 +190,17 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     catalogData?.current_catalog_id||nextCurrent?.catalog_id||status.current?.catalog_id||0
    );
 
-   // The global recent-jobs list is independent from the four status cards.
-   // Their counters are scoped to the currently selected catalog when one exists.
-   let nextCounts:any=page&& !Array.isArray(page)?(page.counts||{}):{};
-   if(liveCatalogId){
-    try{
-     const countPage=await api.jobs(0,1,undefined,liveCatalogId);
-     if(countPage?.counts)nextCounts=countPage.counts;
-    }catch(error){
-     console.warn('GraphSieve: catalog queue counters could not be refreshed',error);
-    }
+   // /processing/catalogs already includes the authoritative per-catalog Job aggregates.
+   // Reuse that snapshot instead of issuing a second /jobs request with a different scope.
+   let nextCounts:any=page&&!Array.isArray(page)?(page.counts||{}):{};
+   const counterCatalog=nextCatalogs.find((item:any)=>Number(item.id)===liveCatalogId)||selectedItem;
+   if(counterCatalog){
+    nextCounts={
+     queued:Number(counterCatalog.ai_queued||0),
+     processing:Number(counterCatalog.ai_processing||0),
+     completed:Number(counterCatalog.ai_completed||0),
+     error:Number(counterCatalog.ai_error||0),
+    };
    }
    if(pageResult.status==='fulfilled'||Object.keys(nextCounts).length)setJobCounts(nextCounts);
 
