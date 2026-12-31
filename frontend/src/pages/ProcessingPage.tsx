@@ -256,6 +256,13 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    setErrorMore(!!page.has_more);
   }catch(e:any){notify(e.message)}finally{setErrorLoading(false)}
  };
+ const openCounterDetails=(statusFilter:'queued'|'processing'|'error'|'completed',title:string)=>{
+  if(hasLiveStageCounts){
+   const stageStatus:Record<string,string>={queued:'pending',processing:'processing',error:'failed',completed:'completed'};
+   return openStageQueueDetails(stageStatus[statusFilter],title);
+  }
+  return openQueueDetails(statusFilter,title);
+ };
  const openStageQueueDetails=async(statusFilter:string,title:string)=>{
   const catalogId=Number(activeCatalog?.id||0)||null;
   const stageIndex=Number(currentStageIndex||activeCatalog?.stage_index||0);
@@ -357,14 +364,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    load();
   }catch(e:any){notify(e.message)}
  };
- const counts={
-  // The backend omits zero-valued status keys; missing keys must stay zero,
-  // not fall back to the unscoped first page of recent jobs.
-  queued:Number(jobCounts.queued||0),
-  processing:Number(jobCounts.processing||0),
-  completed:Number(jobCounts.completed||0),
-  error:Number(jobCounts.error||0)
- };
  const hashCounts=hash.counts||{};
  const hashAuditMissing=Number(hashAudit.missing_core_hashes||0)+(hashAudit.perceptual_enabled&&hashAudit.perceptual_available?Number(hashAudit.missing_perceptual_hashes||0):0);
  const hashQueuePending=Number(hashCounts.pending||0);
@@ -375,7 +374,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const hashCurrentProgress=Number(hash.current?.progress??hash.current?.progress_percent??NaN);
  const hashProgress=Number.isFinite(hashCurrentProgress)?Math.max(0,Math.min(100,hashCurrentProgress)):(hashQueueTotal>0?Math.max(0,Math.min(100,((hashQueueDone+hashQueueFailed)/hashQueueTotal)*100)):0);
  const paused=controllerPaused||!!hash.paused;
- const running=!!status.running||!!hash.running||paused||counts.processing>0;
+ const running=!!status.running||!!hash.running||paused||Number(jobCounts.processing||0)>0;
  const stopping=!!status.stop_requested;
  const resources=capabilities?.resources||{};
  const policy=capabilities?.settings||{};
@@ -393,6 +392,15 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const liveStage=liveSummaryData
   ?(liveSummaryData.stages||[]).find((item:any)=>Number(item.index)===Number(current.stage_index||activeCatalog?.stage_index||1))
   :null;
+ // The four cards describe the selected stage, matching the progress line below.
+ // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
+ const hasLiveStageCounts=!!(stageIsAi&&liveStage&&Number(liveStage.total||0)>0);
+ const counts={
+  queued:hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0),
+  processing:hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0),
+  completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
+  error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
+ };
  const liveStageName=current.stage_label||liveStage?.label||statusLabel(current.stage);
  const ollamaAverage=ollamaDurations.length
   ?ollamaDurations.reduce((sum,value)=>sum+value,0)/ollamaDurations.length
@@ -580,21 +588,21 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    </div>
 
    <div className="processing-queue-cards" aria-label="Состояние файлов в очереди">
-    <button type="button" className="processing-queue-card is-queued" onClick={()=>openQueueDetails('queued','Все файлы в очереди')}>
+    <button type="button" className="processing-queue-card is-queued" onClick={()=>openCounterDetails('queued','Файлы в очереди текущего этапа')}>
      <span className="processing-queue-card-icon"><FolderOpen size={17}/></span>
-     <span className="processing-queue-card-content"><small>В очереди</small><b>{counts.queued.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+     <span className="processing-queue-card-content"><small>В очереди</small><b>{counts.queued.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'Ожидают текущий этап':'Открыть список файлов'}</em></span>
     </button>
-    <button type="button" className="processing-queue-card is-processing" onClick={()=>openQueueDetails('processing','Файлы в обработке')}>
+    <button type="button" className="processing-queue-card is-processing" onClick={()=>openCounterDetails('processing','Файлы текущего этапа в работе')}>
      <span className="processing-queue-card-icon"><Activity size={17}/></span>
-     <span className="processing-queue-card-content"><small>Сейчас обрабатываются</small><b>{counts.processing.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+     <span className="processing-queue-card-content"><small>Сейчас обрабатываются</small><b>{counts.processing.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'На текущем этапе':'Открыть список файлов'}</em></span>
     </button>
-    <button type="button" className="processing-queue-card is-errors" onClick={()=>openQueueDetails('error','Текущие ошибки анализа')}>
+    <button type="button" className="processing-queue-card is-errors" onClick={()=>openCounterDetails('error','Ошибки текущего этапа')}>
      <span className="processing-queue-card-icon"><AlertCircle size={17}/></span>
-     <span className="processing-queue-card-content"><small>Ошибки</small><b>{counts.error.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+     <span className="processing-queue-card-content"><small>Ошибки</small><b>{counts.error.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'Ошибки текущего этапа':'Открыть список файлов'}</em></span>
     </button>
-    <button type="button" className="processing-queue-card is-completed" onClick={()=>openQueueDetails('completed','Успешно обработанные файлы')}>
+    <button type="button" className="processing-queue-card is-completed" onClick={()=>openCounterDetails('completed','Файлы, завершившие текущий этап')}>
      <span className="processing-queue-card-icon"><CheckCircle2 size={17}/></span>
-     <span className="processing-queue-card-content"><small>Успешно</small><b>{counts.completed.toLocaleString('ru-RU')}</b><em>Открыть список файлов</em></span>
+     <span className="processing-queue-card-content"><small>Успешно</small><b>{counts.completed.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'Завершили текущий этап':'Открыть список файлов'}</em></span>
     </button>
    </div>
 
