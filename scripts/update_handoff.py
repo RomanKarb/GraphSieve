@@ -548,6 +548,8 @@ def restore_snapshot(snapshot: dict, root: Path, log) -> None:
         if dist_target.exists():
             shutil.rmtree(dist_target)
         shutil.copytree(dist_backup, dist_target)
+    elif snapshot.get("dist_existed") is False and dist_target.exists():
+        shutil.rmtree(dist_target)
     python = root / "backend" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     requirements = root / "backend" / "requirements.txt"
     if snapshot.get("python_dependencies_touched"):
