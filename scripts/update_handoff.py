@@ -737,7 +737,7 @@ def _parse_utc_timestamp(value: str | None) -> float | None:
         return None
 
 
-def _loopback_http_ok(url: str, timeout: float = 1.0) -> bool:
+def _loopback_http_ok(url: str, timeout: float = 3.0) -> bool:
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         request = urllib.request.Request(url, headers={"Cache-Control": "no-store", "User-Agent": "GraphSieve-Updater-Health"})
