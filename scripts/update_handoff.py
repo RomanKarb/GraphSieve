@@ -789,6 +789,7 @@ def main() -> int:
                     "attempted_version": version,
                     "server_version": server_version,
                     "attempt_id": attempt_id,
+                    "rollback_completed": True,
                     "message": f"Установка {version} не прошла проверку. Восстановлена и сохранена рабочая версия {previous_version}.",
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
@@ -798,6 +799,11 @@ def main() -> int:
                 "status": "failed",
                 "version": version,
                 "attempt_id": attempt_id,
+                "previous_version": str(snapshot.get("previous_version") or "unknown"),
+                "attempted_version": version,
+                "server_version": str(snapshot.get("server_version") or version),
+                "rollback_completed": False,
+                "rollback_backup": snapshot.get("backup_dir"),
                 "message": "Предыдущую версию не удалось запустить после отката. Резервная копия сохранена для ручного восстановления.",
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }, log)
@@ -838,6 +844,7 @@ def main() -> int:
                             "attempted_version": version,
                             "server_version": str(snapshot.get("server_version") or version),
                             "attempt_id": attempt_id,
+                            "rollback_completed": True,
                             "message": f"Ошибка передачи обновления: {exc!r}. Предыдущая рабочая версия {previous_version} восстановлена.",
                             "completed_at": datetime.now(timezone.utc).isoformat(),
                         }, log)
@@ -857,6 +864,7 @@ def main() -> int:
                         "server_version": str(snapshot.get("server_version") or version),
                         "attempt_id": attempt_id,
                         "message": f"Ошибка handoff: {exc!r}. Автоматический откат не завершён: {rollback_error!r}. Резервная копия сохранена.",
+                        "rollback_completed": False,
                         "rollback_backup": snapshot.get("backup_dir"),
                         "completed_at": datetime.now(timezone.utc).isoformat(),
                     }, log)
@@ -868,6 +876,8 @@ def main() -> int:
                     "attempted_version": version,
                     "installed_version": project_version(root),
                     "attempt_id": attempt_id,
+                    "rollback_completed": False,
+                    "rollback_backup": snapshot.get("backup_dir") if isinstance(snapshot, dict) else "",
                     "message": str(exc)[:1000],
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }, log)
