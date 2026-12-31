@@ -451,7 +451,7 @@ async def find_similar_media(media_id: int, limit: int = 10) -> list[dict[str, A
     config = get_mcp_config()
     take = max(1, min(50, int(limit)))
     with SessionLocal() as db:
-        source = _require_visible_media(db, media_id, config)
+        _require_visible_media(db, media_id, config)
     scores: dict[int, float] = {}
     text_points = await asyncio.to_thread(processor.vectors.retrieve_vectors, [media_id])
     visual_points = await asyncio.to_thread(processor.vectors.retrieve_visual_vectors, [media_id])
@@ -561,6 +561,11 @@ def get_media_details(media_id: int) -> dict[str, Any]:
         if config.get("hide_nsfw", True):
             group_statement = group_statement.where(Group.is_adult.is_(False))
         groups = db.execute(group_statement).all()
+        if config.get("hide_nsfw", True):
+            groups = [
+                row for row in groups
+                if not _has_adult_marker(row[1], row[2])
+            ]
         events = db.execute(
             select(Event.id, Event.name, Event.date_start, Event.date_end)
             .join(MediaEvent, MediaEvent.event_id == Event.id)
@@ -665,10 +670,17 @@ def get_library_stats() -> dict[str, Any]:
                 .group_by(Job.status)
             ).all()
         }
+        current = processor.current
+        if current and current.get("file_id") is not None:
+            current_media = db.scalar(
+                media_query(config).where(MediaFile.id == int(current["file_id"]))
+            )
+            if current_media is None or not is_path_allowed(current_media.path, config):
+                current = None
         processing = {
             "running": bool(processor.running),
             "paused": bool(processor.paused),
-            "current": processor.current,
+            "current": current,
             "queue": queue,
         }
         return {
@@ -755,14 +767,18 @@ def explore_graph_connections(entity_or_media_id: str, depth: int = 2) -> dict[s
             .where(FaceRegion.file_id == media_id, FaceProfile.name != "")
             .distinct()
         ).all()
-        group_statement = (
-            select(Group.id)
+        group_rows = db.scalars(
+            select(Group)
             .join(GroupFile, GroupFile.group_id == Group.id)
             .where(GroupFile.file_id == media_id)
-        )
-        if config.get("hide_nsfw", True):
-            group_statement = group_statement.where(Group.is_adult.is_(False))
-        group_ids = db.scalars(group_statement).all()
+        ).all()
+        group_ids = [
+            group.id for group in group_rows
+            if not (
+                config.get("hide_nsfw", True)
+                and (group.is_adult or _has_adult_marker(group.name, group.description, group.rules))
+            )
+        ]
     graph = processor.graph
     if not graph.conn:
         raise RuntimeError(f"KùzuDB недоступна: {graph.error or 'соединение не установлено'}")
@@ -783,7 +799,7 @@ def explore_graph_connections(entity_or_media_id: str, depth: int = 2) -> dict[s
             parameters["person_ids"] = [str(value) for value in person_ids]
         elif key == "groups":
             parameters["group_ids"] = [str(value) for value in group_ids]
-        if key == "people" and not person_ids or key == "groups" and not group_ids:
+        if (key == "people" and not person_ids) or (key == "groups" and not group_ids):
             connections[key] = []
             continue
         result = graph._execute(query, parameters)
@@ -886,7 +902,9 @@ def manage_groups(
             groups = db.scalars(select(Group).order_by(Group.name)).all()
             output = []
             for group in groups:
-                if config["hide_nsfw"] and group.is_adult:
+                if config["hide_nsfw"] and (
+                    group.is_adult or _has_adult_marker(group.name, group.description, group.rules)
+                ):
                     continue
                 ids = db.scalars(select(GroupFile.file_id).where(GroupFile.group_id == group.id)).all()
                 visible_ids = _visible_media_ids(db, list(ids), config)
@@ -922,7 +940,9 @@ def manage_groups(
         )
         if not group:
             raise ValueError("Группа не найдена.")
-        if config["hide_nsfw"] and group.is_adult:
+        if config["hide_nsfw"] and (
+            group.is_adult or _has_adult_marker(group.name, group.description, group.rules)
+        ):
             raise MCPAccessDenied("Access denied: adult-only groups are hidden by MCP privacy settings.")
         changed = 0
         for media_id in requested:
