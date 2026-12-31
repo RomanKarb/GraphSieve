@@ -435,9 +435,18 @@ def _write_update_version_state(patch: dict) -> dict:
 
 
 def _fetch_release_manifest() -> dict:
-    request = urllib.request.Request(UPDATE_CHECK_URL, headers={"Accept": "application/vnd.github.raw", "User-Agent": "GraphSieve-Updater", "X-GitHub-Api-Version": "2022-11-28"})
+    request_url = f"{UPDATE_CHECK_URL}&cachebust={time.time_ns()}"
+    request = urllib.request.Request(request_url, headers={
+        "Accept": "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+        "User-Agent": "GraphSieve-Updater",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
     with urllib.request.urlopen(request, timeout=20) as response:
         payload = json.loads(response.read().decode("utf-8"))
+    if isinstance(payload, dict) and payload.get("encoding") == "base64" and isinstance(payload.get("content"), str):
+        import base64
+        payload = json.loads(base64.b64decode(payload["content"]).decode("utf-8"))
     if not isinstance(payload, dict) or not payload.get("version"):
         raise ValueError("Некорректный version.json на GitHub.")
     update_version_tuple(str(payload["version"]))
