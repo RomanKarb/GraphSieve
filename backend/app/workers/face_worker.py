@@ -1424,6 +1424,7 @@ class FaceWorker:
                 ProcessingStageRecord.job_id == first_job_id,
                 ProcessingStageRecord.stage_index == 1,
             )) if first_job_id else None
+            first_ai_job = db.get(Job, first_job_id) if first_job_id else None
 
             result = [{"id": row.id, "file_id": int(row.file_id)} for row in rows]
             result[0].update({
@@ -1432,7 +1433,11 @@ class FaceWorker:
                 "media_type": first_media.media_type if first_media else "image",
                 "size_bytes": int(first_media.size or 0) if first_media else 0,
                 "duration": float(first_media.duration or 0) if first_media else 0,
-                "file_started_at": first_stage_one.started_at.timestamp() if first_stage_one and first_stage_one.started_at else None,
+                "file_started_at": (
+                    first_stage_one.started_at.timestamp()
+                    if first_stage_one and first_stage_one.started_at
+                    else (first_ai_job.created_at.timestamp() if first_ai_job and first_ai_job.created_at else None)
+                ),
                 "stage_started_at": first_stage.started_at.timestamp() if first_stage and first_stage.started_at else None,
             })
             db.commit()
