@@ -638,11 +638,17 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     const poll=async()=>{
       try{
         const value=await api.updateProgress();
-        const latest=value?.update_progress;
-        const latestAttempt=String(latest?.attempt_id||'');
-        if(latest&&(!flow.attemptId||flow.attemptId==='pending'||latestAttempt===flow.attemptId)){
-          setProgress(latest);
-          onProgress?.(latest);
+        const result=value?.last_update;
+        const resultAttempt=String(result?.attempt_id||'');
+        if(result&&(!flow.attemptId||flow.attemptId==='pending'||resultAttempt===flow.attemptId)&&['completed','rolled_back','failed','restored'].includes(String(result.status||''))){
+          onProgress?.(result);
+        }else{
+          const latest=value?.update_progress;
+          const latestAttempt=String(latest?.attempt_id||'');
+          if(latest&&(!flow.attemptId||flow.attemptId==='pending'||latestAttempt===flow.attemptId)){
+            setProgress(latest);
+            onProgress?.(latest);
+          }
         }
       }catch{}
       if(!disposed)timer=window.setTimeout(poll,1400);
