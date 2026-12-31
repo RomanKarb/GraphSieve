@@ -264,6 +264,8 @@ def main() -> int:
     log_path = service_dir / "service.log"
     service_dir.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8", buffering=1) as log:
+        update_context = bool(not args.legacy_bootstrap and handoff_file is not None)
+        version = "unknown"
         try:
             if args.legacy_bootstrap:
                 if args.old_manager_pid is None:
@@ -331,6 +333,13 @@ def main() -> int:
             return 3
         except Exception as exc:
             log_line(log, f"CRITICAL handoff error: {exc!r}")
+            if update_context:
+                write_update_result(service_dir, {
+                    "status": "failed",
+                    "version": version,
+                    "message": str(exc)[:1000],
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }, log)
             return 1
 
 
