@@ -1019,6 +1019,138 @@ def _update_preferences() -> dict:
     return defaults
 
 
+_UPDATE_PROGRESS_STALE_SECONDS = 180.0
+
+
+def _update_handoff_process_alive() -> bool:
+    """Check for the updater coordinator belonging to this exact checkout."""
+    try:
+        import psutil
+    except ImportError:
+        # Fail closed: without process inspection, do not misclassify a live update.
+        return True
+
+    target = os.path.normcase(str((PROJECT_ROOT / "scripts" / "update_handoff.py").resolve())).replace("\\", "/").casefold()
+    root = os.path.normcase(str(PROJECT_ROOT.resolve())).replace("\\", "/").casefold()
+    try:
+        for process in psutil.process_iter(["cmdline"]):
+            try:
+                command = process.info.get("cmdline") or []
+                normalized = " ".join(str(part) for part in command).replace("\\", "/").casefold()
+                if target in normalized and root in normalized and process.is_running():
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception:
+        logger.warning("Could not inspect update handoff processes", exc_info=True)
+        return True
+    return False
+
+
+def _update_progress_age_seconds(progress: dict) -> float:
+    try:
+        updated = datetime.fromisoformat(str(progress.get("updated_at") or "").replace("Z", "+00:00"))
+        return max(0.0, time.time() - updated.timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return float("inf")
+
+
+def _reconcile_orphaned_update_progress(progress: dict | None, installed_version: str):
+    """Turn an abandoned updater state into a durable terminal error, never a forever spinner."""
+    if not isinstance(progress, dict) or str(progress.get("status") or "") not in UPDATE_ACTIVE_STATUSES:
+        return progress, None
+    age = _update_progress_age_seconds(progress)
+    if age < _UPDATE_PROGRESS_STALE_SECONDS or _update_handoff_process_alive():
+        return progress, None
+
+    service_dir = _service_dir()
+    attempt_id = str(progress.get("attempt_id") or "")
+    if not attempt_id:
+        return progress, None
+
+    # A terminal result may have been committed immediately before the updater
+    # process exited. Prefer that authoritative result over a synthetic failure.
+    result_path = service_dir / "update-result.json"
+    try:
+        existing = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = {}
+    if (
+        isinstance(existing, dict)
+        and str(existing.get("attempt_id") or "") == attempt_id
+        and str(existing.get("status") or "") in UPDATE_TERMINAL_STATUSES
+    ):
+        terminal = str(existing["status"])
+        progress = write_update_progress(service_dir, {
+            "attempt_id": attempt_id,
+            "status": terminal,
+            "phase": "completed" if terminal == "completed" else "rollback_completed" if terminal in {"rolled_back", "restored"} else "failed",
+            "phase_label": "Обновление завершено" if terminal == "completed" else "Предыдущая версия восстановлена" if terminal in {"rolled_back", "restored"} else "Обновление завершилось ошибкой",
+            "message": str(existing.get("message") or "")[:1000],
+            "progress_percent": 100 if terminal in {"completed", "rolled_back", "restored"} else None,
+        })
+        return progress, existing
+
+    attempted_version = str(progress.get("version") or "")
+    previous_version = ""
+    backup_dir = ""
+    handoff_path = service_dir / "update-handoff.json"
+    try:
+        handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        attempted_version = str(handoff.get("version") or attempted_version)
+        snapshot = handoff.get("snapshot") if isinstance(handoff.get("snapshot"), dict) else {}
+        previous_version = str(snapshot.get("previous_version") or "")
+        candidate_backup = Path(str(snapshot.get("backup_dir") or "")).resolve()
+        updates_root = (PROJECT_ROOT / ".runtime" / "updates").resolve()
+        if candidate_backup.is_dir() and updates_root in candidate_backup.parents:
+            backup_dir = str(candidate_backup)
+    except (OSError, ValueError, TypeError):
+        pass
+
+    finished_at = datetime.now().astimezone().isoformat()
+    result = {
+        "status": "failed",
+        "version": attempted_version or "unknown",
+        "installed_version": installed_version,
+        "previous_version": previous_version or installed_version,
+        "attempted_version": attempted_version or "unknown",
+        "attempt_id": attempt_id,
+        "rollback_completed": False,
+        "rollback_backup": backup_dir,
+        "message": (
+            "Процесс установщика обновления завершился без конечного результата. "
+            "Автоматический откат не подтверждён; резервная копия сохранена. "
+            "Перезапусти приложение и открой диагностику обновления."
+        ),
+        "error_log": _update_error_log(),
+        "completed_at": finished_at,
+        "reconciled_after_process_exit": True,
+        "progress_age_seconds": round(age, 1),
+    }
+    _write_update_result(result)
+    _write_update_state({
+        "last_update_status": "failed",
+        "last_attempt_id": attempt_id,
+        "installed_version": installed_version,
+        "previous_version": previous_version or installed_version,
+        "attempted_version": attempted_version or "unknown",
+        "last_rollback_at": finished_at,
+    })
+    progress = write_update_progress(service_dir, {
+        "attempt_id": attempt_id,
+        "status": "failed",
+        "phase": "orphaned_update",
+        "phase_label": "Установка прервана",
+        "message": result["message"],
+        "detail": f"Процесс updater не найден; последнее обновление прогресса было {round(age, 1)} с назад. Резервная копия: {backup_dir or 'путь не записан'}.",
+        "progress_percent": None,
+        "reconciled_after_process_exit": True,
+        "completed_at": finished_at,
+    })
+    logger.error("Abandoned update transaction finalized as failed: attempt_id=%s age=%.1fs backup=%s", attempt_id, age, backup_dir)
+    return progress, result
+
+
 @router.get('/system/updates', dependencies=[Depends(require_admin)])
 def get_update_settings():
     try:
@@ -1067,7 +1199,17 @@ def get_update_settings():
     # The durable version-state is committed before the short-lived handoff
     # marker is removed. Reconcile from it if Windows stopped between those writes.
     terminal_status = str(version_state.get("last_update_status") or "")
-    if terminal_status in {"completed", "rolled_back", "failed", "restored"}:
+    progress_before_state = read_update_progress(_service_dir())
+    progress_attempt_before_state = str((progress_before_state or {}).get("attempt_id") or "")
+    progress_is_active_before_state = str((progress_before_state or {}).get("status") or "") in UPDATE_ACTIVE_STATUSES
+    state_attempt = str(version_state.get("last_attempt_id") or "")
+    state_matches_active_progress = not (
+        progress_is_active_before_state
+        and progress_attempt_before_state
+        and state_attempt
+        and progress_attempt_before_state != state_attempt
+    )
+    if terminal_status in {"completed", "rolled_back", "failed", "restored"} and state_matches_active_progress:
         result_is_pending = not isinstance(last_update, dict) or last_update.get("status") in {"installing", "rolling_back"}
         result_attempt = str((last_update or {}).get("attempt_id") or "")
         state_attempt = str(version_state.get("last_attempt_id") or "")
@@ -1113,6 +1255,11 @@ def get_update_settings():
                     })
                 except Exception:
                     logger.exception("Could not reconcile durable updater progress with terminal update result")
+    update_progress, abandoned_result = _reconcile_orphaned_update_progress(update_progress, installed_version)
+    if abandoned_result is not None:
+        last_update = abandoned_result
+        version_state = _read_update_state()
+
     public_progress = public_update_progress(update_progress)
     status_ws = None
     if update_progress and str(update_progress.get("status") or "") in UPDATE_ACTIVE_STATUSES:
