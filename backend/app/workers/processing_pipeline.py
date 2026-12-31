@@ -682,7 +682,14 @@ class ProcessingPipelineMixin:
                                 confidence=float(block.get("confidence") or 0),
                             ))
                         if settings.enable_face_detection:
-                            persist_face_detections(evidence_db, file_id, faces)
+                            try:
+                                with evidence_db.begin_nested():
+                                    persist_face_detections(evidence_db, file_id, faces)
+                            except Exception:
+                                logger.exception(
+                                    "Optional face-detection persistence failed; preserving OCR and media evidence: media_id=%s",
+                                    file_id,
+                                )
                         evidence_db.commit()
                 await self._pause_checkpoint()
             else:
@@ -816,6 +823,7 @@ class ProcessingPipelineMixin:
         elif ext in AUDIO:
             thumbnail = media.thumbnail or ""
             ocr = media.ocr_text or ""
+            audio_analysis_error = ""
             try:
                 audio_features = json.loads(media.audio_features or "{}")
                 if not isinstance(audio_features, dict):
@@ -833,7 +841,25 @@ class ProcessingPipelineMixin:
                     if stage_media:
                         self._stage(stage_db,job_id,stage_media,'audio_analysis',16,
                                     stage_label="Акустический анализ центрального 30-секундного фрагмента")
-                audio_features = await asyncio.to_thread(analyze_audio, path, float(meta.get('duration') or 0))
+                try:
+                    audio_features = await asyncio.to_thread(
+                        analyze_audio, path, ensure_float(meta.get("duration"), 0.0, 0.0, 10_000_000.0)
+                    )
+                    if not isinstance(audio_features, dict):
+                        audio_features = {}
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    audio_analysis_error = ensure_str(exc, max_length=1500)
+                    audio_features = {
+                        "voice_present": False, "tags": [], "audio_type": "аудио",
+                        "mood": "", "bpm": 0.0, "energy": 0.0, "rms": 0.0,
+                        "spectral_centroid": 0.0, "key": "", "scale": "",
+                    }
+                    logger.exception(
+                        "Acoustic analysis failed; indexing audio metadata and any transcript without features: media_id=%s file=%s",
+                        file_id, name,
+                    )
                 with SessionLocal() as feature_db:
                     feature_media=feature_db.get(MediaFile,file_id)
                     if feature_media:
@@ -865,11 +891,23 @@ class ProcessingPipelineMixin:
                         )
                         self._stage(stage_db,job_id,stage_media,'transcription',28,stage_label=label)
                 transcript = ""
+                transcription_error = ""
                 if audio_features.get('voice_present') and self._whisper_is_enabled():
                     try:
                         transcript = await self._transcribe(path)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        transcription_error = ensure_str(exc, max_length=1200)
+                        logger.exception(
+                            "Whisper failed for audio media; continue with metadata and acoustic features: media_id=%s file=%s",
+                            file_id, name,
+                        )
                     finally:
-                        await asyncio.to_thread(self._release_whisper_model)
+                        try:
+                            await asyncio.to_thread(self._release_whisper_model)
+                        except Exception:
+                            logger.exception("Could not release Whisper model after media_id=%s", file_id)
                 with SessionLocal() as evidence_db:
                     evidence_media=evidence_db.get(MediaFile,file_id)
                     if evidence_media:
@@ -917,7 +955,7 @@ class ProcessingPipelineMixin:
                     f"Метаданные: {metadata_text}\nАкустические признаки: {feature_text}\n"
                     f"Расшифровка Whisper: {(transcript or 'не получена')[:9000]}"
                 )
-                summary = {}
+                summary = {"_parse_quality": "partial"}
                 raw_summary = ""
                 try:
                     raw_summary = await self.ai.generate(
@@ -931,7 +969,13 @@ class ProcessingPipelineMixin:
                     if isinstance(parsed, dict):
                         summary = parsed
                     self.ai.trace("-> JSON сводки аудио распарсен успешно", media_id=file_id, file_name=name)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as summary_error:
+                    summary = {
+                        "_parse_quality": "partial",
+                        "_analysis_error": ensure_str(summary_error, max_length=1500),
+                    }
                     logger.exception("Audio LLM summary skipped for %s: %s", name, summary_error)
                 summary = normalize_llm_payload(summary)
                 tags = ensure_list_of_str(summary.get('tags'))
@@ -951,9 +995,14 @@ class ProcessingPipelineMixin:
                     "genre": genre, "mood": mood,
                     "_parse_quality": ensure_str(summary.get("_parse_quality"), default="complete"),
                     "_raw_response": ensure_str(raw_summary, max_length=20000),
-                    "_analysis_error": (
-                        "Аудиосводка неполная; сохранены метаданные/акустические признаки."
-                        if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} else ""
+                    "_analysis_error": ensure_str(
+                        summary.get("_analysis_error")
+                        or ("; ".join(error for error in (audio_analysis_error, transcription_error) if error))
+                        or (
+                            "Аудиосводка неполная; сохранены метаданные/акустические признаки."
+                            if ensure_str(summary.get("_parse_quality")) in {"partial", "regex", "empty"} else ""
+                        ),
+                        max_length=3000,
                     ),
                 }
             else:
