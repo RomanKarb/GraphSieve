@@ -1,65 +1,72 @@
-# Local face recognition
+# Local face detection, embeddings and clustering
 
-GraphSieve's face subsystem is local-first. It uses OpenCV's YuNet detector and SFace recognizer; it does not upload source images, crops or feature vectors to a remote recognition service.
+GraphSieve processes face imagery locally. Source media, aligned crops and biometric embeddings are not sent to a remote recognition API. The optional ambiguity review uses the locally configured Ollama/VLM endpoint only; it receives selected local face crops for pairwise verification.
 
-## Two-pass processing
+## Stage A — lightweight detection and crop cache
 
-### Pass A — detection and alignment (AI stage 3)
+YuNet (`FaceDetectorYN`, OpenCV Zoo `face_detection_yunet_2023mar.onnx`) is the only face model used by early detection. It records the bounding box, confidence score and five facial landmarks. No identity embedding, Person profile or clustering is produced during detection.
 
-- Still images are decoded with a Unicode-safe OpenCV path and a Pillow fallback.
-- Videos reuse the bounded key-frame extractor (scene_frames, FFmpeg/PySceneDetect). Each detected region retains the frame timestamp in seconds.
-- YuNet runs with confidence threshold 0.78 and a minimum 48 × 48 face box. Five landmarks are passed to FaceRecognizerSF.alignCrop.
-- A square contextual thumbnail is written to data/thumbnails/faces/; the aligned recognition crop is written to data/faces/aligned/.
-- Detection rows are stored as status='detected'. They are deliberately not returned by the people API.
-- Existing ignored_faces boxes are matched by media, frame timestamp (±250 ms), and IoU > 0.5. Matches are discarded.
-- Stage-3 errors remain real processing errors. Missing or invalid weights are never represented as a successful empty detection.
+Each accepted face is aligned from all five landmarks to the canonical 112×112 recognition frame. The BGR crop is saved as a high-quality JPEG under `data/faces/aligned/` and persisted in `face_regions.aligned_crop` as a BLOB with the detection metadata. Stage 8 can therefore vectorize the crop without reopening large original photos or decoding video again. A contextual thumbnail remains available for the people UI.
 
-### Pass B — embeddings and grouping (supplemental stage 8)
+Video detection reuses the bounded scene/key-frame extractor and stores the frame timestamp in seconds. A distinct observation is identified by `(media_id, frame_time_ms)`; a still image uses a null timestamp. Existing `ignored_faces` boxes continue to be filtered by media, timestamp (±250 ms) and IoU > 0.5. YuNet failures remain isolated file errors.
 
-The face worker is a separate durable background queue. It consumes only face_regions.status='detected', so it does not run SFace against blank landscapes or screenshots that have no detections. It also has a file-level backfill queue (face_scan_jobs) for existing archives.
+## Stage 8 — PyTorch AdaFace and global identity graph
 
-- SFace generates a 128-dimensional feature from the aligned crop. Features and profile centroids are normalized float32 blobs in SQLite.
-- The worker compares new features with known profile centroids using SFace cosine matching. Manually named profiles use a 0.42 threshold; automatic profiles use 0.45. A 0.025 score margin is required to avoid ambiguous assignments.
-- Unmatched faces are grouped in bounded batches by cosine similarity, then added to durable profiles named «Человек N».
-- A profile containing faces from one distinct media item is marked single and shown in the collapsible «Одиночные лица (прохожие)» section.
-- A face row becomes status='clustered' only after a feature and profile assignment are committed. Only clustered rows appear in the people UI.
+The recognition model is **AdaFace IR-101 trained on WebFace12M**, using the official IR-101 backbone layout and a 512-dimensional output. The checkpoint is downloaded lazily to `data/models/faces/adaface_ir101_webface12m.ckpt` only when stage 8 needs a new vector or the administrator explicitly installs the model. The pinned checkpoint revision and integrity values are:
 
-Stage 8 deliberately runs independently of the strict catalog-wide stages 1–7 barrier. This keeps the established OCR/Whisper/Vision/indexing checkpoints and resume semantics intact while allowing face features to be calculated as soon as early detections exist. A stage-8 failure does not rewrite a successful stage-3 result.
+| Property | Value |
+| --- | --- |
+| Source revision | `534fa44f9499437645bd18eee376e52fd60bd931` |
+| Expected size | 1,526,801,999 bytes |
+| SHA-256 | `0e7a3238d2a50f3fe3860782534928ac7cb2598977cf897f6869fd5ac2493fd0` |
+| Embedding | 512D float32, L2 normalized |
+
+Download uses a streaming `.part` file, checks exact byte length and SHA-256, then atomically renames the verified checkpoint. PyTorch is imported only on demand. CUDA is selected automatically when available (half precision); CPU fallback uses float32. If CUDA initialization or inference fails, the current inference batch is retried on CPU.
+
+AdaFace input is the cached 112×112 BGR crop normalized to [-1, 1]. Each batch includes the original and a horizontal flip. Both features are calculated under `torch.no_grad()`, averaged and L2-normalized. Default batch sizes are 32 on CUDA and 8 on CPU; the CUDA runtime retries on CPU if VRAM is insufficient.
+
+The worker globally re-clusters every valid 512D face vector in the current database, not just the current worker batch. It uses HDBSCAN (`min_cluster_size=2`, `min_samples=1`) when installed, otherwise average-linkage agglomerative clustering with cosine distance. If neither clustering package is present, a conservative deterministic cosine fallback is used. HDBSCAN noise is retained as individual observations rather than discarded. Automatic profile IDs are reused by maximum membership overlap so a rerun does not arbitrarily churn profile IDs.
+
+### User-confirmed anchors
+
+Renaming a profile sets `manual_name=true`; confirming a face sets `is_verified=true`. These profiles/regions are immutable clustering anchors: a global rebuild does not move or rename them. New observations can join an anchor only above the conservative similarity threshold with a clear best-match margin. Verified embeddings retain the existing 2.5× centroid weight. Moving or merging faces remains an explicit user action.
+
+For ambiguous candidates, the existing local Ollama/VLM review is run after vectorization and clustering when a local Vision model is configured. It reviews selected high-quality crops and borderline profile pairs; a VLM timeout/error never destroys the deterministic embedding result. This arbitration is local to the configured Ollama endpoint.
+
+## «Одиночные лица (прохожие)»
+
+A cluster is shown in this category only while it contains exactly one unique observation frame in the entire media library. For a photo the observation is the one image; for a video it is a particular key frame timestamp. Multiple detections of the same person in separate frames of one video count as multiple observations. When a new frame joins the cluster, the centroid and unique-frame count are recomputed and the profile is promoted to the main people list automatically.
+
+The persisted `is_single_passerby` flag is maintained on profiles and regions; the older `is_single` field remains for compatibility.
+
+## Idempotence, progress and recovery
+
+Stage 8 stores each feature on its face region and skips already valid 512D vectors. A malformed/legacy 128D feature is treated as stale and re-embedded from the cached aligned crop. Crop/feature writes, profile assignments and centroid refreshes are committed in bounded transactions. Per-file failures do not abort the rest of the archive.
+
+The UI exposes four worker phases: PyTorch vectorization, global clustering, local VLM arbitration and profile assembly. A stage-8 failure does not rewrite a successful stage-3 detection checkpoint. The worker continues to respect the stage-7 readiness barrier.
 
 ## Model lifecycle and offline CI
 
-Weights are downloaded on demand to backend/data/models/faces/ (or the configured GraphSieve data directory). Downloads use a temporary .part file, verify exact byte size and SHA-256, and atomically rename only after validation.
-
-| Model | Expected size | SHA-256 |
-| --- | ---: | --- |
-| YuNet face_detection_yunet_2023mar.onnx | 232,589 bytes | 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4 |
-| SFace face_recognition_sface_2021dec.onnx | 38,696,353 bytes | 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79 |
-
-The installer is lazy; importing backend modules does not perform network access. When the CI environment variable is true, the automatic installer fails closed if weights are missing. CI syntax/build tests therefore do not download or require ONNX files. For an offline runtime, preload both verified files into the models directory.
-
-## Feedback and profile memory
-
-- Renaming sets manual_name=true; later automatic scans never replace the name.
-- «Подтвердить» sets is_verified=true. Verified embeddings receive weight ×2.5 in the profile centroid.
-- Moving faces transfers ownership and marks the moved rows verified for the target profile.
-- Merging transfers rows to the surviving profile and recomputes its weighted centroid.
-- «Ошибка / Лица нет» removes the face row and stores its media ID, timestamp and bounding box in ignored_faces. Future detections are checked against this list.
-- After profile mutations, centroids are recomputed and unverified single-face rows are re-evaluated. Ambiguous matches are left untouched.
-
-User actions and SFace clustering share a mutation lock so a background batch cannot silently overwrite a manual correction.
+Importing detection or worker modules does not download weights or initialize PyTorch/CUDA. The explicit `POST /api/faces/models/download` installs the small YuNet model and large AdaFace checkpoint. Automatic downloads fail closed when `CI=true`; CI tests do not require model files. A runtime without PyTorch can still perform YuNet detection and store aligned crops; stage 8 reports an isolated missing dependency rather than pretending recognition succeeded.
 
 ## SQLite schema and compatibility
 
-The normal startup migration is additive. It adds the new face_regions fields and creates face_profiles, ignored_faces, and face_scan_jobs without rebuilding the database. Existing Haar-cascade rows are labelled legacy; they are not shown as people and are not passed to SFace. Source media is never deleted. The rescan action removes only unverified automatic detections and preserves manually named profiles and the ignore list.
+Startup migrations are additive and preserve existing profile names, ownership and verification decisions. They add:
+- `face_regions.aligned_crop` (112×112 JPEG BLOB);
+- `face_regions.feature_dim` (512 for AdaFace);
+- `face_regions.is_single_passerby`;
+- `face_profiles.is_single_passerby`.
+
+Old 128D SFace blobs are invalidated for re-vectorization while their profile assignment and verification flags are retained. The rescan action preserves manually named/verified profiles and the ignore list. Source media is never deleted.
 
 ## API surface
 
-- GET /api/faces — people and single profiles; only clustered face rows are included.
-- GET /api/faces/models, POST /api/faces/models/download — local model state and on-demand download.
-- GET /api/faces/profiles/{id}/regions?after=0&limit=48&view=faces|media — cursor pagination for the face-only or full-media view.
-- PATCH /api/faces/profiles/{id} — persistent rename.
-- POST /api/faces/profiles/{id}/verify, POST /api/faces/regions/move, POST /api/faces/profiles/merge, POST /api/faces/regions/ignore — feedback actions.
-- POST /api/faces/re-evaluate, POST /api/faces/rescan, POST /api/faces/retry-errors — maintenance actions.
-- GET /api/faces/worker/status — scan/vectorization queue state.
+- `GET /api/faces` — main people profiles and the passerby section.
+- `GET /api/faces/models`, `POST /api/faces/models/download` — detector/recognizer state and explicit model installation.
+- `GET /api/faces/profiles/{id}/regions?after=0&limit=48&view=faces|media` — paginated face or media view.
+- `PATCH /api/faces/profiles/{id}` — persistent rename/anchor.
+- `POST /api/faces/profiles/{id}/verify`, `POST /api/faces/regions/move`, `POST /api/faces/profiles/merge`, `POST /api/faces/regions/ignore` — feedback actions.
+- `POST /api/faces/re-evaluate`, `POST /api/faces/rescan`, `POST /api/faces/retry-errors` — maintenance actions.
+- `GET /api/faces/worker/status` — worker phase and queue state.
 
-All mutations require an administrator role, matching the existing GraphSieve API write policy. Profile and media responses still pass through the existing protected-media visibility checks.
+Mutations require an administrator role. Profile and media responses continue to pass through the existing protected-media visibility checks.
