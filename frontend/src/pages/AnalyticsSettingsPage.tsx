@@ -14,7 +14,7 @@ type AnalyticsPrefs = {
 };
 
 const DEFAULT_PREFS: AnalyticsPrefs = {
-  enabled: false,
+  enabled: true,
   collect_performance: true,
   collect_hardware: true,
   upload_enabled: false,
@@ -120,7 +120,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
         <div>
           <div className="eyebrow">LOCAL PERFORMANCE TELEMETRY</div>
           <h2>Аналитика системы</h2>
-          <p>Локальная статистика скорости обработки и характеристик компьютера. Сбор выключен по умолчанию и включается только вручную.</p>
+          <p>Локальная статистика скорости обработки и характеристик компьютера включена по умолчанию и помогает точнее оценивать время обработки файлов, этапов и всего каталога.</p>
         </div>
         <span className={prefs.enabled ? 'badge completed' : 'badge'}>{prefs.enabled ? 'Включена' : 'Выключена'}</span>
       </section>
@@ -132,7 +132,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
           <div className="analytics-toggle-icon"><ShieldCheck size={19} /></div>
           <div className="analytics-toggle-copy">
             <b>Аналитика системы</b>
-            <small>Главный переключатель. Когда он выключен, новые метрики не собираются и характеристики ПК не обновляются.</small>
+            <small>Главный переключатель. При включённой аналитике локальные агрегаты скорости помогают прогнозировать оставшееся время этапов, текущего файла и всего каталога. Сбор можно отключить в любой момент.</small>
           </div>
           <label className="switch-control" aria-label="Аналитика системы">
             <input type="checkbox" checked={prefs.enabled} disabled={saving || loading} onChange={e => void persist({ enabled: e.target.checked })} />
@@ -183,7 +183,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
 
       <section className="panel analytics-summary">
         <div className="section-row">
-          <div><h3>Локальная статистика</h3><p>Данные накапливаются только во время работы после включения аналитики. Исторические файлы задним числом не пересчитываются.</p></div>
+          <div><h3>Локальная статистика</h3><p>Данные накапливаются локально во время обработки. Исторические файлы задним числом не пересчитываются; по мере накопления выборок прогноз становится точнее.</p></div>
           <button type="button" className="subtle-btn" onClick={() => void refresh()} disabled={loading}><Activity size={14} /> Обновить</button>
         </div>
         <div className="analytics-metrics">
@@ -207,7 +207,7 @@ export function AnalyticsSettings({ notify, currentUser }: any) {
         )}
 
         {!prefs.enabled || !prefs.collect_performance ? (
-          <div className="analytics-empty"><Database size={22} /><b>Сбор метрик выключен</b><span>Включи главный переключатель и сбор скорости обработки, чтобы накапливать статистику.</span></div>
+          <div className="analytics-empty"><Database size={22} /><b>Пока нет измерений скорости</b><span>Измерения появятся после обработки следующих файлов. Аналитика остаётся локальной и используется для ETA.</span></div>
         ) : !buckets.length ? (
           <div className="analytics-empty"><BarChart3 size={22} /><b>Пока нет измерений</b><span>Новые измерения появятся после обработки следующих файлов. Время операций будет усредняться внутри групп размера и длительности.</span></div>
         ) : (
