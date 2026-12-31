@@ -19,7 +19,7 @@ function statusLabel(value:string){
 export function Processing({status,notify,askConfirm,Empty}:any){
  const [jobs,setJobs]=useState<any[]>([]);
  const [totalJobs,setTotalJobs]=useState(0);
- const [jobCounts,setJobCounts]=useState<any>({});
+ const [jobCounts,setJobCounts]=useState<any>({queued:0,processing:0,completed:0,error:0});
  const [hasMore,setHasMore]=useState(false);
  const [loadingMore,setLoadingMore]=useState(false);
  const [hash,setHash]=useState<any>({running:false,current:null,counts:{}});
@@ -186,8 +186,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    }
    const selectedItem=nextCatalogs.find((item:any)=>item.is_selected)||nextCatalogs.find((item:any)=>item.is_current);
    const liveCatalogId=Number(
-    nextCurrent?.catalog_id||catalogData?.current_catalog_id||catalogData?.active_catalog_id||
-    catalogData?.current_catalog?.id||selectedItem?.id||status.current?.catalog_id||0
+    catalogData?.active_catalog_id||selectedItem?.id||catalogData?.current_catalog?.id||
+    catalogData?.current_catalog_id||nextCurrent?.catalog_id||status.current?.catalog_id||0
    );
 
    // The global recent-jobs list is independent from the four status cards.
@@ -358,10 +358,12 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   }catch(e:any){notify(e.message)}
  };
  const counts={
-  queued:Number(jobCounts.queued??jobs.filter(j=>j.status==='queued').length),
-  processing:Number(jobCounts.processing??jobs.filter(j=>j.status==='processing').length),
-  completed:Number(jobCounts.completed??jobs.filter(j=>j.status==='completed').length),
-  error:Number(jobCounts.error??jobs.filter(j=>j.status==='error').length)
+  // The backend omits zero-valued status keys; missing keys must stay zero,
+  // not fall back to the unscoped first page of recent jobs.
+  queued:Number(jobCounts.queued||0),
+  processing:Number(jobCounts.processing||0),
+  completed:Number(jobCounts.completed||0),
+  error:Number(jobCounts.error||0)
  };
  const hashCounts=hash.counts||{};
  const hashAuditMissing=Number(hashAudit.missing_core_hashes||0)+(hashAudit.perceptual_enabled&&hashAudit.perceptual_available?Number(hashAudit.missing_perceptual_hashes||0):0);
@@ -383,7 +385,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  // authoritative over the global status snapshot, which may lag one poll behind.
  const current={...(status.current||{}),...(catalogCurrent||{})};
  const activeCatalogId=Number(
-  current.catalog_id||catalogs.find((c:any)=>c.is_selected)?.id||catalogs.find((c:any)=>c.is_current)?.id||0
+  catalogs.find((c:any)=>c.is_selected)?.id||catalogs.find((c:any)=>c.is_current)?.id||current.catalog_id||0
  );
  const activeCatalog=catalogs.find((c:any)=>Number(c.id)===activeCatalogId)||catalogs.find((c:any)=>c.is_selected||c.is_current)||null;
  const liveSummaryData=liveStageSummary&&Number(liveStageSummary.catalogId)===Number(activeCatalog?.id)
