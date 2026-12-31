@@ -54,15 +54,30 @@ class Processor(ProcessingPipelineMixin):
         """Return a stable completed-run signature only when all file jobs are terminal."""
         with SessionLocal() as db:
             scope_filter = catalog_path_filter(db, catalog_id)
+            latest_jobs = (
+                select(
+                    Job.file_id.label("file_id"),
+                    func.max(Job.id).label("job_id"),
+                )
+                .group_by(Job.file_id)
+                .subquery()
+            )
             jobs_query = (
                 select(
                     func.count(Job.id),
                     func.max(Job.id),
                     func.max(Job.updated_at),
                     func.sum(case((Job.status.in_(("queued", "processing", "retry_wait")), 1), else_=0)),
-                    func.sum(case((Job.status.in_(("error", "failed")), 1), else_=0)),
+                    func.sum(case((Job.status.in_(("error", "failed", "cancelled")), 1), else_=0)),
                 )
                 .select_from(Job)
+                .join(
+                    latest_jobs,
+                    and_(
+                        latest_jobs.c.job_id == Job.id,
+                        latest_jobs.c.file_id == Job.file_id,
+                    ),
+                )
                 .join(MediaFile, MediaFile.id == Job.file_id)
             )
             if scope_filter is not None:
@@ -80,6 +95,13 @@ class Processor(ProcessingPipelineMixin):
                 )
                 .select_from(ProcessingStageRecord)
                 .join(Job, Job.id == ProcessingStageRecord.job_id)
+                .join(
+                    latest_jobs,
+                    and_(
+                        latest_jobs.c.job_id == Job.id,
+                        latest_jobs.c.file_id == Job.file_id,
+                    ),
+                )
                 .join(MediaFile, MediaFile.id == Job.file_id)
                 .where(ProcessingStageRecord.stage_index == 8)
             )
