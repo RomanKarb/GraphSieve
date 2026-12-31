@@ -91,19 +91,20 @@ class LastKnownGoodTests(unittest.TestCase):
             service = root / ".runtime" / "service"
             service.mkdir(parents=True)
             source = self._snapshot(root, "0.14.27", "staged")
-            staged_path = Path(source["backup_dir"])
+            updates = root / ".runtime" / "updates"
+            staging_path = updates / ".last-known-good-simulated.tmp"
             promote_last_good_snapshot(
                 source, root, service,
                 previous_version="0.14.27", installed_version="0.14.28",
                 attempted_version="0.14.28", server_version="0.14.28",
                 attempt_id="attempt-staged",
             )
-            stable = root / ".runtime" / "updates" / "last-known-good"
+            stable = updates / "last-known-good"
             recovery = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
             snapshot_data = json.loads((stable / "snapshot.json").read_text(encoding="utf-8"))
-            snapshot_data["backup_dir"] = str(staged_path)
+            snapshot_data["backup_dir"] = str(staging_path)
             if snapshot_data.get("python_freeze_file"):
-                snapshot_data["python_freeze_file"] = str(staged_path / "python-freeze.txt")
+                snapshot_data["python_freeze_file"] = str(staging_path / "python-freeze.txt")
             (stable / "snapshot.json").write_text(json.dumps(snapshot_data), encoding="utf-8")
             (stable / "recovery.json").write_text(json.dumps(recovery), encoding="utf-8")
             snapshot, loaded_recovery = load_last_good_snapshot(root)
