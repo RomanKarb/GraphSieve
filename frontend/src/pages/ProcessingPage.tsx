@@ -267,7 +267,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const openStageQueueDetails=async(statusFilter:string,title:string)=>{
   const catalogId=Number(activeCatalog?.id||0)||null;
   const stageIndex=Number(currentStageIndex||activeCatalog?.stage_index||0);
-  if(!catalogId||stageIndex<1||stageIndex>8){notify('Не удалось определить текущий этап и каталог.');return}
+  if(!catalogId||stageIndex<1||stageIndex>9){notify('Не удалось определить текущий этап и каталог.');return}
   setErrorKind('stage');setErrorTitle(title);setErrorStatus(statusFilter);setErrorCatalogId(catalogId);setErrorStageIndex(stageIndex);
   setErrorOpen(true);setErrorLoading(true);setErrorItems([]);setErrorTotal(0);setErrorMore(false);
   try{
@@ -308,7 +308,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const retryError=async(id:number)=>{
   try{
    const result=await api.retryJob(id);
-   notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/8`);
+   notify(result.message||`AI-задача возвращена в очередь с этапа ${result.resume_stage||1}/9`);
    if(errorOpen){
     if(errorKind==='stage')await openStageQueueDetails('failed',errorTitle);
     else if(errorKind==='hash')await openErrors('hash');
@@ -348,7 +348,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   const currentFile=snapshot.name||'текущий файл';
   const expectedJobId=Number(snapshot.job_id||0);
   if(!expectedJobId){notify('Не удалось определить ID текущей AI-задачи. Обнови страницу.');return}
-  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/8? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
+  if(!await askConfirm(`Сбросить частичные результаты «${currentFile}» и запустить этот файл заново с этапа 1/9? Текущий вызов модели завершится на безопасной контрольной точке.`))return;
   try{
    const result=await api.restartCurrentAnalysis(expectedJobId);
    notify(result.message||'Текущий файл сброшен и возвращён в начало очереди');
@@ -420,7 +420,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
   error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
  };
- const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked';
+ const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked'||current.stage==='stage_9_failed';
  const stageIsFailureContinue=current.stage==='stage_error_continue';
  const stageIsRetryWait=current.stage==='stage_retry_wait';
  const stageIsQueueWait=current.stage==='stage_queue_wait';
@@ -490,7 +490,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const etaCoverage=Number(etaSummary?.coverage_percent||0);
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const stageTitle=stageIsBlocked
-  ? `Ошибка: этап ${currentStageIndex||1}/8 остановлен`
+  ? `Ошибка: этап ${currentStageIndex||1}/9 остановлен`
   : stageIsFailureContinue
    ? 'Ошибка Vision · перехожу к следующему файлу'
    : stageIsRetryWait
@@ -618,7 +618,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    </div>
 
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
-    <span>Этап {currentStageIndex||1}/8</span>
+    <span>Этап {currentStageIndex||1}/9</span>
     <span>Готово: <b>{liveStage.processed??0}/{liveStage.total??totalFilesForProgress}</b></span>
     <span>В очереди: <b>{liveStage.queued??0}</b></span>
     <span>В работе: <b>{liveStage.processing??0}</b></span>
@@ -677,7 +677,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      const queueCount=Number(c.hash_pending||0)+Number(c.hash_processing||0)+Number(c.ai_queued||0)+Number(c.ai_processing||0);
      const done=Number(c.ai_completed||0);
      const stageIndex=Math.max(1,Math.min(9,Number(c.stage_index||1)));
-     const barWidth=stageIndex/8*100;
+     const barWidth=stageIndex/9*100;
      const stateLabel=c.paused?'На паузе':c.is_blocked?'Ошибка этапа':'Ожидает запуска';
      return <div className="catalog-row" key={c.id} style={{alignItems:'flex-start'}}>
       <div className="catalog-icon"><FolderOpen size={18}/></div>
