@@ -579,7 +579,16 @@ class FaceWorker:
                             "kind": "detection",
                             "file_id": scan["file_id"],
                             "name": scan["name"],
-                            "stage": "8/8 · YuNet backfill",
+                            "path": scan.get("path", ""),
+                            "media_type": scan.get("media_type", "image"),
+                            "size_bytes": scan.get("size_bytes", 0),
+                            "media_duration_seconds": scan.get("duration", 0),
+                            "file_started_at": scan.get("file_started_at"),
+                            "stage_started_at": scan.get("stage_started_at"),
+                            "stage_index": 8,
+                            "stage_total": 8,
+                            "stage": "stage_8",
+                            "stage_label": "8/8 · YuNet: обнаружение лиц",
                         }
                         await asyncio.to_thread(self._scan_media, scan["file_id"])
                         await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
@@ -596,9 +605,21 @@ class FaceWorker:
 
                 pending = await asyncio.to_thread(self._pending_regions)
                 if pending:
+                    first_region = pending[0] if pending else {}
                     self.current = {
                         "kind": "vectorization",
-                        "stage": "8/8 · SFace",
+                        "file_id": first_region.get("file_id"),
+                        "name": first_region.get("name", ""),
+                        "path": first_region.get("path", ""),
+                        "media_type": first_region.get("media_type", "image"),
+                        "size_bytes": first_region.get("size_bytes", 0),
+                        "media_duration_seconds": first_region.get("duration", 0),
+                        "file_started_at": first_region.get("file_started_at"),
+                        "stage_started_at": first_region.get("stage_started_at"),
+                        "stage_index": 8,
+                        "stage_total": 8,
+                        "stage": "stage_8",
+                        "stage_label": "8/8 · SFace: векторизация и группировка",
                         "processed_in_batch": 0,
                         "batch_size": len(pending),
                     }
@@ -607,8 +628,10 @@ class FaceWorker:
                         await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
                         if self.ai is not None and settings.vision_model:
                             self.current = {
+                                **self.current,
                                 "kind": "vision_review",
-                                "stage": "8/8 · Vision: проверка качества и спорных кластеров",
+                                "stage": "stage_8",
+                                "stage_label": "8/8 · Vision: проверка качества и спорных кластеров",
                                 "processed_in_batch": len(region_ids),
                                 "batch_size": len(region_ids),
                             }
@@ -662,7 +685,11 @@ class FaceWorker:
                 job.error = "Исходный файл отсутствует; пропущен."
                 db.commit()
                 return None
-            result = {"job_id": job.id, "file_id": media.id, "path": media.path, "media_type": media.media_type, "name": media.name, "duration": float(media.duration or 0)}
+            result = {
+                "job_id": job.id, "file_id": media.id, "path": media.path,
+                "media_type": media.media_type, "name": media.name,
+                "duration": float(media.duration or 0), "size_bytes": int(media.size or 0),
+            }
             latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
             if latest_job_id:
                 stage_record = db.scalar(select(ProcessingStageRecord).where(
@@ -671,9 +698,22 @@ class FaceWorker:
                 ))
                 if stage_record:
                     stage_record.status = "processing"
-                    stage_record.started_at = datetime.utcnow()
+                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и SFace: векторизация/группировка."
+                stage_one = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 1,
+                ))
+                result["file_started_at"] = (
+                    stage_one.started_at.timestamp()
+                    if stage_one and stage_one.started_at else
+                    (job.created_at.timestamp() if job.created_at else datetime.utcnow().timestamp())
+                )
+                result["stage_started_at"] = (
+                    stage_record.started_at.timestamp()
+                    if stage_record and stage_record.started_at else datetime.utcnow().timestamp()
+                )
             db.commit()
             return result
 
@@ -778,9 +818,32 @@ class FaceWorker:
                     stage_record.started_at = stage_record.started_at or datetime.utcnow()
                     stage_record.completed_at = None
                     stage_record.message = "SFace: построение эмбеддингов и алгоритмическая группировка лиц."
+            result = []
+            for row in rows:
+                media = db.get(MediaFile, row.file_id)
+                latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == row.file_id))
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                )) if latest_job_id else None
+                stage_one = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 1,
+                )) if latest_job_id else None
+                result.append({
+                    "id": row.id,
+                    "file_id": int(row.file_id),
+                    "name": media.name if media else "",
+                    "path": media.path if media else "",
+                    "media_type": media.media_type if media else "image",
+                    "size_bytes": int(media.size or 0) if media else 0,
+                    "duration": float(media.duration or 0) if media else 0,
+                    "file_started_at": stage_one.started_at.timestamp() if stage_one and stage_one.started_at else None,
+                    "stage_started_at": stage_record.started_at.timestamp() if stage_record and stage_record.started_at else None,
+                })
             if rows:
                 db.commit()
-            return [{"id": row.id} for row in rows]
+            return result
 
     def _vectorize_and_cluster(self, region_ids: list[int]):
         with self._mutation_lock:
