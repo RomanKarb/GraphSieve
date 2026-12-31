@@ -221,6 +221,7 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
 
                 with (
                     patch.object(routes.settings, "enable_face_detection", False),
+                    patch.object(routes.settings, "auto_create_groups", False),
                     patch.object(
                         routes,
                         "analytics_summary",
