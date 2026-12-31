@@ -223,13 +223,6 @@ def estimate_operation_seconds(
                 and str(row.get("media_type") or "").lower() == media_kind
             ],
         ),
-        (
-            "operation",
-            [
-                row for row in (buckets or [])
-                if row.get("operation") == operation_key
-            ],
-        ),
     ]
     precision = "none"
     selected: list[dict[str, Any]] = []
@@ -391,6 +384,8 @@ def analytics_summary() -> dict[str, Any]:
     with SessionLocal() as db:
         settings_row = _get_or_create_settings(db)
         _enable_untouched_legacy_default(settings_row)
+        if settings_row.enabled and settings_row.collect_hardware and not settings_row.hardware_updated_at:
+            _refresh_hardware_profile(db, settings_row)
         bucket_query = select(ProcessingAnalyticsBucket)
         if settings_row.collect_hardware:
             bucket_query = bucket_query.where(
