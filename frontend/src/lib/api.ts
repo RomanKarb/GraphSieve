@@ -137,6 +137,7 @@ export const api = {
   duplicates: (page = 1) => request<any>(`/duplicates?page=${page}`),
   visualDuplicates: (mediaId: number, threshold = 8) => request<any>(`/duplicates/visual?media_id=${mediaId}&threshold=${threshold}`),
   groups: () => request<any[]>('/groups'),
+  regenerateAiGroups: () => request<any>('/groups/regenerate-ai', { method: 'POST', body: JSON.stringify({}) }),
   createGroup: (name: string, description: string, kind: string, rules = '', auto_enabled = false, threshold = .65, privacy: any = {}) => request<any>('/groups', { method: 'POST', body: JSON.stringify({ name, description, kind, rules, auto_enabled, threshold, ...privacy }) }),
   updateGroup: (id: number, payload: any) => request<any>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteGroup: (id: number) => request<any>(`/groups/${id}`, { method: 'DELETE' }),
