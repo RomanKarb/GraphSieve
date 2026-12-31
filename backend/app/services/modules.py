@@ -76,6 +76,7 @@ MODULES = {
  'ollama': {'title':'Ollama','kind':'service','binary':'ollama','imports':[],'url':'http://127.0.0.1:11434','install':'Install Ollama via winget or https://ollama.com/download','external_id':'Ollama.Ollama'},
  'tesseract': {'title':'Tesseract OCR','kind':'binary','binary':'tesseract','imports':[],'install':'winget install --id UB-Mannheim.TesseractOCR -e','external_id':'UB-Mannheim.TesseractOCR'},
  'rapidocr_cyrillic': {'title':'RapidOCR · PP-OCRv5 Cyrillic','kind':'model','binary':'','imports':[],'project_managed':True,'removable':False,'install':'Автозагрузка официальной пары cyrillic_PP-OCRv5_rec_mobile.onnx + ppocrv5_cyrillic_dict.txt (rus + eng) в backend/data/models/ocr/.'},
+ 'adaface_ir101': {'title':'AdaFace IR-101 WebFace12M','kind':'model','binary':'','imports':['safetensors'],'package':'safetensors','packages':['safetensors>=0.4,<1'],'project_managed':True,'removable':False,'install':'Этап 8 · 512D face embeddings. HF backbone safetensors ~261 MB, проверка SHA-256 перед загрузкой; требуется PyTorch CPU/CUDA.'},
  'ffmpeg': {'title':'FFmpeg','kind':'binary','binary':'ffmpeg','imports':[],'install':'winget install --id Gyan.FFmpeg.Shared -e','external_id':'Gyan.FFmpeg.Shared'},
  'ffprobe': {'title':'FFprobe','kind':'binary','binary':'ffprobe','imports':[],'install':'Install FFmpeg (includes ffprobe)'},
  'pyscenedetect': {'title':'PySceneDetect','kind':'python','binary':'','imports':['scenedetect'],'package':'scenedetect','removable':True},
@@ -397,6 +398,15 @@ class ModuleRegistry:
    dictionary=self.model_dictionary_path(key)
    installed=model.is_file() and dictionary.is_file()
    return installed,(str(model) if installed else ''),'project-model' if installed else 'missing'
+  if key=='adaface_ir101':
+   try:
+    from app.services.face_adaface import model_status
+    status=model_status()
+    installed=bool(status.get('installed'))
+    detail=f"{status.get('architecture')} · {status.get('size_label')} · SHA-256 {'OK' if installed else 'ожидает проверки'}"
+    return installed,(str(__import__('app.services.face_adaface',fromlist=['model_path']).model_path()) if installed else ''),detail
+   except Exception as exc:
+    return False,'',f'AdaFace status unavailable: {str(exc)[:240]}'
   if meta['kind']=='python':
    python_executable=self._module_python(key)
    ok=self._python_present(meta.get('imports',[]),python_executable)
@@ -581,6 +591,28 @@ class ModuleRegistry:
   if not meta:raise ValueError('Unknown module')
   def say(message):
    if log: log(message)
+  if key == 'adaface_ir101':
+   target_python=self._module_python(key)
+   if not self._python_present(['safetensors'],target_python):
+    say('Устанавливаю safetensors reader (без PyTorch и без тренировочной головы)…')
+    packages=meta.get('packages') or ['safetensors>=0.4,<1']
+    p=_run_python_package_manager('install',packages,900,log,python_executable=target_python)
+    if p.returncode:
+     raise RuntimeError((p.stdout or p.stderr or 'Не удалось установить safetensors')[-2000:])
+   from app.services.face_adaface import ensure_model, model_status
+   def report(state):
+    downloaded=int(state.get('downloaded_bytes') or 0)
+    total=int(state.get('total_bytes') or 0)
+    percent=int(state.get('progress') or 0)
+    say(f"AdaFace safetensors: {percent}% ({downloaded} / {total} B)")
+   ensure_model(on_progress=report,allow_download=True)
+   status=model_status(force_verify=True)
+   if not status.get('installed'):
+    raise RuntimeError('AdaFace завершила загрузку, но SHA-256 не подтверждён.')
+   if key in self.state.setdefault('disabled',[]): self.state['disabled'].remove(key)
+   self._save()
+   say(f"AdaFace IR-101 WebFace12M установлен и проверен: {status['size_label']} · SHA-256 OK.")
+   return self.scan()
   if key == 'rapidocr_cuda':
    providers=_ensure_onnxruntime_cuda(self._module_python(key),say)
    if 'CUDAExecutionProvider' not in providers:
