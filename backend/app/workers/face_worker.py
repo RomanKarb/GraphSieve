@@ -1173,7 +1173,8 @@ class FaceWorker:
             job.status = "processing"
             job.attempts = int(job.attempts or 0) + 1
             job.error = ""
-            job.updated_at = datetime.utcnow()
+            scan_started_at = datetime.utcnow()
+            job.updated_at = scan_started_at
             media = db.get(MediaFile, job.file_id)
             if not media or media.is_missing or not Path(media.path).is_file():
                 job.status = "error"
@@ -1222,22 +1223,18 @@ class FaceWorker:
                 ))
                 if stage_record:
                     stage_record.status = "processing"
-                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                    # A retry is a new live attempt; never reuse an old timestamp.
+                    stage_record.started_at = scan_started_at
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 stage_one = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 1,
                 ))
-                result["file_started_at"] = (
-                    stage_one.started_at.timestamp()
-                    if stage_one and stage_one.started_at else
-                    (job.created_at.timestamp() if job.created_at else datetime.utcnow().timestamp())
-                )
-                result["stage_started_at"] = (
-                    stage_record.started_at.timestamp()
-                    if stage_record and stage_record.started_at else datetime.utcnow().timestamp()
-                )
+                # Stage 8 is an independent worker. Its visible timers begin when
+                # this worker claims the scan, not when the original AI Job was created.
+                result["file_started_at"] = scan_started_at.timestamp()
+                result["stage_started_at"] = scan_started_at.timestamp()
             db.commit()
             return result
 
