@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_, func
+from sqlalchemy import select, or_, and_, func
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
@@ -98,6 +98,7 @@ class Processor(ProcessingPipelineMixin):
                         media.progress = 100
                         media.stage = "completed"
                         media.error = ""
+                        media.analysis_error = ""
                         changed += 1
             db.commit()
         return changed
