@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, BarChart3, Cpu, Database, HardDrive, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
+import { Activity, BarChart3, Cpu, Database, LockKeyhole, Send, ShieldCheck } from 'lucide-react';
 import { api } from '../lib/api';
 
 type AnalyticsPrefs = {
@@ -27,6 +27,7 @@ const OPERATION_LABELS: Record<string, string> = {
   whisper: 'Whisper · распознавание речи',
   ollama_vision: 'Ollama Vision · описание медиа',
   ollama_summary: 'Ollama · сводка и структурирование',
+  ollama_summary_retry: 'Ollama · повторная сводка',
   audio_analysis: 'Акустический анализ',
   stage_1: 'Этап 1 · метаданные',
   stage_2: 'Этап 2 · подготовка',
