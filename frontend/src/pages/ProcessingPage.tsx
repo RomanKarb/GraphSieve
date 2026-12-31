@@ -410,8 +410,8 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
   const chosen=stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage);
   const candidates=Number(chosen?.processed??0)+Number(chosen?.unverified??0)+Number(chosen?.errors??0);
   const prompt=selectedStage===8
-   ? `Повторно запустить умное распознавание лиц (YuNet + SFace) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; существующие профили и ручные подтверждения сохраняются.`
-   : `Повторно обработать ${candidates} файлов с этапа ${selectedStage}/8 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1.`;
+   ? `Повторно выполнить этап 8 — полный ИИ-анализ и группировку лиц (YuNet + SFace + Vision) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
+   : `Начать обработку с этапа ${selectedStage}/8 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1; этап 8 будет повторно поставлен в ожидание и запустится после этапа 7.`;
   if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
   try{
@@ -659,9 +659,9 @@ export function Processing({status,notify,askConfirm,Empty,Stat}:any){
       ))}
      </div>}
      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
-      <small className="muted">Выбран этап {selectedStage}/8. Этап 8 запускает отдельную очередь распознавания лиц.</small>
+      <small className="muted">Порядок: 6 — векторизация/Qdrant → 7 — ИИ-группы по кластерам эмбеддингов и граф KùzuDB → 8 — полный ИИ-анализ лиц.</small>
       <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
-       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Перезапустить этап ${selectedStage}`}
+       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Начать с этапа ${selectedStage}`}
       </button>
      </div>
     </div>
