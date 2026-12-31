@@ -3520,8 +3520,7 @@ def _enable_catalog_and_queues(db: Session, catalog: Catalog) -> dict:
     return {"restored":restored,"queued_ai":queued_ai,"queued_hash":queued_hash}
 
 
-@router.get('/processing/stage-summary')
-def processing_stage_summary(
+def _processing_stage_summary_impl(
     catalog_id: int | None = Query(None, ge=1),
     actor: User = Depends(require_user),
     db: Session = Depends(get_db),
@@ -3563,14 +3562,26 @@ def processing_stage_summary(
             # Keep the query below SQLite's variable limit for large photo libraries.
             for offset in range(0, len(job_ids), 500):
                 batch_ids = job_ids[offset:offset + 500]
-                records.extend(db.scalars(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id.in_(batch_ids)
-                )).all())
-            record_map = {(int(item.job_id), int(item.stage_index)): item for item in records}
+                records.extend(db.execute(
+                    select(
+                        ProcessingStageRecord.job_id.label("job_id"),
+                        ProcessingStageRecord.stage_index.label("stage_index"),
+                        ProcessingStageRecord.status.label("status"),
+                        ProcessingStageRecord.message.label("message"),
+                        ProcessingStageRecord.started_at.label("started_at"),
+                        ProcessingStageRecord.completed_at.label("completed_at"),
+                        ProcessingStageRecord.updated_at.label("updated_at"),
+                    ).where(ProcessingStageRecord.job_id.in_(batch_ids))
+                ).all())
+            record_map = {
+                (int(item.job_id), int(item.stage_index)): item
+                for item in records
+            }
         except Exception:
-            # Legacy journal schemas are migrated at startup; if a hand-edited DB
-            # is still inconsistent, fall back to worker/job state instead of 500.
+            # A stale/additive journal schema is optional. Roll back the failed
+            # statement before running the independent worker/job-based projection.
             logger.exception("Could not read processing stage journal; using inferred legacy progress.")
+            db.rollback()
             record_map = {}
 
     stage_output = []
@@ -4068,7 +4079,9 @@ def processing_stage_summary(
                 })
     except Exception:
         # Keep stages 1-7 available if the optional face worker/schema is stale.
+        # SQLAlchemy may leave the Session unusable after an OperationalError.
         logger.exception('Could not build Face Worker stage-8 summary; using journal-only counters.')
+        db.rollback()
         face_status = {'current': face_worker.current or {}, 'models': {}, 'last_error': 'Статистика Face Worker временно недоступна.'}
         face_done_file_ids = set()
         face_error_file_ids = set()
@@ -4332,6 +4345,283 @@ def processing_stage_summary(
     }
 
 
+
+
+def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: Session, reason: str) -> dict[str, Any]:
+    """Return queue counters without optional analytics/journal/Face Worker enrichment."""
+    catalog = None
+    if catalog_id is not None:
+        catalog = db.get(Catalog, catalog_id)
+        if catalog is None:
+            raise HTTPException(404, "Каталог не найден.")
+        if actor.role != "owner" and _has_adult_marker(catalog.path, catalog.name):
+            raise HTTPException(403, "Нет доступа к этому каталогу.")
+        scope_filter = catalog_path_filter(db, catalog_id)
+    else:
+        scope_filter = None
+
+    latest_jobs = (
+        select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+        .group_by(Job.file_id)
+        .subquery()
+    )
+    query = processing_stage_rows_query(latest_jobs, scope_filter)
+    if catalog_id is None and actor.role != "owner":
+        protected = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
+        allowed = [
+            catalog_path_filter(db, item.id)
+            for item in protected
+            if not _has_adult_marker(item.path, item.name)
+        ]
+        query = query.where(or_(*allowed)) if allowed else query.where(False)
+
+    rows = db.execute(query).all()
+    total = len(rows)
+    current = processor.current or {}
+    if not isinstance(current, dict):
+        current = {}
+
+    stage_output = []
+    error_items = []
+    error_count = 0
+    for media, job in rows:
+        if job is not None and job.status in {"error", "failed"}:
+            error_count += 1
+            if len(error_items) < 10:
+                error_items.append({
+                    "file": str(media.name or f"Media #{media.id}"),
+                    "stage": str(job.stage or "unknown"),
+                    "message": str(job.error or "Нет текста ошибки")[:700],
+                })
+
+    for index, label in _PROCESSING_STAGES:
+        if index == 8:
+            continue
+        counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+        inferred_completed = 0
+        for media, job in rows:
+            status = "pending"
+            inferred = False
+            if job is not None and job.status == "queued":
+                stage_key = str(job.stage or "")
+                resume_text = stage_key.split(":", 1)[1] if stage_key.startswith("resume:") else ""
+                resume_index = int(resume_text) if resume_text.isdigit() else 0
+                if resume_index and index < resume_index:
+                    status = "unverified"
+                    inferred = True
+            elif job is not None and job.status == "processing":
+                active_index = (
+                    _STAGE_INDEX_BY_KEY.get(str(job.stage or ""))
+                    or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+                )
+                if active_index:
+                    if index < active_index:
+                        status = "unverified"
+                        inferred = True
+                    elif index == active_index:
+                        status = "processing"
+                else:
+                    status = "unverified"
+            elif job is not None and job.status == "completed":
+                status = "unverified"
+                inferred = True
+            elif job is not None and job.status in {"error", "failed"}:
+                status = "unverified"
+            counts[status] += 1
+            if inferred:
+                inferred_completed += 1
+
+        processed = counts["completed"] + counts["skipped"]
+        estimated_processed = min(total, processed + inferred_completed)
+        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(
+            0, counts["unverified"] - inferred_completed
+        )
+        stage_output.append({
+            "index": index,
+            "key": f"stage_{index}",
+            "label": label,
+            "total": total,
+            "completed": counts["completed"],
+            "skipped": counts["skipped"],
+            "processed": processed,
+            "estimated_processed": estimated_processed,
+            "inferred": inferred_completed,
+            "verified": processed,
+            "unverified": counts["unverified"],
+            "remaining": remaining,
+            "queued": counts["pending"],
+            "processing": counts["processing"],
+            "errors": counts["failed"],
+            "error_samples": [],
+            "progress": round(estimated_processed * 100 / total) if total else 100,
+            "eta_seconds": None if remaining else 0.0,
+            "eta_sample_count": 0,
+            "eta_estimated_files": 0,
+            "eta_missing_files": remaining,
+            "eta_coverage_percent": 0 if remaining else 100,
+            "eta_complete": not remaining,
+        })
+
+    eligible_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type in {"image", "video"} and not media.is_missing and not media.is_hidden
+    }
+    face_disabled = not bool(settings.enable_face_detection)
+    face_current = {}
+    face_state = {}
+    try:
+        face_state = face_worker.status() or {}
+        face_current = face_state.get("current") or {}
+    except Exception:
+        logger.exception("Face Worker status unavailable in degraded processing summary.")
+    active_face_ids = {
+        int(value) for value in (face_current.get("file_ids") or [])
+        if str(value).isdigit()
+    }
+    active_one = face_current.get("file_id")
+    if str(active_one or "").isdigit():
+        active_face_ids.add(int(active_one))
+    face_processing = len(eligible_ids & active_face_ids) if not face_disabled else 0
+    face_total = len(eligible_ids)
+    face_skipped = face_total if face_disabled else 0
+    face_pending = max(0, face_total - face_processing - face_skipped)
+    stage8_state = (
+        "skipped" if face_disabled or face_total == 0 else
+        "processing" if face_processing else "pending"
+    )
+    non_visual_skipped = max(0, total - face_total)
+    stage_output.append({
+        "index": 8,
+        "key": "stage_8",
+        "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
+        "state": stage8_state,
+        "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
+        "total": total,
+        "eligible_total": face_total,
+        "stage7_ready_total": face_total,
+        "completed": 0,
+        "skipped": face_skipped + non_visual_skipped,
+        "processed": face_skipped + non_visual_skipped,
+        "estimated_processed": face_skipped + non_visual_skipped,
+        "verified": 0,
+        "unverified": 0,
+        "remaining": face_pending,
+        "queued": face_pending,
+        "processing": face_processing,
+        "errors": 0,
+        "progress": 100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total),
+        "eta_seconds": None if face_pending else 0.0,
+        "eta_sample_count": 0,
+        "eta_estimated_files": 0,
+        "eta_missing_files": face_pending,
+        "eta_coverage_percent": 0 if face_pending else 100,
+        "eta_complete": not face_pending,
+        "detected_faces": 0,
+        "clustered_faces": 0,
+        "stage8_state": stage8_state,
+        "models_ready": False,
+        "model_download": {},
+        "worker_running": bool(face_state.get("running")),
+        "worker_error": "Статистика Face Worker временно недоступна.",
+        "current": face_current,
+        "error_samples": [],
+    })
+
+    return {
+        "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
+        "total_files": total,
+        "stages": stage_output,
+        "eta": {
+            "enabled": True,
+            "available": False,
+            "source": "degraded_queue_projection",
+            "source_label": "Оценка времени временно недоступна; показаны реальные счётчики очереди.",
+            "analytics_collection_enabled": False,
+            "saved_sample_count": 0,
+            "stage_journal_sample_count": 0,
+            "mathematical_fallback": False,
+            "mathematical_fallback_files": 0,
+            "blocked_files": 0,
+            "catalog_seconds": None,
+            "catalog_work_seconds": None,
+            "core_pipeline_seconds": None,
+            "face_worker_seconds": None,
+            "coverage_percent": 0,
+            "estimated_files": 0,
+            "measured_files": 0,
+            "required_estimates": 0,
+            "missing_predictions": total,
+            "current_file_id": current.get("file_id"),
+            "current_file_seconds": None,
+            "current_file_complete": False,
+            "model": "queue_state_fallback",
+        },
+        "unattributed_errors": {"count": error_count, "items": error_items},
+        "current": {key: value for key, value in current.items() if key != "resources"},
+        "summary_degraded": True,
+        "summary_warning": str(reason or "Дополнительная статистика временно недоступна.")[:500],
+    }
+
+
+@router.get('/processing/stage-summary')
+def processing_stage_summary(
+    catalog_id: int | None = Query(None, ge=1),
+    actor: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        return _processing_stage_summary_impl(catalog_id=catalog_id, actor=actor, db=db)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "[SYSTEM_EVENT] processing stage summary failed; retrying with queue-only projection "
+            "(catalog_id=%s)",
+            catalog_id,
+        )
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Could not rollback failed stage-summary database session.")
+        try:
+            return _processing_stage_summary_fallback(catalog_id, actor, db, str(exc))
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception(
+                "[SYSTEM_EVENT] processing stage summary fallback failed (catalog_id=%s)",
+                catalog_id,
+            )
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            # Even a broken summary projection must not take down the processing page.
+            return {
+                "catalog_name": "Выбранный каталог",
+                "total_files": 0,
+                "stages": [],
+                "eta": {
+                    "enabled": True, "available": False,
+                    "source": "unavailable",
+                    "source_label": "Не удалось прочитать очередь; подробности записаны в backend.log.",
+                    "analytics_collection_enabled": False,
+                    "saved_sample_count": 0, "stage_journal_sample_count": 0,
+                    "mathematical_fallback": False, "mathematical_fallback_files": 0,
+                    "blocked_files": 0, "catalog_seconds": None,
+                    "catalog_work_seconds": None, "core_pipeline_seconds": None,
+                    "face_worker_seconds": None, "coverage_percent": 0,
+                    "estimated_files": 0, "measured_files": 0,
+                    "required_estimates": 0, "missing_predictions": 0,
+                    "current_file_id": None, "current_file_seconds": None,
+                    "current_file_complete": False, "model": "unavailable",
+                },
+                "unattributed_errors": {"count": 0, "items": []},
+                "current": {},
+                "summary_degraded": True,
+                "summary_warning": "Не удалось прочитать очередь. Подробности записаны в backend.log.",
+            }
 
 @router.get('/processing/stage-jobs')
 def processing_stage_jobs(
