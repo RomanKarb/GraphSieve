@@ -2530,47 +2530,116 @@ class ProcessingPipelineMixin:
 
             update_state(progress=34, cluster_count=len(dossiers), error="")
 
-            prompt_payload = {
-                "catalog": catalog_label,
-                "macro_clusters": dossiers,
+            # Name clusters in compact batches so every dossier reaches Ollama even
+            # for a 45-album archive. A final merge pass consolidates repeated themes.
+            cluster_suggestions = []
+            dossier_batch_size = 8
+            batch_count = max(1, (len(dossiers) + dossier_batch_size - 1) // dossier_batch_size)
+            for batch_index, offset in enumerate(range(0, len(dossiers), dossier_batch_size), start=1):
+                dossier_batch = dossiers[offset:offset + dossier_batch_size]
+                prompt_payload = {
+                    "catalog": catalog_label,
+                    "macro_clusters": dossier_batch,
+                    "protected_user_albums": protected_album_context,
+                }
+                prompt = (
+                    "Ты организуешь личный медиаархив GraphSieve. Для каждого macro-кластера "
+                    "определи одну доказанную тему по медоидам, периоду, OCR/Whisper, людям и географии. "
+                    "Напиши живое короткое русское название ровно из 1–3 слов, например "
+                    "«МЖД 2023», «Пейзажи», «Скриншоты», «Друзья», «Поездка», «Природа», «Документы». "
+                    "Не выдумывай людей, город, даты или событие. Не используй «Разное». "
+                    "Не повторяй темы защищённых пользовательских альбомов. Слабый кластер можно пропустить. "
+                    "Верни только JSON вида "
+                    '{"clusters":[{"cluster_id":1,"keep":true,"name":"Название 1-3 слова",'
+                    '"description":"Краткое описание","keywords":["слово1","слово2"]}]}. '
+                    "Сохрани cluster_id без изменений.\n"
+                    + json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))
+                )
+                update_state(
+                    progress=42 + int(22 * (batch_index - 1) / batch_count),
+                    error=f"Ollama: анализ досье макро-кластеров {batch_index}/{batch_count}.",
+                )
+                raw = await self.ai.generate(
+                    prompt,
+                    thinking_role="grouping",
+                    thinking_override=False,
+                    keep_alive=-1,
+                    options={"temperature": 0.12, "num_ctx": 8192, "num_predict": 900, "repeat_penalty": 1.12},
+                    response_format="json",
+                    stream_context={
+                        "media_id": f"archive-albums:{scope_key}:batch:{batch_index}",
+                        "file_name": f"ИИ-альбомы · {catalog_label} · пакет {batch_index}/{batch_count}",
+                        "is_final": True,
+                    },
+                )
+                try:
+                    batch_response = self.ai.parse_json(raw, strict=True)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Ollama вернула некорректный JSON при анализе пакета кластеров {batch_index}: {exc}"
+                    ) from exc
+                batch_suggestions = batch_response.get("clusters", []) if isinstance(batch_response, dict) else []
+                if not isinstance(batch_suggestions, list):
+                    raise RuntimeError(f"Ollama вернула clusters не в виде массива в пакете {batch_index}.")
+                valid_batch_ids = {int(item["cluster_id"]) for item in dossier_batch}
+                for item in batch_suggestions:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        cluster_id = int(item.get("cluster_id"))
+                    except (TypeError, ValueError):
+                        continue
+                    if cluster_id not in valid_batch_ids or item.get("keep") is False:
+                        continue
+                    name = ensure_str(item.get("name"), max_length=120).strip()
+                    if not name:
+                        continue
+                    cluster_suggestions.append({
+                        "cluster_id": cluster_id,
+                        "name": " ".join(name.split()[:3]),
+                        "description": ensure_str(item.get("description"), max_length=300).strip(),
+                        "keywords": ensure_list_of_str(item.get("keywords"), max_items=8, max_length=80),
+                    })
+
+            if not cluster_suggestions:
+                raise RuntimeError("Ollama не предложила ни одной подтверждённой темы для макро-кластеров.")
+
+            merge_payload = {
+                "clusters": cluster_suggestions,
                 "protected_user_albums": protected_album_context,
             }
-            prompt = (
-                "Ты — модуль организации личного медиаархива GraphSieve. "
-                "Перед тобой досье макро-кластеров, уже полученных из cosine-векторов. "
-                "Каждый cluster_id — отдельный кластер, его можно объединить с другими, "
-                "если они явно относятся к одной теме (например, все скриншоты или все пейзажи "
-                "должны стать одним альбомом). Не объединяй разные поездки/людей/события без доказательств. "
-                "Используй даты, города, координаты, OCR, Whisper, долю распознанных людей и медоиды. "
-                "Создавай короткие живые русские названия строго из 1–3 слов, например "
-                "«МЖД 2023», «Пейзажи», «Скриншоты», «Друзья», «Поездка», «Природа», «Документы». "
-                "Не выдумывай факты. Не дублируй и не переименовывай альбомы из protected_user_albums: "
-                "это коллекции, изменённые или закреплённые человеком. Кластеры, которые к ним относятся, "
-                "можно не включать в ответ. Не создавай мелких категорий и «Разное». "
-                "Верни только валидный JSON, объединив похожие кластеры в один объект: "
+            merge_prompt = (
+                "Ты выполняешь финальное семантическое слияние альбомов GraphSieve. "
+                "Объедини кластеры, которые явно имеют одну и ту же тему или категорию: "
+                "например, все скриншоты в один альбом, все пейзажи в один альбом. "
+                "Не объединяй разные поездки, события или людей без доказательств. "
+                "Не дублируй и не переименовывай альбомы из protected_user_albums: "
+                "они закреплены или изменены пользователем. Такие темы пропускай. "
+                "Название каждого результата — на русском, строго 1–3 слова. "
+                "Верни только JSON вида "
                 '{"albums":[{"name":"Название 1-3 слова","description":"Краткое описание",'
                 '"cluster_ids":[1,2],"keywords":["слово1","слово2"]}]}. '
-                "Каждый cluster_id допускается только в одном альбоме; слабые кластеры пропусти.\n"
-                + json.dumps(prompt_payload, ensure_ascii=False, separators=(",", ":"))[:26000]
+                "Каждый cluster_id допускается только в одном альбоме; слабые темы пропускай.\n"
+                + json.dumps(merge_payload, ensure_ascii=False, separators=(",", ":"))
             )
-            update_state(progress=42, error="Ollama формирует названия и объединяет похожие темы.")
+            update_state(progress=68, error="Ollama объединяет похожие темы в общие альбомы.")
             raw = await self.ai.generate(
-                prompt,
+                merge_prompt,
                 thinking_role="grouping",
                 thinking_override=False,
                 keep_alive=-1,
-                options={"temperature": 0.12, "num_ctx": 16384, "num_predict": 1800, "repeat_penalty": 1.12},
+                options={"temperature": 0.10, "num_ctx": 8192, "num_predict": 1500, "repeat_penalty": 1.12},
                 response_format="json",
                 stream_context={
-                    "media_id": f"archive-albums:{scope_key}",
-                    "file_name": f"ИИ-альбомы · {catalog_label}",
+                    "media_id": f"archive-albums:{scope_key}:merge",
+                    "file_name": f"ИИ-альбомы · {catalog_label} · семантическое слияние",
                     "is_final": True,
                 },
             )
             try:
                 response = self.ai.parse_json(raw, strict=True)
             except Exception as exc:
-                raise RuntimeError(f"Ollama вернула некорректный JSON при генерации альбомов: {exc}") from exc
+                raise RuntimeError(f"Ollama вернула некорректный JSON при слиянии альбомов: {exc}") from exc
             suggestions = response.get("albums", []) if isinstance(response, dict) else []
             if not isinstance(suggestions, list):
                 raise RuntimeError("Ollama вернула albums не в виде массива.")
