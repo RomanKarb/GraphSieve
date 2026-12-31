@@ -148,6 +148,20 @@ class PytorchCudaStackTests(unittest.TestCase):
 
 
 
+class AdaFaceModuleRegistryTests(unittest.TestCase):
+    def test_adaface_is_registered_as_managed_non_removable_model(self):
+        meta = modules.MODULES["adaface_ir101"]
+        self.assertEqual(meta["kind"], "model")
+        self.assertIn("AdaFace IR-101 WebFace12M", meta["title"])
+        self.assertIn("safetensors", meta["imports"])
+        self.assertIn("safetensors>=0.4,<1", meta["packages"])
+        self.assertIn("safetensors>=0.4,<1", modules.PIP_ALLOWLIST)
+        self.assertTrue(meta["project_managed"])
+        self.assertFalse(meta["removable"])
+        self.assertIn("261 MB", meta["install"])
+        self.assertIn("SHA-256", meta["install"])
+
+
 class SigLIPModuleDependencyTests(unittest.TestCase):
     def test_module_declares_and_installs_sentencepiece_and_protobuf(self):
         meta = modules.MODULES['siglip']
