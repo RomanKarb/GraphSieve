@@ -411,6 +411,11 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             self.assertFalse(stage4["eta_complete"])
             self.assertIsNone(stage4["eta_seconds"])
             self.assertLess(stage4["eta_coverage_percent"], 100)
+            stage5 = next(item for item in result["stages"] if item["index"] == 5)
+            self.assertEqual(stage5["eta_estimated_files"], 1)
+            self.assertEqual(stage5["eta_blocked_files"], 1)
+            self.assertFalse(stage5["eta_complete"])
+            self.assertIsNone(stage5["eta_seconds"])
         finally:
             Base.metadata.drop_all(engine)
             engine.dispose()
