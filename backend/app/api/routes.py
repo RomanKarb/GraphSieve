@@ -3463,12 +3463,11 @@ def _archive_album_stage_projection(
         # Aggregate only catalogs the caller may already see. Do not expose
         # progress/errors for protected catalogs through a library-wide summary.
         visible_catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
-        scopes = sorted({
-            scope
+        scopes = sorted(
+            int(catalog.id)
             for catalog in visible_catalogs
             if not _has_adult_marker(catalog.path, catalog.name)
-            for scope in archive_grouping_catalog_scopes(db, int(catalog.id))
-        }, key=lambda value: int(value or 0))
+        )
     else:
         scopes = archive_grouping_catalog_scopes(db, catalog_id)
     if not scopes and catalog_id is not None:
