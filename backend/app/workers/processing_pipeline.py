@@ -2577,7 +2577,7 @@ class ProcessingPipelineMixin:
                             description=plan["description"],
                             kind="semantic",
                             rules=" ".join(plan["keywords"]),
-                            auto_enabled=bool(settings.auto_fill_groups),
+                            auto_enabled=True,
                             threshold=plan["threshold"],
                             is_auto_generated=True,
                             auto_created_from=f"{scope_marker}{signature}",
@@ -3119,8 +3119,11 @@ class ProcessingPipelineMixin:
             db.commit()
 
     async def _apply_semantic_groups_catalog(self, catalog_id=None) -> dict:
-        """Assign stored catalog embeddings to semantic groups in bounded Qdrant batches."""
-        if not settings.auto_fill_groups or not getattr(self.vectors, "client", None):
+        """Assign stored catalog embeddings to generated and explicitly enabled semantic groups."""
+        # AI groups are generated and filled as one stage-7 operation. The
+        # auto_fill_groups toggle controls legacy/manual rules, not generated
+        # groups that were just created from these same embeddings.
+        if not getattr(self.vectors, "client", None):
             return {"matched": 0, "files": 0, "groups": 0}
 
         import math
