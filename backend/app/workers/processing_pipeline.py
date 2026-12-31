@@ -154,7 +154,7 @@ class ProcessingPipelineMixin:
                 if previous_record is None or previous_record.status not in {"completed", "skipped"}:
                     previous_status = previous_record.status if previous_record is not None else "отсутствует"
                     raise RuntimeError(
-                        f"Этап {stage_index}/7 заблокирован: этап {required_index}/7 "
+                        f"Этап {stage_index}/8 заблокирован: этап {required_index}/8 "
                         f"не подтверждён (статус: {previous_status})."
                     )
             for record in db.scalars(select(ProcessingStageRecord).where(
@@ -214,7 +214,7 @@ class ProcessingPipelineMixin:
             "stage": stage,
             "progress": progress,
             "stage_index": stage_index,
-            "stage_total": 7,
+            "stage_total": 8,
             "stage_label": label,
         }
 
@@ -667,7 +667,7 @@ class ProcessingPipelineMixin:
             **(self.current or {}),
             "stage": "self_healing",
             "stage_index": int(stage_index),
-            "stage_total": 7,
+            "stage_total": 8,
             "progress": 0,
             "catalog_id": catalog_id,
             "stage_label": f"ИИ-восстановление ошибок · {len(failed_files)} файл(ов) · Chat: {chat_model}",
@@ -788,8 +788,8 @@ class ProcessingPipelineMixin:
                     thinking_override=False,
                     options={
                         "temperature": 0.1,
-                        "num_ctx": 8192,
-                        "num_predict": 1400,
+                        "num_ctx": 4096,
+                        "num_predict": 700,
                         "repeat_penalty": 1.15,
                         "repeat_last_n": 96,
                     },
@@ -974,7 +974,7 @@ class ProcessingPipelineMixin:
                 **(self.current or {}),
                 "stage": "self_healing",
                 "stage_index": int(stage_index),
-                "stage_total": 7,
+                "stage_total": 8,
                 "catalog_id": catalog_id,
                 "recovery_total": len(failed_files),
                 "recovery_completed": index,
@@ -1001,14 +1001,14 @@ class ProcessingPipelineMixin:
                 ProcessingStageRecord.stage_index == stage_index
             ))
             if record is None:
-                raise RuntimeError(f"Этап {stage_index}/7 не записан в журнал; следующий этап заблокирован.")
+                raise RuntimeError(f"Этап {stage_index}/8 не записан в журнал; следующий этап заблокирован.")
             if record.status == "processing":
                 record.status = "completed"
                 record.completed_at = datetime.utcnow()
                 record.message = record.message or "Этап завершён"
             elif record.status not in {"completed", "skipped"}:
                 raise RuntimeError(
-                    f"Этап {stage_index}/7 не завершён (статус: {record.status}). "
+                    f"Этап {stage_index}/8 не завершён (статус: {record.status}). "
                     "Переход к следующему этапу запрещён."
                 )
             next_stage = min(7, int(stage_index) + 1)
@@ -1023,7 +1023,7 @@ class ProcessingPipelineMixin:
             media.status = "queued"
             media.stage = f"resume:{next_stage}"
             media.error = ""
-            media.progress = int(stage_index / 7 * 100)
+            media.progress = int(stage_index / 8 * 100)
             db.commit()
             self.ai.trace(
                 "-> Этап сохранён в SQLite; задача возвращена в очередь",
@@ -1560,7 +1560,9 @@ class ProcessingPipelineMixin:
                     raw_summary = await self.ai.generate(
                         prompt,
                         thinking_role="summarization",
-                        options={"temperature": 0.2, "num_ctx": 2048, "num_predict": 384},
+                        options={"temperature": 0.2, "num_ctx": 4096, "num_predict": 650},
+                        thinking_override=False,
+                        keep_alive=-1,
                         response_format="json",
                         stream_context={"media_id": file_id, "file_name": name, "is_final": True},
                     )
@@ -1954,7 +1956,7 @@ class ProcessingPipelineMixin:
                 audio_fields=audio_fields,
             )
         except Exception as exc:
-            raise RuntimeError(f"Этап 7/7 не выполнен: графовый индекс не обновлён: {exc}") from exc
+            raise RuntimeError(f"Этап 7/8 не выполнен: графовый индекс не обновлён: {exc}") from exc
 
         await self._pause_checkpoint()
         # AI inputs are prepared in memory. Remove any legacy sidecar from older builds.
@@ -1972,10 +1974,14 @@ class ProcessingPipelineMixin:
             completed_media=complete_db.get(MediaFile,file_id)
             completed_job=complete_db.get(Job,job_id)
             if completed_media and completed_job:
-                self._stage(complete_db,job_id,completed_media,'completed',100)
-                completed_media.status='completed'
-                completed_media.progress=100
-                completed_media.stage='completed'
+                # Stage 7 has finished, but image/video files stay visibly in
+                # processing until the separate stage-8 YuNet/SFace queue completes.
+                needs_face_stage = bool(
+                    settings.enable_face_detection and completed_media.media_type in {"image", "video"}
+                )
+                completed_media.status = "processing" if needs_face_stage else "completed"
+                completed_media.progress = 88 if needs_face_stage else 100
+                completed_media.stage = "face_detection" if needs_face_stage else "completed"
                 completed_media.error=''
                 completed_media.analysis_fingerprint=model_fingerprint
                 completed_media.analyzed_at=datetime.utcnow()
@@ -2268,7 +2274,7 @@ class ProcessingPipelineMixin:
                     signature_hasher.update(b"\n")
 
                 signature = signature_hasher.hexdigest()
-                minimum_group_size = min(8, max(5, math.ceil(total * 0.005)))
+                minimum_group_size = min(15, max(8, math.ceil(total * 0.005)))
                 state = db.get(ArchiveGroupingState, scope_key)
                 if state is None:
                     state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
@@ -2369,7 +2375,8 @@ class ProcessingPipelineMixin:
                 "minimum_files_per_group": minimum_group_size,
             }
             prompt = (
-                "Ты архитектор смысловой структуры личного медиаархива. Создай компактные, массовые и "
+                "Ты архитектор смысловой структуры личного медиаархива. Пиши строго на русском языке. "
+                "Создай компактные, массовые и "
                 "действительно полезные тематические группы только по статистике реальных файлов ниже. "
                 "Сначала используй реальные названия каталогов и повторяющиеся темы OCR/Whisper/semantic_note. "
                 "Предпочитай конкретные группы по событиям, поездкам, местам и коллекциям, например «МЖД 2023», "
@@ -2393,8 +2400,8 @@ class ProcessingPipelineMixin:
                 keep_alive=-1,
                 options={
                     "temperature": 0.2,
-                    "num_ctx": 8192,
-                    "num_predict": 1200,
+                    "num_ctx": 4096,
+                    "num_predict": 760,
                     "repeat_penalty": 1.2,
                     "repeat_last_n": 128,
                 },
@@ -2644,6 +2651,139 @@ class ProcessingPipelineMixin:
                             media.adult_confidence=1.0; media.adult_reason='Материал добавлен в защищённую группу 18+.'
             db.commit()
 
+    async def _apply_semantic_groups_catalog(self, catalog_id=None) -> dict:
+        """Assign all existing catalog embeddings to current semantic groups in one local cosine pass."""
+        if not settings.auto_fill_groups or not getattr(self.vectors, "client", None):
+            return {"matched": 0, "files": 0, "groups": 0}
+
+        from app.db.models import Group, GroupFile
+        with SessionLocal() as db:
+            media_query = select(MediaFile.id).where(
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                MediaFile.is_adult.is_(False),
+                or_(MediaFile.description != "", MediaFile.semantic_note != "", MediaFile.tags != "[]"),
+            )
+            scope_filter = catalog_path_filter(db, catalog_id)
+            if scope_filter is not None:
+                media_query = media_query.where(scope_filter)
+            file_ids = [int(value) for value in db.scalars(media_query.order_by(MediaFile.id)).all()]
+            group_rows = db.scalars(
+                select(Group).where(Group.kind == "semantic", Group.auto_enabled.is_(True))
+            ).all()
+            groups = [{
+                "id": int(group.id),
+                "name": ensure_str(group.name, max_length=120),
+                "description": ensure_str(group.description, max_length=1200),
+                "rules": ensure_str(group.rules, max_length=2000),
+                "threshold": ensure_float(group.threshold, 0.38, minimum=0.25, maximum=0.85),
+                "is_adult": bool(group.is_adult),
+            } for group in group_rows if not group.is_adult]
+
+        if not file_ids or not groups:
+            return {"matched": 0, "files": len(file_ids), "groups": len(groups)}
+
+        points = self.vectors.retrieve_vectors(file_ids, batch_size=256)
+        if not points:
+            return {"matched": 0, "files": len(file_ids), "groups": len(groups)}
+
+        import math
+        group_vectors = {}
+        for group in groups:
+            prompt = (
+                f"{group['name']}. {group['description']}. "
+                f"Ключевые слова и правила: {group['rules']}."
+            )
+            key = (settings.embedding_model, group["id"], group["name"], group["description"], group["rules"])
+            if key not in self._group_vectors:
+                self._group_vectors[key] = await self.ai.embed(prompt)
+            vector = self._group_vectors[key]
+            norm = math.sqrt(sum(float(value) * float(value) for value in vector))
+            if norm > 1e-12:
+                group_vectors[group["id"]] = ([float(value) / norm for value in vector], group)
+
+        point_vectors = {}
+        payloads = {}
+        for point in points:
+            try:
+                file_id = int(point.id)
+            except (TypeError, ValueError):
+                continue
+            vector = getattr(point, "vector", None)
+            if isinstance(vector, dict):
+                vector = next(iter(vector.values()), None)
+            if not isinstance(vector, (list, tuple)) or not vector:
+                continue
+            values = [float(value) for value in vector]
+            norm = math.sqrt(sum(value * value for value in values))
+            if norm <= 1e-12:
+                continue
+            point_vectors[file_id] = [value / norm for value in values]
+            payloads[file_id] = dict(getattr(point, "payload", None) or {})
+
+        matched_pairs = []
+        existing_pairs = set()
+        ids_with_vectors = sorted(point_vectors)
+        with SessionLocal() as db:
+            for offset in range(0, len(ids_with_vectors), 500):
+                batch = ids_with_vectors[offset:offset + 500]
+                existing_pairs.update(
+                    (int(file_id), int(group_id))
+                    for file_id, group_id in db.execute(
+                        select(GroupFile.file_id, GroupFile.group_id).where(
+                            GroupFile.file_id.in_(batch),
+                            GroupFile.group_id.in_([item["id"] for item in groups]),
+                        )
+                    ).all()
+                )
+            for file_id, vector in point_vectors.items():
+                for group_id, (group_vector, group) in group_vectors.items():
+                    if len(vector) != len(group_vector):
+                        continue
+                    score = sum(left * right for left, right in zip(vector, group_vector))
+                    pair = (file_id, group_id)
+                    if score < group["threshold"] or pair in existing_pairs:
+                        continue
+                    db.add(GroupFile(group_id=group_id, file_id=file_id, source="semantic"))
+                    existing_pairs.add(pair)
+                    matched_pairs.append((file_id, group_id, group["name"]))
+            db.commit()
+
+        links_by_file = {}
+        for file_id, group_id, group_name in matched_pairs:
+            links_by_file.setdefault(file_id, []).append({
+                "id": str(group_id), "name": group_name, "kind": "semantic",
+            })
+            try:
+                self.graph.add_group_link(str(file_id), str(group_id), group_name)
+            except Exception:
+                logger.debug(
+                    "Post-stage-8 semantic group graph link failed: group=%s media=%s",
+                    group_id, file_id, exc_info=True,
+                )
+        for file_id, additions in links_by_file.items():
+            current = payloads.get(file_id, {})
+            old_groups = current.get("groups")
+            if not isinstance(old_groups, list):
+                old_groups = []
+            by_id = {
+                str(item.get("id")): dict(item)
+                for item in old_groups if isinstance(item, dict) and item.get("id") is not None
+            }
+            for item in additions:
+                by_id[item["id"]] = item
+            merged = list(by_id.values())
+            try:
+                self.vectors.update_payload(file_id, {
+                    "groups": merged,
+                    "group_names": [item.get("name", "") for item in merged],
+                    "ai_groups": [item.get("name", "") for item in merged if item.get("kind") == "semantic"],
+                })
+            except Exception:
+                logger.debug("Post-stage-8 semantic group Qdrant payload update failed: media=%s", file_id, exc_info=True)
+
+        return {"matched": len(matched_pairs), "files": len(point_vectors), "groups": len(group_vectors)}
+
     async def _analyze_video(self,path,context,file_id,duration=0.0,transcript='',job_id=None,existing_ocr='',skip_ocr=False,run_vision=True,end_stage=7):
         """Stage 3 extracts timed speech, frames and OCR; stage 4 runs Ollama Vision."""
         frame_dir=resolve_data_path(settings.data_dir)/'frames'/str(file_id)
@@ -2864,7 +3004,7 @@ class ProcessingPipelineMixin:
             descriptions=[]
             if not transcript and self._whisper_is_enabled():
                 video_quality = "partial"
-            speech_context=transcript[:10000] if transcript else "Whisper отключён или речь не обнаружена."
+            speech_context=transcript[:2800] if transcript else "Whisper отключён или речь не обнаружена."
             # Limit expensive LLM Vision calls to representative frames. Other extracted
             # frames remain available to OCR and the visual embedding/indexing pipeline.
             vision_frames = unique if len(unique) <= 3 else [unique[0], unique[len(unique) // 2], unique[-1]]
@@ -2872,13 +3012,13 @@ class ProcessingPipelineMixin:
                 await self._pause_checkpoint()
                 nearby_context=""
                 if ocr_context:
-                    nearby_context="\\nТекст OCR из кадров с таймкодами:\\n"+ocr_context[:7000]
+                    nearby_context="\\nТекст OCR из кадров с таймкодами:\\n"+ocr_context[:2200]
                 frame_context=(
-                    context
+                    (context[:500]
                     + f"\\nТаймкод кадра: {int(stamp)} секунд."
                     + "\\nПредварительная транскрипция речи с таймкодами:\\n"
                     + speech_context
-                    + nearby_context
+                    + nearby_context)[:6500]
                 )
                 self.ai.trace(
                     "-> Передаю кадр видео в Vision",
@@ -2933,7 +3073,7 @@ class ProcessingPipelineMixin:
                         self._stage(stage_db,job_id,stage_media,'summarization',60)
             prompt=(
                 "Суммируй видео для личного архива на русском языке. Верни строго JSON: "
-                "description (3–5 содержательных предложений о действии и развитии сцены), "
+                "description (3–4 содержательных предложения о действии и развитии сцены), "
                 "tags (6–12 точных поисковых тегов), objects (до 8 названий без координат), "
                 "scene, semantic_note (одна короткая фраза о теме/событии), "
                 "adult_content (true только при явной наготе/сексуальном контенте для взрослых), "
@@ -2952,8 +3092,8 @@ class ProcessingPipelineMixin:
             }
             summary_options = {
                 "temperature": 0.2,
-                "num_ctx": 8192,
-                "num_predict": 2200 if bool(getattr(settings, "vision_thinking", False)) else 1200,
+                "num_ctx": 4096,
+                "num_predict": 760,
                 "repeat_penalty": 1.25,
                 "repeat_last_n": 128,
             }
@@ -2962,6 +3102,8 @@ class ProcessingPipelineMixin:
                 raw = await self.ai.generate(
                     prompt,
                     thinking_role="vision",
+                    thinking_override=False,
+                    keep_alive=-1,
                     options=summary_options,
                     response_format="json",
                     stream_context=summary_stream_context,
@@ -3003,12 +3145,13 @@ class ProcessingPipelineMixin:
                     "is_final": (end_stage < 5 or not bool(settings.auto_create_groups)),
                 }
                 try:
-                    retry_options = {**summary_options, "num_predict": 1200}
+                    retry_options = {**summary_options, "num_predict": 700}
                     retry_raw = await self.ai.generate(
                         compact_prompt,
                         model=getattr(settings, "text_model", None) or settings.vision_model,
-                        thinking_role="assistant",
+                        thinking_role="vision",
                         thinking_override=False,
+                        keep_alive=-1,
                         options=retry_options,
                         response_format="json",
                         stream_context=retry_context,
