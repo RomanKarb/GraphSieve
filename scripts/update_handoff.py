@@ -89,7 +89,7 @@ def update_duration_seconds(started_at: float | str | None, finished_at: float |
 
 
 def resolve_update_start_time(payload: dict, service_dir: Path, log) -> float | None:
-    """Resolve the timer origin, including releases whose in-memory supervisor predates this field."""
+    """Use only the post-shutdown timestamp explicitly written by a compatible supervisor."""
     try:
         explicit_start = float(payload.get("update_started_at"))
         if math.isfinite(explicit_start) and explicit_start > 0:
@@ -97,42 +97,15 @@ def resolve_update_start_time(payload: dict, service_dir: Path, log) -> float | 
     except (TypeError, ValueError, OverflowError):
         pass
 
-    # The current supervisor may still be the old service.py loaded before the
-    # archive was applied. Older builds log both child shutdowns but cannot
-    # persist update_started_at in update-handoff.json. Pair the first shutdown
-    # of frontend and backend after the durable installing marker was written.
-    marker_started_at = None
-    try:
-        marker = json.loads((service_dir / "update-result.json").read_text(encoding="utf-8"))
-        marker_started_at = float(marker.get("started_at"))
-    except (OSError, ValueError, TypeError):
-        pass
-
-    if marker_started_at and math.isfinite(marker_started_at):
-        log_path = service_dir / "service.log"
-        stopped_at: dict[str, float] = {}
-        try:
-            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                match = re.search(r"^\[([^\]]+)\].*stopping (frontend|backend) pid=\d+", line)
-                if not match:
-                    continue
-                try:
-                    timestamp = datetime.fromisoformat(match.group(1).replace("Z", "+00:00")).timestamp()
-                except ValueError:
-                    continue
-                if marker_started_at <= timestamp <= marker_started_at + 180:
-                    stopped_at.setdefault(match.group(2), timestamp)
-                    if "frontend" in stopped_at and "backend" in stopped_at:
-                        actual_start = max(stopped_at.values())
-                        log_line(log, "recovered update timer origin from old supervisor shutdown log")
-                        return actual_start
-        except OSError as exc:
-            log_line(log, f"could not inspect old supervisor shutdown log for timer origin: {exc!r}")
-
-        log_line(log, "old supervisor shutdown pair is unavailable; omitting duration rather than recording an inaccurate sample")
-        return None
-
-    log_line(log, "update timer origin unavailable in handoff payload and durable status marker")
+    # Older supervisors do not persist a timestamp after the previous backend and
+    # frontend have stopped. Their log messages are written BEFORE taskkill/terminate,
+    # and their process exits only after a staged new stack has already been tested.
+    # Neither timestamp represents the requested interval, so do not invent a sample.
+    log_line(
+        log,
+        "legacy supervisor did not persist a verified post-shutdown timestamp; "
+        "successful update timing is omitted for this one legacy transition",
+    )
     return None
 
 
