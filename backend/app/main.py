@@ -171,6 +171,10 @@ def migrate_existing_database():
                     ))
         # Backfill file IDs on early stage journals without discarding history.
         ensure_processing_stage_file_ids(conn)
+        conn.execute(text(
+            "UPDATE face_regions SET feature_dim=512 "
+            "WHERE feature IS NOT NULL AND length(feature)=2048 AND feature_dim != 512"
+        ))
         # Migrate legacy 128D SFace data to the 512D AdaFace embedding pipeline.
         # Keep profile_id/is_verified intact: user-confirmed assignments become anchors
         # after the aligned crops have been re-vectorized.
