@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil, logging
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile
 import httpx
 from datetime import datetime, timedelta
+from collections import defaultdict
 from pathlib import Path
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
@@ -5063,6 +5064,416 @@ async def search(q:str=Query(min_length=2),kind:str='all',year:int|None=None,gro
             "locations":matched_locations,
         }
     }
+
+
+@router.post('/search/by-file')
+async def search_by_file(
+    file:UploadFile=File(...),
+    analyze_visual_ai:bool=Form(True),
+    analyze_audio_ai:bool=Form(True),
+    use_siglip:bool=Form(True),
+    use_phash:bool=Form(False),
+    sensitivity:int=Form(55),
+    limit:int=Form(30),
+    request:Request=None,
+    actor:User=Depends(require_user),
+    db:Session=Depends(get_db),
+):
+    """Search the private media archive from a temporary photo, video or audio sample."""
+    from app.services.file_similarity import (
+        sha256_file,
+        normalized_vector,
+        visual_vector_from_point,
+        hamming_threshold_from_sensitivity,
+        visual_threshold_from_sensitivity,
+    )
+
+    sensitivity=max(0,min(100,int(sensitivity)))
+    limit=max(1,min(100,int(limit)))
+    filename=Path(str(file.filename or "sample")).name
+    extension=Path(filename).suffix.lower()
+    if extension not in set(IMAGE)|set(VIDEO)|set(AUDIO):
+        raise HTTPException(415,'Поддерживаются только файлы фото, видео и аудио из списка форматов медиатеки.')
+    media_type='image' if extension in IMAGE else 'video' if extension in VIDEO else 'audio'
+    max_upload_bytes=max(1,min(int(settings.max_file_size_mb or 512),1024))*1024*1024
+    hash_threshold=hamming_threshold_from_sensitivity(sensitivity)
+    visual_threshold=visual_threshold_from_sensitivity(sensitivity)
+    warnings=[]
+    analysis={
+        'filename':filename,
+        'media_type':media_type,
+        'description':'',
+        'scene':'',
+        'tags':[],
+        'objects':[],
+        'ocr_text':'',
+        'transcript':'',
+        'audio_vibe':'',
+        'frames_analyzed':0,
+    }
+    candidate_map:dict[int,dict[str,Any]]={}
+
+    def add_signal(media_id:int, signal:str, score:float, label:str, weight:float):
+        try:
+            identifier=int(media_id)
+            value=max(0.0,min(1.0,float(score)))
+        except (TypeError,ValueError,OverflowError):
+            return
+        if identifier<=0:
+            return
+        current=candidate_map.setdefault(identifier,{'signals':{},'weights':{},'labels':[]})
+        current['signals'][signal]=max(float(current['signals'].get(signal,0.0)),value)
+        current['weights'][signal]=float(weight)
+        if label not in current['labels']:
+            current['labels'].append(label)
+
+    with tempfile.TemporaryDirectory(prefix='graphsieve-file-search-') as temporary:
+        temp_root=Path(temporary)
+        source_path=temp_root/('sample'+extension)
+        bytes_written=0
+        try:
+            with source_path.open('wb') as target:
+                while True:
+                    chunk=await file.read(1024*1024)
+                    if not chunk:
+                        break
+                    bytes_written+=len(chunk)
+                    if bytes_written>max_upload_bytes:
+                        raise HTTPException(413,f'Файл превышает лимит поиска {max_upload_bytes//(1024*1024)} МБ.')
+                    target.write(chunk)
+        finally:
+            await file.close()
+        if bytes_written<=0:
+            raise HTTPException(400,'Загруженный файл пуст.')
+
+        source_digest=await asyncio.to_thread(sha256_file,source_path)
+        exact_rows=db.scalars(
+            select(MediaFile).where(
+                MediaFile.sha256==source_digest,
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+            ).limit(100)
+        ).all()
+        for item in exact_rows:
+            add_signal(item.id,'sha256',1.0,'Точная копия · SHA-256',1.0)
+
+        image_paths=[]
+        duration=0.0
+        if media_type=='image':
+            image_paths=[str(source_path)]
+        elif media_type=='video':
+            try:
+                from app.services.metadata import extract_metadata
+                metadata=await asyncio.to_thread(extract_metadata,str(source_path),None)
+                duration=float((metadata or {}).get('duration') or 0.0)
+            except Exception as exc:
+                warnings.append('Не удалось прочитать длительность видео: '+str(exc)[:240])
+            frame_dir=temp_root/'keyframes'
+            try:
+                frames=await asyncio.to_thread(
+                    scene_frames,
+                    str(source_path),
+                    str(frame_dir),
+                    interval_seconds=max(1,int(duration/4) if duration else 3),
+                    max_frames=5,
+                    min_scene_seconds=0.5,
+                    use_scenes=bool(settings.enable_scene_detection),
+                    duration_seconds=duration,
+                )
+                image_paths=[str(frame_path) for frame_path,_stamp in frames[:5]]
+                analysis['frames_analyzed']=len(image_paths)
+            except Exception as exc:
+                warnings.append('Не удалось извлечь ключевые кадры: '+str(exc)[:240])
+        else:
+            analysis['frames_analyzed']=0
+
+        sample_hashes=[]
+        if use_phash and image_paths:
+            try:
+                from app.services.advanced_media import perceptual_hash
+                # A photo uses its EXIF-normalized original; a video contributes
+                # up to five representative frames without importing them.
+                hash_paths=image_paths[:5]
+                for image_path in hash_paths:
+                    value=await asyncio.to_thread(perceptual_hash,image_path)
+                    if value:
+                        sample_hashes.append(value)
+                if not sample_hashes:
+                    warnings.append('pHash/dHash не рассчитались для образца.')
+            except Exception as exc:
+                warnings.append('pHash/dHash недоступен: '+str(exc)[:240])
+
+            if sample_hashes:
+                library_rows=db.execute(
+                    select(MediaFile.id,MediaFile.perceptual_hash)
+                    .where(
+                        MediaFile.media_type=='image',
+                        MediaFile.is_missing.is_(False),
+                        MediaFile.is_hidden.is_(False),
+                        MediaFile.perceptual_hash.is_not(None),
+                    )
+                    .limit(500000)
+                ).all()
+                from app.services.similarity import perceptual_hash_distances
+                for candidate_id,candidate_hash in library_rows:
+                    best_distance=None
+                    for sample_hash in sample_hashes:
+                        _p_distance,_d_distance,distance=perceptual_hash_distances(sample_hash,candidate_hash)
+                        if distance is not None and (best_distance is None or distance<best_distance):
+                            best_distance=distance
+                    if best_distance is not None and best_distance<=hash_threshold:
+                        hash_score=max(0.0,1.0-(best_distance/64.0))
+                        label='pHash копия' if best_distance<=6 else 'Похоже по pHash/dHash'
+                        add_signal(candidate_id,'phash',hash_score,label,0.42)
+
+        visual_scores={}
+        if use_siglip and media_type in ('image','video') and image_paths and settings.enable_siglip:
+            try:
+                from app.services.siglip import siglip_encoder
+                from app.services.resource_scheduler import scheduler
+                def encode_visual_sample():
+                    vectors=[]
+                    with scheduler.inference_lock():
+                        for image_path in image_paths[:5]:
+                            vectors.append(normalized_vector(siglip_encoder.image_vector(image_path)))
+                    vectors=[value for value in vectors if value is not None]
+                    if not vectors:
+                        return None
+                    import numpy as np
+                    average=np.mean(np.stack(vectors),axis=0)
+                    norm=float(np.linalg.norm(average))
+                    return (average/norm).astype(np.float32).tolist() if norm>1e-12 else None
+                sample_vector=await asyncio.to_thread(encode_visual_sample)
+                if sample_vector:
+                    from qdrant_client.models import Filter,FieldCondition,MatchAny
+                    points=await asyncio.to_thread(
+                        processor.vectors.search_visual,
+                        sample_vector,
+                        limit=250,
+                        query_filter=Filter(must=[
+                            FieldCondition(key='media_type',match=MatchAny(any=['image','video']))
+                        ]),
+                    )
+                    for point in points:
+                        if not str(getattr(point,'id','')).isdigit():
+                            continue
+                        score=max(0.0,min(1.0,float(getattr(point,'score',0) or 0)))
+                        visual_scores[int(point.id)]=score
+                        if score>=visual_threshold:
+                            add_signal(point.id,'siglip',score,'Похоже визуально · SigLIP',0.48)
+            except Exception as exc:
+                warnings.append('SigLIP недоступен: '+str(exc)[:300])
+
+        if analyze_visual_ai and image_paths and media_type in ('image','video'):
+            descriptions=[]
+            scenes=[]
+            objects=[]
+            tags=[]
+            visible_text=[]
+            for index,image_path in enumerate(image_paths[:5]):
+                try:
+                    result=await processor.ai.describe_image(
+                        image_path,
+                        context=f'Загруженный образец {filename}. Ключевой кадр {index+1} из {min(5,len(image_paths))}.',
+                        file_name=filename,
+                        is_final=index==min(4,len(image_paths)-1),
+                    )
+                    if isinstance(result,dict):
+                        if result.get('description'):
+                            descriptions.append(str(result['description']))
+                        if result.get('scene'):
+                            scenes.append(str(result['scene']))
+                        objects.extend(result.get('objects') or [])
+                        tags.extend(result.get('tags') or [])
+                        if result.get('visible_text'):
+                            visible_text.append(str(result['visible_text']))
+                except Exception as exc:
+                    warnings.append(f'Vision кадр {index+1}: {str(exc)[:220]}')
+            analysis['description']=' '.join(dict.fromkeys(descriptions))[:8000]
+            analysis['scene']='; '.join(dict.fromkeys(scenes))[:1800]
+            analysis['objects']=list(dict.fromkeys(str(value) for value in objects if str(value).strip()))[:30]
+            analysis['tags']=list(dict.fromkeys(str(value) for value in tags if str(value).strip()))[:40]
+            analysis['ocr_text']='\n'.join(dict.fromkeys(visible_text))[:8000]
+            # Run the local OCR engine as an additional evidence source. Vision's
+            # visible_text remains available when the OCR module is not installed.
+            if settings.enable_ocr:
+                try:
+                    from app.services.analysis import extract_ocr_detailed
+                    ocr_parts=[]
+                    for image_path in image_paths[:5]:
+                        try:
+                            text_value,status,_message=await asyncio.to_thread(extract_ocr_detailed,image_path)
+                            if status not in {'error','unavailable'} and text_value:
+                                ocr_parts.append(str(text_value))
+                        except Exception:
+                            continue
+                    if ocr_parts:
+                        analysis['ocr_text']='\n'.join(dict.fromkeys([analysis['ocr_text'],*ocr_parts]))[:10000]
+                except Exception as exc:
+                    warnings.append('OCR недоступен: '+str(exc)[:220])
+
+        if analyze_audio_ai and media_type in ('video','audio'):
+            try:
+                analysis['transcript']=await processor._transcribe(str(source_path))
+                # Whisper is serialized against the catalog worker; release CTranslate2
+                # before Ollama Vision/embedding work can reserve GPU memory.
+                processor._release_whisper_model()
+            except Exception as exc:
+                warnings.append('Whisper: '+str(exc)[:300])
+            try:
+                from app.services.audio_analysis import analyze_audio
+                audio_features=await asyncio.to_thread(analyze_audio,str(source_path),duration)
+                analysis['audio_vibe']='; '.join(str(value) for value in (
+                    audio_features.get('audio_type'),audio_features.get('mood'),
+                    ', '.join(audio_features.get('tags') or []),
+                ) if value)
+            except Exception as exc:
+                warnings.append('Акустический анализ: '+str(exc)[:220])
+            transcript_context=str(analysis.get('transcript') or '')[:8000]
+            if transcript_context or analysis['audio_vibe']:
+                try:
+                    prompt=(
+                        'Проанализируй текст транскрипции и акустические признаки аудиофайла для поиска в личном архиве. '
+                        'Верни 2-4 короткие фразы на русском: тема, настроение/вайб, характер звучания, ключевые слова. '
+                        'Не выдумывай слова, которых нет в транскрипции. Think Mode выключен.\\n\\n'
+                        + 'Транскрипция:\\n'+transcript_context
+                        + '\\nАкустические признаки:\\n'+analysis['audio_vibe']
+                    )
+                    analysis['audio_vibe']=await processor.ai.generate(
+                        prompt,
+                        model=settings.text_model,
+                        thinking_role='vision',
+                        thinking_override=False,
+                        options={'temperature':0.2,'num_ctx':2048,'num_predict':180},
+                    )
+                except Exception as exc:
+                    warnings.append('Ollama-анализ аудио: '+str(exc)[:220])
+
+        semantic_text=' '.join(value for value in (
+            analysis.get('description',''),
+            analysis.get('scene',''),
+            ' '.join(analysis.get('objects') or []),
+            ' '.join(analysis.get('tags') or []),
+            analysis.get('ocr_text',''),
+        ) if value).strip()
+        audio_text=' '.join(value for value in (
+            analysis.get('transcript',''),
+            analysis.get('audio_vibe',''),
+        ) if value).strip()
+        text_search_threshold=max(0.25,float(load_database_settings().get('score_threshold',0.35))*0.75)
+
+        selected_types=['image','video'] if media_type=='image' else ['image','video'] if media_type=='video' else ['video','audio']
+        try:
+            from qdrant_client.models import Filter,FieldCondition,MatchAny
+            text_filter=Filter(must=[
+                FieldCondition(key='media_type',match=MatchAny(any=selected_types))
+            ])
+        except Exception:
+            text_filter=None
+
+        semantic_enabled=False
+        if semantic_text and analyze_visual_ai:
+            try:
+                semantic_vector=await processor.ai.embed(semantic_text[:12000])
+                semantic_points=await asyncio.to_thread(
+                    processor.vectors.search,semantic_vector,limit=250,query_filter=text_filter
+                )
+                semantic_enabled=True
+                for point in semantic_points:
+                    if str(getattr(point,'id','')).isdigit():
+                        score=max(0.0,min(1.0,float(getattr(point,'score',0) or 0)))
+                        if score>=text_search_threshold:
+                            add_signal(point.id,'semantic',score,'Похожий вайб и сюжет · AI',0.38)
+            except Exception as exc:
+                warnings.append('Смысловой embedding недоступен: '+str(exc)[:260])
+
+        audio_search_enabled=False
+        if audio_text and analyze_audio_ai:
+            try:
+                audio_vector=await processor.ai.embed(audio_text[:12000])
+                audio_points=await asyncio.to_thread(
+                    processor.vectors.search,audio_vector,limit=250,query_filter=text_filter
+                )
+                audio_search_enabled=True
+                for point in audio_points:
+                    if str(getattr(point,'id','')).isdigit():
+                        score=max(0.0,min(1.0,float(getattr(point,'score',0) or 0)))
+                        if score>=text_search_threshold:
+                            add_signal(point.id,'audio',score,'Похожая тема / речь · Whisper + AI',0.34)
+            except Exception as exc:
+                warnings.append('Аудио-embedding недоступен: '+str(exc)[:260])
+
+        ids=list(candidate_map)
+        rows_by_id={}
+        for offset in range(0,len(ids),400):
+            chunk=ids[offset:offset+400]
+            rows=db.scalars(
+                select(MediaFile).where(
+                    MediaFile.id.in_(chunk),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            ).all()
+            rows_by_id.update({int(item.id):item for item in rows})
+
+        ranked=[]
+        for identifier,details in candidate_map.items():
+            media_item=rows_by_id.get(identifier)
+            if not media_item:
+                continue
+            signals=details['signals']
+            weights=details['weights']
+            denominator=sum(weights.values())
+            if not denominator:
+                continue
+            similarity=sum(float(signals[key])*float(weights[key]) for key in signals)/denominator
+            ranked.append((identifier,similarity,details))
+        ranked.sort(key=lambda item:(-item[1],-float(item[2]['signals'].get('siglip',0)),item[0]))
+
+        session_id=_current_session(request)
+        matches=[]
+        for identifier,score,details in ranked:
+            media_item=rows_by_id.get(identifier)
+            if not media_item:
+                continue
+            state=media_adult_state(db,media_item,actor,session_id)
+            if state=='forbidden':
+                continue
+            matches.append({
+                'similarity':round(float(score),4),
+                'similarity_percent':round(float(score)*100),
+                'badges':details['labels'],
+                'signals':{key:round(float(value),4) for key,value in details['signals'].items()},
+                'media':media_dict(media_item,state),
+            })
+            if len(matches)>=limit:
+                break
+
+        enabled_modes={
+            'visual_ai':bool(analyze_visual_ai and image_paths),
+            'audio_ai':bool(analyze_audio_ai and media_type in ('video','audio')),
+            'siglip':bool(use_siglip and media_type in ('image','video') and settings.enable_siglip),
+            'phash':bool(use_phash and bool(sample_hashes)),
+            'sha256':True,
+        }
+        return {
+            'filename':filename,
+            'media_type':media_type,
+            'bytes':bytes_written,
+            'matches':matches,
+            'count':len(matches),
+            'candidate_count':len(candidate_map),
+            'analysis':analysis,
+            'enabled_modes':enabled_modes,
+            'thresholds':{
+                'phash_hamming':hash_threshold,
+                'siglip_cosine':visual_threshold,
+                'semantic_cosine':round(text_search_threshold,3),
+            },
+            'warnings':warnings,
+            'temporary_file':True,
+            'temporary_file_persisted':False,
+        }
 
 @router.get('/calendar')
 def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
