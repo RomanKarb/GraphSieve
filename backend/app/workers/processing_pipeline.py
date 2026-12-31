@@ -2536,6 +2536,10 @@ class ProcessingPipelineMixin:
             # Keep archive-wide metadata small. Full OCR/transcript text is fetched
             # only in 500-file chunks per cluster; only 3–5 medoid rows are kept
             # with their full descriptions/tags for the Ollama dossier.
+            # Kùzu adds its already-built people, event, topic and location edges.
+            if not getattr(self.graph, "conn", None):
+                raise RuntimeError("Kùzu недоступен для подготовки досье ИИ-альбомов.")
+
             dossiers = []
             cluster_files = {}
             with SessionLocal() as evidence_db:
@@ -2548,6 +2552,12 @@ class ProcessingPipelineMixin:
                     members = [ordered_ids[int(index)] for index in indices]
                     cluster_files[cluster_number] = members
                     member_count = max(1, len(members))
+                    medoid_ids = [
+                        ordered_ids[int(indices[int(position)])]
+                        for position in medoid_positions
+                    ]
+                    medoid_id_set = set(medoid_ids)
+                    graph_medoid_context = {}
 
                     years = Counter()
                     seasons = Counter()
@@ -2571,9 +2581,9 @@ class ProcessingPipelineMixin:
                             except (TypeError, ValueError):
                                 pass
 
-                    # Aggregate text terms with bounded SQL reads and a bounded
-                    # vocabulary. A single pathological OCR/transcript row cannot
-                    # inflate memory for the entire archive.
+                    # Aggregate SQL OCR/Whisper and Kùzu graph evidence in the
+                    # same bounded chunks. No full-archive graph or text payload
+                    # is materialized in memory.
                     for offset in range(0, len(members), 500):
                         member_batch = members[offset:offset + 500]
                         text_rows = evidence_db.execute(
@@ -2592,10 +2602,43 @@ class ProcessingPipelineMixin:
                                 if term in keywords or len(keywords) < 5000:
                                     keywords[term] += 1
 
-                    medoid_ids = [
-                        ordered_ids[int(indices[int(position)])]
-                        for position in medoid_positions
-                    ]
+                        graph_context = self.graph.album_context_for_media(
+                            member_batch,
+                            batch_size=500,
+                        )
+                        for media_id, context in graph_context.items():
+                            if media_id in medoid_id_set:
+                                graph_medoid_context[int(media_id)] = context
+                            for field in ("people", "events", "topics"):
+                                for value in context.get(field, []):
+                                    for term in extract_grouping_terms(value):
+                                        if term in keywords or len(keywords) < 5000:
+                                            keywords[term] += 1
+                            for location in context.get("locations", []):
+                                city = compact_grouping_excerpt(location.get("city"), 60)
+                                if city:
+                                    cities[city] += 1
+                                location_text = " ".join(
+                                    str(location.get(key) or "")
+                                    for key in ("country", "region", "label")
+                                )
+                                for term in extract_grouping_terms(location_text):
+                                    if term in keywords or len(keywords) < 5000:
+                                        keywords[term] += 1
+                                lat, lon = location.get("lat"), location.get("lon")
+                                if lat is not None and lon is not None:
+                                    try:
+                                        geo_points[f"{float(lat):.2f},{float(lon):.2f}"] += 1
+                                    except (TypeError, ValueError):
+                                        pass
+                            for place in context.get("places", []):
+                                lat, lon = place.get("lat"), place.get("lon")
+                                if lat is not None and lon is not None:
+                                    try:
+                                        geo_points[f"{float(lat):.2f},{float(lon):.2f}"] += 1
+                                    except (TypeError, ValueError):
+                                        pass
+
                     medoid_rows = evidence_db.execute(
                         select(
                             MediaFile.id,
@@ -2627,6 +2670,7 @@ class ProcessingPipelineMixin:
                             tags_value = json.loads(row.tags or "[]") if isinstance(row.tags, str) else row.tags
                         except (TypeError, ValueError):
                             tags_value = []
+                        graph_context = graph_medoid_context.get(int(media_id), {})
                         medoids.append({
                             "file": ensure_str(row.name, max_length=90),
                             "description": compact_grouping_excerpt(row.description, 150),
@@ -2634,6 +2678,9 @@ class ProcessingPipelineMixin:
                             "tags": ensure_list_of_str(tags_value, max_items=5, max_length=40),
                             "ocr": compact_grouping_excerpt(row.ocr_text, 100),
                             "whisper": compact_grouping_excerpt(row.transcript, 100),
+                            "people": ensure_list_of_str(graph_context.get("people"), max_items=5, max_length=80),
+                            "events": ensure_list_of_str(graph_context.get("events"), max_items=3, max_length=80),
+                            "graph_topics": ensure_list_of_str(graph_context.get("topics"), max_items=8, max_length=60),
                         })
 
                     people_share = sum(1 for media_id in members if media_id in recognized_file_ids) / member_count
