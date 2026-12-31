@@ -455,11 +455,11 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["description"], "Человек стоит на городской улице.")
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
-        self.assertEqual(calls[0][2]["options"]["num_ctx"], 8192)
-        self.assertEqual(calls[0][2]["options"]["num_predict"], 1200)
+        self.assertEqual(calls[0][2]["options"]["num_ctx"], 4096)
+        self.assertEqual(calls[0][2]["options"]["num_predict"], 780)
         self.assertIn("Предыдущая генерация оборвалась", calls[1][0])
         self.assertEqual(calls[1][2]["thinking_override"], False)
-        self.assertEqual(calls[1][2]["options"]["num_predict"], 1200)
+        self.assertEqual(calls[1][2]["options"]["num_predict"], 700)
 
     async def test_invalid_json_triggers_exactly_one_compact_retry(self):
         service = object.__new__(OllamaService)
@@ -492,7 +492,7 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
-        self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1200)
+        self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 700)
 
 
 
@@ -614,8 +614,8 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["keep_alive"], -1)
-        self.assertEqual(payload["options"]["num_ctx"], 8192)
-        self.assertEqual(payload["options"]["num_predict"], 1200)
+        self.assertEqual(payload["options"]["num_ctx"], 4096)
+        self.assertEqual(payload["options"]["num_predict"], 800)
         self.assertEqual(payload["options"]["repeat_penalty"], 1.25)
         self.assertEqual(payload["options"]["repeat_last_n"], 128)
         self.assertFalse(payload["think"])
@@ -625,7 +625,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(chr(96) * 3, payload["options"]["stop"])
         self.assertEqual(client_factory.call_args.kwargs["timeout"].read, 120.0)
 
-    async def test_vision_think_mode_true_is_sent_to_ollama_and_system_prompt(self):
+    async def test_vision_think_mode_is_forced_off_and_russian_prompt_is_sent(self):
         lines = [
             json.dumps({"response": '{"description":"room","scene":"home"}'}),
         ]
@@ -650,10 +650,10 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn('"description":"room"', result)
         payload = fake_client.request[2]
-        self.assertIs(payload["think"], True)
-        self.assertEqual(payload["options"]["num_predict"], 1500)
-        self.assertIn("не более 2–3 коротких предложений", payload["system"])
-        self.assertNotIn("/no_think", payload["system"])
+        self.assertIs(payload["think"], False)
+        self.assertEqual(payload["options"]["num_predict"], 800)
+        self.assertIn("Отвечай СТРОГО на русском языке", payload["system"])
+        self.assertIn("/no_think", payload["system"])
         service._model_supports_thinking.assert_not_awaited()
 
     async def test_native_done_true_breaks_without_waiting_for_server_connection_close(self):
@@ -798,7 +798,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         payload = client.post.await_args.kwargs["json"]
         self.assertEqual(payload["keep_alive"], -1)
         self.assertEqual(payload["format"], "json")
-        self.assertEqual(payload["options"]["num_ctx"], 2048)
+        self.assertEqual(payload["options"]["num_ctx"], 4096)
         self.assertEqual(payload["options"]["num_predict"], 512)
         self.assertIn("\n\n\n", payload["options"]["stop"])
 
