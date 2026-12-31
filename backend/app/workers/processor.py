@@ -584,7 +584,7 @@ class Processor(ProcessingPipelineMixin):
                                 (stage8_pending["completed"] + stage8_pending["errors"])
                                 * 100 / max(1, stage8_pending["total"])
                             ),
-                            "stage_label": "Этап 8/8 · YuNet/SFace: обнаружение и векторизация лиц",
+                            "stage_label": "Этап 8/8 · YuNet + SFace + Vision: кластеризация и проверка лиц",
                             "catalog_id": stage8_pending["catalog_id"],
                             "face_pending": stage8_pending["pending"],
                             "face_processing": stage8_pending["processing"],
