@@ -18,7 +18,7 @@ class StreamAndVisionNormalizationTests(unittest.TestCase):
         self.assertEqual(_stream_fragment_text(" interior "), " interior ")
         self.assertEqual(_stream_fragment_text("with white walls"), "with white walls")
         self.assertEqual(_stream_fragment_text(None), "")
-        self.assertEqual(_stream_fragment_text("a\\x00b"), "ab")
+        self.assertEqual(_stream_fragment_text("a" + chr(0) + "b"), "ab")
 
     def test_nested_vision_description_and_arrays_are_normalized_to_flat_fields(self):
         normalized = normalize_llm_payload({
