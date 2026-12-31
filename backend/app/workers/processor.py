@@ -887,7 +887,7 @@ class Processor(ProcessingPipelineMixin):
                         "stage": "stage_barrier_wait",
                         "stage_index": int(stage_barrier["stage_index"]),
                         "stage_total": 9,
-                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/8",
+                        "stage_label": f"Ожидание завершения этапа {stage_barrier['stage_index']}/9",
                         "catalog_id": active_catalog_id,
                     }
                     await asyncio.sleep(1.0)
@@ -896,7 +896,7 @@ class Processor(ProcessingPipelineMixin):
                     stage_log_signature = (active_catalog_id, stage_target)
                     if stage_log_signature != self._last_logged_catalog_stage:
                         logger.info(
-                            "Каталог %s: начат этап %s/8",
+                            "Каталог %s: начат этап %s/9",
                             active_catalog_id if active_catalog_id is not None else "без выбранного каталога",
                             stage_target,
                         )
@@ -962,7 +962,7 @@ class Processor(ProcessingPipelineMixin):
                             "stage_total": 9,
                             "progress": 0,
                             "resources": resource_state,
-                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/8",
+                            "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/9",
                             "catalog_id": active_catalog_id,
                         }
                         await asyncio.sleep(wait_seconds)
@@ -1011,7 +1011,7 @@ class Processor(ProcessingPipelineMixin):
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
                 self._notification_run_had_work = True
-                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/8"}
+                self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/9"}
                 self.ai.trace(
                     "-> Следующий файл выбран из очереди",
                     media_id=file_id,
@@ -1065,9 +1065,9 @@ class Processor(ProcessingPipelineMixin):
                             "stage_total": 9,
                             "progress": 0,
                             "stage_label": (
-                                f"Этап {next_index}/8 · ожидание завершения текущих файлов"
+                                f"Этап {next_index}/9 · ожидание завершения текущих файлов"
                                 if waiting_for_active else
-                                f"Этап {next_index}/8 · ожидание следующего файла"
+                                f"Этап {next_index}/9 · ожидание следующего файла"
                             ),
                             "catalog_id": queued_catalog_id,
                         }
@@ -1255,7 +1255,7 @@ class Processor(ProcessingPipelineMixin):
                             "stage_total": 9,
                             "progress": 0,
                             "stage_label": (
-                                f"Этап {stage_index}/8: файл помечен ошибочным · продолжаю остальные файлы "
+                                f"Этап {stage_index}/9: файл помечен ошибочным · продолжаю остальные файлы "
                                 f"(попытка {attempt_number}/3)"
                             ),
                             "job_id": job_id,
@@ -1268,7 +1268,7 @@ class Processor(ProcessingPipelineMixin):
                             "retry_after_seconds": retry_delay,
                         }
                         logger.error(
-                            "Файл %s завершил неудачную попытку %s/3 на этапе %s/8; основной проход продолжится. "
+                            "Файл %s завершил неудачную попытку %s/3 на этапе %s/9; основной проход продолжится. "
                             "Полная ошибка и traceback сохранены в БД: %s",
                             Path(queued_path).name or file_id,
                             attempt_number,
