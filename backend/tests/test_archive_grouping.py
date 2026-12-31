@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
+from pathlib import Path
 
 from app.services.archive_grouping import (
     archive_grouping_growth_threshold,
@@ -86,6 +87,54 @@ class ArchiveGroupingRevisionTests(unittest.TestCase):
         )
         self.assertEqual(hits, 0)
         self.assertFalse(supported)
+
+class ArchiveGroupingArchitectureTests(unittest.TestCase):
+    def test_stage_five_file_processor_has_no_archive_llm_dispatch(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "workers"
+            / "processing_pipeline.py"
+        ).read_text(encoding="utf-8")
+        process_start = source.index("    async def process(")
+        next_method = source.index("    def _apply_folder_group_membership", process_start)
+        per_file_pipeline = source[process_start:next_method]
+        self.assertNotIn("_create_ai_groups(", per_file_pipeline)
+        self.assertIn("_apply_rule_groups(db,media,all_text,tags)", per_file_pipeline)
+        self.assertIn("_apply_folder_group_membership(db, media)", per_file_pipeline)
+
+    def test_batch_generator_reads_ocr_and_transcript(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "workers"
+            / "processing_pipeline.py"
+        ).read_text(encoding="utf-8")
+        start = source.index("    async def _create_ai_groups(")
+        end = source.index("    def _apply_rule_groups", start)
+        batch = source[start:end]
+        self.assertIn("MediaFile.ocr_text", batch)
+        self.assertIn("MediaFile.transcript", batch)
+        self.assertIn("MediaFile.ocr_text,", batch)
+        self.assertIn("MediaFile.transcript,", batch)
+
+    def test_batch_generator_persists_signature_before_model_call(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "workers"
+            / "processing_pipeline.py"
+        ).read_text(encoding="utf-8")
+        start = source.index("    async def _create_ai_groups(")
+        end = source.index("    def _apply_rule_groups", start)
+        batch = source[start:end]
+        self.assertLess(
+            batch.index("state.last_signature = signature"),
+            batch.index("raw = await self.ai.generate("),
+        )
+        self.assertIn('"num_predict": 1200', batch)
+        self.assertIn("thinking_override=False", batch)
+        self.assertIn("keep_alive=-1", batch)
 
 
 if __name__ == "__main__":
