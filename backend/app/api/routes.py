@@ -3657,6 +3657,7 @@ def processing_stage_summary(
     eta_now = datetime.utcnow()
     eta_required = 0
     eta_predicted = 0
+    eta_measured_files = 0
     eta_missing = 0
     eta_blocked_file_ids: set[int] = set()
     eta_core_seconds = 0.0
@@ -3736,6 +3737,7 @@ def processing_stage_summary(
         stage_eta_seconds = 0.0
         stage_eta_samples = 0
         stage_eta_estimated = 0
+        stage_eta_measured_files = 0
         stage_eta_missing = 0
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
@@ -3766,10 +3768,14 @@ def processing_stage_summary(
                 # small positive tail instead of displaying a false zero-minute ETA.
                 seconds = max(seconds, elapsed * 1.15) - elapsed
             stage_eta_seconds += max(0.0, seconds)
-            stage_eta_samples += int(prediction.get("sample_count") or 0)
+            prediction_samples = int(prediction.get("sample_count") or 0)
+            stage_eta_samples += prediction_samples
+            if prediction_samples > 0:
+                stage_eta_measured_files += 1
             stage_eta_estimated += 1
         eta_required += len(eta_media)
         eta_predicted += stage_eta_estimated
+        eta_measured_files += stage_eta_measured_files
         eta_missing += stage_eta_missing
         if stage_eta_missing:
             eta_core_complete = False
@@ -3778,8 +3784,10 @@ def processing_stage_summary(
             "seconds": round(stage_eta_seconds, 1),
             "sample_count": stage_eta_samples,
             "estimated_files": stage_eta_estimated,
+            "measured_files": stage_eta_measured_files,
+            "mathematical_fallback_files": max(0, stage_eta_estimated - stage_eta_measured_files),
             "missing_files": stage_eta_missing,
-            "coverage_percent": round(stage_eta_estimated * 100 / len(eta_media)) if eta_media else 100,
+            "coverage_percent": round(stage_eta_measured_files * 100 / len(eta_media)) if eta_media else 100,
             "complete": stage_eta_missing == 0,
         }
         processed = counts["completed"] + counts["skipped"]
@@ -4117,6 +4125,7 @@ def processing_stage_summary(
     eta_face_seconds = 0.0
     eta_face_samples = 0
     eta_face_estimated = 0
+    eta_face_measured_files = 0
     eta_face_missing = 0
     for face_media in eta_face_media:
         prediction = predict_stage_seconds(face_media, 8)
@@ -4124,10 +4133,14 @@ def processing_stage_summary(
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
             seconds = max(seconds, active_face_stage_elapsed * 1.15) - active_face_stage_elapsed
         eta_face_seconds += max(0.0, seconds)
-        eta_face_samples += int(prediction.get("sample_count") or 0)
+        prediction_samples = int(prediction.get("sample_count") or 0)
+        eta_face_samples += prediction_samples
+        if prediction_samples > 0:
+            eta_face_measured_files += 1
         eta_face_estimated += 1
     eta_required += len(eta_face_media)
     eta_predicted += eta_face_estimated
+    eta_measured_files += eta_face_measured_files
     eta_missing += eta_face_missing
     eta_face_complete = eta_face_missing == 0
     eta_blocked_file_ids.update(int(value) for value in face_error_file_ids)
@@ -4140,8 +4153,10 @@ def processing_stage_summary(
         "seconds": round(eta_face_seconds, 1),
         "sample_count": eta_face_samples,
         "estimated_files": eta_face_estimated,
+        "measured_files": eta_face_measured_files,
+        "mathematical_fallback_files": max(0, eta_face_estimated - eta_face_measured_files),
         "missing_files": eta_face_missing,
-        "coverage_percent": round(eta_face_estimated * 100 / len(eta_face_media)) if eta_face_media else 100,
+        "coverage_percent": round(eta_face_measured_files * 100 / len(eta_face_media)) if eta_face_media else 100,
         "complete": eta_face_complete,
     }
     eta_core_value = round(eta_core_seconds, 1) if eta_core_complete else None
@@ -4154,7 +4169,7 @@ def processing_stage_summary(
         round(max(eta_core_seconds, eta_face_seconds), 1)
         if eta_core_complete and eta_face_complete else None
     )
-    eta_coverage = round(eta_predicted * 100 / eta_required) if eta_required else 100
+    eta_coverage = round(eta_measured_files * 100 / eta_required) if eta_required else 100
 
     # Predict the currently running file through all remaining stages using
     # that file's own media/size/duration bucket rather than a catalog-wide mean.
@@ -4296,6 +4311,8 @@ def processing_stage_summary(
             "face_worker_seconds": eta_face_value if eta_enabled else None,
             "coverage_percent": eta_coverage if eta_enabled else 0,
             "estimated_files": eta_predicted if eta_enabled else 0,
+            "measured_files": eta_measured_files if eta_enabled else 0,
+            "mathematical_fallback_files": fallback_eta_count,
             "required_estimates": eta_required if eta_enabled else 0,
             "missing_predictions": eta_missing if eta_enabled else 0,
             "current_file_id": current_file_eta_id,
