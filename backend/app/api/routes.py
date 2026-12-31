@@ -3846,8 +3846,8 @@ def _processing_stage_summary_impl(
                 })
 
     for index, label in _PROCESSING_STAGES:
-        # Stage 8 has its own FaceScanJob + face-region journal below.
-        if index == 8:
+        # Stage 8 and stage 9 have independent durable workers/state projections below.
+        if index in {8, 9}:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
@@ -4545,7 +4545,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 })
 
     for index, label in _PROCESSING_STAGES:
-        if index == 8:
+        if index in {8, 9}:
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
