@@ -743,7 +743,14 @@ def manager_health_snapshot(state_file: Path) -> dict:
     updated_epoch = _parse_utc_timestamp(state.get("updated_at"))
     state_age = max(0.0, time.time() - updated_epoch) if updated_epoch else float("inf")
     state_fresh = state_age <= 12.0
-    manager_alive = manager_pid > 0 and manager_pid == pid_file_value and process_alive(manager_pid)
+    project_root = state_file.resolve().parent.parent.parent
+    manager_identity = _is_graphsieve_process(manager_pid, "service.py", project_root)
+    manager_alive = (
+        manager_pid > 0
+        and manager_pid == pid_file_value
+        and process_alive(manager_pid)
+        and manager_identity
+    )
 
     try:
         api_port = int(state.get("api_port") or 8000)
@@ -756,8 +763,8 @@ def manager_health_snapshot(state_file: Path) -> dict:
     ready = bool(state.get("running")) and manager_alive and state_fresh and api_ok and frontend_ok
     detail = (
         f"manager_pid={manager_pid} manager_alive={manager_alive} manager.pid={pid_file_value} "
-        f"state_age={state_age:.1f}s api={'OK' if api_ok else 'DOWN'} "
-        f"frontend={'OK' if frontend_ok else 'DOWN'}"
+        f"state_age={state_age:.1f}s manager_identity={manager_identity} "
+        f"api={'OK' if api_ok else 'DOWN'} frontend={'OK' if frontend_ok else 'DOWN'}"
     )
     snapshot.update({
         "ready": ready,
