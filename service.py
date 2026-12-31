@@ -747,6 +747,7 @@ def serve() -> int:
                             server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
                             attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
                         )
+                        (SERVICE_DIR / "update-transaction.json").unlink(missing_ok=True)
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
                             "installed_version": project_version(ROOT), "previous_version": previous_version,
@@ -795,6 +796,7 @@ def serve() -> int:
                             server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
                             attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
                         )
+                        (SERVICE_DIR / "update-transaction.json").unlink(missing_ok=True)
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
                             "installed_version": project_version(ROOT), "previous_version": previous_version,
@@ -1017,6 +1019,7 @@ def serve() -> int:
                             server_version=str(update_snapshot.get("server_version") or update_version or "unknown"),
                             attempt_id=update_attempt_id, status="rolled_back", log=manager_log,
                         )
+                        (SERVICE_DIR / "update-transaction.json").unlink(missing_ok=True)
                         write_json(SERVICE_DIR / "update-result.json", {
                             "status": "rolled_back", "version": update_version or "unknown",
                             "installed_version": project_version(ROOT), "previous_version": previous_version,
