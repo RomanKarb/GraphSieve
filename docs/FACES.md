@@ -70,7 +70,7 @@ The worker globally re-clusters every valid vector for the current model version
 
 ## User-confirmed anchors and VLM
 
-Renaming a profile sets `manual_name=true`; confirming a face sets `is_verified=true`. These profiles/regions are immutable clustering anchors: a global rebuild does not move or rename them. New observations can join an anchor only above the conservative similarity threshold with a clear best-match margin. Verified embeddings retain the existing 2.5× centroid weight. Moving or merging faces remains an explicit user action.
+Renaming a profile sets `manual_name=true`; confirming a face sets `is_verified=true`. These profiles/regions are immutable clustering anchors: a global rebuild does not move or rename them. New observations can join an anchor only above the conservative similarity threshold with a clear best-match margin. Persisted identity centroids are the L2-normalized arithmetic mean of core-quality embeddings (plus explicitly user-verified anchors); soft-assigned observations never reshape the identity reference. Moving or merging faces remains an explicit user action.
 
 For ambiguous candidates, the existing local Ollama/VLM review runs after vectorization and clustering when a local Vision model is configured. It reviews selected high-quality crops and borderline profile pairs; a VLM timeout/error never destroys the deterministic embedding result. User-confirmed profiles are excluded from automatic VLM merge actions.
 
