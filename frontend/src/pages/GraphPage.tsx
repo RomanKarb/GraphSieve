@@ -55,6 +55,8 @@ const LAYERS = [
   { key: 'similar', label: 'Похожие', icon: Share2 },
 ] as const;
 
+const ForceGraphCanvas: any = ForceGraph2D;
+
 const COLORS: Record<string, string> = {
   media: '#8fa8d8',
   group: '#b18cff',
@@ -118,6 +120,7 @@ function createCollisionForce() {
 
 export function Graph({ askConfirm }: any) {
   const fgRef = useRef<any>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
   const savedPositions = useRef<Map<string, { x: number; y: number }>>(new Map());
   const requestSequence = useRef(0);
@@ -136,6 +139,7 @@ export function Graph({ askConfirm }: any) {
   const [hovered, setHovered] = useState<GraphNode | null>(null);
   const [selected, setSelected] = useState<GraphNode | null>(null);
   const [canvasHeight, setCanvasHeight] = useState(() => Math.max(510, Math.round(window.innerHeight * 0.68)));
+  const [canvasWidth, setCanvasWidth] = useState(1000);
   const [buildStatus, setBuildStatus] = useState<any>({ status: 'idle', active: false, processed: 0, total: 0 });
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -225,6 +229,17 @@ export function Graph({ askConfirm }: any) {
     const resize = () => setCanvasHeight(Math.max(460, Math.round(window.innerHeight * 0.68)));
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
+  }, []);
+
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const width = Math.floor(entries[0]?.contentRect.width || 0);
+      if (width > 0) setCanvasWidth(width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
@@ -535,10 +550,10 @@ export function Graph({ askConfirm }: any) {
         </div>
         <div className="kg-canvas" style={{ height: canvasHeight }}>
           {network.nodes.length > 0 && (
-            <ForceGraph2D
+            <ForceGraphCanvas
               ref={fgRef}
               graphData={graphData}
-              width={undefined}
+              width={canvasWidth}
               height={canvasHeight}
               backgroundColor="#080d17"
               nodeId="id"
@@ -559,9 +574,9 @@ export function Graph({ askConfirm }: any) {
               d3VelocityDecay={0.32}
               enableNodeDrag
               enableZoomInteraction
-              onNodeHover={(node: GraphNode | null) => setHovered(node || null)}
-              onNodeClick={(node: GraphNode) => setSelected(node)}
-              onNodeDragEnd={onNodeDragEnd}
+              onNodeHover={(node: any) => setHovered(node || null)}
+              onNodeClick={(node: any) => setSelected(node)}
+              onNodeDragEnd={(node: any) => onNodeDragEnd(node)}
               onEngineStop={() => undefined}
             />
           )}
