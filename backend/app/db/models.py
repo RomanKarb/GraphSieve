@@ -400,6 +400,21 @@ class UnlockAttempt(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class ArchiveGroupingState(Base):
+    """Durable at-most-once generation state for one archive/catalog revision."""
+    __tablename__ = "archive_grouping_states"
+    scope_key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    catalog_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    last_signature: Mapped[str] = mapped_column(String(64), default="")
+    last_media_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="idle", index=True)
+    force_requested: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class KnowledgeGraphBuildState(Base):
     """Durable progress for AI graph construction; one singleton row per library."""
     __tablename__ = "knowledge_graph_build_state"
