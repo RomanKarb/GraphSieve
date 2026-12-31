@@ -113,6 +113,48 @@ class LastKnownGoodTests(unittest.TestCase):
             self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
             self.assertTrue(Path(snapshot["python_freeze_file"]).is_file())
 
+    def test_failed_directory_swap_preserves_previous_stable_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            service = root / ".runtime" / "service"
+            service.mkdir(parents=True)
+            first = self._snapshot(root, "0.14.26", "stable-swap")
+            promote_last_good_snapshot(
+                first, root, service,
+                previous_version="0.14.26", installed_version="0.14.27",
+                attempted_version="0.14.27", server_version="0.14.27",
+                attempt_id="attempt-stable-swap",
+            )
+            stable = root / ".runtime" / "updates" / "last-known-good"
+            previous = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
+
+            second = self._snapshot(root, "0.14.27", "failed-swap")
+            real_replace = Path.replace
+
+            def fail_only_staging_swap(path, target):
+                target_path = Path(target)
+                if (path.name.startswith(".last-known-good-")
+                        and path.suffix == ".tmp"
+                        and target_path.name == "last-known-good"):
+                    raise PermissionError("simulated Windows directory rename lock")
+                return real_replace(path, target)
+
+            with mock.patch.object(Path, "replace", new=fail_only_staging_swap):
+                with self.assertRaises(PermissionError):
+                    promote_last_good_snapshot(
+                        second, root, service,
+                        previous_version="0.14.27", installed_version="0.14.28",
+                        attempted_version="0.14.28", server_version="0.14.28",
+                        attempt_id="attempt-failed-swap",
+                    )
+
+            self.assertTrue(stable.is_dir())
+            current = json.loads((stable / "recovery.json").read_text(encoding="utf-8"))
+            self.assertEqual(current["attempt_id"], previous["attempt_id"])
+            snapshot, recovery = load_last_good_snapshot(root)
+            self.assertEqual(recovery["installed_version"], "0.14.27")
+            self.assertTrue(Path(snapshot["backup_dir"]).samefile(stable))
+
     def test_failed_state_commit_keeps_previous_backup_and_source_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
