@@ -315,7 +315,20 @@ async def startup():
     config_path = DATA_DIR / 'model_config.json'
     if config_path.exists():
         try:
-            for key, value in json.loads(config_path.read_text(encoding='utf-8')).items():
+            stored_config = json.loads(config_path.read_text(encoding='utf-8'))
+            # Migrate only the old built-in SigLIP identifiers. User-supplied custom
+            # model IDs remain untouched.
+            legacy_siglip_ids = {
+                "google/siglip-base-patch16-256",
+                "google/siglip-base-patch16-256-multilingual",
+            }
+            if stored_config.get("siglip_model") in legacy_siglip_ids:
+                stored_config["siglip_model"] = "google/siglip2-base-patch16-256"
+                config_path.write_text(
+                    json.dumps(stored_config, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            for key, value in stored_config.items():
                 if hasattr(settings, key):
                     setattr(settings, key, value)
         except Exception as exc:
