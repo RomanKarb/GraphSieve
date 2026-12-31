@@ -58,14 +58,25 @@ class Processor(ProcessingPipelineMixin):
                 select(MediaFile.id)
                 .join(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
                 .join(Job, Job.id == latest_jobs.c.job_id)
-                .join(ProcessingStageRecord, ProcessingStageRecord.job_id == Job.id)
+                .outerjoin(
+                    ProcessingStageRecord,
+                    (ProcessingStageRecord.job_id == Job.id)
+                    & (ProcessingStageRecord.stage_index == 7),
+                )
                 .where(
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                     MediaFile.media_type.in_(("image", "video")),
                     Job.status == "completed",
-                    ProcessingStageRecord.stage_index == 7,
-                    ProcessingStageRecord.status.in_(("completed", "skipped")),
+                    or_(
+                        ProcessingStageRecord.status.in_(("completed", "skipped")),
+                        # Backfill media completed by older seven-stage releases.
+                        and_(
+                            ProcessingStageRecord.id.is_(None),
+                            MediaFile.status == "completed",
+                            MediaFile.analysis_fingerprint != "",
+                        ),
+                    ),
                 )
             )
             scope_filter = catalog_path_filter(db, catalog_id)
@@ -88,6 +99,28 @@ class Processor(ProcessingPipelineMixin):
                         media.stage = "completed"
                         media.error = ""
                         changed += 1
+            db.commit()
+        return changed
+
+    @staticmethod
+    def _mark_face_stage_failed(file_ids, error_by_file=None) -> int:
+        """Isolate terminal stage-8 errors to their own media rows; never block sibling files."""
+        ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+        details = error_by_file if isinstance(error_by_file, dict) else {}
+        changed = 0
+        with SessionLocal() as db:
+            for offset in range(0, len(ids), 500):
+                rows = db.scalars(
+                    select(MediaFile).where(MediaFile.id.in_(ids[offset:offset + 500]))
+                ).all()
+                for media in rows:
+                    message = str(details.get(int(media.id)) or "Не удалось завершить обнаружение/векторизацию лиц.")[:2000]
+                    media.status = "error"
+                    media.stage = "face_detection"
+                    media.progress = 88
+                    media.error = message
+                    media.analysis_error = message
+                    changed += 1
             db.commit()
         return changed
 
@@ -400,9 +433,9 @@ class Processor(ProcessingPipelineMixin):
 
                 # Stage 8 starts only after the stage-1..7 catalog barrier has
                 # fully drained. Queue only files with a persisted successful graph record.
+                stage8_errors_total = 0
                 if stage_barrier is None and settings.enable_face_detection:
                     stage8_pending = None
-                    stage8_blocked = None
                     for grouping_scope in grouping_scopes:
                         face_file_ids = self._completed_stage7_media_ids(grouping_scope)
                         if not face_file_ids:
@@ -411,6 +444,17 @@ class Processor(ProcessingPipelineMixin):
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
                         face_worker.wake()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        error_ids = [
+                            int(value) for value in face_progress.get("error_file_ids", [])
+                            if str(value).isdigit()
+                        ]
+                        if error_ids:
+                            self._mark_face_stage_failed(
+                                error_ids,
+                                face_progress.get("error_details", {}),
+                            )
+                            stage8_errors_total += len(error_ids)
+
                         if face_progress["pending"] or face_progress["processing"]:
                             stage8_pending = {
                                 "catalog_id": grouping_scope,
@@ -419,16 +463,12 @@ class Processor(ProcessingPipelineMixin):
                                 "processing": face_progress["processing"],
                                 "completed": face_progress["completed"],
                                 "detected": face_progress["detected"],
-                            }
-                            break
-                        if face_progress["errors"]:
-                            stage8_blocked = {
-                                "catalog_id": grouping_scope,
-                                "total": face_progress["total"],
                                 "errors": face_progress["errors"],
                             }
                             break
-                        self._mark_face_stage_completed(face_file_ids)
+
+                        successful_ids = sorted(set(face_file_ids) - set(error_ids))
+                        self._mark_face_stage_completed(successful_ids)
 
                     if stage8_pending:
                         self.current = {
@@ -436,30 +476,15 @@ class Processor(ProcessingPipelineMixin):
                             "stage_index": 8,
                             "stage_total": 8,
                             "progress": round(
-                                stage8_pending["completed"] * 100 / max(1, stage8_pending["total"])
+                                (stage8_pending["completed"] + stage8_pending["errors"])
+                                * 100 / max(1, stage8_pending["total"])
                             ),
                             "stage_label": "Этап 8/8 · YuNet/SFace: обнаружение и векторизация лиц",
                             "catalog_id": stage8_pending["catalog_id"],
                             "face_pending": stage8_pending["pending"],
                             "face_processing": stage8_pending["processing"],
                             "face_detected": stage8_pending["detected"],
-                        }
-                        await asyncio.sleep(1.0)
-                        continue
-
-                    if stage8_blocked:
-                        self.current = {
-                            "stage": "stage_8_blocked",
-                            "stage_index": 8,
-                            "stage_total": 8,
-                            "progress": 0,
-                            "stage_label": "Этап 8/8 остановлен: ошибки YuNet/SFace",
-                            "catalog_id": stage8_blocked["catalog_id"],
-                            "face_errors": stage8_blocked["errors"],
-                            "error": (
-                                f"Этап 8/8: {stage8_blocked['errors']} файлов/областей не прошли "
-                                "распознавание лиц. Исправь причину и повтори этап 8."
-                            ),
+                            "face_errors": stage8_pending["errors"],
                         }
                         await asyncio.sleep(1.0)
                         continue
@@ -554,8 +579,14 @@ class Processor(ProcessingPipelineMixin):
                         "stage_index": 8,
                         "stage_total": 8,
                         "progress": 100,
-                        "stage_label": "Обработка каталога завершена · 8/8",
+                        "stage_label": (
+                            f"Обработка каталога завершена · 8/8 · ошибок этапа 8: {stage8_errors_total}"
+                            if stage8_errors_total else
+                            "Обработка каталога завершена · 8/8"
+                        ),
                         "catalog_id": active_catalog_id,
+                        "face_errors": stage8_errors_total,
+                        "partial": bool(stage8_errors_total),
                     }
 
                 # Terminal errors belong to individual files, not the catalog gate.
