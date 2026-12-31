@@ -82,12 +82,26 @@ def _sync_group_index(group_id:int, name:str) -> None:
         logger.warning("Group graph/index synchronization failed for group %s: %s",group_id,exc)
 
 
+def _assert_face_stage_mutable():
+    """Reject all profile/region mutations while the unified stage-eight job is active."""
+    state = face_worker.status()
+    if state.get("stage8_active") or state.get("stage8_state") == "processing":
+        raise HTTPException(
+            409,
+            "Полный ИИ-анализ и группировка лиц выполняются. Изменение профилей временно заблокировано.",
+        )
+
+
 def _face_mutation_guard(endpoint):
-    """Serialize user corrections against the background SFace clustering batch."""
+    """Serialize face corrections and reject them while stage 8 owns the face database."""
     from functools import wraps
     @wraps(endpoint)
     def guarded(*args, **kwargs):
+        _assert_face_stage_mutable()
         with _persist_lock, face_worker._mutation_lock:
+            # Recheck after acquiring the same locks used by FaceWorker. This closes
+            # the race where stage 8 starts while an HTTP request is waiting.
+            _assert_face_stage_mutable()
             return endpoint(*args, **kwargs)
     return guarded
 from app.api.map_routes import map_router
@@ -4841,6 +4855,7 @@ def ignore_face_regions(payload:dict,actor:User=Depends(require_admin),db:Sessio
 
 
 @router.post('/faces/re-evaluate')
+@_face_mutation_guard
 def reevaluate_faces(actor:User=Depends(require_admin)):
     try:
         moved=face_worker.recompute_and_reevaluate()
