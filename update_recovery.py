@@ -115,6 +115,8 @@ def promote_last_good_snapshot(
         stored_file = (source / "files" / relative_path).resolve()
         if not _inside(stored_file, source / "files") or not stored_file.is_file():
             raise FileNotFoundError(f"В резервной копии отсутствует файл: {relative}")
+    if snapshot.get("dist_existed") is True and not snapshot.get("dist_backed_up"):
+        raise FileNotFoundError("До обновления существовал frontend/dist, но его резервная копия не отмечена.")
     if snapshot.get("dist_backed_up") and not (source / "frontend-dist" / "index.html").is_file():
         raise FileNotFoundError("В резервной копии отсутствует production-сборка frontend/dist.")
     if snapshot.get("python_dependencies_touched"):
@@ -306,6 +308,8 @@ def load_last_good_snapshot(root: Path) -> tuple[dict, dict]:
                 stored_file = (candidate / "files" / relative_path).resolve()
                 if not _inside(stored_file, candidate / "files") or not stored_file.is_file():
                     raise FileNotFoundError(f"missing backup file: {relative}")
+            if snapshot.get("dist_existed") is True and not snapshot.get("dist_backed_up"):
+                raise FileNotFoundError("pre-update frontend/dist existed but was not backed up")
             if snapshot.get("dist_backed_up") and not (candidate / "frontend-dist" / "index.html").is_file():
                 raise FileNotFoundError("missing frontend/dist/index.html")
             if snapshot.get("python_dependencies_touched"):
