@@ -443,6 +443,30 @@ class UpdateTimingAndRepairTests(unittest.TestCase):
             self.assertEqual(len(list(service_dir.glob("rollback-repair.recovered-*.json"))), 1)
             self.assertTrue(backup.is_dir())
 
+
+    def test_manual_repair_refuses_to_touch_files_while_backend_is_orphaned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "GraphSieve"
+            service_dir = root / ".runtime" / "service"
+            backup = root / ".runtime" / "updates" / "rollback-test"
+            service_dir.mkdir(parents=True)
+            backup.mkdir(parents=True)
+            (service_dir / "state.json").write_text(json.dumps({
+                "running": False, "backend_pid": os.getpid(), "frontend_pid": 0,
+            }), encoding="utf-8")
+            (service_dir / "update-handoff.json").write_text(json.dumps({
+                "version": "0.14.26",
+                "old_manager_pid": 0,
+                "snapshot": {"backup_dir": str(backup)},
+            }), encoding="utf-8")
+
+            with mock.patch.object(update_handoff, "restore_snapshot") as restore:
+                with self.assertRaises(RuntimeError):
+                    update_handoff.repair_rollback_snapshot(root, service_dir, StringIO())
+            restore.assert_not_called()
+            self.assertTrue((service_dir / "update-handoff.json").exists())
+
+
     def test_manual_repair_refuses_to_touch_files_while_manager_is_alive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "GraphSieve"
