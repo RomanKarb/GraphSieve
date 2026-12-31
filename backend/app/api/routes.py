@@ -6779,6 +6779,7 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
     profiles=db.scalars(select(FaceProfile).order_by(FaceProfile.id)).all()
     grouped={}
     session_id=_current_session(request)
+    face_thumb_root=resolve_data_path(settings.data_dir).resolve()
     stmt=select(FaceRegion,MediaFile).join(MediaFile,MediaFile.id==FaceRegion.file_id).where(
         FaceRegion.status=="clustered",
         FaceRegion.profile_id.is_not(None),
@@ -6792,6 +6793,7 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         item=grouped.setdefault(profile_id,{
             "face_count":0,"media_ids":set(),"photo_ids":set(),"video_ids":set(),
             "avatar":None,"avatar_rank":-1.0,
+            "avatar_url":None,"avatar_fallback_rank":-1.0,
         })
         item["face_count"]+=1
         item["media_ids"].add(media.id)
@@ -6800,9 +6802,23 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         area=max(1,int(region.width or 0)*int(region.height or 0))
         sharpness=float(getattr(region,"sharpness",0.0) or 0.0)
         rank=float(region.score or 0)*0.55+min(area,2000000)/2000000*0.20+min(sharpness,1000.0)/1000.0*0.25
-        if rank>item["avatar_rank"]:
+        thumbnail_valid=False
+        if region.thumbnail_path:
+            try:
+                thumbnail_path=(face_thumb_root/Path(region.thumbnail_path)).resolve()
+                thumbnail_path.relative_to(face_thumb_root)
+                thumbnail_valid=thumbnail_path.is_file() and thumbnail_path.stat().st_size>128
+            except (OSError,ValueError):
+                thumbnail_valid=False
+        if thumbnail_valid and rank>item["avatar_rank"]:
             item["avatar_rank"]=rank
             item["avatar"]=region.id
+            item["avatar_url"]=None
+        elif not item["avatar"] and rank>item["avatar_fallback_rank"]:
+            # Older databases may reference a deleted/empty crop. Never render a
+            # broken <img>; show the original media preview until it is rebuilt.
+            item["avatar_fallback_rank"]=rank
+            item["avatar_url"]=f"/api/media/{media.id}/preview"
 
     people=[]
     singles=[]
@@ -6819,7 +6835,10 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
             "media_count":len(counts["media_ids"]),
             "photo_count":len(counts["photo_ids"]),
             "video_count":len(counts["video_ids"]),
-            "thumbnail_url":f"/api/faces/regions/{counts['avatar']}/thumbnail" if counts["avatar"] else None,
+            "thumbnail_url":(
+                f"/api/faces/regions/{counts['avatar']}/thumbnail"
+                if counts["avatar"] else counts["avatar_url"]
+            ),
         }
         (singles if card["is_single"] else people).append(card)
 
@@ -6877,6 +6896,17 @@ def face_profile_regions(
         if media_adult_state(db,media,actor,session_id)!="safe":
             continue
         media_payload=media_dict(media)
+        face_thumbnail_url=None
+        if region.thumbnail_path:
+            try:
+                face_thumbnail_path=(resolve_data_path(settings.data_dir).resolve()/Path(region.thumbnail_path)).resolve()
+                face_thumbnail_path.relative_to(resolve_data_path(settings.data_dir).resolve())
+                if face_thumbnail_path.is_file() and face_thumbnail_path.stat().st_size>128:
+                    face_thumbnail_url=f"/api/faces/regions/{region.id}/thumbnail"
+            except (OSError,ValueError):
+                face_thumbnail_url=None
+        if not face_thumbnail_url:
+            face_thumbnail_url=media_payload.get("thumbnail_url") or f"/api/media/{media.id}/preview"
         items.append({
             "id":region.id,
             "file_id":media.id,
@@ -6887,7 +6917,7 @@ def face_profile_regions(
             "x":region.x,"y":region.y,"width":region.width,"height":region.height,
             "score":region.score,
             "is_verified":bool(region.is_verified),
-            "thumbnail_url":f"/api/faces/regions/{region.id}/thumbnail",
+            "thumbnail_url":face_thumbnail_url,
             "media_thumbnail_url":media_payload.get("thumbnail_url"),
             "content_url":media_payload.get("content_url"),
             "media":media_payload if view=="media" else None,
