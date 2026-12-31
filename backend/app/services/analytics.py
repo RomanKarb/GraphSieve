@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Opt-in local processing analytics. Stores aggregated timing buckets only."""
+"""Default-on local processing analytics. Stores aggregated timing buckets only."""
 from __future__ import annotations
 
 import hashlib
@@ -98,6 +98,50 @@ def _hardware_snapshot() -> dict[str, Any]:
 def _hardware_key(profile: dict[str, Any]) -> str:
     canonical = json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+
+
+def _move_local_buckets_to_hardware(db, hardware_key: str) -> None:
+    """Preserve samples collected before the hardware profile was first captured."""
+    target_key = str(hardware_key or "local")
+    if target_key == "local":
+        return
+    local_rows = db.scalars(
+        select(ProcessingAnalyticsBucket).where(
+            ProcessingAnalyticsBucket.hardware_key == "local"
+        )
+    ).all()
+    for row in local_rows:
+        existing = db.scalar(
+            select(ProcessingAnalyticsBucket).where(
+                ProcessingAnalyticsBucket.operation == row.operation,
+                ProcessingAnalyticsBucket.media_type == row.media_type,
+                ProcessingAnalyticsBucket.size_bucket == row.size_bucket,
+                ProcessingAnalyticsBucket.duration_bucket == row.duration_bucket,
+                ProcessingAnalyticsBucket.hardware_key == target_key,
+                ProcessingAnalyticsBucket.id != row.id,
+            ).limit(1)
+        )
+        if existing is None:
+            row.hardware_key = target_key
+            continue
+        existing.sample_count = int(existing.sample_count or 0) + int(row.sample_count or 0)
+        existing.total_seconds = float(existing.total_seconds or 0) + float(row.total_seconds or 0)
+        existing.min_seconds = min(
+            value for value in (float(existing.min_seconds or 0), float(row.min_seconds or 0)) if value > 0
+        ) if (existing.min_seconds or row.min_seconds) else 0.0
+        existing.max_seconds = max(float(existing.max_seconds or 0), float(row.max_seconds or 0))
+        existing.updated_at = datetime.utcnow()
+        db.delete(row)
+
+
+def _refresh_hardware_profile(db, row: AnalyticsSettings) -> None:
+    profile = _hardware_snapshot()
+    hardware_key = _hardware_key(profile)
+    if str(row.hardware_key or "local") == "local" and hardware_key != "local":
+        _move_local_buckets_to_hardware(db, hardware_key)
+    row.hardware_profile = json.dumps(profile, ensure_ascii=False)
+    row.hardware_key = hardware_key
+    row.hardware_updated_at = datetime.utcnow()
 
 
 def _get_or_create_settings(db) -> AnalyticsSettings:
@@ -224,10 +268,7 @@ def get_analytics_settings(refresh_hardware: bool = False) -> dict[str, Any]:
         row = _get_or_create_settings(db)
         _enable_untouched_legacy_default(row)
         if refresh_hardware and row.enabled and row.collect_hardware:
-            profile = _hardware_snapshot()
-            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
-            row.hardware_key = _hardware_key(profile)
-            row.hardware_updated_at = datetime.utcnow()
+            _refresh_hardware_profile(db, row)
         # Upload is intentionally not wired to any network endpoint yet.
         row.upload_enabled = False
         db.commit()
@@ -254,10 +295,7 @@ def save_analytics_settings(payload: dict[str, Any]) -> dict[str, Any]:
         # Deliberate stub: never enable a network upload before a reviewed protocol exists.
         row.upload_enabled = False
         if row.enabled and row.collect_hardware:
-            profile = _hardware_snapshot()
-            row.hardware_profile = json.dumps(profile, ensure_ascii=False)
-            row.hardware_key = _hardware_key(profile)
-            row.hardware_updated_at = datetime.utcnow()
+            _refresh_hardware_profile(db, row)
         elif not row.collect_hardware:
             row.hardware_profile = "{}"
             row.hardware_key = "local"
