@@ -26,6 +26,7 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
+from app.services.processing_stage_summary import processing_stage_rows_query
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
     estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
@@ -3530,14 +3531,10 @@ def processing_stage_summary(
         select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
         .group_by(Job.file_id).subquery()
     )
-    query = (
-        select(MediaFile, Job)
-        .outerjoin(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
-        .outerjoin(Job, Job.id == latest_jobs.c.job_id)
-        .where(MediaFile.is_missing.is_(False))
-    )
-    if scope_filter is not None:
-        query = query.where(scope_filter)
+    # Load only the columns consumed by this endpoint. Hydrating the full
+    # MediaFile model makes the dashboard depend on every optional column in
+    # the current release and can raise "no such column" on older SQLite DBs.
+    query = processing_stage_rows_query(latest_jobs, scope_filter)
     if catalog_id is None and actor.role != "owner":
         # Do not expose protected catalog rows in an account-wide summary.
         protected_catalogs = db.scalars(select(Catalog).where(Catalog.enabled.is_(True))).all()
