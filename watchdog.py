@@ -32,7 +32,7 @@ def stamp() -> str:
 def write_log(message: str) -> None:
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8", buffering=1) as stream:
-        stream.write(f"[{stamp()}] [WATCHDOG] {message}\n")
+        stream.write(f"[{stamp()}] [SYSTEM_EVENT] [WATCHDOG] {message}\n")
 
 
 def enabled() -> bool:
