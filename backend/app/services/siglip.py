@@ -101,7 +101,7 @@ class SigLIPEncoder:
         return {
             "enabled": bool(settings.enable_siglip),
             "loaded": self._model is not None,
-            "ready": self._model is not None and not self._last_error,
+            "ready": bool(settings.enable_siglip) and self._model is not None and not self._last_error,
             "model": self._loaded_name or settings.siglip_model,
             "model_cached": cached,
             "cache_path": cache_path,
