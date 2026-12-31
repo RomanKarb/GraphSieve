@@ -3562,9 +3562,87 @@ def processing_stage_summary(
 
     stage_output = []
     total = len(rows)
-    eta_analytics = analytics_summary()
-    eta_enabled = bool(eta_analytics.get("enabled") and eta_analytics.get("collect_performance"))
-    eta_buckets = eta_analytics.get("buckets") or [] if eta_enabled else []
+    try:
+        eta_analytics = analytics_summary()
+    except Exception:
+        # ETA is an optional UI enrichment. A malformed/legacy telemetry table
+        # must never turn the complete processing dashboard into HTTP 500.
+        logger.exception("Could not read processing analytics; using stage journal and mathematical ETA.")
+        eta_analytics = {"enabled": False, "collect_performance": False, "buckets": []}
+
+    saved_eta_buckets = eta_analytics.get("buckets") or []
+    observed_eta_buckets = []
+    for media_row, job_row in rows:
+        if job_row is None:
+            continue
+        for observed_index in range(1, 9):
+            timing_record = record_map.get((int(job_row.id), observed_index))
+            if not timing_record or timing_record.status not in {"completed", "skipped"}:
+                continue
+            started_at = timing_record.started_at
+            finished_at = timing_record.completed_at or timing_record.updated_at
+            if started_at is None or finished_at is None:
+                continue
+            try:
+                elapsed_seconds = max(0.0, (finished_at - started_at).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                continue
+            # Ignore zero-duration optional skips and implausible/corrupt samples.
+            if elapsed_seconds < 0.1 or elapsed_seconds > 24 * 60 * 60:
+                continue
+            kind = str(media_row.media_type or "unknown").lower()
+            observed_eta_buckets.append({
+                "operation": f"stage_{observed_index}",
+                "media_type": kind,
+                "size_bucket": file_size_bucket(media_row.size),
+                "duration_bucket": (
+                    media_duration_bucket(media_row.duration)
+                    if kind in {"audio", "video"} else "not_applicable"
+                ),
+                "sample_count": 1,
+                "total_seconds": elapsed_seconds,
+            })
+
+    eta_buckets = merge_estimation_buckets(saved_eta_buckets, observed_eta_buckets)
+    saved_sample_count = sum(max(0, int(item.get("sample_count") or 0)) for item in saved_eta_buckets)
+    journal_sample_count = len(observed_eta_buckets)
+    if saved_sample_count and journal_sample_count:
+        eta_source = "saved_analytics+stage_journal"
+        eta_source_label = "Сохранённая аналитика + реальные длительности этапов"
+    elif saved_sample_count:
+        eta_source = "saved_analytics"
+        eta_source_label = "Сохранённая аналитика скорости обработки"
+    elif journal_sample_count:
+        eta_source = "stage_journal"
+        eta_source_label = "Фактические длительности ранее обработанных файлов"
+    else:
+        eta_source = "mathematical_fallback"
+        eta_source_label = "Математическая оценка по типу, размеру и длительности файла"
+
+    # ETA is always available as an estimate. Analytics controls data collection,
+    # not whether the user is allowed to see a remaining-time prediction.
+    eta_enabled = True
+    eta_collection_enabled = bool(
+        eta_analytics.get("enabled") and eta_analytics.get("collect_performance")
+    )
+
+    def predict_stage_seconds(media_row: MediaFile, stage_index: int) -> dict[str, Any]:
+        prediction = estimate_operation_seconds(
+            eta_buckets,
+            f"stage_{stage_index}",
+            media_row.media_type,
+            media_row.size,
+            media_row.duration,
+        )
+        if prediction.get("average_seconds") is not None:
+            return prediction
+        return fallback_operation_seconds(
+            f"stage_{stage_index}",
+            media_row.media_type,
+            media_row.size,
+            media_row.duration,
+        )
+
     pipeline_current = processor.current or {}
     eta_now = datetime.utcnow()
     eta_required = 0
