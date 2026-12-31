@@ -20,6 +20,7 @@ from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
+from app.services.processing_scope import processing_scope, catalog_path_filter
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
     MANUAL_PROFILE_THRESHOLD,
@@ -356,12 +357,26 @@ class FaceWorker:
             latest_job_id_by_media = {
                 int(file_id): int(job_id) for file_id, job_id in latest_job_rows if job_id
             }
+            latest_jobs_by_id = {}
+            stage7_records_by_job = {}
             stage_records_by_job = {}
             if latest_job_id_by_media:
+                latest_ids = list(latest_job_id_by_media.values())
+                latest_jobs_by_id = {
+                    int(job.id): job
+                    for job in db.scalars(select(Job).where(Job.id.in_(latest_ids))).all()
+                }
+                stage7_records_by_job = {
+                    int(record.job_id): record
+                    for record in db.scalars(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id.in_(latest_ids),
+                        ProcessingStageRecord.stage_index == 7,
+                    )).all()
+                }
                 stage_records_by_job = {
                     int(record.job_id): record
                     for record in db.scalars(select(ProcessingStageRecord).where(
-                        ProcessingStageRecord.job_id.in_(list(latest_job_id_by_media.values())),
+                        ProcessingStageRecord.job_id.in_(latest_ids),
                         ProcessingStageRecord.stage_index == 8,
                     )).all()
                 }
@@ -427,6 +442,27 @@ class FaceWorker:
                 media_id = int(media.id)
                 job = existing_jobs.get(media_id)
                 latest_job_id = latest_job_id_by_media.get(media_id)
+                latest_ai_job = latest_jobs_by_id.get(latest_job_id) if latest_job_id else None
+                stage7_record = stage7_records_by_job.get(latest_job_id) if latest_job_id else None
+                stage7_ready = bool(
+                    latest_ai_job is not None
+                    and latest_ai_job.status == "completed"
+                    and (
+                        (stage7_record is not None and stage7_record.status in {"completed", "skipped"})
+                        or (
+                            stage7_record is None
+                            and bool(media.analysis_fingerprint)
+                            and media.status == "completed"
+                        )
+                    )
+                )
+                if not stage7_ready:
+                    # Stale/legacy scan rows must not leapfrog the catalog-wide
+                    # 1–7 barrier. Keep them queued but invisible to YuNet.
+                    if media.stage == "face_detection":
+                        media.stage = "stage_7_wait"
+                        media.status = "processing"
+                    continue
                 stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
                 stage8_not_completed = (
                     stage_record is None or stage_record.status != "completed"
@@ -514,13 +550,14 @@ class FaceWorker:
                                 stage_key="face_ai",
                                 status="pending",
                                 message="Ожидает полного анализа и группировки лиц.",
+                                started_at=datetime.utcnow(),
                             )
                             db.add(new_record)
                             stage_records_by_job[latest_job_id] = new_record
                         else:
                             stage_record.stage_key = "face_ai"
                             stage_record.status = "pending"
-                            stage_record.started_at = None
+                            stage_record.started_at = stage_record.started_at or datetime.utcnow()
                             stage_record.completed_at = None
                             stage_record.message = "Повторный запуск полного анализа лиц после этапа 7."
         db.commit()
@@ -610,11 +647,32 @@ class FaceWorker:
         }
 
     def enqueue_all(self, db) -> int:
+        # Manual rescan is still stage 8: never enqueue media whose latest AI
+        # job has not durably completed stage 7.
+        latest_jobs = (
+            select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        stage7 = aliased(ProcessingStageRecord)
         media_rows = db.scalars(
-            select(MediaFile).where(
+            select(MediaFile)
+            .join(latest_jobs, latest_jobs.c.file_id == MediaFile.id)
+            .join(Job, Job.id == latest_jobs.c.job_id)
+            .outerjoin(stage7, and_(stage7.job_id == Job.id, stage7.stage_index == 7))
+            .where(
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
                 MediaFile.media_type.in_(("image", "video")),
+                Job.status == "completed",
+                or_(
+                    stage7.status.in_(("completed", "skipped")),
+                    and_(
+                        stage7.id.is_(None),
+                        MediaFile.status == "completed",
+                        MediaFile.analysis_fingerprint != "",
+                    ),
+                ),
             )
         ).all()
         queued = 0
@@ -631,6 +689,32 @@ class FaceWorker:
             media.stage = "face_detection"
             media.progress = max(88, int(media.progress or 0))
             latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            if not latest_job_id:
+                job.status = "pending"
+                job.error = "Ожидает подтверждённого завершения этапа 7."
+                db.commit()
+                return None
+            latest_ai_job = db.get(Job, latest_job_id)
+            stage7_record = db.scalar(select(ProcessingStageRecord).where(
+                ProcessingStageRecord.job_id == latest_job_id,
+                ProcessingStageRecord.stage_index == 7,
+            ))
+            if (
+                latest_ai_job is None
+                or latest_ai_job.status != "completed"
+                or (
+                    stage7_record is not None
+                    and stage7_record.status not in {"completed", "skipped"}
+                )
+                or (
+                    stage7_record is None
+                    and not (media.status == "completed" and bool(media.analysis_fingerprint))
+                )
+            ):
+                job.status = "pending"
+                job.error = "Ожидает подтверждённого завершения этапа 7."
+                db.commit()
+                return None
             if latest_job_id:
                 stage_record = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
@@ -641,10 +725,11 @@ class FaceWorker:
                         job_id=latest_job_id, file_id=media.id, stage_index=8,
                         stage_key="face_ai", status="pending",
                         message="Ручной повторный запуск полного анализа лиц.",
+                        started_at=datetime.utcnow(),
                     ))
                 else:
                     stage_record.status = "pending"
-                    stage_record.started_at = None
+                    stage_record.started_at = datetime.utcnow()
                     stage_record.completed_at = None
                     stage_record.message = "Ручной повторный запуск полного анализа лиц."
             queued += 1
@@ -807,8 +892,20 @@ class FaceWorker:
                                 "stage_label": "8/8 · YuNet: обнаружение лиц",
                             }
                             logger.info("[SYSTEM_EVENT] YuNet started file_id=%s.", scan["file_id"])
+                            if self.ai is not None:
+                                self.ai.trace(
+                                    "-> Этап 8: начато обнаружение лиц YuNet",
+                                    media_id=scan["file_id"],
+                                    file_name=scan.get("name"),
+                                )
                             await asyncio.to_thread(self._scan_media, scan["file_id"])
                             await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
+                            if self.ai is not None:
+                                self.ai.trace(
+                                    "<- Этап 8: обнаружение лиц завершено",
+                                    media_id=scan["file_id"],
+                                    file_name=scan.get("name"),
+                                )
                             self.last_error = ""
                         except asyncio.CancelledError:
                             raise
@@ -850,6 +947,14 @@ class FaceWorker:
                                 "[SYSTEM_EVENT] SFace batch started: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
                             )
+                            if self.ai is not None:
+                                self.ai.trace(
+                                    "-> Этап 8: начата векторизация и группировка SFace",
+                                    media_id=first_region.get("file_id"),
+                                    file_name=first_region.get("name"),
+                                    regions=len(region_ids),
+                                    files=len(active_file_ids),
+                                )
                             try:
                                 await asyncio.to_thread(self._vectorize_and_cluster, region_ids)
                             except asyncio.CancelledError:
@@ -876,14 +981,20 @@ class FaceWorker:
                                     "batch_size": len(region_ids),
                                 }
                                 try:
-                                    await self._review_faces_with_vision(region_ids)
+                                    await asyncio.wait_for(
+                                self._review_faces_with_vision(region_ids),
+                                timeout=120.0,
+                            )
                                 except asyncio.CancelledError:
                                     raise
-                                except Exception:
+                                except Exception as exc:
                                     logger.exception(
-                                        "Stage-8 Vision review failed; keeping SFace clusters."
+                                        "Stage-8 Vision review failed or timed out; keeping SFace clusters."
                                     )
-                                    self.last_error = "Vision-проверка лиц не завершилась; сохранены результаты SFace."
+                                    self.last_error = (
+                                        "Vision-проверка лиц не завершилась; сохранены результаты SFace: "
+                                        + str(exc)[:500]
+                                    )
                             logger.info(
                                 "[SYSTEM_EVENT] SFace batch completed: regions=%s files=%s.",
                                 len(region_ids), len(active_file_ids),
@@ -928,6 +1039,30 @@ class FaceWorker:
 
     def _take_next_scan(self):
         with SessionLocal() as db:
+            # FaceWorker is an independent task. Enforce the same catalog-wide
+            # 1–7 barrier here as well, so stale/manual scan rows cannot bypass it.
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            latest_jobs = (
+                select(func.max(Job.id).label("job_id"))
+                .group_by(Job.file_id)
+                .subquery()
+            )
+            active_jobs_query = (
+                select(Job.id)
+                .join(latest_jobs, Job.id == latest_jobs.c.job_id)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+                .where(
+                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+            )
+            scope_filter = catalog_path_filter(db, active_catalog_id)
+            if scope_filter is not None:
+                active_jobs_query = active_jobs_query.where(scope_filter)
+            if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
+                return None
+
             job = db.scalar(
                 select(FaceScanJob)
             .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
