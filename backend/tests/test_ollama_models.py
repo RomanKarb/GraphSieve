@@ -405,20 +405,22 @@ class OllamaVisionRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Предыдущая генерация оборвалась", service.generate.await_args_list[1].args[0])
         self.assertFalse(service.generate.await_args_list[1].kwargs["thinking_override"])
 
-    async def test_two_invalid_vision_responses_mark_only_this_file_failed(self):
+    async def test_two_invalid_vision_responses_return_partial_result_without_raising(self):
         service = object.__new__(OllamaService)
         service.generate = AsyncMock(side_effect=["   ", "   "])
         service.chat = AsyncMock()
         with patch.object(settings, "vision_thinking", False), patch(
             "app.services.media_preview.prepare_media_image_bytes", return_value=b"bounded-jpeg"
         ):
-            with self.assertRaisesRegex(VisionAnalysisError, "после одной повторной попытки"):
-                await service.describe_image("sample.jpg")
+            result = await service.describe_image("sample.jpg")
 
         self.assertEqual(service.generate.await_count, 2)
         service.chat.assert_not_awaited()
         self.assertFalse(service.generate.await_args.kwargs["thinking_override"])
         self.assertEqual(service.generate.await_args.kwargs["options"]["num_predict"], 1200)
+        self.assertEqual(result["_parse_quality"], "partial")
+        self.assertIn("sample", result["description"])
+        self.assertTrue(result["_analysis_error"])
 
 
 
