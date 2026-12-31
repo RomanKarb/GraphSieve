@@ -30,6 +30,7 @@ from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
     estimate_operation_seconds,
 )
+from app.services.system_notifications import get_notification_settings, save_notification_settings
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
@@ -752,6 +753,20 @@ def _recovery_preferences() -> dict:
         pass
     defaults["auto_restart_after_crash"] = bool(defaults.get("auto_restart_after_crash", False))
     return defaults
+
+
+@router.get('/system/notifications')
+def get_system_notification_settings():
+    return get_notification_settings()
+
+
+@router.post('/system/notifications', dependencies=[Depends(require_admin)])
+def update_system_notification_settings(payload: dict):
+    try:
+        return {"saved": True, **save_notification_settings(payload or {})}
+    except Exception as exc:
+        logger.exception("Could not save Windows notification preferences.")
+        raise HTTPException(500, "Не удалось сохранить настройки уведомлений Windows.") from exc
 
 
 @router.get('/system/recovery')
