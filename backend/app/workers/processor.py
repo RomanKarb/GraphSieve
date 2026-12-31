@@ -22,7 +22,7 @@ AUDIO = AUDIO_EXT
 logger = logging.getLogger(__name__)
 
 from app.workers.processing_pipeline import ProcessingPipelineMixin, ProcessingYield, ProcessingReset, _STAGE_PROGRESS
-from app.services.archive_grouping import archive_grouping_scope_key
+from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 class Processor(ProcessingPipelineMixin):
     def __init__(self):
         self.paused = False
@@ -334,13 +334,10 @@ class Processor(ProcessingPipelineMixin):
                 # have crossed stage 4. File-by-file stage 5 remains local-only.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 1
                 with SessionLocal() as grouping_state_db:
-                    if active_catalog_id is None:
-                        grouping_catalogs = grouping_state_db.scalars(
-                            select(Catalog).where(Catalog.enabled.is_(True)).order_by(Catalog.id)
-                        ).all()
-                        grouping_scopes = [int(item.id) for item in grouping_catalogs] or [None]
-                    else:
-                        grouping_scopes = [int(active_catalog_id)]
+                    grouping_scopes = archive_grouping_catalog_scopes(
+                        grouping_state_db,
+                        active_catalog_id,
+                    )
                     force_scopes = set()
                     for grouping_scope in grouping_scopes:
                         grouping_key = archive_grouping_scope_key(grouping_scope)
