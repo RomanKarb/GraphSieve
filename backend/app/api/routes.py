@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading, math
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading, math, secrets, socket
 import httpx
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -41,6 +41,17 @@ from app.services.face_engine import ensure_face_models, face_models_status, _pe
 from app.services.face_stage import face_observation_key
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from update_progress import (
+    ACTIVE_STATUSES as UPDATE_ACTIVE_STATUSES,
+    TERMINAL_STATUSES as UPDATE_TERMINAL_STATUSES,
+    public_update_progress,
+    read_update_progress,
+    write_update_progress,
+)
 
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
@@ -1008,7 +1019,7 @@ def _update_preferences() -> dict:
     return defaults
 
 
-@router.get('/system/updates')
+@router.get('/system/updates', dependencies=[Depends(require_admin)])
 def get_update_settings():
     try:
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
@@ -1084,11 +1095,46 @@ def get_update_settings():
                 "error_log": _update_error_log() if terminal_status in {"failed", "rolled_back"} else [],
             }
 
+    # The progress file is durable and owned by the updater process. Prefer
+    # its terminal state over stale "installing" markers written by the old API.
+    update_progress = read_update_progress(_service_dir())
+    if isinstance(last_update, dict) and last_update.get("status") in UPDATE_TERMINAL_STATUSES:
+        terminal_attempt = str(last_update.get("attempt_id") or "")
+        if update_progress and str(update_progress.get("attempt_id") or "") == terminal_attempt:
+            if str(update_progress.get("status") or "") in UPDATE_ACTIVE_STATUSES:
+                try:
+                    update_progress = write_update_progress(_service_dir(), {
+                        "attempt_id": terminal_attempt,
+                        "status": str(last_update["status"]),
+                        "phase": "completed" if last_update["status"] == "completed" else "rollback_completed" if last_update["status"] == "rolled_back" else "failed",
+                        "phase_label": "Обновление завершено" if last_update["status"] == "completed" else "Предыдущая версия восстановлена" if last_update["status"] == "rolled_back" else "Обновление завершилось ошибкой",
+                        "message": str(last_update.get("message") or "")[:1000],
+                        "progress_percent": 100 if last_update["status"] in {"completed", "rolled_back", "restored"} else None,
+                    })
+                except Exception:
+                    logger.exception("Could not reconcile durable updater progress with terminal update result")
+    public_progress = public_update_progress(update_progress)
+    status_ws = None
+    if update_progress and str(update_progress.get("status") or "") in UPDATE_ACTIVE_STATUSES:
+        try:
+            progress_age = max(0.0, time.time() - datetime.fromisoformat(
+                str(update_progress.get("updated_at") or "").replace("Z", "+00:00")
+            ).timestamp())
+        except (ValueError, TypeError, OverflowError):
+            progress_age = 0.0
+        if progress_age < 15 * 60:
+            port = int(update_progress.get("status_ws_port") or 0)
+            token = str(update_progress.get("status_ws_token") or "")
+            if 1 <= port <= 65535 and len(token) >= 24:
+                status_ws = {"port": port, "token": token, "path": "/ws"}
+
     return {
         "settings": preferences,
         "current_version": installed_version,
         "current_release_notes": current.get("release_notes", ""),
         "last_update": last_update,
+        "update_progress": public_progress,
+        "update_status_ws": status_ws,
         "available_update": available,
         "version_state": version_state,
         "rollback_offer": rollback_offer,
@@ -1308,6 +1354,13 @@ async def apply_available_update():
                 raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
 
             attempt_id = f"{latest_version}-{time.time_ns()}"
+            # Reserve a separate LAN-capable WebSocket port. This bridge is started
+            # by service.py before Uvicorn stops and survives the process handoff.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as status_socket:
+                status_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                status_socket.bind(("0.0.0.0", 0))
+                status_ws_port = int(status_socket.getsockname()[1])
+            status_ws_token = secrets.token_urlsafe(36)
             manifest = {
                 **manifest,
                 "attempt_id": attempt_id,
@@ -1344,6 +1397,22 @@ async def apply_available_update():
                 "started_at": time.time(),
                 "message": f"Обновление {installed_version} → {latest_version} принято. Установка и проверка запуска выполняются.",
             })
+            write_update_progress(service_dir, {
+                "attempt_id": attempt_id,
+                "status": "installing",
+                "version": latest_version,
+                "installed_version": installed_version,
+                "previous_version": installed_version,
+                "server_version": latest_version,
+                "phase": "queued",
+                "phase_label": "Подготовка обновления",
+                "message": "Обновление принято. Готовлю отдельный канал прогресса перед перезапуском служб…",
+                "progress_percent": 1,
+                "started_at": datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
+                "manager_pid": int((_read_service_state() or {}).get("manager_pid") or 0),
+                "status_ws_port": status_ws_port,
+                "status_ws_token": status_ws_token,
+            })
 
             # All admin/owner tabs receive this before update.request stops Uvicorn.
             await _broadcast_update_installing(latest_version, manifest, attempt_id, "manual")
@@ -1360,6 +1429,13 @@ async def apply_available_update():
                     "message": "Обновление уже было запрошено другим процессом.",
                     "completed_at": time.time(),
                 })
+                write_update_progress(service_dir, {
+                    "attempt_id": attempt_id,
+                    "status": "failed",
+                    "phase": "request_rejected",
+                    "phase_label": "Обновление не запущено",
+                    "message": "Другой процесс уже запросил обновление.",
+                })
                 raise HTTPException(409, "Обновление уже запрошено. Дождись завершения текущего процесса.")
 
             try:
@@ -1372,6 +1448,8 @@ async def apply_available_update():
                 "updating": True,
                 "version": latest_version,
                 "attempt_id": attempt_id,
+                "update_progress": public_update_progress(read_update_progress(service_dir)),
+                "update_status_ws": {"port": status_ws_port, "token": status_ws_token, "path": "/ws"},
                 "message": f"Обновление до {latest_version} подготовлено. Служба перезапустится после установки.",
             }
         except HTTPException:
