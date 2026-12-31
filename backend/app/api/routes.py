@@ -2365,15 +2365,25 @@ def request_ai_group_regeneration(
     else:
         scope_label = "Вся библиотека"
 
-    scope_key = archive_grouping_scope_key(catalog_id)
-    state = db.get(ArchiveGroupingState, scope_key)
-    if state is None:
-        state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
-        db.add(state)
-    state.catalog_id = catalog_id
-    state.force_requested = True
-    state.status = "queued"
-    state.error = "Пользователь запросил принудительную пакетную генерацию групп."
+    if catalog_id is not None:
+        grouping_scopes = [int(catalog_id)]
+    else:
+        grouping_scopes = db.scalars(
+            select(Catalog.id).where(Catalog.enabled.is_(True)).order_by(Catalog.id)
+        ).all() or [None]
+
+    scope_keys = []
+    for grouping_scope in grouping_scopes:
+        scope_key = archive_grouping_scope_key(grouping_scope)
+        scope_keys.append(scope_key)
+        state = db.get(ArchiveGroupingState, scope_key)
+        if state is None:
+            state = ArchiveGroupingState(scope_key=scope_key, catalog_id=grouping_scope)
+            db.add(state)
+        state.catalog_id = grouping_scope
+        state.force_requested = True
+        state.status = "queued"
+        state.error = "Пользователь запросил принудительную пакетную генерацию групп."
     db.commit()
 
     # Start an idle worker without unpausing it. If processing is paused, the
@@ -2387,7 +2397,7 @@ def request_ai_group_regeneration(
         "ok": True,
         "queued": True,
         "catalog_id": catalog_id,
-        "scope_key": scope_key,
+        "scope_keys": scope_keys,
         "message": (
             f"Перегенерация AI-групп для области «{scope_label}» поставлена в очередь. "
             "Она начнётся после завершения этапа 4 текущего набора файлов; "
