@@ -5163,31 +5163,30 @@ async def search_by_file(
         duration=0.0
         if media_type=='image':
             image_paths=[str(source_path)]
-        elif media_type=='video':
+        elif media_type in ('video','audio'):
             try:
                 from app.services.metadata import extract_metadata
                 metadata=await asyncio.to_thread(extract_metadata,str(source_path),None)
                 duration=float((metadata or {}).get('duration') or 0.0)
             except Exception as exc:
-                warnings.append('Не удалось прочитать длительность видео: '+str(exc)[:240])
-            frame_dir=temp_root/'keyframes'
-            try:
-                frames=await asyncio.to_thread(
-                    scene_frames,
-                    str(source_path),
-                    str(frame_dir),
-                    interval_seconds=max(1,int(duration/4) if duration else 3),
-                    max_frames=5,
-                    min_scene_seconds=0.5,
-                    use_scenes=bool(settings.enable_scene_detection),
-                    duration_seconds=duration,
-                )
-                image_paths=[str(frame_path) for frame_path,_stamp in frames[:5]]
-                analysis['frames_analyzed']=len(image_paths)
-            except Exception as exc:
-                warnings.append('Не удалось извлечь ключевые кадры: '+str(exc)[:240])
-        else:
-            analysis['frames_analyzed']=0
+                warnings.append('Не удалось прочитать длительность медиа: '+str(exc)[:240])
+            if media_type=='video':
+                frame_dir=temp_root/'keyframes'
+                try:
+                    frames=await asyncio.to_thread(
+                        scene_frames,
+                        str(source_path),
+                        str(frame_dir),
+                        interval_seconds=max(1,int(duration/4) if duration else 3),
+                        max_frames=5,
+                        min_scene_seconds=0.5,
+                        use_scenes=bool(settings.enable_scene_detection),
+                        duration_seconds=duration,
+                    )
+                    image_paths=[str(frame_path) for frame_path,_stamp in frames[:5]]
+                    analysis['frames_analyzed']=len(image_paths)
+                except Exception as exc:
+                    warnings.append('Не удалось извлечь ключевые кадры: '+str(exc)[:240])
 
         sample_hashes=[]
         if use_phash and image_paths:
@@ -5317,11 +5316,15 @@ async def search_by_file(
         if analyze_audio_ai and media_type in ('video','audio'):
             try:
                 analysis['transcript']=await processor._transcribe(str(source_path))
-                # Whisper is serialized against the catalog worker; release CTranslate2
-                # before Ollama Vision/embedding work can reserve GPU memory.
-                processor._release_whisper_model()
             except Exception as exc:
                 warnings.append('Whisper: '+str(exc)[:300])
+            finally:
+                # The catalog pipeline and upload search share one Whisper engine;
+                # always release its potentially large CUDA context after this request.
+                try:
+                    await asyncio.to_thread(processor._release_whisper_model)
+                except Exception:
+                    logger.debug('Could not release Whisper after uploaded-file search',exc_info=True)
             try:
                 from app.services.audio_analysis import analyze_audio
                 audio_features=await asyncio.to_thread(analyze_audio,str(source_path),duration)
