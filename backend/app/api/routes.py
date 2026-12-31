@@ -31,7 +31,7 @@ from app.services.processing_stage_summary import processing_stage_rows_query
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
     estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
-    file_size_bucket, media_duration_bucket,
+    file_size_bucket, media_duration_bucket, reset_analytics_data,
 )
 from app.services.system_notifications import get_notification_settings, save_notification_settings
 from app.workers.hash_worker import hash_worker
@@ -697,6 +697,23 @@ async def save_system_analytics_settings(request: Request):
 def system_analytics_summary():
     """Return size/duration-bucket aggregates; individual file activity is not stored."""
     return analytics_summary()
+
+
+@router.post('/system/analytics/reset', dependencies=[Depends(require_admin)])
+def reset_system_analytics():
+    """Clear local timing samples and reset the ETA history cutoff."""
+    try:
+        result = reset_analytics_data()
+        logger.info(
+            "[SYSTEM_EVENT] Local analytics reset: processing_samples=%s update_records=%s reset_at=%s",
+            result.get("processing_samples_cleared", 0),
+            result.get("update_records_cleared", 0),
+            result.get("performance_reset_at", ""),
+        )
+        return result
+    except Exception as exc:
+        logger.exception("Could not reset local analytics.")
+        raise HTTPException(500, "Не удалось сбросить локальную аналитику.") from exc
 
 @router.get('/system/service')
 def system_service():
@@ -4088,6 +4105,8 @@ def _processing_stage_summary_impl(
         eta_analytics = {"enabled": False, "collect_performance": False, "buckets": []}
 
     saved_eta_buckets = eta_analytics.get("buckets") or []
+    analytics_settings_row = db.get(AnalyticsSettings, 1)
+    analytics_reset_at = analytics_settings_row.performance_reset_at if analytics_settings_row else None
     observed_eta_buckets = []
     for media_row, job_row in rows:
         if job_row is None:
@@ -4099,6 +4118,13 @@ def _processing_stage_summary_impl(
             started_at = timing_record.started_at
             finished_at = timing_record.completed_at or timing_record.updated_at
             if started_at is None or finished_at is None:
+                continue
+            # A user reset clears historical ETA samples without deleting the
+            # durable stage journal needed for progress and recovery. Only stages
+            # that both started and finished after the reset become new samples.
+            if analytics_reset_at is not None and (
+                started_at < analytics_reset_at or finished_at < analytics_reset_at
+            ):
                 continue
             try:
                 elapsed_seconds = max(0.0, (finished_at - started_at).total_seconds())
