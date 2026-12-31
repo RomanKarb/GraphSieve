@@ -1300,6 +1300,7 @@ class GraphStore:
             written += len(batch)
         return written
 
+    @_serialized_graph_write(transactional=False)
     def remove_album_links_batch(self, media_ids, album_ids, *, batch_size=500):
         """Remove selected AI-album edges in batches of no more than 500 relationships."""
         if not self.conn:
@@ -1334,6 +1335,7 @@ class GraphStore:
         with self.transaction():
             self._execute("MATCH (a:AlbumNode) WHERE a.id IN $ids DELETE a", {"ids": ids})
 
+    @_serialized_graph_write(transactional=False)
     def delete_group_links_batch(self, group_ids, *, batch_size=500):
         """Remove obsolete album edges in bounded pair batches, then delete album nodes."""
         if not self.conn:
