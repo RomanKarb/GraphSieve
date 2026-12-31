@@ -294,6 +294,9 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         ) if is_server_rollback else str(payload.get("version") or "unknown")
         attempt_id = str(payload.get("attempt_id") or "")
     else:
+        payload = {}
+        recovery = {}
+        is_server_rollback = False
         backup_dir = _discover_failed_rollback_backup(root, service_dir, log)
         snapshot = _reconstruct_rollback_snapshot(root, backup_dir, log)
         try:
@@ -304,8 +307,58 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
         attempt_id = str(marker.get("attempt_id") or "")
 
     updates_root = (root / ".runtime" / "updates").resolve()
-    if updates_root not in backup_dir.parents or not backup_dir.is_dir():
-        raise RuntimeError("Rollback-снимок отсутствует или находится вне .runtime/updates; файлы не изменены.")
+    if updates_root not in backup_dir.parents:
+        raise RuntimeError("Rollback-снимок находится вне .runtime/updates; файлы не изменены.")
+
+    if not backup_dir.is_dir():
+        # A crash can happen after last-known-good is committed but before the
+        # short-lived handoff marker is removed. Do not roll back a healthy release.
+        # When the attempt snapshot is missing but the permanent copy is valid,
+        # prefer that last-known-good over trying to start an incomplete install.
+        try:
+            stable_snapshot, stable_recovery = load_last_good_snapshot(root)
+        except Exception as exc:
+            raise RuntimeError(f"Временный rollback-снимок отсутствует, а last-known-good недоступен: {exc}") from exc
+        current_version = project_version(root)
+        if str(stable_recovery.get("installed_version") or "") == current_version and stable_recovery.get("status") in {"completed", "rolled_back"}:
+            committed_status = "completed" if stable_recovery.get("status") == "completed" else "rolled_back"
+            committed_attempt = str(stable_recovery.get("attempt_id") or attempt_id)
+            committed_attempted = str(stable_recovery.get("attempted_version") or attempted_version)
+            committed_server = str(stable_recovery.get("server_version") or "")
+            completed_at = datetime.now(timezone.utc).isoformat()
+            if handoff_file.is_file():
+                archived_handoff = service_dir / f"{handoff_file.stem}.committed-{time.time_ns()}.json"
+                handoff_file.replace(archived_handoff)
+            for name in ("update-transaction.json", "update.request", "update.json", "rollback.request"):
+                (service_dir / name).unlink(missing_ok=True)
+            write_update_result(service_dir, {
+                "status": committed_status,
+                "version": committed_attempted if committed_status == "rolled_back" else current_version,
+                "installed_version": current_version,
+                "previous_version": str(stable_recovery.get("previous_version") or current_version),
+                "attempted_version": committed_attempted,
+                "server_version": committed_server,
+                "attempt_id": committed_attempt,
+                "rollback_completed": committed_status == "rolled_back",
+                "message": (
+                    f"Последняя установка {current_version} уже прошла проверку запуска. "
+                    "Завершена очистка оставшегося маркера транзакции."
+                    if committed_status == "completed"
+                    else f"Предыдущая рабочая версия {current_version} уже восстановлена. Завершена очистка оставшегося маркера отката."
+                ),
+                "completed_at": completed_at,
+            }, log)
+            log_line(log, f"stale handoff marker archived without rollback; installed={current_version}; status={committed_status}")
+            return 0
+
+        snapshot = stable_snapshot
+        recovery = stable_recovery
+        backup_dir = Path(str(snapshot.get("backup_dir") or "")).resolve()
+        is_server_rollback = False
+        attempted_version = str(payload.get("version") or attempted_version or "unknown")
+        log_line(log, f"attempt snapshot missing; falling back to last-known-good backup for version {recovery.get('previous_version')}")
+        if not backup_dir.is_dir() or not _inside(backup_dir, updates_root):
+            raise RuntimeError("Постоянная резервная копия отсутствует или находится вне .runtime/updates; файлы не изменены.")
 
     log_line(log, f"manual repair: restoring preserved rollback snapshot for attempted version {attempted_version}")
     restore_snapshot(snapshot, root, log)
@@ -339,9 +392,7 @@ def repair_rollback_snapshot(root: Path, service_dir: Path, log) -> int:
 
     snapshot_previous_version = str(snapshot.get("previous_version") or installed_version)
     snapshot_server_version = str(
-        recovery.get("server_version") if is_server_rollback and recovery.get("server_version")
-        else payload.get("server_version") if is_server_rollback and payload.get("server_version")
-        else snapshot.get("server_version") or ""
+        payload.get("server_version") or recovery.get("server_version") or snapshot.get("server_version") or ""
     ) if handoff_file.is_file() else str(snapshot.get("server_version") or "")
     write_update_result(service_dir, {
         "status": "rolled_back",
