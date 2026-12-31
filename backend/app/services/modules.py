@@ -88,7 +88,7 @@ MODULES = {
  'qdrant_embedded': {'title':'Embedded Qdrant','kind':'python','binary':'','imports':['qdrant_client'],'package':'qdrant-client','removable':True},
  'pytorch_cuda': {'title':'PyTorch GPU backend (NVIDIA CUDA)','kind':'python','binary':'','imports':['torch','torchvision','torchaudio'],'package':'torch','packages':['torch==2.8.0','torchvision==0.23.0','torchaudio==2.8.0'],'install':'Совместимый PyTorch 2.8.0 + TorchVision 0.23.0 + TorchAudio 2.8.0 (CUDA 12.6).','removable':False,'cuda_index_url':'https://download.pytorch.org/whl/cu126','cpu_index_url':'https://download.pytorch.org/whl/cpu'},
  'rapidocr_cuda': {'title':'RapidOCR GPU backend (ONNX Runtime CUDA)','kind':'python','binary':'','imports':['onnxruntime'],'package':'onnxruntime-gpu','packages':['onnxruntime-gpu==1.20.0'],'install':'ONNX Runtime GPU 1.20.0 · CUDA 12.x · cuDNN 9 · CUDAExecutionProvider для RapidOCR.','removable':False},
- 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers'],'package':'transformers','packages':['transformers'],'install':'Transformers для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
+ 'siglip': {'title':'SigLIP / Transformers','kind':'python','binary':'','imports':['torch','transformers','sentencepiece','google.protobuf'],'package':'transformers','packages':['transformers','sentencepiece>=0.2.0,<1','protobuf>=4.25.3,<7'],'install':'Transformers + SentencePiece + Protobuf для SigLIP. PyTorch устанавливается отдельно модулем PyTorch CUDA.'},
  'nudenet': {'title':'NudeNet','kind':'python','binary':'','imports':['nudenet'],'package':'NudeNet'},
  'rawpy': {'title':'RAW photo decoder (LibRaw)','kind':'python','binary':'','imports':['rawpy'],'package':'rawpy','install':'LibRaw decoder for camera RAW previews.','removable':True},
  'mutagen': {'title':'Audio metadata (Mutagen)','kind':'python','binary':'','imports':['mutagen'],'package':'mutagen','install':'Fast ID3/Vorbis/MP4 metadata reader.','removable':True},
@@ -375,7 +375,10 @@ class ModuleRegistry:
   return sys.executable
  def _python_present(self, names, python_executable=None):
   if not python_executable or python_executable==sys.executable:
-   return all(importlib.util.find_spec(n) is not None for n in names)
+   try:
+    return all(importlib.util.find_spec(n) is not None for n in names)
+   except (ImportError, ModuleNotFoundError, ValueError):
+    return False
   probe="import importlib.util,json; print(json.dumps({n: importlib.util.find_spec(n) is not None for n in "+repr(names)+"}))"
   try:
    result=subprocess.run([python_executable,'-c',probe],capture_output=True,text=True,timeout=25)
@@ -778,9 +781,17 @@ class ModuleRegistry:
      say('PyTorch не найден. Устанавливаю CPU-совместимую зависимость для SigLIP.')
      p=_run_python_package_manager('install',['torch','torchvision'],3600,log,index_url=MODULES['pytorch_cuda']['cpu_index_url'],python_executable=target_python)
      if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось установить PyTorch')[-3000:])
-   say('Устанавливаю Transformers для SigLIP…')
-   p=_run_python_package_manager('install',['transformers'],3600,log,python_executable=self._module_python(key))
-   if p.returncode: raise RuntimeError((p.stdout or 'Не удалось установить Transformers')[-3000:])
+   packages=MODULES['siglip']['packages']
+   say('Устанавливаю Transformers, SentencePiece и Protobuf для SigLIP…')
+   p=_run_python_package_manager('install',packages,3600,log,python_executable=self._module_python(key))
+   if p.returncode: raise RuntimeError((p.stdout or p.stderr or 'Не удалось установить зависимости SigLIP')[-3000:])
+   probe=subprocess.run(
+    [target_python,'-c',"import torch, transformers, sentencepiece, google.protobuf; print('SigLIP tokenizer dependencies: OK')"],
+    capture_output=True,text=True,timeout=90,cwd=str(_project_root())
+   )
+   if probe.returncode:
+    raise RuntimeError('Зависимости SigLIP установлены, но проверочный импорт не прошёл: '+(probe.stderr or probe.stdout or '')[-2000:])
+   say('Проверены импорты: Transformers, SentencePiece и Protobuf.')
    self.state.setdefault('disabled',[]).remove(key) if key in self.state.setdefault('disabled',[]) else None
    self._save(); return self.scan()
   if meta.get('external_id'):
