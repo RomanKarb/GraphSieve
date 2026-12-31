@@ -316,7 +316,7 @@ class ProcessingStageSummaryFallbackTests(unittest.TestCase):
 
             self.assertTrue(result["summary_degraded"])
             self.assertEqual(result["total_files"], 1)
-            self.assertEqual(len(result["stages"]), 8)
+            self.assertEqual(len(result["stages"]), 9)
             self.assertEqual(result["stages"][0]["queued"], 1)
         finally:
             Base.metadata.drop_all(engine)
