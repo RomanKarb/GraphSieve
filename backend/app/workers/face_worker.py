@@ -369,9 +369,14 @@ class FaceWorker:
                 scan_job = existing_jobs.get(media_id)
                 latest_job_id = latest_job_id_by_media.get(media_id)
                 stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
+                legacy_stage_record = (
+                    stage_record is None
+                    or str(stage_record.stage_key or "").strip().casefold() != "face_ai"
+                )
                 if (
                     scan_job is not None
                     and scan_job.status == "completed"
+                    and legacy_stage_record
                     and (stage_record is None or stage_record.status not in {"completed", "failed"})
                 ):
                     # Only migrate legacy successful YuNet runs whose stage-8
@@ -452,6 +457,17 @@ class FaceWorker:
                     or media_id in unvectorized_ids
                 )
                 if terminal_failure:
+                    # Keep scan journal, stage journal and MediaFile in one terminal
+                    # state. Otherwise progress_for_file_ids can see a stale pending
+                    # YuNet job while the stage journal already says "failed".
+                    if job is not None and job.status != "error":
+                        job.status = "error"
+                        job.error = (
+                            (stage_record.message if stage_record is not None else "")
+                            or "Полный анализ лиц завершился ошибкой; требуется ручной повтор этапа 8."
+                        )[:2000]
+                        job.updated_at = datetime.utcnow()
+                        job.attempts = max(3, int(job.attempts or 0))
                     # Do not let the next catalog barrier overwrite a terminal
                     # stage-8 failure with "processing" and silently retry forever.
                     media.status = "error"
