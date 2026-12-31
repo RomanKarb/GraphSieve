@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""YuNet/SFace face pipeline primitives.
+"""YuNet-only early face detection and persistent aligned-crop cache.
 
-Model files are fetched lazily and verified before OpenCV is allowed to load them.
-The module deliberately has no import-time network access so CI and offline installs
-can import the backend without model weights.
+Heavy identity embeddings are provided by the separate lazy PyTorch AdaFace runtime.
+Importing this module never initializes the recognizer or downloads model weights.
 """
 from __future__ import annotations
 
@@ -32,20 +31,14 @@ MODEL_MANIFEST = {
         "size": 232589,
         "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     },
-    "sface": {
-        "filename": "face_recognition_sface_2021dec.onnx",
-        "url": "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
-        "size": 38696353,
-        "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
-    },
 }
 
 CONFIDENCE_THRESHOLD = 0.78
 MIN_FACE_SIZE = 48
 FACE_DETECTOR_VERSION = "yunet-2023mar"
-COSINE_THRESHOLD = 0.43
-MANUAL_PROFILE_THRESHOLD = 0.42
-AUTOMATIC_PROFILE_THRESHOLD = 0.38
+COSINE_THRESHOLD = 0.52
+MANUAL_PROFILE_THRESHOLD = 0.56
+AUTOMATIC_PROFILE_THRESHOLD = 0.52
 
 _model_lock = threading.RLock()
 _runtime_lock = threading.RLock()
@@ -58,7 +51,7 @@ _model_progress = {
     "total_bytes": sum(item["size"] for item in MODEL_MANIFEST.values()),
     "error": "",
 }
-_runtime = {"detector": None, "recognizer": None, "detector_size": None}
+_runtime = {"detector": None, "detector_size": None}
 _persist_lock = threading.RLock()
 _verification_cache: dict[str, tuple[tuple[int, int], bool]] = {}
 
@@ -109,12 +102,40 @@ def face_models_status() -> dict:
             "actual_size": actual_size,
         }
         ready = ready and valid
+    detector_ready = bool(ready)
+    from app.services.face_adaface import model_status as adaface_model_status
+    adaface = adaface_model_status()
+    models["adaface"] = {
+        "filename": adaface["filename"],
+        "installed": bool(adaface["installed"]),
+        "size": int(adaface["size"]),
+        "actual_size": int(adaface["actual_size"]),
+        "sha256": adaface["sha256"],
+        "architecture": adaface["architecture"],
+        "embedding_dim": 512,
+    }
     snapshot = dict(_model_progress)
-    if ready and snapshot["status"] != "downloading":
-        snapshot.update({"status": "ready", "progress": 100, "phase": "ready", "error": ""})
-    elif snapshot["status"] == "ready" and not ready:
+    if adaface.get("status") == "downloading":
+        snapshot = {
+            **adaface,
+            "current_model": "AdaFace IR-101 WebFace12M",
+            "phase": "downloading_adaface",
+        }
+    elif detector_ready and snapshot["status"] != "downloading":
+        snapshot.update({"status": "ready" if adaface["installed"] else adaface.get("status", "missing"),
+                         "progress": 100 if adaface["installed"] else 0,
+                         "phase": "ready" if adaface["installed"] else "adaface_missing",
+                         "error": adaface.get("error", "")})
+    elif snapshot["status"] == "ready" and not detector_ready:
         snapshot.update({"status": "missing", "progress": 0, "phase": "not_started"})
-    return {"ready": ready, "models": models, "download": snapshot}
+    return {
+        "ready": detector_ready and bool(adaface["installed"]),
+        "detector_ready": detector_ready,
+        "recognition_ready": bool(adaface["installed"]),
+        "models": models,
+        "download": snapshot,
+        "recognition": adaface,
+    }
 
 
 def _download_one(key: str, on_progress: Callable[[dict], None] | None = None) -> None:
@@ -169,53 +190,43 @@ def _download_one(key: str, on_progress: Callable[[dict], None] | None = None) -
         raise
 
 
-def ensure_face_models(
+def ensure_yunet_model(
     on_progress: Callable[[dict], None] | None = None,
     allow_download: bool | None = None,
-) -> dict[str, Path]:
-    """Ensure verified weights exist. CI is intentionally offline by default."""
-    paths = model_paths()
-    status = face_models_status()
-    if status["ready"]:
-        return paths
+) -> Path:
+    """Install only the small YuNet detector; called by early detection stages."""
+    path = model_paths()["yunet"]
+    if path.is_file() and path.stat().st_size == MODEL_MANIFEST["yunet"]["size"] and _file_sha256(path) == MODEL_MANIFEST["yunet"]["sha256"]:
+        return path
     if allow_download is None:
         allow_download = os.environ.get("CI", "").lower() not in {"1", "true", "yes"}
     if not allow_download:
-        raise RuntimeError("Модели YuNet/SFace не установлены; CI/offline-режим не скачивает веса автоматически.")
-
+        raise RuntimeError("Модель YuNet не установлена; CI/offline-режим запрещает загрузку весов.")
     with _model_lock:
-        status = face_models_status()
-        if status["ready"]:
-            return paths
-        _model_progress.update({
-            "status": "downloading",
-            "progress": 0,
-            "phase": "preparing",
-            "current_model": "",
-            "downloaded_bytes": 0,
-            "error": "",
-        })
+        _model_progress.update({"status": "downloading", "progress": 0, "phase": "preparing", "current_model": "yunet", "downloaded_bytes": 0, "error": ""})
         try:
-            for key in MODEL_MANIFEST:
-                _download_one(key, on_progress)
-            _model_progress.update({
-                "status": "ready",
-                "progress": 100,
-                "phase": "ready",
-                "current_model": "",
-                "downloaded_bytes": _model_progress["total_bytes"],
-                "error": "",
-            })
-            if on_progress:
-                on_progress(dict(_model_progress))
+            _download_one("yunet", on_progress)
+            _model_progress.update({"status": "ready", "progress": 100, "phase": "ready", "current_model": "", "downloaded_bytes": MODEL_MANIFEST["yunet"]["size"], "error": ""})
             with _runtime_lock:
-                _runtime.update({"detector": None, "recognizer": None, "detector_size": None})
-            return paths
+                _runtime.update({"detector": None, "detector_size": None})
+            return path
         except Exception as exc:
             _model_progress.update({"status": "error", "phase": "error", "error": str(exc)})
             if on_progress:
                 on_progress(dict(_model_progress))
             raise
+
+
+def ensure_face_models(
+    on_progress: Callable[[dict], None] | None = None,
+    allow_download: bool | None = None,
+) -> dict[str, Path]:
+    """Explicit model-install action: install YuNet and the stage-8 AdaFace checkpoint."""
+    paths = model_paths()
+    ensure_yunet_model(on_progress, allow_download)
+    from app.services.face_adaface import ensure_model
+    ensure_model(on_progress, allow_download)
+    return {**paths, "adaface": resolve_data_path(settings.data_dir) / "models" / "faces" / "adaface_ir101_webface12m.ckpt"}
 
 
 def decode_image(path: str | Path):
@@ -236,14 +247,44 @@ def decode_image(path: str | Path):
             gc.collect()
 
 
-def _write_jpeg(path: Path, image, quality: int = 90) -> None:
+def _write_jpeg(path: Path, image, quality: int = 90) -> bytes:
     import cv2
 
     path.parent.mkdir(parents=True, exist_ok=True)
     ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         raise RuntimeError("OpenCV не смог закодировать кроп лица.")
-    path.write_bytes(encoded.tobytes())
+    payload = encoded.tobytes()
+    path.write_bytes(payload)
+    return payload
+
+
+_ARCFACE_TEMPLATE_112 = np.asarray([
+    [38.2946, 51.6963], [73.5318, 51.5014],
+    [56.0252, 71.7366], [41.5493, 92.3655],
+    [70.7299, 92.2041],
+], dtype=np.float32)
+
+
+def align_face_112(image, landmarks):
+    """Align YuNet's five absolute landmarks to the canonical ArcFace 112x112 frame."""
+    import cv2
+
+    points = np.asarray(landmarks, dtype=np.float32).reshape(5, 2)
+    if not np.isfinite(points).all():
+        raise ValueError("YuNet вернул некорректные landmarks.")
+    transform, _inliers = cv2.estimateAffinePartial2D(
+        points, _ARCFACE_TEMPLATE_112, method=cv2.LMEDS
+    )
+    if transform is None:
+        transform = cv2.getAffineTransform(points[[0, 1, 2]], _ARCFACE_TEMPLATE_112[[0, 1, 2]])
+    aligned = cv2.warpAffine(
+        image, transform, (112, 112), flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
+    )
+    if aligned is None or aligned.shape[:2] != (112, 112):
+        raise RuntimeError("Не удалось выровнять лицо по пяти ключевым точкам.")
+    return aligned
 
 
 def _square_context_crop(image, x: int, y: int, width: int, height: int):
@@ -272,22 +313,20 @@ def _square_context_crop(image, x: int, y: int, width: int, height: int):
 def _get_runtime(width: int, height: int):
     import cv2
 
-    paths = ensure_face_models()
+    detector_path = ensure_yunet_model()
     with _runtime_lock:
-        if _runtime["recognizer"] is None:
-            if not hasattr(cv2, "FaceDetectorYN") or not hasattr(cv2, "FaceRecognizerSF"):
-                raise RuntimeError("Установленная сборка OpenCV не содержит FaceDetectorYN/FaceRecognizerSF.")
-            _runtime["recognizer"] = cv2.FaceRecognizerSF.create(str(paths["sface"]), "")
         if _runtime["detector"] is None:
+            if not hasattr(cv2, "FaceDetectorYN"):
+                raise RuntimeError("Установленная сборка OpenCV не содержит FaceDetectorYN.")
             _runtime["detector"] = cv2.FaceDetectorYN.create(
-                str(paths["yunet"]), "", (int(width), int(height)),
+                str(detector_path), "", (int(width), int(height)),
                 float(CONFIDENCE_THRESHOLD), 0.30, 5000,
             )
             _runtime["detector_size"] = (int(width), int(height))
         elif _runtime["detector_size"] != (int(width), int(height)):
             _runtime["detector"].setInputSize((int(width), int(height)))
             _runtime["detector_size"] = (int(width), int(height))
-        return _runtime["detector"], _runtime["recognizer"]
+        return _runtime["detector"]
 
 
 def detect_faces_detailed(
@@ -303,7 +342,7 @@ def detect_faces_detailed(
 
         image = decode_image(path)
         height, width = image.shape[:2]
-        detector, recognizer = _get_runtime(width, height)
+        detector = _get_runtime(width, height)
         with _runtime_lock:
             _detector, raw_faces = detector.detect(image)
             rows = [] if raw_faces is None else raw_faces
@@ -319,9 +358,8 @@ def detect_faces_detailed(
                 h = max(0, min(height - y, h))
                 if w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
                     continue
-                aligned = recognizer.alignCrop(image, row)
-                if aligned is None or aligned.size == 0:
-                    continue
+                landmarks_values = [float(value) for value in row[4:14]]
+                aligned = align_face_112(image, landmarks_values)
                 context_crop = _square_context_crop(image, x, y, w, h)
                 gray_crop = cv2.cvtColor(context_crop, cv2.COLOR_BGR2GRAY)
                 sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
@@ -332,8 +370,7 @@ def detect_faces_detailed(
                 thumbnail_rel = Path("thumbnails") / "faces" / f"{base}.jpg"
                 aligned_rel = Path("faces") / "aligned" / f"{base}.jpg"
                 _write_jpeg(data_root / thumbnail_rel, context_crop, 90)
-                _write_jpeg(data_root / aligned_rel, aligned, 95)
-                landmarks = [float(value) for value in row[4:14]]
+                aligned_payload = _write_jpeg(data_root / aligned_rel, aligned, 95)
                 accepted.append({
                     "x": x,
                     "y": y,
@@ -344,14 +381,17 @@ def detect_faces_detailed(
                     "frame_height": int(height),
                     "sharpness": sharpness,
                     "frame_time": float(frame_time) if frame_time is not None else None,
-                    "landmarks": json.dumps(landmarks, separators=(",", ":")),
+                    "landmarks": json.dumps(landmarks_values, separators=(",", ":")),
                     "thumbnail_path": thumbnail_rel.as_posix(),
                     "aligned_path": aligned_rel.as_posix(),
+                    "aligned_crop": aligned_payload,
+                    "aligned_width": 112,
+                    "aligned_height": 112,
                     "detector_version": FACE_DETECTOR_VERSION,
                 })
         return accepted, "completed", f"YuNet: обнаружено лиц после фильтрации — {len(accepted)}."
     except Exception as exc:
-        return [], "error", f"Ошибка YuNet/SFace: {exc}"
+        return [], "error", f"Ошибка YuNet: {exc}"
     finally:
         from app.services.media_preview import should_collect_image_garbage
         if should_collect_image_garbage(path):
@@ -437,8 +477,17 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
             region.landmarks = detection["landmarks"]
             region.thumbnail_path = detection["thumbnail_path"]
             region.aligned_path = detection["aligned_path"]
+            new_aligned_crop = detection.get("aligned_crop")
+            crop_changed = bool(new_aligned_crop and new_aligned_crop != region.aligned_crop)
+            region.aligned_crop = new_aligned_crop
             region.detector_version = detection["detector_version"]
-            if not region.profile_id:
+            if crop_changed:
+                # Geometry/alignment changed: rebuild the 512D vector, but keep
+                # profile ownership and is_verified as a user anchor.
+                region.feature = None
+                region.feature_dim = 0
+                region.status = "detected"
+            elif not region.profile_id:
                 region.status = "detected"
             accepted_count += 1
         else:
@@ -452,6 +501,8 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
                 landmarks=detection["landmarks"],
                 thumbnail_path=detection["thumbnail_path"],
                 aligned_path=detection["aligned_path"],
+                aligned_crop=detection.get("aligned_crop"),
+                feature_dim=0,
                 detector_version=detection["detector_version"],
                 x=detection["x"],
                 y=detection["y"],
@@ -476,40 +527,35 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
 
 
 def cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
-    """Use OpenCV's SFace cosine matcher for the configured similarity metric."""
-    import cv2
-
-    a = np.asarray(left, dtype=np.float32).reshape(1, -1)
-    b = np.asarray(right, dtype=np.float32).reshape(1, -1)
-    if a.shape[1] != b.shape[1]:
+    """Cosine similarity for normalized AdaFace 512D embeddings."""
+    a = np.asarray(left, dtype=np.float32).reshape(-1)
+    b = np.asarray(right, dtype=np.float32).reshape(-1)
+    if a.size != 512 or b.size != 512 or a.size != b.size:
         return -1.0
-    distance_type = getattr(cv2, "FaceRecognizerSF_FR_COSINE", 0)
-    with _runtime_lock:
-        _, recognizer = _get_runtime(320, 320)
-        return float(recognizer.match(a, b, distance_type))
+    return float(np.dot(a, b))
 
 
 def normalized_feature(feature: np.ndarray) -> np.ndarray:
     vector = np.asarray(feature, dtype=np.float32).reshape(-1)
+    if vector.size != 512:
+        raise ValueError(f"Ожидался эмбеддинг AdaFace 512D, получено {vector.size}D.")
     norm = float(np.linalg.norm(vector))
     if not np.isfinite(norm) or norm <= 1e-12:
-        raise ValueError("SFace вернул пустой или некорректный эмбеддинг.")
+        raise ValueError("AdaFace вернула пустой или некорректный эмбеддинг.")
     return vector / norm
 
 
-def extract_embedding(aligned_path: str | Path) -> np.ndarray:
-    import cv2
-
-    paths = ensure_face_models()
-    if not paths["sface"].is_file():
-        raise RuntimeError("Модель SFace не найдена.")
-    with _runtime_lock:
-        if _runtime["recognizer"] is None:
-            _runtime["recognizer"] = cv2.FaceRecognizerSF.create(str(paths["sface"]), "")
-        recognizer = _runtime["recognizer"]
-        aligned = decode_image(aligned_path)
-        feature = recognizer.feature(aligned)
-    return normalized_feature(feature)
+def extract_embedding(aligned_crop: bytes | bytearray | memoryview | np.ndarray | str | Path) -> np.ndarray:
+    """Compatibility wrapper around the separate lazy PyTorch AdaFace runtime."""
+    from app.services.face_adaface import extract_embedding as adaface_extract_embedding
+    if isinstance(aligned_crop, (str, Path)):
+        import cv2
+        encoded = np.frombuffer(Path(aligned_crop).read_bytes(), dtype=np.uint8)
+        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"Не удалось прочитать выровненный кроп: {aligned_crop}")
+        aligned_crop = image
+    return normalized_feature(adaface_extract_embedding(aligned_crop))
 
 
 def feature_to_blob(feature: np.ndarray) -> bytes:
@@ -520,6 +566,6 @@ def feature_from_blob(blob: bytes | None) -> np.ndarray | None:
     if not blob:
         return None
     vector = np.frombuffer(blob, dtype=np.float32).copy()
-    if vector.size != 128 or not np.isfinite(vector).all():
+    if vector.size != 512 or not np.isfinite(vector).all():
         return None
     return normalized_feature(vector)

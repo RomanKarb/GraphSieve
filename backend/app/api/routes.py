@@ -37,6 +37,7 @@ from app.services.system_notifications import get_notification_settings, save_no
 from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
+from app.services.face_stage import face_observation_key
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
@@ -2302,7 +2303,7 @@ def visual_duplicates(
             except (TypeError,ValueError,OSError):
                 continue
 
-    # 4. Compare existing SFace face vectors for the candidate pool. Same
+    # 4. Compare existing AdaFace face vectors for the candidate pool. Same
     # clustered profile is a strong corroborating signal; raw normalized face
     # vectors still help when the face has not yet been assigned to a profile.
     face_scores={}
@@ -2321,7 +2322,7 @@ def visual_duplicates(
             if not blob:
                 continue
             vector=np.frombuffer(blob,dtype=np.float32)
-            if vector.size==128 and np.isfinite(vector).all():
+            if vector.size==512 and np.isfinite(vector).all():
                 norm=float(np.linalg.norm(vector))
                 if norm>1e-12:
                     source_face_vectors.append((vector/norm).astype(np.float32))
@@ -2363,13 +2364,13 @@ def visual_duplicates(
                     if not blob:
                         continue
                     vector=np.frombuffer(blob,dtype=np.float32)
-                    if vector.size!=128 or not np.isfinite(vector).all():
+                    if vector.size!=512 or not np.isfinite(vector).all():
                         continue
                     norm=float(np.linalg.norm(vector))
                     if norm<=1e-12:
                         continue
                     cosine=float(np.max(source_matrix @ (vector/norm)))
-                    # Rescale SFace cosine into a bounded confidence component.
+                    # Rescale AdaFace cosine into a bounded confidence component.
                     best=max(best,max(0.0,min(1.0,(cosine-0.30)/0.50)))
                 if best>0:
                     face_scores[candidate_id]=best
@@ -3883,7 +3884,7 @@ def _processing_stage_summary_impl(
     stage8_state = 'skipped' if face_disabled or eligible_media_total == 0 else 'pending'
     face_error_samples = []
     try:
-    # Stage 8: separate YuNet/SFace worker. Count every eligible media file,
+    # Stage 8: separate YuNet/AdaFace worker. Count every eligible media file,
         # including files that have not yet been added to FaceScanJob.
         latest_stage_jobs = (
             select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
@@ -3968,7 +3969,7 @@ def _processing_stage_summary_impl(
         scan_file_states = db.execute(scan_file_query).all()
     
         # A completed YuNet scan is not a completed stage 8. The durable per-file
-        # stage journal is set to completed only after SFace and Vision have both run.
+        # stage journal is set to completed only after AdaFace and Vision have both run.
         stage8_record_query = (
             select(ProcessingStageRecord.file_id, ProcessingStageRecord.status)
             .join(Job, ProcessingStageRecord.job_id == Job.id)
@@ -4023,8 +4024,8 @@ def _processing_stage_summary_impl(
         }
         face_done = len(face_done_file_ids)
     
-        # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
-        # as "processing". Detected files not yet taken by SFace remain in the queue.
+        # Count only a live YuNet claim or the IDs in the active AdaFace/Vision batch
+        # as "processing". Detected files not yet taken by AdaFace remain in the queue.
         face_current = face_status.get("current") or {}
         active_face_file_ids = {
             int(value) for value in (face_current.get("file_ids") or [])
@@ -4315,12 +4316,12 @@ def _processing_stage_summary_impl(
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
     stage_output.append({
-        "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
+        "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
             if face_disabled else
-            "YuNet обнаруживает лица, SFace строит эмбеддинги, алгоритм формирует кластеры, Vision проверяет спорные пары и ложные срабатывания."
+            "YuNet обнаруживает лица, AdaFace строит 512D-эмбеддинги, HDBSCAN глобально группирует лица, Ollama VLM проверяет спорные пары."
         ),
         # The overall progress meter counts every media file through all eight
         # stages. Files outside the face worker's image/video scope are explicit
@@ -4342,8 +4343,8 @@ def _processing_stage_summary_impl(
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
-        "models_ready": bool(face_status.get("models", {}).get("ready")),
-        "model_download": face_status.get("models", {}).get("download", {}),
+        "models_ready": bool(face_status.get("ready")),
+        "model_download": face_status.get("download", {}),
         "worker_running": bool(face_status.get("running")),
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
@@ -4533,7 +4534,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     stage_output.append({
         "index": 8,
         "key": "stage_8",
-        "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
+        "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
@@ -4802,7 +4803,7 @@ def processing_stage_jobs(
             stage_label = (
                 "Vision · проверка качества и групп"
                 if active_face and str((face_worker.current or {}).get("kind") or "") == "vision_review"
-                else "SFace · векторизация и группировка"
+                else "AdaFace · векторизация и группировка"
                 if active_face or has_detected_faces is not None
                 else "YuNet · обнаружение лиц"
             )
@@ -5023,7 +5024,7 @@ def restart_catalog_from_stage(
         db.commit()
         face_worker.wake()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
-                "message": f"Этап 8 (YuNet + SFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
+                "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
     active = processor.current or {}
     if active.get("job_id") and int(active.get("catalog_id") or 0) == catalog_id:
@@ -6771,7 +6772,7 @@ async def faces_models_download(actor:User=Depends(require_admin)):
         paths=await asyncio.to_thread(ensure_face_models,progress,True)
         return {"ok":True,"ready":True,"models":face_models_status(),"directory":str(next(iter(paths.values())).parent)}
     except Exception as exc:
-        raise HTTPException(502,f"Не удалось загрузить YuNet/SFace: {exc}")
+        raise HTTPException(502,f"Не удалось загрузить YuNet/AdaFace: {exc}")
 
 
 @router.get('/faces')
@@ -6792,6 +6793,7 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         profile_id=int(region.profile_id)
         item=grouped.setdefault(profile_id,{
             "face_count":0,"media_ids":set(),"photo_ids":set(),"video_ids":set(),
+            "frame_ids":set(),
             "avatar":None,"avatar_rank":-1.0,
             "avatar_url":None,"avatar_fallback_rank":-1.0,
         })
@@ -6799,9 +6801,10 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         item["media_ids"].add(media.id)
         if media.media_type=="video": item["video_ids"].add(media.id)
         else: item["photo_ids"].add(media.id)
+        item["frame_ids"].add(face_observation_key(media.id, region.frame_time))
         area=max(1,int(region.width or 0)*int(region.height or 0))
         sharpness=float(getattr(region,"sharpness",0.0) or 0.0)
-        rank=float(region.score or 0)*0.55+min(area,2000000)/2000000*0.20+min(sharpness,1000.0)/1000.0*0.25
+        rank=min(sharpness,1000.0)/1000.0*0.55+float(region.score or 0)*0.35+min(area,2000000)/2000000*0.10
         thumbnail_valid=False
         if region.thumbnail_path:
             try:
@@ -6830,7 +6833,8 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
             "id":profile.id,
             "name":profile.name,
             "manual_name":bool(profile.manual_name),
-            "is_single":len(counts["media_ids"])<=1,
+            "is_single":len(counts["frame_ids"])==1,
+            "is_single_passerby":len(counts["frame_ids"])==1,
             "face_count":counts["face_count"],
             "media_count":len(counts["media_ids"]),
             "photo_count":len(counts["photo_ids"]),

@@ -26,7 +26,7 @@ class FaceDetectionPathTests(unittest.TestCase):
                         return None, None
 
                 with patch.object(cv2, "imread", side_effect=AssertionError("cv2.imread must not be used")):
-                    with patch.object(face_engine, "_get_runtime", return_value=(EmptyDetector(), object())):
+                    with patch.object(face_engine, "_get_runtime", return_value=EmptyDetector()):
                         faces, status, message = detect_faces_detailed(str(image_path))
             self.assertEqual(status, "completed", message)
             self.assertEqual(faces, [])

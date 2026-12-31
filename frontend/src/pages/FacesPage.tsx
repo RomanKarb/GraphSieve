@@ -55,6 +55,13 @@ function timeLabel(value?: number | null) {
   return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
 }
 
+const STAGE8_PHASES = [
+  { key: 'vectorization', label: 'PyTorch-векторы' },
+  { key: 'clustering', label: 'Глобальная кластеризация' },
+  { key: 'vlm_arbitration', label: 'VLM-арбитраж' },
+  { key: 'profile_assembly', label: 'Профили людей' },
+];
+
 export function FacesPage({ notify, askConfirm, askInput }: Props) {
   const [data, setData] = useState<any>({ profiles: [], singles: [], enabled: false, worker: null });
   const [modelStatus, setModelStatus] = useState<any>(null);
@@ -91,6 +98,11 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   const faceAnalysisActive = stage8State === "processing" || !!worker.stage8_active;
   const faceErrorCount = Number(worker.regions?.error || 0) + Number(worker.scan?.error || 0);
   const modelsReady = !!(modelStatus?.ready ?? worker.models?.ready);
+  const currentPhase = String(worker.current?.phase || '');
+  const currentPhaseIndex = STAGE8_PHASES.findIndex((step) => step.key === currentPhase);
+  const phaseProgress = Math.max(0, Math.min(100, Number(worker.current?.phase_progress || 0)));
+  const phaseLabel = String(worker.current?.phase_label || '');
+  const modelDownload = modelStatus?.download || modelStatus?.recognition || {};
 
   const load = async (initial = false) => {
     if (initial) setLoading(true);
@@ -295,7 +307,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
     try {
       await api.downloadFaceModels();
       await load();
-      notify('Модели YuNet и SFace установлены.');
+      notify('Модели YuNet и AdaFace IR-101 установлены.');
     } catch (error: any) {
       notify(error.message || 'Не удалось установить модели лиц.');
       try { setModelStatus(await api.faceModels()); } catch {}
@@ -394,20 +406,20 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
         <div className="faces-model-panel">
           <div className="faces-model-icon"><ShieldCheck size={19} /></div>
           <div className="faces-model-copy">
-            <b>{modelsReady ? 'Модели распознавания готовы' : 'Нужны локальные модели YuNet и SFace'}</b>
+            <b>{modelsReady ? 'Модели распознавания готовы' : 'Нужны локальные модели YuNet и AdaFace IR-101'}</b>
             <small>{modelsReady
-              ? 'YuNet обнаруживает лица, SFace строит векторы внешности. Модели хранятся локально.'
-              : 'Загружаются один раз в директорию данных GraphSieve. Файлы проверяются по размеру и SHA-256.'}</small>
-            {!modelsReady && modelStatus?.download?.status === 'downloading' && (
+              ? 'YuNet быстро находит лица и сохраняет выровненные кропы; AdaFace IR-101 строит 512D-векторы на PyTorch. Веса хранятся локально.'
+              : 'YuNet и checkpoint AdaFace (около 1,53 GB) загружаются один раз в локальную директорию данных; перед запуском проверяется SHA-256.'}</small>
+            {!modelsReady && modelDownload?.status === 'downloading' && (
               <div className="faces-model-progress">
-                <i style={{ width: (modelStatus.download.progress || 0) + '%' }} />
+                <i style={{ width: (modelDownload.progress || 0) + '%' }} />
               </div>
             )}
           </div>
           {!modelsReady && (
             <button className="subtle-btn" onClick={downloadModels} disabled={busy || faceAnalysisActive}>
               {busy ? <Loader2 className="spin" size={15} /> : <Download size={15} />}
-              {modelStatus?.download?.status === 'downloading' ? (String(modelStatus.download.progress || 0) + '%') : 'Загрузить модели'}
+              {modelDownload?.status === 'downloading' ? (String(modelDownload.progress || 0) + '%') : 'Загрузить модели'}
             </button>
           )}
         </div>
@@ -431,6 +443,22 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
           <span><b>{worker.pending_scan || 0}</b> файлов в очереди</span>
           <span><b>{worker.pending_vectorization || 0}</b> ожидают векторизации</span>
         </div>
+        {faceAnalysisActive && (
+          <div className="faces-stage8-details">
+            <div className="faces-stage8-phases">
+              {STAGE8_PHASES.map((step, index) => {
+                const complete = currentPhaseIndex > index || stage8State === 'completed';
+                const active = currentPhase === step.key;
+                return <span key={step.key} className={complete ? 'complete' : active ? 'active' : ''}>{step.label}</span>;
+              })}
+            </div>
+            <div className="faces-stage8-current">
+              <small>{phaseLabel || 'Выполняется этап 8'}</small>
+              <b>{phaseProgress}%</b>
+            </div>
+            <div className="faces-stage8-progress"><i style={{ width: phaseProgress + '%' }} /></div>
+          </div>
+        )}
       </div>
 
       <div className="faces-section-heading">
