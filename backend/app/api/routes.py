@@ -3254,8 +3254,11 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
 def add_to_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if not db.get(Group,group_id) or not db.get(MediaFile,file_id): raise HTTPException(404,'Группа или файл не найдены')
     if not db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id)):
-        db.add(GroupFile(group_id=group_id,file_id=file_id,source='manual')); db.commit()
+        db.add(GroupFile(group_id=group_id,file_id=file_id,source='manual'))
     group=db.get(Group,group_id)
+    if group and group.is_auto_generated:
+        group.is_user_modified = True
+    db.commit()
     if group and (group.is_adult or any(token in (group.name + ' ' + group.description + ' ' + group.rules).casefold() for token in ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых'))):
         media=db.get(MediaFile,file_id)
         if media and not media.is_adult:
@@ -3271,6 +3274,9 @@ def add_to_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:S
 def remove_from_group(group_id:int,file_id:int,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     row=db.scalar(select(GroupFile).where(GroupFile.group_id==group_id,GroupFile.file_id==file_id))
     if row:
+        group = db.get(Group, group_id)
+        if group and group.is_auto_generated:
+            group.is_user_modified = True
         db.delete(row)
         # File-level adult marking is persistent: removing group membership must
         # never make the item public. Only an explicit unmark action may do that.
