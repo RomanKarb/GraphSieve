@@ -48,6 +48,96 @@ class Processor(ProcessingPipelineMixin):
         self.cancelled_job_ids: set[int] = set()
         self._last_logged_catalog_stage: tuple[int | None, int] | None = None
         self._last_archive_grouping_gate: str | None = None
+        self._notification_run_had_work = False
+
+    def _analysis_completion_snapshot(self, catalog_id=None) -> dict | None:
+        """Return a stable completed-run signature only when all file jobs are terminal."""
+        with SessionLocal() as db:
+            scope_filter = catalog_path_filter(db, catalog_id)
+            jobs_query = (
+                select(
+                    func.count(Job.id),
+                    func.max(Job.id),
+                    func.max(Job.updated_at),
+                    func.sum(case((Job.status.in_(("queued", "processing", "retry_wait")), 1), else_=0)),
+                    func.sum(case((Job.status.in_(("error", "failed")), 1), else_=0)),
+                )
+                .select_from(Job)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+            )
+            if scope_filter is not None:
+                jobs_query = jobs_query.where(scope_filter)
+            total, max_job_id, max_job_updated, active_jobs, job_errors = db.execute(jobs_query).one()
+            total = int(total or 0)
+            if total <= 0 or int(active_jobs or 0) > 0:
+                return None
+
+            stage8_query = (
+                select(
+                    func.max(ProcessingStageRecord.updated_at),
+                    func.sum(case((ProcessingStageRecord.status == "failed", 1), else_=0)),
+                    func.sum(case((ProcessingStageRecord.status == "completed", 1), else_=0)),
+                )
+                .select_from(ProcessingStageRecord)
+                .join(Job, Job.id == ProcessingStageRecord.job_id)
+                .join(MediaFile, MediaFile.id == Job.file_id)
+                .where(ProcessingStageRecord.stage_index == 8)
+            )
+            if scope_filter is not None:
+                stage8_query = stage8_query.where(scope_filter)
+            stage8_updated, stage8_errors, stage8_completed = db.execute(stage8_query).one()
+            catalog = db.get(Catalog, int(catalog_id)) if catalog_id is not None else None
+            label = catalog.name if catalog else "Вся библиотека"
+            errors = int(job_errors or 0) + int(stage8_errors or 0)
+            signature_payload = {
+                "scope": int(catalog_id) if catalog_id is not None else "all",
+                "total_jobs": total,
+                "max_job_id": int(max_job_id or 0),
+                "job_updated": max_job_updated.isoformat() if max_job_updated else "",
+                "stage8_updated": stage8_updated.isoformat() if stage8_updated else "",
+                "job_errors": int(job_errors or 0),
+                "stage8_errors": int(stage8_errors or 0),
+                "stage8_completed": int(stage8_completed or 0),
+            }
+            signature = hashlib.sha256(
+                json.dumps(signature_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            return {
+                "signature": signature,
+                "scope_key": str(catalog_id) if catalog_id is not None else "all",
+                "catalog_name": label,
+                "total_jobs": total,
+                "errors": errors,
+            }
+
+    async def _notify_analysis_completion(self, catalog_id=None) -> None:
+        try:
+            snapshot = await asyncio.to_thread(self._analysis_completion_snapshot, catalog_id)
+            if not snapshot:
+                return
+            errors = int(snapshot["errors"])
+            title = "Анализ завершён" if errors == 0 else "Анализ завершён с ошибками"
+            message = (
+                f"{snapshot['catalog_name']} · 8/8 этапов · "
+                f"задач: {snapshot['total_jobs']} · ошибок: {errors}"
+            )
+            from app.services.system_notifications import notify_analysis_completed
+            shown = await asyncio.to_thread(
+                notify_analysis_completed,
+                snapshot["scope_key"],
+                snapshot["signature"],
+                title=title,
+                message=message,
+            )
+            if shown:
+                logger.info(
+                    "[SYSTEM_EVENT] Windows analysis completion notification shown: scope=%s jobs=%s errors=%s",
+                    snapshot["scope_key"],
+                    snapshot["total_jobs"],
+                    errors,
+                )
+        except Exception:
+            logger.exception("Could not finalize GraphSieve analysis completion notification.")
 
     def _completed_stage7_media_ids(self, catalog_id=None) -> list[int]:
         """Get only visible images/videos with durable successful stage-7 records."""
@@ -583,6 +673,7 @@ class Processor(ProcessingPipelineMixin):
                         self._sync_face_stage_graph(successful_ids)
 
                     if stage8_pending:
+                        self._notification_run_had_work = True
                         self.current = {
                             "stage": "stage_8_wait",
                             "stage_index": 8,
@@ -688,6 +779,9 @@ class Processor(ProcessingPipelineMixin):
                     logger.info("Pre-graph vector-cluster AI grouping completed: %s", batch_results)
 
                 if stage_barrier is None:
+                    if self._notification_run_had_work:
+                        await self._notify_analysis_completion(active_catalog_id)
+                        self._notification_run_had_work = False
                     self.current = {
                         "stage": "catalog_completed",
                         "stage_index": 8,
@@ -832,6 +926,7 @@ class Processor(ProcessingPipelineMixin):
                     queued_media = scope_db.get(MediaFile, file_id)
                     queued_path = queued_media.path if queued_media else ""
                     queued_catalog_id = processing_scope.get_active_catalog_id() or catalog_id_for_path(scope_db, queued_path)
+                self._notification_run_had_work = True
                 self.current = {"job_id":job_id,"file_id":file_id,"path":queued_path,"name":Path(queued_path).name if queued_path else "", "catalog_id":queued_catalog_id,"stage":"starting","progress":0,"stage_index":start_stage,"stage_total":8,"stage_label":f"Продолжение с этапа {start_stage}/8"}
                 self.ai.trace(
                     "-> Следующий файл выбран из очереди",
