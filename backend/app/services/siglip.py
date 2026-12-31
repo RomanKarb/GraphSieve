@@ -2,8 +2,40 @@
 """Optional multilingual SigLIP image/text encoder. Loads only when explicitly enabled."""
 from __future__ import annotations
 import gc
+import importlib
 import threading
 from pathlib import Path
+
+
+class SigLIPDependencyError(RuntimeError):
+    """Raised when the optional SigLIP tokenizer/runtime cannot be imported."""
+
+
+_TOKENIZER_DEPENDENCIES = {
+    "sentencepiece": "sentencepiece",
+    "protobuf": "google.protobuf",
+}
+
+
+def _missing_tokenizer_dependencies() -> list[str]:
+    missing = []
+    for package, module_name in _TOKENIZER_DEPENDENCIES.items():
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            missing.append(package)
+    return missing
+
+
+def _tokenizer_install_hint(missing: list[str] | None = None) -> str:
+    packages = missing or list(_TOKENIZER_DEPENDENCIES)
+    rendered = ", ".join(packages)
+    return (
+        f"Для SigLIP не хватает зависимостей токенизатора: {rendered}. "
+        "Установи их в виртуальное окружение GraphSieve: "
+        "python -m pip install -r backend/requirements.txt, "
+        "затем перезапусти приложение или выполни установку модуля SigLIP в разделе «Модули»."
+    )
 
 class SigLIPEncoder:
     def __init__(self):
@@ -12,7 +44,8 @@ class SigLIPEncoder:
     def status(self):
         return {'enabled': bool(__import__('app.core.config',fromlist=['settings']).settings.enable_siglip),
                 'loaded': self._model is not None, 'model': self._loaded_name, 'device': self._device,
-                'requires_optional_dependencies': ['torch','transformers']}
+                'requires_optional_dependencies': ['torch','transformers','sentencepiece','protobuf'],
+                'tokenizer_dependencies_missing': _missing_tokenizer_dependencies()}
 
     def _load(self):
         from app.core.config import settings
@@ -22,8 +55,20 @@ class SigLIPEncoder:
         if not module_registry.is_enabled('siglip'):
             raise RuntimeError('Модуль SigLIP не установлен или отключён.')
         if self._model is not None and self._loaded_name==settings.siglip_model: return
-        import torch
-        from transformers import AutoProcessor, AutoModel
+        missing_dependencies = _missing_tokenizer_dependencies()
+        if missing_dependencies:
+            raise SigLIPDependencyError(_tokenizer_install_hint(missing_dependencies))
+        try:
+            import torch
+            from transformers import AutoProcessor, AutoModel
+        except Exception as exc:
+            missing = _missing_tokenizer_dependencies()
+            if missing:
+                raise SigLIPDependencyError(_tokenizer_install_hint(missing)) from exc
+            raise RuntimeError(
+                "Не удалось импортировать PyTorch/Transformers для SigLIP. "
+                "Проверь установку модуля SigLIP и совместимость PyTorch."
+            ) from exc
         requested=settings.siglip_device
         compute_mode=getattr(settings,'compute_device_mode','auto')
         if compute_mode=='cpu':
@@ -48,8 +93,20 @@ class SigLIPEncoder:
                 except Exception:
                     if compute_mode=='gpu': raise RuntimeError('Не удалось проверить свободную VRAM для обязательного GPU-режима.')
                     device='cpu'
-        self._processor=AutoProcessor.from_pretrained(settings.siglip_model)
-        model=AutoModel.from_pretrained(settings.siglip_model)
+        try:
+            self._processor=AutoProcessor.from_pretrained(settings.siglip_model)
+            model=AutoModel.from_pretrained(settings.siglip_model)
+        except Exception as exc:
+            message = str(exc)
+            folded = message.casefold()
+            if any(marker in folded for marker in ("sentencepiece", "protobuf", "sigliptokenizer", "tokenizer requires")):
+                missing = _missing_tokenizer_dependencies()
+                raise SigLIPDependencyError(
+                    _tokenizer_install_hint(missing or ["sentencepiece", "protobuf"])
+                ) from exc
+            raise RuntimeError(
+                f"Не удалось загрузить модель SigLIP «{settings.siglip_model}»: {message[:700]}"
+            ) from exc
         try:
             self._model=model.to(device).eval()
         except Exception as exc:
