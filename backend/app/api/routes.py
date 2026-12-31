@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile
+import json, os, re, asyncio, sys, time, subprocess, shutil, logging, tempfile, threading
 import httpx
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -34,6 +34,7 @@ from app.services.processing_scope import processing_scope, catalog_path_filter,
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
 logger=logging.getLogger(__name__)
+_frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
 
 
@@ -679,12 +680,12 @@ def save_recovery_settings(payload: dict):
 @router.get('/system/logs', dependencies=[Depends(require_admin)])
 def get_system_logs(
     source: str = "all",
-    level: str = "all",
+    level: str = "problems",
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
     allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
-    allowed_levels = {"all", "critical", "error", "warning", "info", "debug", "crash"}
+    allowed_levels = {"all", "problems", "critical", "crash", "error", "warning", "event", "info", "debug"}
     if source not in allowed_sources or level not in allowed_levels:
         raise HTTPException(400, "Неизвестный фильтр журнала.")
     paths = {
@@ -701,6 +702,7 @@ def get_system_logs(
         "crash": ("CRASH", "UNEXPECTEDLY", "ACCESS VIOLATION", "SEGMENTATION", "SEGFAULT", "EXITED UNEXPECTEDLY", "CHILD PROCESS EXITED"),
         "error": ("ERROR", "EXCEPTION", "TRACEBACK", "FAILED", "FAILURE"),
         "warning": ("WARNING", "WARN"),
+        "event": ("[SYSTEM_EVENT]", "SYSTEM_EVENT", "SYSTEM EVENT:"),
         "debug": ("DEBUG",),
     }
     for name, path in selected.items():
@@ -717,7 +719,12 @@ def get_system_logs(
             for line in lines:
                 upper = line.upper()
                 detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
-                if level == "all" or detected == level:
+                include = (
+                    level == "all"
+                    or detected == level
+                    or (level == "problems" and detected in {"critical", "crash", "error", "warning", "event"})
+                )
+                if include:
                     rows.append({"source": name, "level": detected, "message": line})
     # The API returns newest entries first so the client can request older pages by offset.
     rows.reverse()
@@ -733,6 +740,37 @@ def get_system_logs(
         "sources": {name: str(path) for name, path in paths.items()},
         "updated_at": time.time(),
     }
+
+
+@router.post('/system/logs/frontend')
+def ingest_frontend_log(payload: dict):
+    """Persist browser warnings/errors in frontend.log without accepting arbitrary log levels."""
+    level = str(payload.get("level") or "error").strip().lower()
+    if level not in {"warning", "error", "critical", "crash"}:
+        raise HTTPException(400, "Frontend-журнал принимает только предупреждения, ошибки и вылеты.")
+    event_type = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(payload.get("event") or "browser").strip())[:48]
+    raw_message = str(payload.get("message") or "Пустое сообщение frontend")[:9000]
+    raw_stack = str(payload.get("stack") or "")[:12000]
+    message = raw_message + ("\n" + raw_stack if raw_stack else "")
+    # Never persist common credential-like values or URL query parameters from browser errors.
+    message = re.sub(
+        r"(?i)(authorization|access[_-]?token|refresh[_-]?token|password|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        message,
+    )
+    message = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", message)
+    line = f"{datetime.utcnow().isoformat(timespec='seconds')}Z {level.upper()} frontend.browser.{event_type}: {message}\n"
+    try:
+        log_path = _service_dir() / "frontend.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with _frontend_log_lock:
+            with log_path.open("a", encoding="utf-8", errors="replace") as stream:
+                stream.write(line)
+                stream.flush()
+    except Exception as exc:
+        logger.exception("Could not append browser diagnostic to frontend.log")
+        raise HTTPException(500, "Не удалось записать frontend-событие в журнал.") from exc
+    return {"logged": True, "source": "frontend", "level": level}
 
 
 def _update_preferences_path() -> Path:
@@ -3596,33 +3634,38 @@ def processing_stage_summary(
     stage8_status_by_file = {
         int(file_id): str(status) for file_id, status in stage8_record_states
     }
+    face_status = face_worker.status()
     scan_error_file_ids = {file_id for file_id, status in scan_status_by_file.items() if status == "error"}
     record_error_file_ids = {
         file_id for file_id, status in stage8_status_by_file.items() if status == "failed"
     }
-    face_processing_file_ids = {
-        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
-    }
-    face_processing_file_ids.update(
-        file_id for file_id, status in stage8_status_by_file.items() if status == "processing"
-    )
-    # A completed scan and even clustered SFace vectors do not complete stage 8
-    # until the stage journal records the Vision review as successful.
     face_error_file_ids = scan_error_file_ids | region_error_file_ids | record_error_file_ids
     face_done_file_ids = {
         file_id for file_id, status in scan_status_by_file.items()
         if status == "completed"
         and stage8_status_by_file.get(file_id) in {"completed", "skipped"}
         and file_id not in detected_file_ids
-        and file_id not in region_error_file_ids
+        and file_id not in face_error_file_ids
     }
     face_done = len(face_done_file_ids)
-    face_processing_file_ids.update(detected_file_ids)
+
+    # Count only a live YuNet claim or the IDs in the active SFace/Vision batch
+    # as "processing". Detected files not yet taken by SFace remain in the queue.
+    face_current = face_status.get("current") or {}
+    active_face_file_ids = {
+        int(value) for value in (face_current.get("file_ids") or [])
+        if str(value).isdigit()
+    }
+    if face_current.get("file_id") is not None and str(face_current.get("file_id")).isdigit():
+        active_face_file_ids.add(int(face_current["file_id"]))
+    face_processing_file_ids = {
+        file_id for file_id, status in scan_status_by_file.items() if status == "processing"
+    }
+    face_processing_file_ids.update(active_face_file_ids & (detected_file_ids | set(scan_status_by_file)))
     face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
     face_processing = len(face_processing_file_ids)
     face_errors = len(face_error_file_ids)
     face_pending = max(0, face_total - face_done - face_processing - face_errors)
-    face_status = face_worker.status()
     face_disabled = not bool(settings.enable_face_detection)
     face_skipped = eligible_media_total if face_disabled else 0
     if face_disabled:
@@ -3640,6 +3683,65 @@ def processing_stage_summary(
         "completed" if face_done + face_skipped == eligible_media_total else
         "pending"
     )
+    face_error_samples = []
+    if face_error_file_ids:
+        sample_ids = sorted(face_error_file_ids)[:8]
+        stage8_error_messages = (
+            select(
+                ProcessingStageRecord.file_id.label("file_id"),
+                func.max(ProcessingStageRecord.message).label("message"),
+            )
+            .join(Job, Job.id == ProcessingStageRecord.job_id)
+            .join(
+                latest_stage_jobs,
+                and_(
+                    latest_stage_jobs.c.job_id == Job.id,
+                    latest_stage_jobs.c.file_id == Job.file_id,
+                ),
+            )
+            .where(
+                ProcessingStageRecord.stage_index == 8,
+                ProcessingStageRecord.status == "failed",
+            )
+            .group_by(ProcessingStageRecord.file_id)
+            .subquery()
+        )
+        sample_rows = db.execute(
+            select(
+                MediaFile.id,
+                MediaFile.name,
+                FaceScanJob.error,
+                func.max(FaceRegion.error),
+                stage8_error_messages.c.message,
+            )
+            .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
+            .outerjoin(
+                FaceRegion,
+                and_(FaceRegion.file_id == MediaFile.id, FaceRegion.status == "error"),
+            )
+            .outerjoin(
+                stage8_error_messages,
+                stage8_error_messages.c.file_id == MediaFile.id,
+            )
+            .where(MediaFile.id.in_(sample_ids))
+            .group_by(
+                MediaFile.id,
+                MediaFile.name,
+                FaceScanJob.error,
+                stage8_error_messages.c.message,
+            )
+            .order_by(MediaFile.id.asc())
+            .limit(3)
+        ).all()
+        for media_id, name, scan_error, region_error, record_error in sample_rows:
+            message = str(
+                scan_error or region_error or record_error
+                or "Этап 8 завершился ошибкой без подробного сообщения."
+            )[:1200]
+            face_error_samples.append({
+                "file": str(name or f"Media #{int(media_id)}"),
+                "message": message,
+            })
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
         "state": stage8_state,
@@ -3662,8 +3764,10 @@ def processing_stage_summary(
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
         "models_ready": bool(face_status.get("models", {}).get("ready")),
+        "model_download": face_status.get("models", {}).get("download", {}),
         "worker_running": bool(face_status.get("running")),
-        "current": face_status.get("current"), "error_samples": [],
+        "worker_error": str(face_status.get("last_error") or "")[:1600],
+        "current": face_status.get("current"), "error_samples": face_error_samples,
     })
     current = processor.current or {}
     return {
@@ -3713,29 +3817,90 @@ def processing_stage_jobs(
             .subquery()
         )
         error_files = (
-            select(FaceRegion.file_id.label("file_id"))
+            select(
+                FaceRegion.file_id.label("file_id"),
+                func.max(FaceRegion.error).label("message"),
+            )
             .where(FaceRegion.status == "error")
-            .distinct()
+            .group_by(FaceRegion.file_id)
             .subquery()
         )
-        stage_status = case(
-            (FaceScanJob.status == "processing", "processing"),
-            (or_(FaceScanJob.status == "error", error_files.c.file_id.is_not(None)), "failed"),
-            (
+        active_face_ids = {
+            int(value) for value in ((face_worker.current or {}).get("file_ids") or [])
+            if str(value).isdigit()
+        }
+        active_file_id = (face_worker.current or {}).get("file_id")
+        if active_file_id is not None and str(active_file_id).isdigit():
+            active_face_ids.add(int(active_file_id))
+        latest_face_jobs = (
+            select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        latest_stage8_records = (
+            select(
+                ProcessingStageRecord.file_id.label("file_id"),
+                ProcessingStageRecord.status.label("status"),
+                ProcessingStageRecord.message.label("message"),
+            )
+            .join(
+                latest_face_jobs,
                 and_(
-                    FaceScanJob.status == "completed",
-                    detected_files.c.file_id.is_(None),
-                    error_files.c.file_id.is_(None),
+                    latest_face_jobs.c.file_id == ProcessingStageRecord.file_id,
+                    latest_face_jobs.c.job_id == ProcessingStageRecord.job_id,
                 ),
-                "completed",
-            ),
-            else_="pending",
-        ).label("stage_status")
+            )
+            .where(ProcessingStageRecord.stage_index == 8)
+            .subquery()
+        )
+        active_condition = (
+            MediaFile.id.in_(sorted(active_face_ids))
+            if active_face_ids else MediaFile.id == -1
+        )
+        stage_status = (
+            case(
+                (MediaFile.id.is_not(None), "skipped"),
+                else_="pending",
+            ).label("stage_status")
+            if not settings.enable_face_detection else
+            case(
+                (
+                    or_(
+                        FaceScanJob.status == "error",
+                        error_files.c.file_id.is_not(None),
+                        latest_stage8_records.c.status == "failed",
+                    ),
+                    "failed",
+                ),
+                (
+                    or_(
+                        FaceScanJob.status == "processing",
+                        active_condition,
+                    ),
+                    "processing",
+                ),
+                (
+                    and_(
+                        FaceScanJob.status == "completed",
+                        latest_stage8_records.c.status.in_(("completed", "skipped")),
+                        detected_files.c.file_id.is_(None),
+                        error_files.c.file_id.is_(None),
+                    ),
+                    "completed",
+                ),
+                else_="pending",
+            ).label("stage_status")
+        )
         query = (
-            select(MediaFile, FaceScanJob, stage_status)
+            select(
+                MediaFile, FaceScanJob, stage_status,
+                error_files.c.message, detected_files.c.file_id,
+                latest_stage8_records.c.status, latest_stage8_records.c.message,
+            )
             .outerjoin(FaceScanJob, FaceScanJob.file_id == MediaFile.id)
             .outerjoin(detected_files, detected_files.c.file_id == MediaFile.id)
             .outerjoin(error_files, error_files.c.file_id == MediaFile.id)
+            .outerjoin(latest_stage8_records, latest_stage8_records.c.file_id == MediaFile.id)
             .where(*media_filters)
         )
         if status_filter == "completed":
@@ -3747,18 +3912,29 @@ def processing_stage_jobs(
             query.order_by(MediaFile.id.asc()).offset(offset).limit(limit)
         ).all()
         items = []
-        for media, scan, resolved_status in rows:
+        for media, scan, resolved_status, region_error_message, has_detected_faces, _stage8_journal_status, stage8_journal_message in rows:
             access_state = media_adult_state(db, media, actor, _current_session(request))
             if access_state == "forbidden":
                 continue
+            active_face = int(media.id) in active_face_ids
+            stage_label = (
+                "Vision · проверка качества и групп"
+                if active_face and str((face_worker.current or {}).get("kind") or "") == "vision_review"
+                else "SFace · векторизация и группировка"
+                if active_face or has_detected_faces is not None
+                else "YuNet · обнаружение лиц"
+            )
             items.append({
                 "id": int(scan.id) if scan else -int(media.id),
                 "file_id": int(media.id),
                 "file": "Контент 18+" if access_state == "locked" else media.name,
                 "path": "" if access_state == "locked" else media.path,
                 "status": str(resolved_status),
-                "stage": "faces",
-                "error": "" if access_state == "locked" else str(scan.error or "") if scan else "",
+                "stage": stage_label,
+                "error": (
+                    "" if access_state == "locked"
+                    else str((scan.error if scan else "") or region_error_message or stage8_journal_message or "")
+                ),
                 "attempts": int(scan.attempts or 0) if scan else 0,
                 "retryable": False,
             })

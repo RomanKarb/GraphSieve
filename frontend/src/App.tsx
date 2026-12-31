@@ -44,6 +44,52 @@ function AppShell(){
   const waitForServiceRestart=async()=>{let wentOffline=false;for(let i=0;i<360;i++){await new Promise(r=>window.setTimeout(r,500));try{const state=await api.service();if(wentOffline&&state?.running!==false){window.location.reload();return}}catch{wentOffline=true}}notify('Служба не вернулась после обновления. Проверь .runtime\\service\\service.log')};
   useEffect(()=>{const handler=(event:any)=>{const value=event.detail||null;setUpdateNotice(value)};window.addEventListener('rosh:update-event',handler);return()=>window.removeEventListener('rosh:update-event',handler)},[]);
   useEffect(()=>{let timer:number|undefined;const handler=(event:any)=>{const value=event.detail||null;if(value.state==='complete'&&value.updated_at&&Date.now()/1000-value.updated_at>12){setInitNotice(null);return}setInitNotice(value);window.clearTimeout(timer);if(value.state==='complete')timer=window.setTimeout(()=>setInitNotice(null),8000)};window.addEventListener('rosh:system-initialization',handler);return()=>{window.clearTimeout(timer);window.removeEventListener('rosh:system-initialization',handler)}},[]);
+  useEffect(()=>{
+    if(!user)return;
+    const lastSent=new Map<string,number>();
+    const describe=(value:any):string=>{
+      if(value instanceof Error)return value.stack||value.message;
+      if(typeof value==='string')return value;
+      try{const json=JSON.stringify(value);return json===undefined?String(value):json}catch{return String(value)}
+    };
+    const report=(level:'warning'|'error'|'critical'|'crash',event:string,message:string,stack='')=>{
+      const text=String(message||'Browser diagnostic without a message').slice(0,7000);
+      const key=level+':'+text.slice(0,240);
+      const now=Date.now();
+      if(now-(lastSent.get(key)||0)<5000)return;
+      if(lastSent.size>250)lastSent.clear();
+      lastSent.set(key,now);
+      void api.reportFrontendLog({level,event,message:text,stack:String(stack||'').slice(0,10000)}).catch(()=>{});
+    };
+    const onWindowError=(event:ErrorEvent)=>{
+      report('error','window.error',event.message||'Uncaught browser error',event.error instanceof Error?event.error.stack||'':'');
+    };
+    const onUnhandledRejection=(event:PromiseRejectionEvent)=>{
+      const reason=event.reason;
+      report('error','unhandledrejection',describe(reason),reason instanceof Error?reason.stack||'':'');
+    };
+    const originalWarn=console.warn.bind(console);
+    const originalError=console.error.bind(console);
+    const wrappedWarn=(...args:any[])=>{
+      originalWarn(...args);
+      report('warning','console.warn',args.map(describe).join(' '));
+    };
+    const wrappedError=(...args:any[])=>{
+      originalError(...args);
+      const first=args.find(value=>value instanceof Error);
+      report('error','console.error',args.map(describe).join(' '),first instanceof Error?first.stack||'':'');
+    };
+    window.addEventListener('error',onWindowError);
+    window.addEventListener('unhandledrejection',onUnhandledRejection);
+    console.warn=wrappedWarn;
+    console.error=wrappedError;
+    return()=>{
+      window.removeEventListener('error',onWindowError);
+      window.removeEventListener('unhandledrejection',onUnhandledRejection);
+      if(console.warn===wrappedWarn)console.warn=originalWarn;
+      if(console.error===wrappedError)console.error=originalError;
+    };
+  },[user?.id]);
   useEffect(()=>{if(!user)return;api.updateSettings().then((value:any)=>{if(value.available_update){window.dispatchEvent(new CustomEvent('rosh:update-event',{detail:{type:value.settings?.mode==='auto'?'update.auto_scheduled':'update.available',...value.available_update}}))}}).catch(()=>{})},[user]);
   const startUpdate=async()=>{try{const result=await api.applyUpdate();setUpdateNotice({type:'update.installing',version:result.version,release_notes:result.message});notify(result.message||'Обновление запущено');void waitForServiceRestart()}catch(e:any){notify(e.message||'Не удалось запустить обновление')}};
   useEffect(()=>{document.title=`${activePageTitle(page)} · GraphSieve`},[page]);
@@ -966,12 +1012,12 @@ function SettingsPage({notify,currentUser}:any){
 }
 
 function SystemLogsSettings(){
- const [source,setSource]=useState('all');const [level,setLevel]=useState('all');const [items,setItems]=useState<any[]>([]);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [hasMore,setHasMore]=useState(true);const [total,setTotal]=useState(0);const loadingRef=useRef(false);const requestRef=useRef(0);
+ const [source,setSource]=useState('all');const [level,setLevel]=useState('problems');const [items,setItems]=useState<any[]>([]);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [hasMore,setHasMore]=useState(true);const [total,setTotal]=useState(0);const loadingRef=useRef(false);const requestRef=useRef(0);
  const load=async(reset=false)=>{if((loadingRef.current&&!reset)||(!reset&&!hasMore))return;const requestId=++requestRef.current;loadingRef.current=true;setBusy(true);setError('');try{const offset=reset?0:items.length;const result=await api.systemLogs(source,level,100,offset);if(requestId!==requestRef.current)return;setItems(previous=>reset?(result.items||[]):[...previous,...(result.items||[])]);setTotal(result.total??result.count??0);setHasMore(Boolean(result.has_more));}catch(e:any){if(requestId===requestRef.current)setError(e.message||'Не удалось загрузить журнал')}finally{if(requestId===requestRef.current){loadingRef.current=false;setBusy(false)}}};
  const refreshLatest=async()=>{if(loadingRef.current)return;const requestId=++requestRef.current;loadingRef.current=true;setBusy(true);try{const result=await api.systemLogs(source,level,100,0);if(requestId!==requestRef.current)return;const latest=result.items||[];const latestKeys=new Set(latest.map((item:any)=>item.source+'\u0000'+item.message));setItems(previous=>[...latest,...previous.filter((item:any)=>!latestKeys.has(item.source+'\u0000'+item.message))].slice(0,500));setTotal(result.total??result.count??0);setHasMore(Boolean(result.has_more));setError('')}catch(e:any){if(requestId===requestRef.current)setError(e.message||'Не удалось обновить журнал')}finally{if(requestId===requestRef.current){loadingRef.current=false;setBusy(false)}}};
  useEffect(()=>{setItems([]);setTotal(0);setHasMore(true);void load(true);const timer=window.setInterval(()=>void refreshLatest(),5000);return()=>{window.clearInterval(timer);requestRef.current+=1;loadingRef.current=false}},[source,level]);
  const color=(value:string)=>value==='critical'||value==='crash'?'#ff6464':value==='error'?'#ff8585':value==='warning'?'#e7b45b':value==='debug'?'#8b95a8':'#79c8a4';
- return <section className="settings-log-page"><div className="section-row"><div><h3>Журнал событий GraphSieve</h3><p>События диспетчера, backend, frontend и watchdog. Категории: критическая ошибка, вылет, предупреждение, информация и отладка.</p></div><button className="subtle-btn" onClick={()=>void load(true)} disabled={busy}><RefreshCw size={14}/> Обновить</button></div><div className="panel" style={{padding:14}}><div className="preference-grid"><label>Источник<select value={source} onChange={e=>setSource(e.target.value)}><option value="all">Все процессы</option><option value="service">Диспетчер</option><option value="backend">Backend</option><option value="frontend">Frontend</option><option value="watchdog">Watchdog</option><option value="ollama">Ollama</option></select></label><label>Тип события<select value={level} onChange={e=>setLevel(e.target.value)}><option value="all">Все типы</option><option value="critical">Критическое</option><option value="crash">Вылет</option><option value="error">Ошибка</option><option value="warning">Предупреждение</option><option value="info">Информация</option><option value="debug">Отладка</option></select></label></div><div className="inline-actions"><span className="badge">Показано {items.length} из {total}</span><span className="badge">{busy?'Загрузка…':'Журнал обновлён'}</span></div>{error&&<div className="hint-box warning">{error}</div>}<div onScroll={e=>{const el=e.currentTarget;if(el.scrollHeight-el.scrollTop-el.clientHeight<120&&!busy&&hasMore)void load(false)}} style={{display:'grid',gap:6,marginTop:12,maxHeight:560,overflow:'auto'}}>{items.map((item,i)=><div key={item.id||i} style={{display:'grid',gridTemplateColumns:'90px 90px minmax(0,1fr)',gap:10,padding:'8px 10px',borderBottom:'1px solid var(--border)',fontSize:12}}><b style={{color:color(item.level)}}>{item.level.toUpperCase()}</b><span style={{color:'var(--muted)'}}>{item.source}</span><code style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{item.message}</code></div>)}{!items.length&&!busy&&!error&&<p>Записей пока нет. Если приложение вылетает до запуска backend, смотри service.log и watchdog.log — они находятся в .runtime/service.</p>}{busy&&<p style={{textAlign:'center',color:'var(--muted)'}}>Загружаю записи…</p>}{!busy&&hasMore&&items.length>0&&<button className="subtle-btn" onClick={()=>void load(false)}>Загрузить ещё</button>}{!hasMore&&items.length>0&&<p style={{textAlign:'center',color:'var(--muted)'}}>Все записи загружены</p>}</div></div></section>;
+ return <section className="settings-log-page"><div className="section-row"><div><h3>Журнал событий GraphSieve</h3><p>По умолчанию показаны ошибки, предупреждения и важные события всех процессов. Успешные HTTP-запросы и обычные INFO Ollama скрыты.</p></div><button className="subtle-btn" onClick={()=>void load(true)} disabled={busy}><RefreshCw size={14}/> Обновить</button></div><div className="panel" style={{padding:14}}><div className="preference-grid"><label>Источник<select value={source} onChange={e=>setSource(e.target.value)}><option value="all">Все процессы</option><option value="service">Диспетчер</option><option value="backend">Backend</option><option value="frontend">Frontend</option><option value="watchdog">Watchdog</option><option value="ollama">Ollama</option></select></label><label>Тип события<select value={level} onChange={e=>setLevel(e.target.value)}><option value="problems">Проблемы и важные события</option><option value="critical">Критические</option><option value="crash">Вылеты</option><option value="error">Ошибки</option><option value="warning">Предупреждения</option><option value="event">Системные события</option><option value="all">Все события, включая INFO и DEBUG</option><option value="info">Информация</option><option value="debug">Отладка</option></select></label></div><div className="inline-actions"><span className="badge">Показано {items.length} из {total}</span><span className="badge">{busy?'Загрузка…':'Журнал обновлён'}</span></div>{error&&<div className="hint-box warning">{error}</div>}<div onScroll={e=>{const el=e.currentTarget;if(el.scrollHeight-el.scrollTop-el.clientHeight<120&&!busy&&hasMore)void load(false)}} style={{display:'grid',gap:6,marginTop:12,maxHeight:560,overflow:'auto'}}>{items.map((item,i)=><div key={item.id||i} style={{display:'grid',gridTemplateColumns:'90px 90px minmax(0,1fr)',gap:10,padding:'8px 10px',borderBottom:'1px solid var(--border)',fontSize:12}}><b style={{color:color(item.level)}}>{item.level.toUpperCase()}</b><span style={{color:'var(--muted)'}}>{item.source}</span><code style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{item.message}</code></div>)}{!items.length&&!busy&&!error&&<p>Записей пока нет. Если приложение вылетает до запуска backend, смотри service.log и watchdog.log — они находятся в .runtime/service.</p>}{busy&&<p style={{textAlign:'center',color:'var(--muted)'}}>Загружаю записи…</p>}{!busy&&hasMore&&items.length>0&&<button className="subtle-btn" onClick={()=>void load(false)}>Загрузить ещё</button>}{!hasMore&&items.length>0&&<p style={{textAlign:'center',color:'var(--muted)'}}>Все записи загружены</p>}</div></div></section>;
 }
 
 function ModulesSettings({notify,currentUser}:any){

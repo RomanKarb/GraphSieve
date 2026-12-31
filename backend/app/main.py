@@ -51,6 +51,25 @@ _backend_handler.setFormatter(logging.Formatter(
 ))
 _app_logger.addHandler(_backend_handler)
 
+# Capture warnings/errors from non-GraphSieve libraries (Uvicorn, asyncio,
+# SQLAlchemy and Python warnings) in the same backend log. App loggers are
+# intentionally non-propagating, so their records are not duplicated here.
+_root_logger = logging.getLogger()
+_root_logger.setLevel(min(_root_logger.level or logging.WARNING, logging.WARNING))
+for _handler in list(_root_logger.handlers):
+    if getattr(_handler, "_graphsieve_root_log_handler", False):
+        _root_logger.removeHandler(_handler)
+        _handler.close()
+_root_backend_handler = logging.FileHandler(_backend_log_path, mode="a", encoding="utf-8", delay=True)
+_root_backend_handler._graphsieve_root_log_handler = True
+_root_backend_handler.setLevel(logging.WARNING)
+_root_backend_handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+))
+_root_logger.addHandler(_root_backend_handler)
+logging.captureWarnings(True)
+
 DATA_DIR = resolve_data_path(settings.data_dir)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 (DATA_DIR / 'thumbnails').mkdir(parents=True, exist_ok=True)
@@ -333,6 +352,7 @@ async def _publish_initialization(phase: str, title: str, detail: str, progress:
 @app.on_event('startup')
 async def startup():
     global update_monitor_task
+    _app_logger.info("[SYSTEM_EVENT] GraphSieve backend startup; data_dir=%s; service_dir=%s", DATA_DIR, _service_dir())
     hub.bind(asyncio.get_running_loop())
     await _publish_initialization("starting", "Запуск GraphSieve", "Подготавливаю локальный медиа-сервер…", 3)
     processor.bind_loop(asyncio.get_running_loop())
@@ -367,6 +387,15 @@ async def startup():
         db.execute(text("UPDATE nude_detection_jobs SET status='pending' WHERE status='processing'"))
         if 'face_scan_jobs' in inspect(db.connection()).get_table_names():
             db.execute(text("UPDATE face_scan_jobs SET status='pending', error='' WHERE status='processing'"))
+        # YuNet/SFace may have been interrupted after claiming stage 8. Reset only
+        # active journal records; terminal completed/failed records remain durable.
+        if 'processing_stage_records' in inspect(db.connection()).get_table_names():
+            db.execute(text(
+                "UPDATE processing_stage_records "
+                "SET status='pending', completed_at=NULL, "
+                "message='Этап 8 восстановлен после перезапуска; ожидает продолжения.' "
+                "WHERE stage_index=8 AND status='processing'"
+            ))
         # Recover every incomplete primary hash, not only a missing SHA-256.
         # This covers older databases where XXH3, the content fingerprint or the
         # hash_status flag was never committed after an interrupted worker run.
@@ -408,6 +437,7 @@ async def startup():
         db.commit()
     await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
     hash_worker.start(asyncio.get_running_loop())
+    _app_logger.info("[SYSTEM_EVENT] Hash worker start requested.")
     if settings.enable_siglip and module_registry.is_enabled('siglip'):
         try:
             queued_visual = visual_worker.enqueue_all()
@@ -424,8 +454,19 @@ async def startup():
     visual_worker.start()
     nude_worker.start()
     face_worker.start(asyncio.get_running_loop())
+    _app_logger.info(
+        "[SYSTEM_EVENT] Auxiliary workers started: visual=%s nude=%s face=%s face_enabled=%s.",
+        bool(settings.enable_siglip and module_registry.is_enabled("siglip")),
+        bool(settings.enable_nudenet),
+        True,
+        bool(settings.enable_face_detection),
+    )
     if has_jobs or has_completed_stage7:
         processor.start()
+        _app_logger.info(
+            "[SYSTEM_EVENT] AI processor start requested: queued_jobs=%s completed_stage7_backlog=%s.",
+            bool(has_jobs), bool(has_completed_stage7),
+        )
     await _publish_initialization("services", "Запуск фоновых служб", "Подключаю наблюдатель каталогов, резервное копирование и монитор обновлений.", 72)
     # A process restart may interrupt a large dependency download. The install
     # journal is persisted outside the process; restart any job left in 'running'.
@@ -436,6 +477,7 @@ async def startup():
     asyncio.create_task(asyncio.to_thread(module_registry.resume_interrupted_install,publish_install_recovery))
     watcher.start(asyncio.get_running_loop())
     backup_service.start()
+    _app_logger.info("[SYSTEM_EVENT] Background services started: watcher=%s backups=%s.", bool(settings.monitor_folders), True)
     update_monitor_task = asyncio.create_task(_update_monitor())
     print(f'[GraphSieve] Data directory: {DATA_DIR}')
     print(f'[GraphSieve] Vector store: {processor.vectors.mode}')
