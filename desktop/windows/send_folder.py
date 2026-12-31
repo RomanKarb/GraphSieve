@@ -59,6 +59,7 @@ def parse_explorer_paths(arguments: list[str] | tuple[str, ...]) -> list[str]:
             continue
         if expect_value:
             expect_value = False
+            continue
         elif value.casefold() in {"--path", "--folder", "--selection", "--explorer-path", "--service-dir"}:
             expect_value = True
             continue
