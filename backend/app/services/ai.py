@@ -1416,84 +1416,164 @@ class OllamaService:
 
     @staticmethod
     def parse_json(raw: str, *, strict: bool = False):
-        text = _strip_thinking_blocks(raw)
+        """Four-layer tolerant parser. Never throws for malformed model output."""
+        original = ensure_str(raw, max_length=200000)
+        text = _strip_thinking_blocks(original)
         if not text:
-            error = ValueError("Ollama вернула пустой ответ вместо JSON.")
-            if strict:
-                raise error
-            logger.warning("%s", error)
-            return {
-                "description": "", "objects": [], "tags": [], "scene": "",
-                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
-                "adult_confidence": 0.0, "adult_reason": "",
-            }
-        try:
-            start = text.find("{")
-            if start < 0:
-                raise ValueError("В ответе Ollama не найден JSON-объект.")
-            data, _end = json.JSONDecoder().raw_decode(text, start)
-            if not isinstance(data, dict):
-                raise ValueError("Корневой JSON-ответ Ollama должен быть объектом.")
-            for key, default in [
-                ("description", ""), ("objects", []), ("tags", []), ("scene", ""),
-                ("semantic_note", ""), ("media_type", ""), ("visible_text", ""), ("adult_content", False),
-                ("adult_confidence", 0.0), ("adult_reason", ""),
-            ]:
-                data.setdefault(key, default)
+            return normalize_llm_payload({"_parse_quality": "empty"})
 
-            # The public archive schema intentionally stores object names only.
-            # Older/local models sometimes ignore the prompt and emit detector
-            # objects with bbox/position dictionaries; normalize them here so
-            # they cannot pollute SQLite, embeddings, or graph labels.
-            raw_objects = data.get("objects")
-            if not isinstance(raw_objects, list):
-                raw_objects = []
-            normalized_objects = []
-            seen_objects = set()
-            for item in raw_objects:
-                if isinstance(item, dict):
-                    value = item.get("name") or item.get("label") or item.get("object")
-                elif isinstance(item, (str, int, float)):
-                    value = item
-                else:
-                    value = None
-                label = " ".join(str(value or "").split())[:120]
-                key = label.casefold()
-                if label and key not in seen_objects:
-                    seen_objects.add(key)
-                    normalized_objects.append(label)
-                if len(normalized_objects) >= 12:
-                    break
-            data["objects"] = normalized_objects
+        candidates = [text.strip()]
+        fence = re.search(r"(?is)" + re.escape(chr(96) * 3) + r"(?:json)?\s*(.*?)\s*" + re.escape(chr(96) * 3), text)
+        if fence:
+            candidates.insert(0, fence.group(1).strip())
 
-            raw_tags = data.get("tags")
-            if not isinstance(raw_tags, list):
-                raw_tags = []
-            normalized_tags = []
-            seen_tags = set()
-            for item in raw_tags:
-                label = " ".join(str(item or "").split())[:80]
-                key = label.casefold()
-                if label and key not in seen_tags:
-                    seen_tags.add(key)
-                    normalized_tags.append(label)
-                if len(normalized_tags) >= 12:
-                    break
-            data["tags"] = normalized_tags
-            data["semantic_note"] = " ".join(str(data.get("semantic_note") or "").split())[:500]
-            return data
-        except Exception as exc:
-            logger.warning(
-                "Ollama JSON parsing failed (strict=%s, response_chars=%s): %s",
-                strict, len(text), exc, exc_info=True,
-            )
-            if strict:
-                raise
-            return {
-                "description": text, "objects": [], "tags": [], "scene": "",
-                "semantic_note": "", "media_type": "", "visible_text": "", "adult_content": False,
-                "adult_confidence": 0.0, "adult_reason": "",
-            }
+        # Level 1: standard JSON after stripping thinking and markdown fences.
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    parsed["_parse_quality"] = "complete"
+                    return normalize_llm_payload(parsed)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+            start = candidate.find("{")
+            if start >= 0:
+                try:
+                    parsed, _end = json.JSONDecoder().raw_decode(candidate, start)
+                    if isinstance(parsed, dict):
+                        parsed["_parse_quality"] = "complete"
+                        return normalize_llm_payload(parsed)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+
+        # Level 2: extract and repair the object. json_repair is optional; the
+        # in-process balancer is always available and does not add a dependency.
+        fragment = _extract_balanced_json(text)
+        if fragment:
+            try:
+                parsed = json.loads(fragment)
+                if isinstance(parsed, dict):
+                    parsed["_parse_quality"] = "repaired"
+                    return normalize_llm_payload(parsed)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+            try:
+                from json_repair import repair_json
+                parsed = repair_json(fragment, return_objects=True)
+                if isinstance(parsed, dict):
+                    parsed["_parse_quality"] = "repaired"
+                    return normalize_llm_payload(parsed)
+            except Exception:
+                pass
+            repaired = re.sub(r",\s*([}\]])", r"\1", fragment)
+            repaired = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', repaired)
+            try:
+                parsed = json.loads(repaired)
+                if isinstance(parsed, dict):
+                    parsed["_parse_quality"] = "repaired"
+                    return normalize_llm_payload(parsed)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+
+        # Level 3: recover surviving individual fields with regular expressions.
+        recovered = _regex_recover_payload(text)
+        if recovered:
+            recovered["_parse_quality"] = "regex"
+            return normalize_llm_payload(recovered)
+
+        # Level 4: keep any coherent raw text. An empty response is represented
+        # as an empty partial payload so the caller can attach filename metadata.
+        readable = text
+        if fragment:
+            readable = re.sub(r"(?is)^.*?\{", "", text, count=1)
+            readable = re.sub(r"(?s)\}\s*.*$", "", readable)
+        readable = re.sub(r"(?im)^\s*(?:json|ответ|результат)\s*:?\s*", "", readable)
+        readable = ensure_str(readable, max_length=12000) or ensure_str(text, max_length=12000)
+        return normalize_llm_payload({
+            "description": readable,
+            "objects": [],
+            "tags": [],
+            "scene": "",
+            "semantic_note": "",
+            "_parse_quality": "partial" if readable else "empty",
+        }, fallback_description=readable)
+
+    async def repair_media_with_chat(
+        self,
+        *,
+        metadata: dict,
+        raw_response: str = "",
+        error: str = "",
+        fallback_description: str = "",
+    ) -> dict:
+        """Repair one failed file with the configured Chat model; Think Mode is always off."""
+        safe_metadata = metadata if isinstance(metadata, dict) else {}
+        model = ensure_str(getattr(settings, "chat_model", "") or settings.text_model)
+        compact = {
+            "file_id": ensure_float(safe_metadata.get("file_id"), 0.0, 0.0, 1e15),
+            "file_name": ensure_str(safe_metadata.get("file_name") or safe_metadata.get("name"), max_length=512),
+            "path": ensure_str(safe_metadata.get("path"), max_length=2048),
+            "folder": ensure_str(safe_metadata.get("folder"), max_length=255),
+            "taken_at": ensure_str(safe_metadata.get("taken_at"), max_length=80),
+            "duration_seconds": ensure_float(safe_metadata.get("duration"), 0.0, 0.0, 10_000_000.0),
+            "dimensions": {
+                "width": ensure_float(safe_metadata.get("width"), 0.0, 0.0, 1_000_000.0),
+                "height": ensure_float(safe_metadata.get("height"), 0.0, 0.0, 1_000_000.0),
+            },
+            "gps": {
+                "lat": ensure_float(safe_metadata.get("gps_lat"), 0.0, -90.0, 90.0),
+                "lon": ensure_float(safe_metadata.get("gps_lon"), 0.0, -180.0, 180.0),
+            },
+            "ocr_text": ensure_str(safe_metadata.get("ocr_text"), max_length=6000),
+            "transcript": ensure_str(safe_metadata.get("transcript"), max_length=6000),
+            "existing_description": ensure_str(safe_metadata.get("description"), max_length=4000),
+            "tags": ensure_list_of_str(safe_metadata.get("tags"), max_items=20),
+            "objects": ensure_list_of_str(safe_metadata.get("objects"), max_items=16),
+            "scene": ensure_str(safe_metadata.get("scene"), max_length=255),
+            "error": ensure_str(error, max_length=3000),
+            "raw_vision_response": ensure_str(raw_response, max_length=10000),
+        }
+        prompt = (
+            "Ты восстанавливаешь результат индексации одного файла GraphSieve. "
+            "Верни ОДИН валидный JSON-объект на русском языке со строгими полями: "
+            "description (2–4 фактических предложения), tags (6–12 коротких поисковых тегов), "
+            "objects (0–8 только названий), scene, semantic_note (одна фраза), media_type, "
+            "visible_text, adult_content (boolean), adult_confidence (число 0..1), adult_reason. "
+            "Не выдумывай визуальные детали, события, людей или точные места, которых нет в данных. "
+            "Используй OCR/Whisper/EXIF и исходный ответ только как доказательства. "
+            "Если исходного изображения и достаточных данных нет, опиши только файл и контекст каталога. "
+            "Не используй Markdown, координаты, bbox или position. Верни только JSON.\n"
+            + json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+        )
+        stream_context = {
+            "media_id": compact["file_id"],
+            "file_name": compact["file_name"],
+            "is_final": True,
+            "purpose": "self_healing",
+        }
+        raw = await self.generate(
+            prompt,
+            model=model,
+            thinking_role="assistant",
+            thinking_override=False,
+            options={
+                "temperature": 0.1,
+                "num_ctx": 8192,
+                "num_predict": 1400,
+                "repeat_penalty": 1.2,
+                "repeat_last_n": 128,
+            },
+            response_format="json",
+            stream_context=stream_context,
+        )
+        result = self.parse_json(raw, strict=False)
+        description = ensure_str(result.get("description"), fallback_description, max_length=12000)
+        if not description:
+            raise ValueError("Chat-модель не восстановила description.")
+        result["description"] = description
+        result["_parse_quality"] = ensure_str(result.get("_parse_quality"), default="partial")
+        result["_recovered_by_chat"] = True
+        return normalize_llm_payload(result, fallback_description=fallback_description)
     async def embed(self, text: str, model: str | None = None):
         self.base = self.refresh_base()
         selected_model = model or settings.embedding_model
