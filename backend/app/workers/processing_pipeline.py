@@ -3,7 +3,7 @@ import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_, func
+from sqlalchemy import select, or_, func, and_
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord, ArchiveGroupingState
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
