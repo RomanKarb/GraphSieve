@@ -1,0 +1,19 @@
+{
+  "updated_at": "2026-12-31",
+  "sponsors": [
+    {
+      "name": "AlexDev",
+      "avatar": "https://github.com",
+      "link": "https://github.com",
+      "tier": "Gold Sponsor"
+    }
+  ],
+  "team": [
+    {
+      "name": "RoSHkam",
+      "role": "Создатель проекта",
+      "avatar": "https://github.com/RomanKarb.png?size=100",
+      "link": "https://github.com/RomanKarb"
+    }
+  ]
+}
