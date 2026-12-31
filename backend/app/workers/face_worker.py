@@ -483,6 +483,17 @@ class FaceWorker:
                 db.commit()
                 return None
             result = {"job_id": job.id, "file_id": media.id, "path": media.path, "media_type": media.media_type, "name": media.name, "duration": float(media.duration or 0)}
+            latest_job_id = db.scalar(select(func.max(Job.id)).where(Job.file_id == media.id))
+            if latest_job_id:
+                stage_record = db.scalar(select(ProcessingStageRecord).where(
+                    ProcessingStageRecord.job_id == latest_job_id,
+                    ProcessingStageRecord.stage_index == 8,
+                ))
+                if stage_record:
+                    stage_record.status = "processing"
+                    stage_record.started_at = datetime.utcnow()
+                    stage_record.completed_at = None
+                    stage_record.message = "YuNet: обнаружение и SFace: векторизация/группировка."
             db.commit()
             return result
 
@@ -554,8 +565,19 @@ class FaceWorker:
 
     def _pending_regions(self):
         with SessionLocal() as db:
+            # Stage 3 may persist raw YuNet detections, but stage 8 must not
+            # vectorize them until the file has completed the graph stage.
             rows = db.scalars(
-                select(FaceRegion).where(FaceRegion.status == "detected").order_by(FaceRegion.id).limit(BATCH_SIZE)
+                select(FaceRegion)
+                .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                .where(
+                    FaceRegion.status == "detected",
+                    MediaFile.stage == "face_detection",
+                    MediaFile.is_missing.is_(False),
+                    MediaFile.is_hidden.is_(False),
+                )
+                .order_by(FaceRegion.id)
+                .limit(BATCH_SIZE)
             ).all()
             return [{"id": row.id} for row in rows]
 
