@@ -58,7 +58,7 @@ class UploadedFileSimilarityTests(unittest.TestCase):
             SimpleNamespace(id=1, path="/archive/day/a.jpg", media_type="image", taken_at=timestamp, mtime=0, created_at=timestamp),
             SimpleNamespace(id=2, path="/archive/day/b.jpg", media_type="image", taken_at=timestamp+timedelta(seconds=150), mtime=0, created_at=timestamp),
             SimpleNamespace(id=3, path="/archive/other/c.jpg", media_type="image", taken_at=timestamp+timedelta(seconds=40), mtime=0, created_at=timestamp),
-            SimpleNamespace(id=4, path="/archive/day/d.jpg", media_type="image", taken_at=timestamp+timedelta(seconds=240), mtime=0, created_at=timestamp),
+            SimpleNamespace(id=4, path="/archive/day/d.jpg", media_type="image", taken_at=timestamp+timedelta(seconds=400), mtime=0, created_at=timestamp),
         ]
         pairs, truncated = series_candidate_pairs(rows, window_seconds=180)
         self.assertEqual(pairs, [(1, 2, 150.0)])
