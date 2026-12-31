@@ -399,9 +399,13 @@ def graph_network(
                 media_ids,
                 limit=min(5000, limit * 3),
             ):
-                if left in media_id_set and right in media_id_set and score > 0.72:
+                try:
+                    left_id, right_id = int(left), int(right)
+                except (TypeError, ValueError):
+                    continue
+                if left_id in media_id_set and right_id in media_id_set and score > 0.72:
                     put_link(
-                        f"media:{left}", f"media:{right}", "similar",
+                        f"media:{left_id}", f"media:{right_id}", "similar",
                         min(1.0, max(0.0, score)), "Kùzu SIMILAR_TO",
                     )
         except Exception:
