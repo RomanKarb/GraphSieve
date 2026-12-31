@@ -453,7 +453,6 @@ class FaceWorker:
                         or (
                             stage7_record is None
                             and bool(media.analysis_fingerprint)
-                            and media.status == "completed"
                         )
                     )
                 )
@@ -711,7 +710,7 @@ class FaceWorker:
                 )
                 or (
                     stage7_record is None
-                    and not (media.status == "completed" and bool(media.analysis_fingerprint))
+                    and not bool(media.analysis_fingerprint)
                 )
             ):
                 job.status = "pending"
