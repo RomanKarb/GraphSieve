@@ -3073,7 +3073,9 @@ def processing_stage_summary(
     face_skipped = face_total if face_disabled else 0
     if face_disabled:
         face_done = face_processing = face_errors = face_pending = 0
-    face_processed = face_done + face_skipped
+    # Terminally failed files are processed for the queue-progress denominator,
+    # but remain visible in the separate errors counter.
+    face_processed = face_done + face_errors + face_skipped
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
         "description": (
