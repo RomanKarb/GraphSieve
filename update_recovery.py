@@ -243,13 +243,9 @@ def promote_last_good_snapshot(
                     pass
             elif not stable.exists():
                 previous_stable.replace(stable)
-        elif source != stable and source.exists() and stable.exists():
-            failed_new = updates_root / f".{BACKUP_NAME}-failed-{time.time_ns()}"
-            try:
-                stable.replace(failed_new)
-                shutil.rmtree(failed_new, ignore_errors=True)
-            except OSError:
-                pass
+        # Never delete the current stable directory here. It may be the
+        # previous backup that the inner rename handler just restored.
+        # The caller still owns the attempt snapshot and can retry the commit.
         raise
 
 
