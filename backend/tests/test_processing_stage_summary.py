@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Regression coverage for processing dashboard queries on additive/legacy SQLite schemas."""
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import Session
+
+from app.db.models import Job, MediaFile
+from app.services.processing_stage_summary import processing_stage_rows_query
+
+
+def _legacy_stage_summary_database():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as connection:
+        # Deliberately omit newer optional MediaFile/Job columns. The queue page
+        # can still read these core columns, so the stage-summary projection must
+        # not require the entire latest ORM model to be present.
+        connection.execute(text("""
+            CREATE TABLE media_files (
+                id INTEGER PRIMARY KEY,
+                path VARCHAR(4096) NOT NULL,
+                name VARCHAR(512) NOT NULL,
+                media_type VARCHAR(20) NOT NULL,
+                size INTEGER DEFAULT 0,
+                duration FLOAT DEFAULT 0,
+                is_missing BOOLEAN DEFAULT 0,
+                is_hidden BOOLEAN DEFAULT 0,
+                stage VARCHAR(50) DEFAULT 'queued'
+            )
+        """))
+        connection.execute(text("""
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY,
+                file_id INTEGER NOT NULL,
+                status VARCHAR(30) DEFAULT 'queued',
+                stage VARCHAR(50) DEFAULT 'queued',
+                error TEXT DEFAULT ''
+            )
+        """))
+        connection.execute(text("""
+            INSERT INTO media_files
+                (id, path, name, media_type, size, duration, is_missing, is_hidden, stage)
+            VALUES
+                (1, 'C:/TEST/one.mp4', 'one.mp4', 'video', 1048576, 12.5, 0, 0, 'visual_analysis'),
+                (2, 'C:/TEST/two.jpg', 'two.jpg', 'image', 524288, 0, 0, 0, 'queued')
+        """))
+        connection.execute(text("""
+            INSERT INTO jobs (id, file_id, status, stage, error)
+            VALUES
+                (11, 1, 'processing', 'visual_analysis', ''),
+                (12, 2, 'queued', 'queued', '')
+        """))
+    return engine
+
+
+def test_processing_stage_summary_reads_core_columns_without_all_optional_model_columns():
+    engine = _legacy_stage_summary_database()
+    try:
+        latest_jobs = (
+            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        with Session(engine) as db:
+            rows = db.execute(processing_stage_rows_query(latest_jobs)).all()
+
+        assert len(rows) == 2
+        by_name = {media.name: job for media, job in rows}
+        assert by_name["one.mp4"].status == "processing"
+        assert by_name["one.mp4"].stage == "visual_analysis"
+        assert by_name["two.jpg"].status == "queued"
+    finally:
+        engine.dispose()
+
+
+def test_processing_stage_summary_projection_keeps_catalog_scope_filter():
+    engine = _legacy_stage_summary_database()
+    try:
+        latest_jobs = (
+            select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
+            .group_by(Job.file_id)
+            .subquery()
+        )
+        scope = MediaFile.path.startswith("C:/TEST/one", autoescape=True)
+        with Session(engine) as db:
+            rows = db.execute(processing_stage_rows_query(latest_jobs, scope)).all()
+        assert len(rows) == 1
+        assert rows[0][0].name == "one.mp4"
+    finally:
+        engine.dispose()
