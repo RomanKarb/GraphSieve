@@ -2248,7 +2248,7 @@ class ProcessingPipelineMixin:
                         "album_vectors": int(state.processed_vectors or 0),
                         "album_total_vectors": int(state.total_vectors or 0),
                         "album_state": str(state.status or ""),
-                        "error": str(state.error or current.get("error") or ""),
+                        "error": str(state.error or ""),
                     }
 
         try:
