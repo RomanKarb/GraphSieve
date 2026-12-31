@@ -2672,6 +2672,15 @@ def duplicates(
         },
     }
 
+def _timeline_datetime_sql():
+    """SQL expression matching the local-time fallback used by media_dict/calendar."""
+    return func.coalesce(
+        MediaFile.taken_at,
+        func.datetime(func.nullif(MediaFile.mtime, 0), 'unixepoch', 'localtime'),
+        MediaFile.created_at,
+    )
+
+
 @router.get('/media')
 def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,favorite:bool=False,
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -2679,23 +2688,23 @@ def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group
     if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
     if type in ('image','video','audio'): stmt=stmt.where(MediaFile.media_type==type)
     if status!='all': stmt=stmt.where(MediaFile.status==status)
-    if year: stmt=stmt.where(func.strftime('%Y',func.coalesce(MediaFile.taken_at,func.datetime(func.nullif(MediaFile.mtime,0),'unixepoch'),MediaFile.created_at))==str(year))
+    if year: stmt=stmt.where(func.strftime('%Y',_timeline_datetime_sql())==str(year))
     if date:
         try: datetime.strptime(date,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Дата должна быть в формате YYYY-MM-DD')
-        stmt=stmt.where(func.date(func.coalesce(MediaFile.taken_at, func.datetime(func.nullif(MediaFile.mtime,0), 'unixepoch'), MediaFile.created_at))==date)
+        stmt=stmt.where(func.date(_timeline_datetime_sql())==date)
     if date_from or date_to:
         try:
             if date_from: datetime.strptime(date_from,'%Y-%m-%d')
             if date_to: datetime.strptime(date_to,'%Y-%m-%d')
         except ValueError: raise HTTPException(400,'Диапазон дат должен быть в формате YYYY-MM-DD')
-        effective=func.date(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at))
+        effective=func.date(_timeline_datetime_sql())
         if date_from: stmt=stmt.where(effective>=date_from)
         if date_to: stmt=stmt.where(effective<=date_to)
     if q:
         term=f'%{q}%'; stmt=stmt.where(or_(MediaFile.name.ilike(term),MediaFile.description.ilike(term),MediaFile.transcript.ilike(term),MediaFile.ocr_text.ilike(term),MediaFile.tags.ilike(term),MediaFile.path.ilike(term)))
     if group_id: stmt=stmt.join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id)
-    stmt=stmt.order_by(func.coalesce(MediaFile.taken_at, func.datetime(MediaFile.mtime, 'unixepoch'), MediaFile.created_at).desc(),MediaFile.id.desc())
+    stmt=stmt.order_by(_timeline_datetime_sql().desc(),MediaFile.id.desc())
     # Iterate in bounded batches so hidden collections are filtered server-side without loading an entire archive.
     offset=0; batch_size=max(100,limit*3); visible=[]; total_visible=0; target_end=page*limit
     while True:

@@ -555,11 +555,12 @@ export function Graph({ askConfirm }: any) {
               <div className="kg-drawer-body">
                 {selected.kind === 'media' && (
                   <div className="kg-drawer-preview">
-                    {selected.media_type === 'video'
-                      ? <video src={selected.content_url} poster={selected.thumbnail_url} controls preload="metadata"/>
-                      : selected.media_type === 'audio'
-                        ? <div className="kg-audio-preview"><ImageIcon size={24}/><a href={selected.content_url} target="_blank" rel="noreferrer">Открыть аудиофайл</a></div>
-                        : <a href={selected.content_url} target="_blank" rel="noreferrer"><img src={selected.thumbnail_url} alt={selected.label}/></a>}
+                    {selected.media_type === 'audio'
+                      ? <div className="kg-audio-preview"><ImageIcon size={24}/><button type="button" onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: selected.media_id || Number(String(selected.id).match(/\d+$/)?.[0] || 0) } }))}>Открыть аудио в просмотрщике</button></div>
+                      : <button type="button" className="kg-drawer-preview-open" onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: selected.media_id || Number(String(selected.id).match(/\d+$/)?.[0] || 0) } }))}>
+                          {selected.thumbnail_url ? <img src={selected.thumbnail_url} alt={selected.label}/> : <ImageIcon size={28}/>}
+                          {selected.media_type === 'video' && <span>Открыть видео</span>}
+                        </button>}
                   </div>
                 )}
                 {selected.description && <p className="kg-drawer-description">{selected.description}</p>}
