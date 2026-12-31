@@ -355,6 +355,39 @@ class FrozenDependencyRollbackTests(unittest.TestCase):
 
 
 class UpdateStartupBudgetTests(unittest.TestCase):
+    def test_service_startup_uses_backend_pid_and_tcp_port_not_slow_auth_endpoint(self):
+        backend = mock.Mock(returncode=None)
+        backend.poll.return_value = None
+        frontend = mock.Mock(returncode=None)
+        frontend.poll.return_value = None
+        children = {"backend": backend, "frontend": frontend}
+        with mock.patch.object(service, "tcp_port_open", return_value=True) as tcp_probe, \
+             mock.patch.object(service, "health_ok", return_value=True) as http_probe:
+            ready, detail = service.wait_for_stack_ready(8000, 7261, children, timeout=0.1)
+        self.assertTrue(ready, detail)
+        tcp_probe.assert_called_once_with(8000)
+        http_probe.assert_called_once_with("http://127.0.0.1:7261/")
+
+    def test_handoff_accepts_verified_running_backend_when_http_probe_is_delayed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service_dir = Path(tmp)
+            state_file = service_dir / "state.json"
+            state_file.write_text(json.dumps({
+                "running": True, "manager_pid": 5678, "backend_pid": 4321,
+                "api_port": 8000, "client_port": 7261,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            (service_dir / "manager.pid").write_text("5678", encoding="ascii")
+            with mock.patch.object(update_handoff, "process_alive", return_value=True), \
+                 mock.patch.object(update_handoff, "_is_graphsieve_process", return_value=True), \
+                 mock.patch.object(update_handoff, "_loopback_http_ok", side_effect=[False, True]), \
+                 mock.patch.object(update_handoff, "_loopback_tcp_ok", return_value=True):
+                snapshot = update_handoff.manager_health_snapshot(state_file)
+            self.assertTrue(snapshot["ready"])
+            self.assertTrue(snapshot["api_ok"])
+            self.assertFalse(snapshot["api_http_ok"])
+            self.assertTrue(snapshot["backend_alive"])
+
     def test_api_startup_has_time_to_finish_heavy_local_initialization(self):
         timeout = inspect.signature(service.wait_for_stack_ready).parameters["timeout"].default
         self.assertEqual(timeout, 180.0)
