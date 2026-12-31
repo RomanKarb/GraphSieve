@@ -35,6 +35,48 @@ def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Pat
     return candidate if candidate.is_file() else python
 
 
+def _console_interpreter(python: Path, *, windows: bool | None = None) -> Path:
+    """Resolve pythonw.exe back to python.exe for Uvicorn with redirected file logs."""
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if not use_windows_rules or python.name.lower() != "pythonw.exe":
+        return python
+    candidate = python.with_name("python.exe")
+    return candidate if candidate.is_file() else python
+
+
+def manager_instance_lock_path(*, windows: bool | None = None) -> Path:
+    """Use one lock per Windows user so separate project folders cannot run two copies."""
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if use_windows_rules:
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return local_app_data / "GraphSieve" / "manager.lock"
+    return SERVICE_DIR / "manager.lock"
+
+
+def acquire_single_instance_lock(path: Path):
+    """Hold an OS file lock for the supervisor lifetime; stale lock files are harmless."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        if os.fstat(handle.fileno()).st_size == 0:
+            handle.write(b" ")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        handle.seek(0)
+        handle.write(f"{os.getpid()}\n".encode("ascii"))
+        handle.flush()
+        return handle
+    except OSError:
+        handle.close()
+        return None
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -124,7 +166,7 @@ def start_watchdog(python: Path, env: dict, log) -> subprocess.Popen | None:
         return None
     flags = 0
     if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     try:
         proc = subprocess.Popen([str(python), str(watchdog_script)], cwd=str(ROOT), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -471,8 +513,24 @@ def apply_project_update(manifest: dict, log) -> dict:
             raise RuntimeError(f"UPDATE_ROLLBACK_FAILED: update error={update_error!r}; rollback error={rollback_error!r}; backup={backup_dir}") from update_error
         raise
 
+_MANAGER_INSTANCE_LOCK = None
+
+
 def serve() -> int:
+    global _MANAGER_INSTANCE_LOCK
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
+    _MANAGER_INSTANCE_LOCK = acquire_single_instance_lock(manager_instance_lock_path())
+    if _MANAGER_INSTANCE_LOCK is None:
+        try:
+            with (SERVICE_DIR / "service.log").open("a", encoding="utf-8", buffering=1) as duplicate_log:
+                duplicate_log.write(
+                    f"[{utc_now()}] [SYSTEM_EVENT] duplicate supervisor start rejected; "
+                    f"pid={os.getpid()} existing instance retains the manager lock\n"
+                )
+        except OSError:
+            pass
+        return 0
+
     stop_file = SERVICE_DIR / "stop.request"
     restart_file = SERVICE_DIR / "restart.request"
     update_file = UPDATE_REQUEST
@@ -491,11 +549,10 @@ def serve() -> int:
     base_env["ROSH_SERVICE_DIR"] = str(SERVICE_DIR)
     base_env["PYTHONPATH"] = str(BACKEND)
     base_env.setdefault("PYTHONUTF8", "1")
-    python = Path(sys.executable)
-    if os.name == "nt" and python.name.lower() != "pythonw.exe":
-        windowless = python.with_name("pythonw.exe")
-        if windowless.is_file():
-            python = windowless
+    # Supervisor/watchdog are GUI-subsystem processes; Uvicorn must use
+    # python.exe with CREATE_NO_WINDOW and redirected stdout/stderr log files.
+    supervisor_python = _windowless_interpreter(Path(sys.executable))
+    python = _console_interpreter(supervisor_python)
     node_exe = base_env.get("ROSH_NODE_EXE") or shutil.which("node") or shutil.which("node.exe")
     vite = FRONTEND / "node_modules" / "vite" / "bin" / "vite.js"
     if not node_exe or not vite.is_file() or not (FRONTEND / "dist" / "index.html").is_file():
@@ -514,8 +571,7 @@ def serve() -> int:
 
         while True:
             if recovery_enabled() and (watchdog_process is None or watchdog_process.poll() is not None):
-                watchdog_python = _windowless_interpreter(python)
-                watchdog_process = start_watchdog(watchdog_python, base_env, manager_log)
+                watchdog_process = start_watchdog(supervisor_python, base_env, manager_log)
             stop_file.unlink(missing_ok=True)
             restart_file.unlink(missing_ok=True)
             cfg = read_network()
