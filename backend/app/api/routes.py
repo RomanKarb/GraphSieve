@@ -4791,6 +4791,10 @@ def processing_stage_jobs(
         for scope_id in album_scopes:
             state = db.get(ArchiveGroupingState, archive_grouping_scope_key(scope_id))
             resolved = str(state.status or "pending") if state else "pending"
+            if resolved == "writing":
+                resolved = "processing"
+            elif resolved in {"idle", "queued"}:
+                resolved = "pending"
             if resolved in {"empty", "cached"}:
                 resolved = "completed"
             elif resolved == "disabled":
