@@ -4316,7 +4316,7 @@ def _processing_stage_summary_impl(
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
     stage_output.append({
-        "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + Vision",
+        "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
@@ -4534,7 +4534,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     stage_output.append({
         "index": 8,
         "key": "stage_8",
-        "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + Vision",
+        "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
