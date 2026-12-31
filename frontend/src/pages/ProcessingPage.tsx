@@ -775,7 +775,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
         </div>
         <div className="progress-track" style={{marginTop:9}}><i style={{width:`${stage.progress}%`}}/></div>
         <div style={{display:'flex',flexWrap:'wrap',gap:12,marginTop:8,fontSize:12,color:'var(--muted, #94a3b8)'}}>
-         <span>Обработано: <b>{stage.processed}</b></span>
+         <span>Обработано подтверждённо: <b>{stage.processed}</b></span>
+         {Number(stage.inferred)>0&&<span>По текущему/старому статусу: <b>{stage.inferred}</b></span>}
          <span>Осталось: <b>{stage.remaining}</b></span>
          <span>В очереди: <b>{stage.queued}</b></span>
          <span>В работе: <b>{stage.processing}</b></span>
