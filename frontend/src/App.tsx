@@ -136,23 +136,30 @@ function AppShell(){
     const handler=(event:any)=>{
       const value=event.detail||null;
       if(value?.type==='update.installing'){
-        if(!user||!['owner','admin'].includes(user.role))return;
+        if(!user)return;
         const eventAttempt=String(value.attempt_id||'');
-        // A retained "installing" event may belong to a run that already ended.
-        // Confirm it against the durable updater state before showing the overlay.
-        void api.updateSettings().then((state:any)=>{
-          const progress=state?.update_progress;
-          if(!progress||String(progress.attempt_id||'')!==eventAttempt||!['installing','rolling_back'].includes(String(progress.status||'')))return;
-          const next={
-            status:'installing',
-            version:progress.version||value.version||'',
-            message:progress.message||(value.source==='rollback'?'Восстанавливаю выбранную рабочую версию…':'Подготовка обновления…'),
-            attemptId:eventAttempt,
-            progress,
-            statusWs:state.update_status_ws||null,
-          };
-          setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
-        }).catch(()=>{});
+        const next={
+          status:'installing',
+          version:value.version||'',
+          message:value.message||(value.source==='rollback'?'Восстанавливаю выбранную рабочую версию…':'Запускаю обновление и подключаю общий канал прогресса…'),
+          attemptId:eventAttempt,
+          progress:value.update_progress||null,
+          statusWs:value.update_status_ws||null,
+        };
+        setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
+        // The initiating owner/admin may reconcile the event against the durable
+        // API state. Other authenticated devices receive the same progress over
+        // the shared updater WebSocket and must not call admin-only endpoints.
+        if(['owner','admin'].includes(user.role)){
+          void api.updateSettings().then((state:any)=>{
+            const progress=state?.update_progress;
+            if(!progress||String(progress.attempt_id||'')!==eventAttempt||!['installing','rolling_back'].includes(String(progress.status||'')))return;
+            const current=updateFlowRef.current;
+            if(current.attemptId!==eventAttempt)return;
+            const merged={...current,version:progress.version||current.version,message:progress.message||current.message,progress,statusWs:state.update_status_ws||current.statusWs||null};
+            setUpdateFlow(merged);updateFlowRef.current=merged;
+          }).catch(()=>{});
+        }
         return;
       }
       if(value?.type==='update.server_rollback_detected'){
@@ -462,7 +469,7 @@ function AppShell(){
   if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
   if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
   if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
-  if(updateFlow.status!=='idle')return <UpdateFlowScreen flow={updateFlow} onProgress={(progress:any)=>{
+  const handleUpdateProgress=(progress:any)=>{
     const current=updateFlowRef.current;
     if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
     if(progress?.status==='completed'){
@@ -474,6 +481,10 @@ function AppShell(){
         completed_at:progress.completed_at||progress.updated_at,
         message:progress.message||'Новая версия прошла проверки API и frontend и готова к работе.',
       });
+      return;
+    }
+    if(progress?.status==='restored'){
+      showUpdateRestored({...progress,completed_at:progress.completed_at||progress.updated_at});
       return;
     }
     if(progress?.status==='rolled_back'||progress?.status==='failed'){
@@ -494,13 +505,14 @@ function AppShell(){
     }
     const next={...current,progress,message:progress?.message||current.message};
     setUpdateFlow(next);updateFlowRef.current=next;
-  }} onReturn={async()=>{
-    if(updateFlow.status==='failed'&&updateFlow.attemptId){
+  };
+  const returnFromUpdate=async()=>{
+    if(updateFlow.status==='failed'&&updateFlow.attemptId&&['owner','admin'].includes(user.role)){
       try{await api.dismissUpdateDiagnostics(updateFlow.attemptId)}catch{}
     }
     const idle={status:'idle',version:'',message:'',attemptId:''};
     setUpdateFlow(idle);updateFlowRef.current=idle;
-  }}/>;
+  };
   const logout=async()=>{try{await api.authLogout()}finally{clearPhotoImageCache();setUser(null);setData(null);setPage('overview')}};
 
   return <div className="app-shell">
@@ -554,6 +566,7 @@ function AppShell(){
       </div>
     </main>{quickSetup&&<QuickSetupWizard onClose={()=>setQuickSetup(false)} notify={notify}/>}
     {rollbackOffer&&<ServerRollbackPrompt offer={rollbackOffer} onDismiss={dismissRollbackOffer} onRestore={applyServerRollback}/> }
+    {updateFlow.status!=='idle'&&<UpdateFlowScreen flow={updateFlow} onProgress={handleUpdateProgress} onReturn={returnFromUpdate}/>}
     {initNotice&&<div className="notification-card initialization-notice" role="status" aria-live="polite"><div className="notification-icon"><Activity size={18}/></div><div className="notification-copy"><b>{initNotice.state==='complete'?'Система готова':initNotice.title||'Инициализация системы'}</b><p>{initNotice.detail||'Запуск локальных служб…'}</p><small>{initNotice.state==='complete'?'Инициализация завершена':({starting:'Старт',configuration:'Конфигурация',configuration_warning:'Предупреждение',recovery:'Восстановление очередей',workers:'Обработчики',services:'Фоновые службы'} as any)[initNotice.phase]||'Подготовка системы'} · {initNotice.progress??0}%</small><div style={{height:4,marginTop:8,borderRadius:99,overflow:'hidden',background:'rgba(148,163,184,.2)'}}><div style={{height:'100%',width:(initNotice.progress??0)+'%',borderRadius:99,background:'var(--accent, #e87932)',transition:'width .35s ease'}}/></div></div><button className="notification-close" onClick={()=>setInitNotice(null)} aria-label="Закрыть">×</button></div>}
     {updateNotice&&<div className="notification-card"><div className="notification-icon"><RefreshCw size={17}/></div><div className="notification-copy"><b>{updateNotice.type==='update.available'?'Доступно обновление':updateNotice.type==='update.auto_scheduled'?'Обновление запланировано':'Установка обновления'}</b><p>{updateNotice.type==='update.available'?('Версия '+updateNotice.version+' доступна. '+(updateNotice.release_notes||'')):updateNotice.type==='update.auto_scheduled'?('Версия '+updateNotice.version+'. '+(updateNotice.release_notes||'Список изменений не указан.')+' GraphSieve перезапустится через 5 минут.'):((updateNotice.version||'')+' · '+(updateNotice.release_notes||'Служба перезапускается после установки.'))}</p></div><button className="notification-close" onClick={()=>setUpdateNotice(null)} aria-label="Закрыть">×</button>{updateNotice.type==='update.available'&&<button className="primary-btn notification-action" onClick={startUpdate}>Обновить</button>}</div>}
     {sharedViewer?.selected&&<PhotoViewer items={sharedViewer.items} selected={sharedViewer.selected} onClose={()=>setSharedViewer(null)} onSelect={(item:any)=>setSharedViewer({items:[item],selected:item})} onHide={canManageSharedMedia?async(file:any)=>{try{await api.setMediaHidden(file.id,true);setSharedViewer(null);notify('Медиа перемещено в скрытый альбом')}catch(e:any){notify(e.message)}}:undefined} onFavorite={canManageSharedMedia?async(file:any)=>{try{const next=!file.is_favorite;await api.setMediaFavorite(file.id,next);setSharedViewer((current:any)=>current?{...current,items:current.items.map((item:any)=>item.id===file.id?{...item,is_favorite:next}:item),selected:{...current.selected,is_favorite:next}}:current)}catch(e:any){notify(e.message)}}:undefined} canManage={canManageSharedMedia} formatBytes={formatBytes}/>}
