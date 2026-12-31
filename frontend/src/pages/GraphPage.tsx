@@ -1,159 +1,603 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {useEffect,useState} from 'react';
-import {Square,Play,Sparkles,RefreshCw,Database,ChevronLeft,Network,ChevronRight,Video,Image as ImageIcon,FolderOpen} from 'lucide-react';
-import {api} from '../lib/api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ForceGraph2D from 'react-force-graph-2d';
+import { forceCollide } from 'd3-force';
+import {
+  CalendarDays, ChevronRight, Database, Eye, FolderOpen, Image as ImageIcon,
+  MapPin, Maximize2, Network, Play, RefreshCw, Search, Share2, SlidersHorizontal,
+  Sparkles, Square, Tag, Users, Video, X, ZoomIn,
+} from 'lucide-react';
+import { api } from '../lib/api';
 
-export function Graph({askConfirm}:any){
- const [tree,setTree]=useState<any>(null);
- const [stack,setStack]=useState<any[]>([]);
- const [status,setStatus]=useState<any>({status:'idle',active:false,processed:0,total:0});
- const [busy,setBusy]=useState(false);
- const [message,setMessage]=useState('');
- const [pageOffset,setPageOffset]=useState(0);
- const current=stack.length?stack[stack.length-1]:null;
- const parentId=current?.id||'';
- const load=async(id=parentId,offset=0,append=false)=>{
-  const result=await api.graphHierarchy(id,offset,48);
-  setTree((previous:any)=>append&&previous?{
-   ...result,
-   children:[...(previous.children||[]),...(result.children||[])],
-   files:[...(previous.files||[]),...(result.files||[])],
-  }:result);
-  setPageOffset(offset);
-  return result;
- };
- const refreshStatus=async()=>{
-  try{
-   const next=await api.graphBuildStatus();
-   setStatus((previous:any)=>{
-    if(next.processed!==previous.processed || next.status!==previous.status) {
-     window.setTimeout(()=>load(parentId,0,false).catch(()=>{}),0);
+type GraphNode = {
+  id: string;
+  kind: string;
+  label: string;
+  description?: string;
+  media_id?: number;
+  media_type?: string;
+  path?: string;
+  thumbnail_url?: string;
+  content_url?: string;
+  tags?: string[];
+  objects?: string[];
+  size_value?: number;
+  x?: number;
+  y?: number;
+  fx?: number;
+  fy?: number;
+  [key: string]: any;
+};
+type GraphLink = {
+  id: string;
+  source: string | GraphNode;
+  target: string | GraphNode;
+  kind: string;
+  weight: number;
+  label?: string;
+};
+type GraphPayload = {
+  nodes: GraphNode[];
+  links: GraphLink[];
+  catalogs?: { id: number; name: string; path: string }[];
+  stats?: Record<string, number>;
+  truncated?: boolean;
+  [key: string]: any;
+};
+
+const LAYERS = [
+  { key: 'tags', label: 'Теги', icon: Tag },
+  { key: 'groups', label: 'Группы', icon: Network },
+  { key: 'events', label: 'События', icon: CalendarDays },
+  { key: 'faces', label: 'Лица', icon: Users },
+  { key: 'locations', label: 'Места', icon: MapPin },
+  { key: 'entities', label: 'Объекты', icon: Eye },
+  { key: 'similar', label: 'Похожие', icon: Share2 },
+] as const;
+
+const ForceGraphCanvas: any = ForceGraph2D;
+
+const COLORS: Record<string, string> = {
+  media: '#8fa8d8',
+  group: '#b18cff',
+  event: '#f0a35e',
+  tag: '#e5b66f',
+  person: '#e879a8',
+  location: '#5cb6d2',
+  entity: '#65c4a4',
+};
+
+const idOf = (value: string | GraphNode | undefined) =>
+  typeof value === 'string' ? value : value?.id || '';
+
+export function Graph({ askConfirm }: any) {
+  const fgRef = useRef<any>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
+  const savedPositions = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const requestSequence = useRef(0);
+
+  const [network, setNetwork] = useState<GraphPayload>({ nodes: [], links: [] });
+  const [loading, setLoading] = useState(false);
+  const [graphError, setGraphError] = useState('');
+  const [catalogPath, setCatalogPath] = useState('');
+  const [limit, setLimit] = useState(600);
+  const [depth, setDepth] = useState(3);
+  const [layers, setLayers] = useState<Record<string, boolean>>({
+    tags: true, groups: true, events: true, faces: true,
+    locations: true, entities: true, similar: true,
+  });
+  const [search, setSearch] = useState('');
+  const [hovered, setHovered] = useState<GraphNode | null>(null);
+  const [selected, setSelected] = useState<GraphNode | null>(null);
+  const [canvasHeight, setCanvasHeight] = useState(() => Math.max(510, Math.round(window.innerHeight * 0.68)));
+  const [canvasWidth, setCanvasWidth] = useState(1000);
+  const [buildStatus, setBuildStatus] = useState<any>({ status: 'idle', active: false, processed: 0, total: 0 });
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+
+  const graphData = useMemo(() => ({
+    nodes: (network.nodes || []).map((node) => ({
+      ...node,
+      ...(savedPositions.current.has(node.id) ? savedPositions.current.get(node.id) : {}),
+    })),
+    links: (network.links || []).map((link) => ({ ...link })),
+  }), [network]);
+
+  const neighbors = useMemo(() => {
+    const ids = new Set<string>();
+    const edgeIds = new Set<string>();
+    if (!hovered) return { ids, edgeIds };
+    ids.add(hovered.id);
+    for (const link of graphData.links) {
+      const source = idOf(link.source);
+      const target = idOf(link.target);
+      if (source === hovered.id || target === hovered.id) {
+        ids.add(source);
+        ids.add(target);
+        edgeIds.add(link.id);
+      }
     }
-    return next;
-   });
-  }catch(e:any){setMessage(e.message||'Не удалось получить состояние построения графа.')}
- };
- useEffect(()=>{
-  const timer=window.setInterval(()=>{refreshStatus()},2500);
-  return()=>window.clearInterval(timer);
- },[parentId]);
- const runBuild=async(payload:{resume?:boolean;incremental?:boolean})=>{
-  setBusy(true);setMessage('');
-  try{
-   const result=await api.startGraphBuild(payload);
-   setMessage(result.message||'Построение запущено.');
-   await refreshStatus();
-  }catch(e:any){setMessage(e.message||'Не удалось запустить построение.')}
-  finally{setBusy(false)}
- };
- const stopBuild=async()=>{
-  setBusy(true);
-  try{const result=await api.stopGraphBuild();setMessage(result.message||'Останавливаю построение…');await refreshStatus()}
-  catch(e:any){setMessage(e.message||'Не удалось остановить построение.')}
-  finally{setBusy(false)}
- };
- const cleanup=async()=>{
-  if(!await askConfirm('Удалить из Kuzu узлы медиафайлов, каталогов и AI-групп, которых больше нет в библиотеке? Исходные файлы и актуальные записи не затрагиваются.'))return;
-  setBusy(true);
-  try{
-   const result=await api.cleanupGraph();
-   setMessage(`Очистка завершена: удалено медиа — ${result.removed_media||0}, каталогов — ${result.removed_catalogs||0}, AI-групп — ${result.removed_ai_clusters||0}, прочих узлов — ${result.removed_orphan_nodes||0}.`);
-   await load(parentId,0,false);
-  }catch(e:any){setMessage(e.message||'Не удалось очистить граф.')}
-  finally{setBusy(false)}
- };
- const cleanupLegacy=async()=>{
-  if(!await askConfirm('Удалить старый плоский граф из Kuzu: старые темы, каталоги, события, места, группы и связи. Медиаузлы, уже подключённые к новой AI-иерархии, и все AI-группы сохранятся. Оригинальные фото и видео не удаляются. Продолжить?'))return;
-  setBusy(true);
-  try{
-   const result=await api.cleanupLegacyGraph();
-   setMessage(`Старый плоский граф удалён: ${result.removed_legacy_nodes||0} старых узлов, включая ${result.removed_media_nodes||0} старых медиаузлов. Сохранено медиаузлов новой AI-иерархии: ${result.preserved_ai_media_nodes||0}. AI-групп осталось: ${result.remaining_ai_clusters||0}.`);
-   await load(parentId,0,false);
-  }catch(e:any){setMessage(e.message||'Не удалось удалить старый плоский граф.')}
-  finally{setBusy(false)}
- };
- const openGroup=(item:any)=>setStack((previous:any[])=>[...previous,item]);
- const goRoot=()=>setStack([]);
- const goBack=()=>setStack((previous:any[])=>previous.slice(0,-1));
- const canResume=['stopped','interrupted','error'].includes(status.status);
- const built=Number(tree?.overview?.ai_groups||0)>0;
- const children=tree?.children||[];
- const files=tree?.files||[];
- const hasMore=!!(tree?.has_more_children||tree?.has_more_files);
- const pct=Math.max(0,Math.min(100,Number(status.percent||0)));
- return <>
-  <div className="graph-intro graph-ai-intro">
-   <div>
-    <h2>Иерархический граф знаний</h2>
-    <p>AI группирует материалы по содержанию и метаданным. Открывай только нужные ветки — вся библиотека не загружается в браузер.</p>
-    <div className="graph-metrics">
-     <span><b>{tree?.overview?.media_nodes??0}</b> файлов в Kuzu</span>
-     <span><b>{tree?.overview?.ai_groups??0}</b> AI-групп</span>
-     <span><b>{tree?.total_children??0}</b> групп в этом разделе</span>
-     <span><b>{tree?.total_files??0}</b> файлов в этом разделе</span>
+    return { ids, edgeIds };
+  }, [hovered, graphData.links]);
+
+  const selectedNeighbors = useMemo(() => {
+    if (!selected) return [];
+    const result: { node: GraphNode; relation: string; weight: number }[] = [];
+    const seen = new Set<string>();
+    for (const link of graphData.links) {
+      const source = idOf(link.source);
+      const target = idOf(link.target);
+      const other = source === selected.id ? target : target === selected.id ? source : '';
+      if (!other || seen.has(other)) continue;
+      const node = network.nodes.find((item) => item.id === other);
+      if (node) {
+        seen.add(other);
+        result.push({ node, relation: link.label || link.kind, weight: link.weight });
+      }
+    }
+    return result.sort((a, b) => b.weight - a.weight).slice(0, 40);
+  }, [selected, graphData.links, network.nodes]);
+
+  const filteredSuggestions = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    if (query.length < 2) return [];
+    return network.nodes
+      .filter((node) => `${node.label} ${node.path || ''}`.toLocaleLowerCase().includes(query))
+      .slice(0, 7);
+  }, [search, network.nodes]);
+
+  const loadGraph = useCallback(async () => {
+    const sequence = ++requestSequence.current;
+    setLoading(true);
+    setGraphError('');
+    try {
+      const result = await api.graphNetwork({
+        catalog_path: catalogPath,
+        limit,
+        depth,
+        include_tags: layers.tags,
+        include_groups: layers.groups,
+        include_events: layers.events,
+        include_faces: layers.faces,
+        include_locations: layers.locations,
+        include_entities: layers.entities,
+        include_similar: layers.similar,
+      });
+      if (sequence !== requestSequence.current) return;
+      setNetwork(result);
+      setHovered(null);
+      setSelected((previous) => previous ? (result.nodes || []).find((node: GraphNode) => node.id === previous.id) || null : null);
+    } catch (error: any) {
+      if (sequence === requestSequence.current) setGraphError(error.message || 'Не удалось загрузить граф знаний.');
+    } finally {
+      if (sequence === requestSequence.current) setLoading(false);
+    }
+  }, [catalogPath, depth, layers, limit]);
+
+  useEffect(() => { loadGraph(); }, [loadGraph]);
+
+  useEffect(() => {
+    const resize = () => setCanvasHeight(Math.max(460, Math.round(window.innerHeight * 0.68)));
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
+
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const width = Math.floor(entries[0]?.contentRect.width || 0);
+      if (width > 0) setCanvasWidth(width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.graphBuildStatus();
+        setBuildStatus((previous: any) => {
+          if (next.status !== previous.status || next.processed !== previous.processed) {
+            window.setTimeout(() => loadGraph().catch(() => undefined), 0);
+          }
+          return next;
+        });
+      } catch {
+        // The graph itself remains usable when the optional builder status is offline.
+      }
+    }, 2500);
+    api.graphBuildStatus().then(setBuildStatus).catch(() => undefined);
+    return () => window.clearInterval(timer);
+  }, [loadGraph]);
+
+  useEffect(() => {
+    const graph = fgRef.current;
+    if (!graph) return;
+    graph.d3Force('charge')?.strength(-175);
+    graph.d3Force('link')
+      ?.distance((link: GraphLink) => link.kind === 'similar' ? 82 : 112)
+      .strength((link: GraphLink) => link.kind === 'similar' ? 0.12 : 0.42);
+    graph.d3Force('collide', forceCollide((node: GraphNode) => Number(node.size_value || 7) + 8).strength(0.88).iterations(2));
+    graph.d3ReheatSimulation();
+  }, [graphData]);
+
+  const runBuild = async (payload: { resume?: boolean; incremental?: boolean }) => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const result = await api.startGraphBuild(payload);
+      setMessage(result.message || 'Построение запущено.');
+      setBuildStatus(await api.graphBuildStatus());
+      await loadGraph();
+    } catch (error: any) {
+      setMessage(error.message || 'Не удалось запустить построение.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopBuild = async () => {
+    setBusy(true);
+    try {
+      const result = await api.stopGraphBuild();
+      setMessage(result.message || 'Останавливаю построение…');
+      setBuildStatus(await api.graphBuildStatus());
+    } catch (error: any) {
+      setMessage(error.message || 'Не удалось остановить построение.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cleanup = async (legacy = false) => {
+    const prompt = legacy
+      ? 'Удалить старый плоский граф из Kuzu: устаревшие темы, каталоги, события, места, группы и связи? AI-иерархия сохранится.'
+      : 'Удалить из Kuzu узлы медиафайлов, каталогов и AI-групп, которых больше нет в библиотеке? Исходные файлы и актуальные записи не затрагиваются.';
+    if (!await askConfirm(prompt)) return;
+    setBusy(true);
+    try {
+      const result = legacy ? await api.cleanupLegacyGraph() : await api.cleanupGraph();
+      setMessage(legacy
+        ? `Старый плоский граф очищен: ${result.removed_legacy_nodes || 0} узлов.`
+        : `Очистка завершена: медиа — ${result.removed_media || 0}, каталоги — ${result.removed_catalogs || 0}, группы — ${result.removed_ai_clusters || 0}.`);
+      await loadGraph();
+    } catch (error: any) {
+      setMessage(error.message || 'Не удалось очистить граф.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleLayer = (key: string) => setLayers((previous) => ({ ...previous, [key]: !previous[key] }));
+
+  const focusNode = useCallback((node: GraphNode, open = true) => {
+    const liveNode = graphData.nodes.find((item) => item.id === node.id) || node;
+    if (typeof liveNode.x === 'number' && typeof liveNode.y === 'number') {
+      fgRef.current?.centerAt(liveNode.x, liveNode.y, 650);
+      fgRef.current?.zoom(liveNode.kind === 'media' ? 2.4 : 1.8, 650);
+    }
+    if (open) setSelected(node);
+    setSearch('');
+  }, [graphData.nodes]);
+
+  const paintNode = useCallback((rawNode: GraphNode, ctx: CanvasRenderingContext2D, globalScale: number) => {
+    const node = rawNode as GraphNode;
+    const x = Number(node.x || 0);
+    const y = Number(node.y || 0);
+    const radius = node.kind === 'group' || node.kind === 'event'
+      ? Number(node.size_value || 15)
+      : node.kind === 'media' ? 10 : Number(node.size_value || 7);
+    const active = !hovered || neighbors.ids.has(node.id) || selected?.id === node.id;
+    const alpha = active ? 1 : 0.14;
+    const color = COLORS[node.kind] || '#94a3b8';
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (node.kind === 'media') {
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = '#1b2638';
+      ctx.shadowColor = selected?.id === node.id ? '#f5f7ff' : color;
+      ctx.shadowBlur = selected?.id === node.id ? 15 : 8;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      const url = node.thumbnail_url || '';
+      let thumbnail = url ? imageCache.current.get(url) : undefined;
+      if (url && !thumbnail) {
+        thumbnail = new window.Image();
+        thumbnail.onload = () => fgRef.current?.refresh();
+        thumbnail.onerror = () => imageCache.current.delete(url);
+        imageCache.current.set(url, thumbnail);
+        thumbnail.src = url;
+      }
+      if (thumbnail?.complete && thumbnail.naturalWidth > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(x, y, radius - 1, 0, Math.PI * 2);
+        ctx.clip();
+        const scale = Math.max((radius * 2) / thumbnail.width, (radius * 2) / thumbnail.height);
+        const width = thumbnail.width * scale;
+        const height = thumbnail.height * scale;
+        ctx.drawImage(thumbnail, x - width / 2, y - height / 2, width, height);
+        ctx.restore();
+      } else {
+        ctx.beginPath();
+        ctx.arc(x, y, radius - 1, 0, Math.PI * 2);
+        ctx.fillStyle = node.media_type === 'video' ? '#3d5576' : '#2d405d';
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = selected?.id === node.id ? '#ffffff' : color;
+      ctx.lineWidth = selected?.id === node.id ? 2.4 : 1.25;
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      if (node.kind === 'tag') {
+        ctx.moveTo(x, y - radius);
+        ctx.lineTo(x + radius, y);
+        ctx.lineTo(x, y + radius);
+        ctx.lineTo(x - radius, y);
+        ctx.closePath();
+      } else if (node.kind === 'entity') {
+        ctx.moveTo(x, y - radius);
+        ctx.lineTo(x + radius, y + radius * 0.8);
+        ctx.lineTo(x - radius, y + radius * 0.8);
+        ctx.closePath();
+      } else if (node.kind === 'location') {
+        ctx.roundRect(x - radius, y - radius, radius * 2, radius * 2, 4);
+      } else if (node.kind === 'person') {
+        for (let i = 0; i < 6; i++) {
+          const angle = Math.PI / 3 * i - Math.PI / 6;
+          const px = x + Math.cos(angle) * radius;
+          const py = y + Math.sin(angle) * radius;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+      } else {
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+      }
+      ctx.shadowColor = color;
+      ctx.shadowBlur = node.kind === 'group' || node.kind === 'event' ? 24 : 9;
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = selected?.id === node.id ? 2.5 : 1;
+      ctx.strokeStyle = selected?.id === node.id ? '#ffffff' : 'rgba(255,255,255,.55)';
+      ctx.stroke();
+    }
+
+    const showLabel = node.kind === 'group' || node.kind === 'event'
+      ? globalScale > 0.42
+      : globalScale > 0.86 || (globalScale > 0.58 && node.kind !== 'media') || selected?.id === node.id;
+    if (showLabel) {
+      const fontSize = Math.max(9, Math.min(13, 10.5 / Math.max(0.7, globalScale)));
+      const label = String(node.label || '').length > 32 ? `${String(node.label).slice(0, 30)}…` : String(node.label || '');
+      ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(5,9,16,.88)';
+      ctx.strokeText(label, x, y + radius + 4);
+      ctx.fillStyle = node.kind === 'group' || node.kind === 'event' ? '#f3f5fb' : '#d4dbea';
+      ctx.fillText(label, x, y + radius + 4);
+    }
+    ctx.restore();
+  }, [hovered, neighbors.ids, selected]);
+
+  const paintLinkColor = useCallback((rawLink: GraphLink) => {
+    const link = rawLink as GraphLink;
+    const source = idOf(link.source);
+    const target = idOf(link.target);
+    if (!hovered) return link.kind === 'similar' ? 'rgba(121,151,203,.13)' : 'rgba(148,163,184,.22)';
+    if (neighbors.edgeIds.has(link.id)) {
+      return link.kind === 'similar' ? 'rgba(146,185,255,.95)' : 'rgba(236,213,167,.95)';
+    }
+    return 'rgba(100,116,139,.035)';
+  }, [hovered, neighbors.edgeIds]);
+
+  const onNodeDragEnd = (node: GraphNode) => {
+    node.fx = node.x;
+    node.fy = node.y;
+    if (typeof node.x === 'number' && typeof node.y === 'number') {
+      savedPositions.current.set(node.id, { x: node.x, y: node.y });
+    }
+  };
+
+  const stats = network.stats || {};
+  const built = Number(buildStatus.processed || 0) > 0 || Number(stats.groups || 0) > 0;
+  const canResume = ['stopped', 'interrupted', 'error'].includes(buildStatus.status);
+  const progress = Math.max(0, Math.min(100, Number(buildStatus.percent || 0)));
+
+  return (
+    <div className="knowledge-graph-page">
+      <section className="kg-heading">
+        <div className="kg-heading-copy">
+          <div className="kg-eyebrow"><Network size={13}/> KNOWLEDGE GRAPH · KÙZU + D3</div>
+          <h2>Граф знаний</h2>
+          <p>Интерактивная карта людей, событий, мест и смысловых связей твоей медиатеки.</p>
+          <div className="kg-metrics">
+            <span><b>{Number(stats.media || 0).toLocaleString('ru-RU')}</b> файлов</span>
+            <span><b>{Number(stats.groups || 0).toLocaleString('ru-RU')}</b> групп</span>
+            <span><b>{Number(stats.events || 0).toLocaleString('ru-RU')}</b> событий</span>
+            <span><b>{Number(stats.links || 0).toLocaleString('ru-RU')}</b> связей</span>
+          </div>
+        </div>
+        <div className="kg-heading-actions">
+          {buildStatus.active
+            ? <button className="subtle-btn danger-btn" onClick={stopBuild} disabled={busy}><Square size={14}/> Остановить AI</button>
+            : canResume
+              ? <button className="primary-btn" onClick={() => runBuild({ resume: true })} disabled={busy}><Play size={14}/> Продолжить AI</button>
+              : !built
+                ? <button className="primary-btn" onClick={() => runBuild({})} disabled={busy}><Sparkles size={14}/> Построить AI-граф</button>
+                : <button className="primary-btn" onClick={() => runBuild({ incremental: true })} disabled={busy}><Sparkles size={14}/> Добавить файлы</button>}
+          <button className="subtle-btn" onClick={() => cleanup(true)} disabled={busy || buildStatus.active}><Database size={14}/> Старый граф</button>
+          <button className="subtle-btn" onClick={() => cleanup(false)} disabled={busy || buildStatus.active}><Database size={14}/> Очистить</button>
+        </div>
+      </section>
+
+      {(buildStatus.active || ['stopped', 'interrupted', 'error'].includes(buildStatus.status)) && (
+        <section className="kg-build-status">
+          <div className="kg-build-top">
+            <b>{buildStatus.active ? 'AI строит иерархию' : buildStatus.status === 'error' ? 'Ошибка построения' : 'Построение приостановлено'}</b>
+            <span>{buildStatus.processed || 0} / {buildStatus.total || 0} · {progress}%</span>
+          </div>
+          <div className="kg-progress"><i style={{ width: `${progress}%` }}/></div>
+          <small>Каталогов: {buildStatus.catalogs_processed || 0} / {buildStatus.catalogs_total || 0} · Модель: {buildStatus.model || '—'}</small>
+          {buildStatus.error && <small className="kg-error">{buildStatus.error}</small>}
+        </section>
+      )}
+      {message && <div className="kg-message">{message}</div>}
+
+      <section className="kg-controls">
+        <label className="kg-search">
+          <Search size={16}/>
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Найти файл, человека, тег или событие…"/>
+          {search && <button type="button" onClick={() => setSearch('')} aria-label="Очистить поиск"><X size={14}/></button>}
+          {filteredSuggestions.length > 0 && (
+            <div className="kg-suggestions">
+              {filteredSuggestions.map((node) => (
+                <button type="button" key={node.id} onClick={() => focusNode(node)}>
+                  <span className={`kg-suggestion-dot ${node.kind}`}/>
+                  <span><b>{node.label}</b><small>{node.kind === 'media' ? node.path : node.kind}</small></span>
+                  <ChevronRight size={14}/>
+                </button>
+              ))}
+            </div>
+          )}
+        </label>
+        <label className="kg-catalog-select">
+          <FolderOpen size={15}/>
+          <select value={catalogPath} onChange={(event) => { setCatalogPath(event.target.value); setSelected(null); }}>
+            <option value="">Вся библиотека</option>
+            {(network.catalogs || []).map((catalog) => <option key={catalog.path} value={catalog.path}>{catalog.name}</option>)}
+          </select>
+        </label>
+        <button className="kg-tool-button" onClick={() => loadGraph()} disabled={loading} title="Обновить граф"><RefreshCw size={15} className={loading ? 'kg-spin' : ''}/></button>
+        <button className="kg-tool-button" onClick={() => fgRef.current?.zoomToFit(650, 70)} title="Показать весь граф"><Maximize2 size={15}/></button>
+      </section>
+
+      <section className="kg-layer-panel">
+        <div className="kg-layer-label"><SlidersHorizontal size={14}/> Слои графа</div>
+        <div className="kg-layer-toggles">
+          {LAYERS.map(({ key, label, icon: Icon }) => (
+            <button type="button" key={key} className={layers[key] ? 'active' : ''} aria-pressed={layers[key]} onClick={() => toggleLayer(key)}>
+              <Icon size={13}/>{label}
+            </button>
+          ))}
+        </div>
+        <div className="kg-ranges">
+          <label><span>Глубина связей <b>{depth}</b></span><input type="range" min="1" max="4" step="1" value={depth} onChange={(event) => setDepth(Number(event.target.value))}/></label>
+          <label><span>Лимит файлов <b>{limit.toLocaleString('ru-RU')}</b></span><input type="range" min="200" max="1500" step="100" value={limit} onChange={(event) => setLimit(Number(event.target.value))}/></label>
+        </div>
+      </section>
+
+      <section className="kg-graph-shell">
+        <div className="kg-graph-topline">
+          <span><i/> ФИЗИЧЕСКАЯ СИМУЛЯЦИЯ <b>{network.nodes?.length || 0}</b> узлов · <b>{network.links?.length || 0}</b> рёбер</span>
+          <span>{network.truncated ? `Показан срез из ${limit} файлов` : 'Все найденные связи в выбранной области'}</span>
+        </div>
+        <div className="kg-canvas" style={{ height: canvasHeight }}>
+          {network.nodes.length > 0 && (
+            <ForceGraphCanvas
+              ref={fgRef}
+              graphData={graphData}
+              width={canvasWidth}
+              height={canvasHeight}
+              backgroundColor="#080d17"
+              nodeId="id"
+              nodeRelSize={5}
+              nodeVal={(node: GraphNode) => Number(node.size_value || 7)}
+              nodeCanvasObject={paintNode}
+              nodeCanvasObjectMode={() => 'replace'}
+              linkSource="source"
+              linkTarget="target"
+              linkWidth={(link: GraphLink) => Math.max(0.35, Number(link.weight || 0.2) * (link.kind === 'similar' ? 1.15 : 1.7))}
+              linkColor={paintLinkColor}
+              linkLabel={(link: GraphLink) => link.label || link.kind}
+              linkDirectionalParticles={(link: GraphLink) => hovered && neighbors.edgeIds.has(link.id) ? 2 : 0}
+              linkDirectionalParticleWidth={1.6}
+              linkDirectionalParticleSpeed={0.004}
+              cooldownTicks={260}
+              d3AlphaDecay={0.025}
+              d3VelocityDecay={0.32}
+              enableNodeDrag
+              enableZoomInteraction
+              onNodeHover={(node: any) => setHovered(node || null)}
+              onNodeClick={(node: any) => setSelected(node)}
+              onNodeDragEnd={(node: any) => onNodeDragEnd(node)}
+              onEngineStop={() => undefined}
+            />
+          )}
+          {loading && <div className="kg-loading"><span className="kg-loader"/> Обновляю данные графа…</div>}
+          {graphError && <div className="kg-canvas-error">{graphError}<button onClick={loadGraph}>Повторить</button></div>}
+          {!loading && !graphError && network.nodes.length === 0 && (
+            <div className="kg-empty">
+              <div><Network size={25}/></div>
+              <b>Пока нечего визуализировать</b>
+              <span>Проверь каталоги или запусти построение AI-графа после анализа медиа.</span>
+            </div>
+          )}
+          <div className="kg-canvas-controls">
+            <button onClick={() => fgRef.current?.zoom((fgRef.current?.zoom() || 1) * 1.25, 180)} title="Приблизить"><ZoomIn size={15}/></button>
+            <button onClick={() => fgRef.current?.zoomToFit(600, 70)} title="Вписать граф"><Maximize2 size={15}/></button>
+          </div>
+
+          {selected && (
+            <aside className="kg-drawer">
+              <div className="kg-drawer-head">
+                <div><small>{selected.kind === 'media' ? 'МЕДИАФАЙЛ' : selected.kind.toUpperCase()}</small><b>{selected.label}</b></div>
+                <button onClick={() => setSelected(null)} aria-label="Закрыть панель"><X size={17}/></button>
+              </div>
+              <div className="kg-drawer-body">
+                {selected.kind === 'media' && (
+                  <div className="kg-drawer-preview">
+                    {selected.media_type === 'video'
+                      ? <video src={selected.content_url} poster={selected.thumbnail_url} controls preload="metadata"/>
+                      : selected.media_type === 'audio'
+                        ? <div className="kg-audio-preview"><ImageIcon size={24}/><a href={selected.content_url} target="_blank" rel="noreferrer">Открыть аудиофайл</a></div>
+                        : <a href={selected.content_url} target="_blank" rel="noreferrer"><img src={selected.thumbnail_url} alt={selected.label}/></a>}
+                  </div>
+                )}
+                {selected.description && <p className="kg-drawer-description">{selected.description}</p>}
+                {selected.path && <div className="kg-detail-row"><span>Путь</span><b title={selected.path}>{selected.path}</b></div>}
+                {selected.taken_at && <div className="kg-detail-row"><span>Дата</span><b>{new Date(selected.taken_at).toLocaleString('ru-RU')}</b></div>}
+                {selected.kind === 'media' && (selected.tags || []).length > 0 && (
+                  <div className="kg-tag-cloud">{(selected.tags || []).map((tag: string) => <span key={tag}>{tag}</span>)}</div>
+                )}
+                {selected.kind === 'media' && (selected.objects || []).length > 0 && (
+                  <div className="kg-tag-cloud kg-entity-cloud">{(selected.objects || []).map((item: string) => <span key={item}>{item}</span>)}</div>
+                )}
+                <div className="kg-related-title">Связанные узлы <span>{selectedNeighbors.length}</span></div>
+                {selectedNeighbors.length === 0
+                  ? <div className="kg-no-related">В текущем срезе нет загруженных соседей.</div>
+                  : <div className="kg-related-list">
+                    {selectedNeighbors.map(({ node, relation, weight }) => (
+                      <button key={node.id} onClick={() => focusNode(node)}>
+                        <span className={`kg-related-dot ${node.kind}`}/>
+                        <span><b>{node.label}</b><small>{relation} · вес {Number(weight).toFixed(2)}</small></span>
+                        <ChevronRight size={14}/>
+                      </button>
+                    ))}
+                  </div>}
+              </div>
+            </aside>
+          )}
+          <div className="kg-legend">
+            {[
+              ['media', 'Медиа'], ['group', 'Группы'], ['event', 'События'],
+              ['tag', 'Теги'], ['person', 'Люди'], ['location', 'Места'], ['entity', 'Объекты'],
+            ].map(([kind, label]) => <span key={kind}><i style={{ background: COLORS[kind] }}/>{label}</span>)}
+          </div>
+        </div>
+      </section>
+      <div className="kg-footnote">
+        <span>Перетаскивай узлы, колесо мыши — масштаб, наведение — цепочка связей, клик — подробности.</span>
+        <span>{network.stats?.similar_links || 0} смысловых связей</span>
+      </div>
     </div>
-   </div>
-   <div className="graph-ai-actions">
-    {status.active
-      ? <button className="subtle-btn danger-btn" onClick={stopBuild} disabled={busy}><Square size={15}/> Остановить</button>
-      : canResume
-       ? <button className="primary-btn" onClick={()=>runBuild({resume:true})} disabled={busy}><Play size={15}/> Продолжить</button>
-       : !built
-        ? <button className="primary-btn" onClick={()=>runBuild({})} disabled={busy}><Sparkles size={15}/> Построить AI-граф</button>
-        : <button className="primary-btn" onClick={()=>runBuild({incremental:true})} disabled={busy}><Sparkles size={15}/> Добавить новые файлы</button>}
-    {built&&!status.active&&<button className="subtle-btn" onClick={()=>runBuild({})} disabled={busy}><RefreshCw size={15}/> Перестроить полностью</button>}
-    <button className="subtle-btn" onClick={cleanupLegacy} disabled={busy||status.active}><Database size={15}/> Удалить старый плоский граф</button>
-    <button className="subtle-btn" onClick={cleanup} disabled={busy||status.active}><Database size={15}/> Очистить осиротевшие</button>
-    <button className="subtle-btn" onClick={()=>load(parentId,0,false)} disabled={busy}><RefreshCw size={15}/> Обновить</button>
-   </div>
-  </div>
-  {(status.active||status.status==='stopped'||status.status==='interrupted'||status.status==='error')&&
-   <div className="graph-build-status">
-    <div className="graph-build-status-top">
-     <b>{status.status==='running'?'AI строит иерархию':status.status==='stopped'?'Построение остановлено':status.status==='interrupted'?'Построение прервано перезапуском':status.status==='error'?'Ошибка построения':'Состояние графа'}</b>
-     <span>{status.processed||0} / {status.total||0} файлов · {pct}%</span>
-    </div>
-    <div className="progress-track"><i style={{width:`${pct}%`}}/></div>
-    <small>Каталогов обработано: {status.catalogs_processed||0} / {status.catalogs_total||0} · Модель: {status.model||'—'} · Режим: {status.mode==='incremental'?'добавление новых файлов':'полное построение'}</small>
-    {status.error&&<small className="service-error">{status.error}</small>}
-   </div>}
-  {message&&<div className="hint-box graph-ai-message">{message}</div>}
-  <div className="graph-breadcrumbs">
-   <button className="subtle-btn" onClick={goRoot} disabled={!stack.length}>Корень графа</button>
-   {stack.map((item:any,index:number)=><span key={item.id} className="graph-crumb">
-    <span>›</span><button className="subtle-btn" onClick={()=>setStack((previous:any[])=>previous.slice(0,index+1))}>{item.name}</button>
-   </span>)}
-   {stack.length>0&&<button className="subtle-btn" onClick={goBack}><ChevronLeft size={14}/> Назад</button>}
-  </div>
-  {current?.summary&&<div className="graph-current-summary"><b>{current.name}</b><span>{current.summary}</span></div>}
-  <div className="graph-tree-grid">
-   {children.map((item:any)=>(
-    <button type="button" className="graph-tree-card" key={item.id} onClick={()=>openGroup(item)}>
-     <span className="graph-tree-card-icon"><Network size={20}/></span>
-     <span className="graph-tree-card-body"><b>{item.name}</b><small>{item.summary||'AI-группа'}</small>
-      <span className="graph-tree-card-meta">{item.child_groups? `${item.child_groups} подгрупп`:''}{item.child_groups&&item.file_count?' · ':''}{item.file_count?`${item.file_count} файлов`:''}{!item.child_groups&&!item.file_count?'Открыть группу':''}</span>
-     </span>
-     <ChevronRight size={17}/>
-    </button>
-   ))}
-  </div>
-  {files.length>0&&<div className="graph-file-list">
-   <div className="graph-file-list-title"><b>Файлы в группе</b><span>{tree?.total_files??files.length}</span></div>
-   {files.map((item:any)=>(
-    <div className="graph-file-row" key={item.id}>
-     <span className="graph-file-icon">{item.media_type==='video'?<Video size={17}/>:<ImageIcon size={17}/>}</span>
-     <span className="graph-file-info"><b>{item.name}</b><small>{item.path}</small></span>
-     <a className="subtle-btn" href={`/api/media/${item.id}/content`} target="_blank" rel="noreferrer">Открыть</a>
-    </div>
-   ))}
-  </div>}
-  {hasMore&&<div className="graph-load-more">
-   <button className="subtle-btn" onClick={()=>load(parentId,pageOffset+48,true)} disabled={busy}>Загрузить ещё 48</button>
-  </div>}
-  {!children.length&&!files.length&&<div className="graph-empty graph-ai-empty">
-   {!built
-    ? <><Sparkles size={28}/><b>Граф ещё не построен</b><span>Запусти AI-построение. Группы будут создаваться по мере анализа каталогов.</span></>
-    : <><FolderOpen size={28}/><b>{current?'В этой группе пока нет дочерних узлов':'В библиотеке пока нет корневых AI-групп'}</b><span>{current?'Вернись на уровень выше или обнови построение.':'Добавь каталоги или запусти обновление графа.'}</span></>}
-  </div>}
- </>;
+  );
 }

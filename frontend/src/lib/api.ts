@@ -210,6 +210,21 @@ export const api = {
   search: (q: string) => request<any>(`/search?q=${encodeURIComponent(q)}`),
   calendar: (year: number) => request<any>(`/calendar?year=${year}`),
   graph: () => request<any>('/graph'),
+  graphNetwork: (options:any = {}) => {
+    const params = new URLSearchParams({
+      catalog_path: String(options.catalog_path || ''),
+      limit: String(options.limit ?? 600),
+      depth: String(options.depth ?? 3),
+      include_tags: String(options.include_tags !== false),
+      include_groups: String(options.include_groups !== false),
+      include_events: String(options.include_events !== false),
+      include_faces: String(options.include_faces !== false),
+      include_locations: String(options.include_locations !== false),
+      include_entities: String(options.include_entities !== false),
+      include_similar: String(options.include_similar !== false),
+    });
+    return request<any>(`/graph/network?${params.toString()}`);
+  },
   graphHierarchy: (parentId = '', offset = 0, limit = 48) => request<any>(`/graph/hierarchy?parent_id=${encodeURIComponent(parentId)}&offset=${offset}&limit=${limit}`),
   graphBuildStatus: () => request<any>('/graph/build/status'),
   startGraphBuild: (payload: {resume?:boolean; incremental?:boolean} = {}) => request<any>('/graph/build', {method:'POST',body:JSON.stringify(payload)}),
