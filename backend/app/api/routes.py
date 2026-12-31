@@ -2773,15 +2773,16 @@ _PROCESSING_STAGES = [
     (2, "Создание миниатюр"),
     (3, "Whisper, кадры, OCR и обнаружение лиц"),
     (4, "Ollama Vision и итоговая сводка"),
-    (5, "Группировка и события"),
-    (6, "Семантический индекс"),
-    (7, "Граф связей"),
+    (5, "Правила и события"),
+    (6, "Векторизация и Qdrant"),
+    (7, "ИИ-группы и граф KùzuDB"),
+    (8, "Полный ИИ-анализ и группировка лиц"),
 ]
 _STAGE_INDEX_BY_KEY = {
     "metadata": 1, "preprocessing": 2, "transcription": 3,
     "video_frames": 3, "ocr": 3, "visual_analysis": 4,
     "summarization": 4, "grouping": 5, "embedding": 6,
-    "graph": 7, "completed": 7,
+    "graph": 7, "completed": 7, "face_detection": 8, "face_ai": 8,
 }
 
 
@@ -2976,6 +2977,9 @@ def processing_stage_summary(
                 })
 
     for index, label in _PROCESSING_STAGES:
+        # Stage 8 has its own FaceScanJob + face-region journal below.
+        if index == 8:
+            continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         error_samples = []
         for media, job in rows:
@@ -3129,12 +3133,19 @@ def processing_stage_summary(
     # Terminally failed files are processed for the queue-progress denominator,
     # but remain visible in the separate errors counter.
     face_processed = face_done + face_errors + face_skipped
+    stage8_state = (
+        "processing" if face_processing or face_status.get("stage8_active") else
+        "completed" if face_done + face_skipped == face_total and face_errors == 0 and face_total > 0 else
+        "failed" if face_errors else
+        "pending"
+    )
     stage_output.append({
-        "index": 8, "key": "stage_8", "label": "Умное распознавание лиц · YuNet + SFace",
+        "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + SFace + Vision",
+        "state": stage8_state,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
             if face_disabled else
-            "Обнаружение, выравнивание, построение 128D-векторов и группировка лиц по людям."
+            "YuNet обнаруживает лица, SFace строит эмбеддинги, алгоритм формирует кластеры, Vision проверяет спорные пары и ложные срабатывания."
         ),
         "total": face_total, "completed": face_done, "skipped": face_skipped, "processed": face_processed,
         "verified": face_done, "unverified": 0,
@@ -3143,6 +3154,7 @@ def processing_stage_summary(
         "progress": 100 if face_disabled or not face_total else round(face_processed * 100 / face_total),
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
+        "stage8_state": "skipped" if face_disabled else stage8_state,
         "models_ready": bool(face_status.get("models", {}).get("ready")),
         "worker_running": bool(face_status.get("running")),
         "current": face_status.get("current"), "error_samples": [],
@@ -4704,13 +4716,26 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
     sort_key=lambda item:(item["name"].casefold(),item["id"])
     people.sort(key=sort_key)
     singles.sort(key=sort_key)
+    worker_status = face_worker.status()
+    stage8_state = str(worker_status.get("stage8_state") or "pending")
+    stage8_messages = {
+        "pending": "Полный ИИ-анализ лиц ещё не начат",
+        "processing": "Идёт полный ИИ-анализ и группировка лиц...",
+        "completed": "Все лица проанализированы и сгруппированы ИИ",
+        "failed": "Полный ИИ-анализ лиц завершился с ошибками. Повторите обработку ошибок.",
+    }
     return {
         "enabled":bool(settings.enable_face_detection),
         "profiles":people,
         "singles":singles,
         "total_profiles":len(people),
         "total_singles":len(singles),
-        "worker":face_worker.status(),
+        "stage8_status": {
+            "state": stage8_state,
+            "message": stage8_messages.get(stage8_state, stage8_messages["pending"]),
+            "active": bool(worker_status.get("stage8_active")),
+        },
+        "worker":worker_status,
     }
 
 
