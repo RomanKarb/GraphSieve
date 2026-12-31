@@ -2507,81 +2507,113 @@ class ProcessingPipelineMixin:
                 cluster_count=len(clusters), error="",
             )
 
-            # Build compact dossiers. The LLM sees representative medoids and
-            # aggregate metadata, never every file's raw transcript or OCR dump.
+            # Keep archive-wide metadata small. Full OCR/transcript text is fetched
+            # only in 500-file chunks per cluster; only 3–5 medoid rows are kept
+            # with their full descriptions/tags for the Ollama dossier.
             dossiers = []
             cluster_files = {}
-            for cluster_number, member_indices in enumerate(clusters, start=1):
-                indices = np.asarray(member_indices, dtype=np.int64)
-                cluster_vectors = matrix[indices]
-                centroid = np.asarray(clustering["centroids"][cluster_number - 1], dtype=np.float32)
-                centrality = cluster_vectors @ centroid
-                medoid_positions = np.argsort(centrality)[-min(5, len(indices)):][::-1]
-                members = [ordered_ids[int(index)] for index in indices]
-                cluster_files[cluster_number] = members
-                cluster_rows = [row_by_id[item] for item in members]
-                years = Counter()
-                seasons = Counter()
-                cities = Counter()
-                geo_points = Counter()
-                keywords = Counter()
-                for row in cluster_rows:
-                    taken_at = getattr(row, "taken_at", None)
-                    if taken_at:
-                        years[str(taken_at.year)] += 1
-                        month = int(taken_at.month)
-                        seasons[("зима", "весна", "лето", "осень")[(month % 12) // 3]] += 1
-                    city = compact_grouping_excerpt(getattr(row, "location_city", ""), 60)
-                    if city:
-                        cities[city] += 1
-                    lat, lon = getattr(row, "gps_lat", None), getattr(row, "gps_lon", None)
-                    if lat is not None and lon is not None:
+            with SessionLocal() as evidence_db:
+                for cluster_number, member_indices in enumerate(clusters, start=1):
+                    indices = np.asarray(member_indices, dtype=np.int64)
+                    cluster_vectors = matrix[indices]
+                    centroid = np.asarray(clustering["centroids"][cluster_number - 1], dtype=np.float32)
+                    centrality = cluster_vectors @ centroid
+                    medoid_positions = np.argsort(centrality)[-min(5, len(indices)):][::-1]
+                    members = [ordered_ids[int(index)] for index in indices]
+                    cluster_files[cluster_number] = members
+                    member_count = max(1, len(members))
+
+                    years = Counter()
+                    seasons = Counter()
+                    cities = Counter()
+                    geo_points = Counter()
+                    keywords = Counter()
+                    for media_id in members:
+                        row = row_by_id[media_id]
+                        taken_at = getattr(row, "taken_at", None)
+                        if taken_at:
+                            years[str(taken_at.year)] += 1
+                            month = int(taken_at.month)
+                            seasons[("зима", "весна", "лето", "осень")[(month % 12) // 3]] += 1
+                        city = compact_grouping_excerpt(getattr(row, "location_city", ""), 60)
+                        if city:
+                            cities[city] += 1
+                        lat, lon = getattr(row, "gps_lat", None), getattr(row, "gps_lon", None)
+                        if lat is not None and lon is not None:
+                            try:
+                                geo_points[f"{float(lat):.2f},{float(lon):.2f}"] += 1
+                            except (TypeError, ValueError):
+                                pass
+
+                    # Aggregate text terms with bounded SQL reads and a bounded
+                    # vocabulary. A single pathological OCR/transcript row cannot
+                    # inflate memory for the entire archive.
+                    for offset in range(0, len(members), 500):
+                        member_batch = members[offset:offset + 500]
+                        text_rows = evidence_db.execute(
+                            select(MediaFile.id, MediaFile.ocr_text, MediaFile.transcript)
+                            .where(MediaFile.id.in_(member_batch))
+                        ).all()
+                        for text_row in text_rows:
+                            text_source = " ".join((
+                                compact_grouping_excerpt(text_row.ocr_text, 2400),
+                                compact_grouping_excerpt(text_row.transcript, 2400),
+                            ))
+                            for term in extract_grouping_terms(text_source):
+                                if term in keywords or len(keywords) < 5000:
+                                    keywords[term] += 1
+
+                    medoid_ids = [
+                        ordered_ids[int(indices[int(position)])]
+                        for position in medoid_positions
+                    ]
+                    medoid_rows = evidence_db.execute(
+                        select(
+                            MediaFile.id, MediaFile.name, MediaFile.description,
+                            MediaFile.semantic_note, MediaFile.tags,
+                            MediaFile.ocr_text, MediaFile.transcript,
+                        ).where(MediaFile.id.in_(medoid_ids))
+                    ).all()
+                    medoid_by_id = {int(row.id): row for row in medoid_rows}
+
+                    temporal = []
+                    if years:
+                        year, year_count = years.most_common(1)[0]
+                        temporal.append(year if year_count / member_count >= 0.45 else f"период {year}")
+                    if seasons:
+                        season, season_count = seasons.most_common(1)[0]
+                        if season_count / member_count >= 0.40:
+                            temporal.append(season)
+
+                    medoids = []
+                    for media_id in medoid_ids:
+                        row = medoid_by_id.get(int(media_id))
+                        if row is None:
+                            continue
                         try:
-                            geo_points[f"{float(lat):.2f},{float(lon):.2f}"] += 1
+                            tags_value = json.loads(row.tags or "[]") if isinstance(row.tags, str) else row.tags
                         except (TypeError, ValueError):
-                            pass
-                    text_source = " ".join((
-                        getattr(row, "ocr_text", "") or "",
-                        getattr(row, "transcript", "") or "",
-                    ))
-                    keywords.update(extract_grouping_terms(text_source))
+                            tags_value = []
+                        medoids.append({
+                            "file": ensure_str(row.name, max_length=90),
+                            "description": compact_grouping_excerpt(row.description, 150),
+                            "note": compact_grouping_excerpt(row.semantic_note, 100),
+                            "tags": ensure_list_of_str(tags_value, max_items=5, max_length=40),
+                            "ocr": compact_grouping_excerpt(row.ocr_text, 100),
+                            "whisper": compact_grouping_excerpt(row.transcript, 100),
+                        })
 
-                temporal = []
-                if years:
-                    year, year_count = years.most_common(1)[0]
-                    temporal.append(year if year_count / max(1, len(cluster_rows)) >= 0.45 else f"период {year}")
-                if seasons:
-                    season, season_count = seasons.most_common(1)[0]
-                    if season_count / max(1, len(cluster_rows)) >= 0.40:
-                        temporal.append(season)
-
-                medoids = []
-                for position in medoid_positions:
-                    row = row_by_id[ordered_ids[int(indices[int(position)])]]
-                    try:
-                        tags_value = json.loads(row.tags or "[]") if isinstance(row.tags, str) else row.tags
-                    except (TypeError, ValueError):
-                        tags_value = []
-                    medoids.append({
-                        "file": ensure_str(row.name, max_length=90),
-                        "description": compact_grouping_excerpt(row.description, 150),
-                        "note": compact_grouping_excerpt(row.semantic_note, 100),
-                        "tags": ensure_list_of_str(tags_value, max_items=5, max_length=40),
-                        "ocr": compact_grouping_excerpt(row.ocr_text, 100),
-                        "whisper": compact_grouping_excerpt(row.transcript, 100),
+                    people_share = sum(1 for media_id in members if media_id in recognized_file_ids) / member_count
+                    dossiers.append({
+                        "cluster_id": cluster_number,
+                        "files": len(members),
+                        "time": ", ".join(temporal) if temporal else "дата не определена",
+                        "people_share": round(people_share, 3),
+                        "cities": [name for name, _count in cities.most_common(4)],
+                        "geo": [point for point, _count in geo_points.most_common(3)],
+                        "keywords": [word for word, _count in keywords.most_common(12)],
+                        "medoids": medoids,
                     })
-
-                people_share = sum(1 for media_id in members if media_id in recognized_file_ids) / max(1, len(members))
-                dossiers.append({
-                    "cluster_id": cluster_number,
-                    "files": len(members),
-                    "time": ", ".join(temporal) if temporal else "дата не определена",
-                    "people_share": round(people_share, 3),
-                    "cities": [name for name, _count in cities.most_common(4)],
-                    "geo": [point for point, _count in geo_points.most_common(3)],
-                    "keywords": [word for word, _count in keywords.most_common(12)],
-                    "medoids": medoids,
-                })
 
             update_state(progress=34, cluster_count=len(dossiers), error="")
 
