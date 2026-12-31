@@ -882,6 +882,14 @@ def ingest_frontend_log(payload: dict):
     return {"logged": True, "source": "frontend", "level": level}
 
 
+def _update_version_tuple(value: str) -> tuple[int, int, int]:
+    """Parse stable x.y.z versions consistently; reject malformed manifests."""
+    match = re.match(r"^\\s*v?(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?", str(value or ""))
+    if not match:
+        raise ValueError(f"Некорректный номер версии: {value!r}")
+    return tuple(int(part or 0) for part in match.groups())
+
+
 def _update_preferences_path() -> Path:
     path = resolve_data_path(settings.data_dir) / "update_settings.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -910,14 +918,21 @@ def get_update_settings():
         current = {"version": "0.11.4"}
     preferences = _update_preferences()
     available = None
+    cached_manifest = resolve_data_path(settings.data_dir) / "update_available.json"
     try:
-        candidate = json.loads((resolve_data_path(settings.data_dir) / "update_available.json").read_text(encoding="utf-8"))
-        installed_parts = tuple(int(x) for x in str(current.get("version", "0")).split(".")[:3])
-        candidate_parts = tuple(int(x) for x in str(candidate.get("version", "0")).split(".")[:3])
-        if preferences["enabled"] and candidate_parts > installed_parts:
-            available = candidate
-    except Exception:
+        candidate = json.loads(cached_manifest.read_text(encoding="utf-8"))
+        installed_version = str(current.get("version", "0.0.0"))
+        candidate_version = str(candidate.get("version", ""))
+        if _update_version_tuple(candidate_version) > _update_version_tuple(installed_version):
+            if preferences["enabled"]:
+                available = candidate
+        else:
+            cached_manifest.unlink(missing_ok=True)
+    except FileNotFoundError:
         pass
+    except Exception:
+        logger.warning("Ignoring invalid cached GraphSieve update manifest", exc_info=True)
+        cached_manifest.unlink(missing_ok=True)
     last_update = None
     try:
         candidate_result = json.loads((_service_dir() / "update-result.json").read_text(encoding="utf-8"))
@@ -943,12 +958,9 @@ def check_updates_now():
         if not isinstance(manifest, dict) or not manifest.get("version"):
             raise ValueError("GitHub вернул некорректный version.json.")
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
-        def version_tuple(value):
-            parts = [int(part) for part in str(value).split(".")[:3]]
-            return tuple((parts + [0, 0, 0])[:3])
         latest = str(manifest["version"])
         installed = str(current.get("version", "0.0.0"))
-        available = version_tuple(latest) > version_tuple(installed)
+        available = _update_version_tuple(latest) > _update_version_tuple(installed)
         target = resolve_data_path(settings.data_dir) / "update_available.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         if available:
@@ -986,17 +998,23 @@ def apply_available_update():
         if not isinstance(manifest, dict) or not manifest.get("version"):
             raise ValueError("Некорректный version.json.")
         current = json.loads((_project_root() / "version.json").read_text(encoding="utf-8"))
-        def _version_tuple(value):
-            parts = [int(part) for part in str(value).split(".")[:3]]
-            return tuple((parts + [0, 0, 0])[:3])
         latest_version = str(manifest["version"])
         installed_version = str(current.get("version", "0.0.0"))
-        if _version_tuple(latest_version) <= _version_tuple(installed_version):
+        if _update_version_tuple(latest_version) <= _update_version_tuple(installed_version):
+            stale_cache = resolve_data_path(settings.data_dir) / "update_available.json"
+            stale_cache.unlink(missing_ok=True)
             raise HTTPException(409, f"Обновление не требуется: установлена версия {installed_version}, доступна {latest_version}.")
         service_dir = _service_dir()
         service_dir.mkdir(parents=True, exist_ok=True)
-        (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        (service_dir / "update.request").write_text("requested\n", encoding="ascii")
+        request_marker = service_dir / "update.request"
+        if request_marker.exists():
+            raise HTTPException(409, "Обновление уже выполняется или ожидает запуска. Повторный запуск заблокирован.")
+        try:
+            with request_marker.open("x", encoding="ascii") as marker:
+                marker.write("requested\n")
+            (service_dir / "update.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        except FileExistsError:
+            raise HTTPException(409, "Обновление уже запрошено. Дождись завершения текущего процесса.")
         try:
             processor.stop()
         except Exception:
