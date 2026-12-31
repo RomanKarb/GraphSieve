@@ -70,12 +70,16 @@ def wait_for_exit(pid: int, timeout: float = 90.0) -> bool:
     return not process_alive(pid)
 
 
+def _windowless_interpreter(python: Path, *, windows: bool | None = None) -> Path:
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    if not use_windows_rules or python.name.lower() == "pythonw.exe":
+        return python
+    candidate = python.with_name("pythonw.exe")
+    return candidate if candidate.is_file() else python
+
+
 def start_manager(root: Path, service_dir: Path, log):
-    python = Path(sys.executable)
-    if os.name == "nt" and python.name.lower() != "pythonw.exe":
-        windowless = python.with_name("pythonw.exe")
-        if windowless.is_file():
-            python = windowless
+    python = _windowless_interpreter(Path(sys.executable))
     env = os.environ.copy()
     env["ROSH_PROJECT_ROOT"] = str(root)
     env["ROSH_SERVICE_DIR"] = str(service_dir)
