@@ -791,7 +791,7 @@ def get_system_logs(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
-    allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama"}
+    allowed_sources = {"all", "service", "backend", "frontend", "watchdog", "ollama", "explorer"}
     allowed_levels = {"all", "problems", "critical", "crash", "error", "warning", "event", "info", "debug"}
     if source not in allowed_sources or level not in allowed_levels:
         raise HTTPException(400, "Неизвестный фильтр журнала.")
@@ -801,6 +801,7 @@ def get_system_logs(
         "frontend": _service_dir() / "frontend.log",
         "watchdog": _service_dir() / "watchdog.log",
         "ollama": _service_dir() / "ollama.log",
+        "explorer": _service_dir() / "explorer-bridge.log",
     }
     selected = paths if source == "all" else {source: paths[source]}
     rows = []
