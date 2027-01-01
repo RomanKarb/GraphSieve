@@ -327,19 +327,18 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
         pair_scores: dict[tuple[int, int], float] = {}
         best_by_profile: dict[int, list[tuple[float, int]]] = {pid: [] for pid in profile_ids}
         for left_index, left_id in enumerate(profile_ids):
-            left_vectors = vectors_by_profile[left_id]
+            left_matrix = np.stack(vectors_by_profile[left_id]).astype(np.float32, copy=False)
             for right_id in profile_ids[left_index + 1:]:
-                right_vectors = vectors_by_profile[right_id]
-                similarities = [
-                    float(np.dot(left, right))
-                    for left in left_vectors for right in right_vectors
-                ]
-                if not similarities:
+                right_matrix = np.stack(vectors_by_profile[right_id]).astype(np.float32, copy=False)
+                # One compact BLAS operation replaces Python-level nested dot
+                # calls; this keeps the archive-wide second pass practical.
+                similarities = (left_matrix @ right_matrix.T).reshape(-1)
+                if similarities.size == 0:
                     continue
-                score = float(np.median(np.asarray(similarities, dtype=np.float32)))
+                score = float(np.median(similarities))
                 # A profile with several exemplars needs broad agreement, not
                 # one accidental high-scoring pair.
-                if len(similarities) >= 4 and float(np.percentile(similarities, 25)) < 0.48:
+                if similarities.size >= 4 and float(np.percentile(similarities, 25)) < 0.48:
                     continue
                 pair_scores[(left_id, right_id)] = score
                 best_by_profile[left_id].append((score, right_id))
