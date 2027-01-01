@@ -147,6 +147,8 @@
   height: 92px;
   transform: translateY(-50%); border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: 0 10px 28px #0003, inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); opacity: 0; transition: opacity .25s ease; }
 .gs-transcript-panel.is-following .gs-transcript-focus-frame { opacity: 1; }
+.gs-transcript-panel.is-following:not(.has-started) .gs-transcript-focus-frame,
+.gs-transcript-panel.is-following.has-ended .gs-transcript-focus-frame { opacity: 0; }
 .gs-transcript-panel.is-following .gs-transcript-list { scroll-behavior: auto; }
 .gs-transcript-panel.is-browsing .gs-transcript-focus-frame { opacity: 0; }
 .gs-transcript-list button {
@@ -188,6 +190,7 @@
 .gs-transcript-panel.is-browsing .gs-transcript-list button span { flex: 1 1 auto; min-width: 0; }
 .gs-transcript-panel.is-browsing .gs-transcript-list button.active { min-height: 48px; color: #fff; font-size: 13px; font-weight: 600; border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
 .gs-transcript-countdown { position: absolute; z-index: 2; top: 50%; left: 50%; display: grid; place-items: center; width: 76px; height: 76px; border: 1px solid color-mix(in srgb, var(--accent) 65%, transparent); border-radius: 50%; color: #fff; background: color-mix(in srgb, var(--accent) 16%, var(--surface)); box-shadow: 0 12px 40px #0005, 0 0 32px color-mix(in srgb, var(--accent) 24%, transparent); font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; transform: translate(-50%,-50%); animation: gs-transcript-count-in .38s cubic-bezier(.2,.8,.2,1) both; }
+.gs-transcript-countdown.is-end-countdown { top: 42%; }
 @keyframes gs-transcript-count-in { from { opacity: 0; filter: blur(8px); scale: .72; } to { opacity: 1; filter: blur(0); scale: 1; } }
 .gs-transcript-list button:hover { opacity: .85; filter: none; background: var(--surface-2); }
 .gs-transcript-list button.active {

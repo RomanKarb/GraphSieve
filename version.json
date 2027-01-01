@@ -1,9 +1,9 @@
 {
-  "version": "0.17.77",
+  "version": "0.17.78",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T11:12:12Z",
-  "release_notes": "Restore the native transcript scrollbar and stabilize drum browsing while keeping the focus frame fixed at the center.",
+  "published_at": "2027-01-01T11:20:00Z",
+  "release_notes": "Show the transcript focus frame only while a phrase is active, then show a three-second end countdown above center.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
