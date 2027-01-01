@@ -200,7 +200,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   );
 }
 
-function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }) {
+function AudioEffects({ rootRef, host }: { rootRef: RefObject<HTMLDivElement | null>; host: HTMLDivElement | null }) {
   const canPlay = useMediaState('canPlay');
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<'equalizer' | 'effects'>('equalizer');
@@ -337,7 +337,8 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     setPreset(value);
   };
 
-  return (
+  if (!host) return null;
+  return createPortal(
     <section className={`gs-audio-effects ${expanded ? 'is-expanded' : ''}`}>
       <button className={`gs-effects-trigger ${expanded ? 'active' : ''}`} type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
         <Sparkles size={15} /> Аудиоэффекты <span>{expanded ? 'Свернуть' : 'Настроить звук'}</span>
@@ -376,7 +377,8 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
           )}
         </div>
       )}
-    </section>
+    </section>,
+    host,
   );
 }
 
@@ -385,6 +387,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
   const mediaSource = useAuthenticatedMediaSource(src);
   const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
+  const [effectsHost, setEffectsHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hasTranscript = cues.length > 0;
   return (
@@ -403,7 +406,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <MediaPlayer key={mediaSource.attempt} className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
             <MediaProvider />
             <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
-            <AudioEffects rootRef={rootRef} />
+            <AudioEffects rootRef={rootRef} host={effectsHost} />
             {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
           </MediaPlayer>
         ) : (
@@ -411,6 +414,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
             {mediaSource.error ? <><span>{mediaSource.error}</span><button type="button" onClick={mediaSource.retry}>Повторить загрузку</button></> : <><AudioLines size={22} /><span>Загрузка аудио{mediaSource.progress !== null && mediaSource.progress > 0 ? ` · ${mediaSource.progress}%` : '…'}</span></>}
           </div>
         )}
+        {mediaSource.url && <div ref={setEffectsHost} className="gs-audio-effects-host" />}
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
             <Captions size={16} /> {transcriptVisible ? 'Скрыть текст' : 'CC · Текст'}
