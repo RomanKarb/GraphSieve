@@ -1,9 +1,9 @@
 {
-  "version": "0.17.78",
+  "version": "0.17.79",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T11:20:00Z",
-  "release_notes": "Show the transcript focus frame only while a phrase is active, then show a three-second end countdown above center.",
+  "published_at": "2027-01-01T11:43:00Z",
+  "release_notes": "Calculate Bento media tile proportions using the displayed orientation of rotated portrait videos.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
