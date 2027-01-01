@@ -4601,24 +4601,30 @@ def _processing_stage_summary_impl(
                 and active_stage_index == index
             ):
                 elapsed = 0.0
-                started_at = eta_record.started_at if eta_record else None
-                if started_at is not None:
+                # Prefer the live worker's Unix timestamp. It is initialized at
+                # stage entry and is immune to legacy SQLite timezone-naive rows.
+                started_timestamp = pipeline_current.get("stage_started_at")
+                if started_timestamp:
                     try:
-                        elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                        age = time.time() - float(started_timestamp)
+                        if 0.0 <= age <= 24 * 60 * 60:
+                            elapsed = age
                     except (TypeError, ValueError, OverflowError):
                         elapsed = 0.0
-                else:
+                elif eta_record and eta_record.started_at:
+                    # Historical fallback for summaries without a live worker clock.
                     try:
-                        started_timestamp = pipeline_current.get("stage_started_at")
-                        if started_timestamp:
-                            elapsed = max(0.0, time.time() - float(started_timestamp))
+                        elapsed = max(0.0, (eta_now - eta_record.started_at).total_seconds())
                     except (TypeError, ValueError, OverflowError):
                         elapsed = 0.0
                 # Remaining time must move down with elapsed time. When the observed
                 # run exceeds its historical mean, report the overrun separately;
                 # never invent a growing 15% tail.
-                if elapsed >= seconds:
-                    stage_eta_overrun = True
+                # A fallback/model estimate is not a historical average.
+                # Only claim an overrun when at least one real timing sample exists.
+                if prediction_samples := int(prediction.get("sample_count") or 0):
+                    if elapsed >= seconds:
+                        stage_eta_overrun = True
                 seconds = max(0.0, seconds - elapsed)
             stage_eta_seconds += max(0.0, seconds)
             prediction_samples = int(prediction.get("sample_count") or 0)
