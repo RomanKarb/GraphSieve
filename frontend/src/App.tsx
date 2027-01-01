@@ -767,6 +767,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
       className={`update-fullscreen-card ${complete?'is-complete':failed?'is-failed':'is-installing'}`}
       style={{
         pointerEvents:'auto',
+        textAlign:'center',
         width:'min(640px, calc(100vw - 32px))',
         maxHeight:'min(88vh, 760px)',
         overflowY:'auto',
@@ -778,18 +779,18 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
         backdropFilter:'blur(18px)',
       }}
     >
-      <div style={{display:'flex',alignItems:'center',gap:10,minWidth:0}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'center',gap:10,minWidth:0}}>
         <span style={{display:'grid',placeItems:'center',width:34,height:34,borderRadius:11,flex:'0 0 auto',background:'rgba(148,163,184,.14)'}}>
           {complete?<CheckCircle2 size={19}/>:failed?<AlertCircle size={19}/>:<RefreshCw size={18} className="update-fullscreen-spinner"/>}
         </span>
-        <div style={{minWidth:0,flex:1}}>
+        <div style={{minWidth:0,flex:'0 1 auto',textAlign:'center'}}>
           <b style={{display:'block',fontSize:14}}>{complete?(flow.status==='recovered'?'Восстановление завершено':'Обновление успешно установлено'):failed?'Проблема при обновлении':'Установка обновления'}</b>
           <small style={{opacity:.72}}>{flow.version?'GraphSieve '+flow.version:'GraphSieve'}</small>
         </div>
         {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление">×</button>}
       </div>
       {flow.status==='installing'&&<>
-        <div style={{display:'flex',justifyContent:'space-between',gap:10,alignItems:'center',marginTop:14}}>
+        <div style={{display:'flex',justifyContent:'center',gap:18,alignItems:'center',marginTop:14}}>
           <b style={{fontSize:13}}>{phaseLabel}</b>
           <strong style={{fontVariantNumeric:'tabular-nums',fontSize:14}}>{progressPercent==null?'…':progressPercent+'%'}</strong>
         </div>
@@ -803,7 +804,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           }}/>
         </div>
         <p style={{fontSize:12,margin:'9px 0 0',opacity:.88}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
-        <div style={{display:'flex',justifyContent:'space-between',gap:8,flexWrap:'wrap',marginTop:8}}>
+        <div style={{display:'flex',justifyContent:'center',gap:14,flexWrap:'wrap',marginTop:8}}>
           <small style={{opacity:.72}}>{elapsedLabel}</small>
           <small style={{color:socketConnected?'#22c55e':'#f59e0b'}}>{socketConnected?'Канал обновлений подключён':'Канал обновлений переподключается…'}</small>
         </div>
