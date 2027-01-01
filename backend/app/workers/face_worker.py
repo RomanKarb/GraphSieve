@@ -2613,6 +2613,14 @@ class FaceWorker:
             # can belong to a person whose last appearance was processed months ago.
             profiles = db.scalars(select(FaceProfile)).all()
             profiles_by_id = {int(profile.id): profile for profile in profiles}
+            # Re-run the conservative core-only second pass during manual
+            # recalculation too, so old singleton duplicates can converge even
+            # when no new media has entered the archive.
+            duplicate_core_merges = _merge_duplicate_core_profiles(db, profiles_by_id)
+            if duplicate_core_merges:
+                db.flush()
+                profiles = db.scalars(select(FaceProfile)).all()
+                profiles_by_id = {int(profile.id): profile for profile in profiles}
             core_centroids = _profile_core_centroids(db)
             centroids = _reevaluation_centroid_candidates(
                 profiles_by_id,
