@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
@@ -91,7 +91,7 @@ function AudioTimeline() {
         max={safeDuration || 1}
         step={0.1}
         value={Math.min(currentTime, safeDuration || 0)}
-        style={{ '--gs-audio-progress': progress + '%' } as React.CSSProperties}
+        style={{ '--gs-audio-progress': progress + '%' } as CSSProperties}
         onChange={(event) => remote.seek(Number(event.currentTarget.value))}
         disabled={!safeDuration}
       />
