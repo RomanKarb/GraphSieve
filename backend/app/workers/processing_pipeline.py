@@ -1364,6 +1364,16 @@ class ProcessingPipelineMixin:
                 if ocr_status in {"error", "unavailable"}:
                     raise RuntimeError(f"Этап 3/9 остановлен: {ocr_message}")
                 if settings.enable_face_detection:
+                    # Stage 3 also performs inline face detection after OCR. Keep
+                    # the live label honest so a slow detector is not presented
+                    # as OCR still running.
+                    with SessionLocal() as stage_db:
+                        stage_media = stage_db.get(MediaFile, file_id)
+                        if stage_media:
+                            self._stage(
+                                stage_db, job_id, stage_media, "ocr", 33,
+                                stage_label="OCR завершён · обнаружение лиц",
+                            )
                     face_detection_started = time.perf_counter()
                     try:
                         faces, face_status, face_message = await asyncio.to_thread(
@@ -1376,6 +1386,13 @@ class ProcessingPipelineMixin:
                         )
                     if face_status != "completed":
                         raise RuntimeError(f"Этап 3/9 остановлен: обнаружение лиц не выполнено: {face_message}")
+                    with SessionLocal() as stage_db:
+                        stage_media = stage_db.get(MediaFile, file_id)
+                        if stage_media:
+                            self._stage(
+                                stage_db, job_id, stage_media, "ocr", 34,
+                                stage_label="OCR и обнаружение лиц завершены",
+                            )
                 else:
                     faces = []
                 with SessionLocal() as evidence_db:
