@@ -5484,7 +5484,8 @@ def _processing_stage_summary_impl(
         "processed": face_processed + non_visual_skipped,
         "estimated_processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
-        "remaining": face_remaining,
+        "remaining": face_remaining + max(0, eligible_media_total - face_total),
+        "waiting_previous_stage_count": max(0, eligible_media_total - face_total),
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
         "progress": (
             0 if stage8_waiting else
@@ -5514,6 +5515,7 @@ def _processing_stage_summary_impl(
         face_disabled
         or (
             not stage8_waiting
+            and face_total >= eligible_media_total
             and face_remaining == 0
             and face_processing == 0
             and face_errors == 0
