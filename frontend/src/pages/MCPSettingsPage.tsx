@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import {useCallback,useEffect,useMemo,useState} from 'react';
-import {Activity,Check,Clipboard,Copy,ExternalLink,Folder,Lock,RefreshCw,Save,Shield,Terminal,Trash2,WandSparkles,Wifi} from 'lucide-react';
+import {useCallback,useEffect,useMemo,useRef,useState} from 'react';
+import {Activity,Check,Clipboard,Copy,ExternalLink,Folder,Lock,RefreshCw,Shield,Terminal,Trash2,WandSparkles,Wifi} from 'lucide-react';
 import {api} from '../lib/api';
 
 type MCPConfig = {
@@ -54,7 +54,8 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
   const [info,setInfo]=useState<MCPInfo|null>(null);
   const [config,setConfig]=useState<MCPConfig>(defaultConfig);
   const [logs,setLogs]=useState<MCPLog[]>([]);
-  const [busy,setBusy]=useState<'load'|'save'|'clear'|''>('');
+  const [busy,setBusy]=useState<'load'|'clear'|''>('');
+  const savedConfigRef=useRef('');
   const [transport,setTransport]=useState<'sse'|'stdio'>('sse');
   const [loadError,setLoadError]=useState('');
 
@@ -62,7 +63,9 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
     try{
       const [settingsResult,logsResult]=await Promise.all([api.mcpSettings(),api.mcpLogs()]);
       setInfo(settingsResult);
-      setConfig({...defaultConfig,...settingsResult.settings,tools_permissions:{...settingsResult.settings?.tools_permissions}});
+      const normalized={...defaultConfig,...settingsResult.settings,tools_permissions:{...settingsResult.settings?.tools_permissions}};
+      setConfig(normalized);
+      savedConfigRef.current=JSON.stringify(normalized);
       setLogs(Array.isArray(logsResult)?logsResult:[]);
       setLoadError('');
       if(showMessage)notify('Настройки MCP и журнал обновлены.');
@@ -78,7 +81,9 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
         const [settingsResult,logsResult]=await Promise.all([api.mcpSettings(),api.mcpLogs()]);
         if(!active)return;
         setInfo(settingsResult);
-        setConfig({...defaultConfig,...settingsResult.settings,tools_permissions:{...settingsResult.settings?.tools_permissions}});
+        const normalized={...defaultConfig,...settingsResult.settings,tools_permissions:{...settingsResult.settings?.tools_permissions}};
+        setConfig(normalized);
+        savedConfigRef.current=JSON.stringify(normalized);
         setLogs(Array.isArray(logsResult)?logsResult:[]);
         setLoadError('');
       }catch(error:any){
@@ -90,16 +95,23 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
     return()=>{active=false;window.clearInterval(timer)};
   },[]);
 
-  const save=async()=>{
-    setBusy('save');
-    try{
-      const result=await api.saveMcpSettings(config);
-      setConfig({...defaultConfig,...result.settings,tools_permissions:{...result.settings?.tools_permissions}});
-      await refresh(false);
-      notify('Настройки MCP сохранены.');
-    }catch(error:any){notify(error?.message||'Не удалось сохранить настройки MCP.')}
-    finally{setBusy('')}
-  };
+  useEffect(()=>{
+    if(!savedConfigRef.current)return;
+    const snapshot=JSON.stringify(config);
+    if(snapshot===savedConfigRef.current)return;
+    const timer=window.setTimeout(async()=>{
+      setBusy('load');
+      try{
+        const result=await api.saveMcpSettings(config);
+        const normalized={...defaultConfig,...result.settings,tools_permissions:{...result.settings?.tools_permissions}};
+        savedConfigRef.current=JSON.stringify(normalized);
+        setConfig(normalized);
+      }catch(error:any){
+        notify(error?.message||'Не удалось обновить настройки MCP.');
+      }finally{setBusy('')}
+    },350);
+    return()=>window.clearTimeout(timer);
+  },[config,notify]);
 
   const copyText=async(value:string,success:string)=>{
     try{
@@ -274,7 +286,7 @@ export function MCPSettingsPage({notify}:{notify:(message:string)=>void}){
       </div>
     </section>
 
-    <div className="mcp-save-row"><div><b>Применение настроек</b><small>Новые права вступают в силу сразу после сохранения.</small></div><button className="primary-btn" type="button" onClick={()=>void save()} disabled={busy==='save'}><Save size={15}/>{busy==='save'?'Сохраняю…':'Сохранить настройки MCP'}</button></div>
+    <div className="mcp-save-row"><div><b>Автоматическое применение</b><small>Переключатели, права инструментов и разрешённые каталоги сохраняются автоматически.</small></div><span className="badge">{busy==='load'?'Обновляю…':'Автосохранение'}</span></div>
 
     <section className="panel mcp-card mcp-audit-card">
       <div className="mcp-section-title"><div className="mcp-section-icon"><Activity size={17}/></div><div><h3>Журнал активности MCP</h3><p>Последние 100 вызовов инструментов. Автообновление каждые 4 секунды.</p></div><div className="mcp-audit-actions"><button className="subtle-btn" type="button" onClick={()=>void refresh(true)}><RefreshCw size={13}/> Обновить</button><button className="subtle-btn danger-hover" type="button" onClick={()=>void clearLogs()} disabled={busy==='clear'}><Trash2 size={13}/> Очистить журнал</button></div></div>
