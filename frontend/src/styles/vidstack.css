@@ -105,6 +105,8 @@
 .gs-player-section-title span { margin-left: auto; color: var(--muted); font-size: 10px; font-weight: 450; }
 .gs-transcript-stage {
   position: relative;
+  display: flex;
+  flex-direction: column;
   isolation: isolate;
   flex: 1 1 0;
   min-width: 0;
@@ -115,7 +117,8 @@
   position: relative;
   perspective: 900px;
   perspective-origin: center center;
-  flex: 1;
+  flex: 1 1 0;
+  height: 100%;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
