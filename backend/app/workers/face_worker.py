@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Durable background stage 8 for PyTorch AdaFace embeddings and global clustering."""
+"""Stage-8 executor called inline by the single catalog Processing Worker."""
 from __future__ import annotations
 
 import asyncio
@@ -1280,9 +1280,16 @@ class FaceWorker:
             db.commit()
             return len(file_ids)
 
-    async def _run(self):
+    async def run_until_idle(self):
+        """Execute stage 8 inside the main Processing Worker until its durable queue drains."""
+        if self.running:
+            raise RuntimeError("Этап 8 уже выполняется в текущем Processing Worker.")
+        self._stop = False
+        await self._run(stop_when_idle=True)
+
+    async def _run(self, *, stop_when_idle: bool = False):
         self.running = True
-        logger.info("[SYSTEM_EVENT] Stage 8 face-worker started.")
+        logger.info("[SYSTEM_EVENT] Stage 8 executor entered by the main Processing Worker.")
         try:
             try:
                 recovery = await asyncio.to_thread(self._recover_interrupted_scan_jobs)
@@ -1314,7 +1321,12 @@ class FaceWorker:
                     logger.exception("Stage 8 model preflight failed; the worker will still process and record the per-file error.")
             while not self._stop:
                 try:
-                    if self.paused or not settings.enable_face_detection:
+                    if self.paused:
+                        await asyncio.sleep(0.25)
+                        continue
+                    if not settings.enable_face_detection:
+                        if stop_when_idle:
+                            break
                         await asyncio.sleep(0.5)
                         continue
 
@@ -1511,6 +1523,8 @@ class FaceWorker:
                     self.last_error = str(exc)
                     logger.exception("Unhandled Stage-8 worker iteration error; worker will recover and continue.")
                     await asyncio.sleep(1.0)
+                if stop_when_idle:
+                    break
                 await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             logger.info("[SYSTEM_EVENT] Stage 8 face-worker cancellation requested.")
@@ -1538,7 +1552,7 @@ class FaceWorker:
 
     def _take_next_scan(self):
         with SessionLocal() as db:
-            # FaceWorker is an independent task. Enforce the same catalog-wide
+            # The main Processing Worker owns stage 8. Enforce the catalog-wide
             # 1–7 barrier here as well, so stale/manual scan rows cannot bypass it.
             active_catalog_id = processing_scope.get_active_catalog_id()
             latest_jobs = (
