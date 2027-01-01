@@ -77,9 +77,11 @@ def load_config() -> dict:
         return {}
 
 
-def save_config() -> None:
+def save_config(overrides: dict | None = None) -> None:
     path = config_path()
     payload = {key: getattr(settings, key) for key in MODEL_KEYS | POLICY_KEYS}
+    if isinstance(overrides, dict):
+        payload.update({key: value for key, value in overrides.items() if key in MODEL_KEYS | POLICY_KEYS})
     # Secrets are stored only as hashes. Never expose them from config APIs.
     payload["adult_vault_password_hash"] = getattr(settings, "adult_vault_password_hash", "")
     temp = path.with_suffix(".tmp")
@@ -87,8 +89,10 @@ def save_config() -> None:
     temp.replace(path)
 
 
-def public_config() -> dict:
+def public_config(overrides: dict | None = None) -> dict:
     data = {key: getattr(settings, key) for key in MODEL_KEYS | POLICY_KEYS}
+    if isinstance(overrides, dict):
+        data.update({key: value for key, value in overrides.items() if key in MODEL_KEYS | POLICY_KEYS})
     data["adult_vault_password_set"] = bool(getattr(settings, "adult_vault_password_hash", ""))
     data["presets"] = PRESETS
     return data

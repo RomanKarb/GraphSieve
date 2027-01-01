@@ -24,6 +24,10 @@ from app.services.content_access import current_session_id, media_adult_state, g
 from app.services.group_management import delete_all_groups as delete_all_groups_service
 from app.services.database_performance import load_database_settings, save_database_settings, database_storage_stats, optimize_database_storage, graph_resync_status, mark_graph_resync_queued, rebuild_graph_background
 from app.services.policy import public_config, save_config, apply_preset, PRESETS, POLICY_KEYS, MODEL_KEYS
+from app.services.runtime_config_guard import (
+    ANALYSIS_RUNTIME_KEYS, pending_config_snapshot, runtime_guard_status,
+    stage_runtime_config_changes,
+)
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
@@ -6721,7 +6725,10 @@ async def unload_model(payload:dict):
 
 @router.get('/model-config')
 def get_model_config():
-    return public_config()
+    pending = pending_config_snapshot()
+    result = public_config(overrides=pending)
+    result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
+    return result
 
 
 def _sync_generated_semantic_group_fill(enabled: bool) -> None:
@@ -6735,7 +6742,8 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 
 @router.post('/model-config')
 def set_model_config(payload:dict, actor:User=Depends(require_admin)):
-    previous_auto_fill = bool(settings.auto_fill_groups)
+    pending_before = pending_config_snapshot()
+    previous_auto_fill = bool(pending_before.get('auto_fill_groups', settings.auto_fill_groups))
     previous_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
@@ -6743,36 +6751,60 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
         str(settings.compute_device_mode),
     )
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
-    int_ranges={"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
+    int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
     string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+
+    # Validate against the user's desired state (runtime + already queued edits),
+    # not only the currently active runtime settings.
+    desired = dict(pending_before)
+    updates = {}
     for key,value in payload.items():
-        if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset': continue
+        if key not in POLICY_KEYS|MODEL_KEYS or key=='workload_preset':
+            continue
         if key in owner_only and actor.role!='owner':
             raise HTTPException(403,'Настройки приватности 18+ доступны только владельцу.')
+        if key=='adult_password_required' and bool(value) and not settings.adult_vault_password_hash:
+            raise HTTPException(409,'Сначала установи пароль хранилища 18+ в разделе защиты.')
         if key in bool_keys:
-            if key=='adult_password_required' and bool(value) and not settings.adult_vault_password_hash:
-                raise HTTPException(409,'Сначала установи пароль хранилища 18+ в разделе защиты.')
-            setattr(settings,key,bool(value))
+            normalized = bool(value)
         elif key in int_ranges:
-            low,high=int_ranges[key]; setattr(settings,key,max(low,min(high,int(value))))
+            low,high=int_ranges[key]
+            normalized=max(low,min(high,int(value)))
         elif key in float_ranges:
-            low,high=float_ranges[key]; setattr(settings,key,max(low,min(high,float(value))))
+            low,high=float_ranges[key]
+            normalized=max(low,min(high,float(value)))
         elif key in string_keys and isinstance(value,str) and value.strip():
-            clean=value.strip()[:160]
-            if key=='compute_device_mode' and clean not in {'auto','cpu','gpu','balanced'}:
+            normalized=value.strip()[:160]
+            if key=='compute_device_mode' and normalized not in {'auto','cpu','gpu','balanced'}:
                 raise HTTPException(400,'Неизвестный режим вычислений.')
-            if key=='ocr_profile' and clean not in {'auto','fast','balanced','maximum'}:
+            if key=='ocr_profile' and normalized not in {'auto','fast','balanced','maximum'}:
                 raise HTTPException(400,'Неизвестный профиль OCR.')
-            if key=='ollama_keep_alive' and clean not in {'0','10s','15s','30s','1m','2m','5m','15m'}:
+            if key=='ollama_keep_alive' and normalized not in {'0','10s','15s','30s','1m','2m','5m','15m'}:
                 raise HTTPException(400,'Неизвестный интервал удержания модели Ollama.')
-            setattr(settings,key,clean)
-    # Keep the older UI field as a compatibility alias for automatic group filling.
-    settings.auto_grouping=bool(settings.auto_fill_groups)
-    if previous_auto_fill != bool(settings.auto_fill_groups):
-        _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
-    save_config()
+        else:
+            continue
+        desired[key] = normalized
+        updates[key] = normalized
+
+    # Legacy UI compatibility: automatic group filling remains the source of truth.
+    if 'auto_fill_groups' in updates or 'auto_grouping' in updates:
+        alias = bool(desired.get('auto_fill_groups', settings.auto_fill_groups))
+        updates['auto_grouping'] = alias
+        desired['auto_grouping'] = alias
+
+    try:
+        stage8_active = bool(face_worker.status().get('stage8_active'))
+    except Exception:
+        stage8_active = False
+    analysis_busy = bool(processor.running or (processor.task and not processor.task.done()) or stage8_active)
+    deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
+    pending = stage_runtime_config_changes(updates, deferred_keys)
+
+    # Persist the desired state immediately, while runtime workers continue using
+    # their stable settings until the safe checkpoint publishes the staged diff.
+    save_config(overrides=pending)
     current_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
@@ -6785,20 +6817,61 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
             siglip_encoder.unload()
         except Exception:
             logger.warning("Could not refresh SigLIP resources after settings change", exc_info=True)
+    effective_auto_fill = bool(pending.get('auto_fill_groups', settings.auto_fill_groups))
+    if previous_auto_fill != effective_auto_fill and 'auto_fill_groups' not in pending:
+        _sync_generated_semantic_group_fill(effective_auto_fill)
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
-    return public_config()
+    result = public_config(overrides=pending)
+    result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
+    return result
 
 
 @router.post('/workload-preset', dependencies=[Depends(require_admin)])
 def set_workload_preset(payload:dict):
     name=str(payload.get('name') or '')
-    try: result=apply_preset(name)
-    except ValueError as exc: raise HTTPException(400,str(exc))
-    _sync_generated_semantic_group_fill(bool(settings.auto_fill_groups))
+    if name not in PRESETS:
+        raise HTTPException(400,f'Неизвестный пресет: {name}')
+    pending_before = pending_config_snapshot()
+    previous_auto_fill = bool(pending_before.get('auto_fill_groups', settings.auto_fill_groups))
+    previous_siglip_runtime = (
+        bool(settings.enable_siglip),
+        str(settings.siglip_model),
+        str(settings.siglip_device),
+        str(settings.compute_device_mode),
+    )
+    updates = {'workload_preset': name, **PRESETS[name]}
+    if 'auto_fill_groups' in updates:
+        updates['auto_grouping'] = bool(updates['auto_fill_groups'])
+    try:
+        stage8_active = bool(face_worker.status().get('stage8_active'))
+    except Exception:
+        stage8_active = False
+    analysis_busy = bool(processor.running or (processor.task and not processor.task.done()) or stage8_active)
+    deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
+    pending = stage_runtime_config_changes(updates, deferred_keys)
+    save_config(overrides=pending)
+    current_siglip_runtime = (
+        bool(settings.enable_siglip),
+        str(settings.siglip_model),
+        str(settings.siglip_device),
+        str(settings.compute_device_mode),
+    )
+    if current_siglip_runtime != previous_siglip_runtime:
+        try:
+            from app.services.siglip import siglip_encoder
+            siglip_encoder.unload()
+        except Exception:
+            logger.warning("Could not refresh SigLIP resources after workload preset change", exc_info=True)
+    effective_auto_fill = bool(pending.get('auto_fill_groups', settings.auto_fill_groups))
+    if previous_auto_fill != effective_auto_fill and 'auto_fill_groups' not in pending:
+        _sync_generated_semantic_group_fill(effective_auto_fill)
     watcher.refresh()
-    if settings.auto_ai_analysis: processor.start()
+    if settings.auto_ai_analysis:
+        processor.start()
+    result = public_config(overrides=pending)
+    result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
     return result
 
 

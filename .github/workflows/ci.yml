@@ -39,6 +39,11 @@ jobs:
           PYTHONPATH: backend
           CI: "true"
         run: python -m unittest discover -s backend/tests -p "test_ollama_models.py" -v
+      - name: Run safe runtime configuration guard tests
+        env:
+          PYTHONPATH: backend
+          CI: "true"
+        run: python -m unittest discover -s backend/tests -p "test_runtime_config_guard.py" -v
       - name: Run group management tests (offline)
         env:
           PYTHONPATH: backend
