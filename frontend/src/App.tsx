@@ -45,6 +45,18 @@ function AppShell(){
       else window.localStorage.removeItem('graphsieve:update-flow');
     }catch{}
   },[updateFlow]);
+  useEffect(()=>{
+    // Completion may arrive through the normal authenticated handler or the
+    // pre-auth resume overlay. Both paths must trigger the same client refresh.
+    if(updateFlow.status!=='complete')return;
+    try{window.sessionStorage.setItem('graphsieve:update-refresh-attempts','0')}catch{}
+    const timer=window.setTimeout(()=>{
+      const target=new URL(window.location.href);
+      target.searchParams.set('gs-updated',String(Date.now()));
+      window.location.replace(target.toString());
+    },900);
+    return()=>window.clearTimeout(timer);
+  },[updateFlow.status,updateFlow.attemptId]);
 
   const [mobile,setMobile]=useState(false);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
@@ -155,13 +167,7 @@ function AppShell(){
     }catch{}
     const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.',attemptId:lastUpdate.attempt_id||activeAttempt||''};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
-    if(updateReloadTimerRef.current!==undefined)window.clearTimeout(updateReloadTimerRef.current);
-    try{window.sessionStorage.setItem('graphsieve:update-refresh-attempts','0')}catch{}
-    updateReloadTimerRef.current=window.setTimeout(()=>{
-      const target=new URL(window.location.href);
-      target.searchParams.set('gs-updated',String(Date.now()));
-      window.location.replace(target.toString());
-    },900);
+
   };
   const showUpdateFailure=(lastUpdate:any)=>{
     const activeAttempt=updateFlowRef.current.attemptId;
