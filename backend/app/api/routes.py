@@ -7968,15 +7968,6 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
     # Poor-quality detections are retained for transparent review, but are
     # never represented as a person profile or included in identity clustering.
     poor_quality = []
-    poor_quality_total = int(db.scalar(
-        select(func.count(FaceRegion.id))
-        .join(MediaFile, MediaFile.id == FaceRegion.file_id)
-        .where(
-            FaceRegion.status == "poor_quality",
-            MediaFile.is_missing.is_(False),
-            MediaFile.is_hidden.is_(False),
-        )
-    ) or 0)
     poor_rows = db.execute(
         select(FaceRegion, MediaFile)
         .join(MediaFile, MediaFile.id == FaceRegion.file_id)
@@ -8029,7 +8020,8 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         "poor_quality":poor_quality,
         "total_profiles":len(people),
         "total_singles":len(singles),
-        "total_poor_quality":poor_quality_total,
+        "total_poor_quality":len(poor_quality),
+        "poor_quality_truncated":len(poor_quality) >= 500,
         "stage8_status": {
             "state": stage8_state,
             "message": stage8_messages.get(stage8_state, stage8_messages["pending"]),
