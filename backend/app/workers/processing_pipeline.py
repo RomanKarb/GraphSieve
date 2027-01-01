@@ -243,12 +243,12 @@ class ProcessingPipelineMixin:
         file_started_at = (
             previous.get("file_started_at")
             if same_file and previous.get("file_started_at")
-            else now.timestamp()
+            else time.time()
         )
         stage_started_at = (
             previous.get("stage_started_at")
             if same_file and int(previous.get("stage_index") or 0) == stage_index and previous.get("stage_started_at")
-            else (stage_record.started_at.timestamp() if stage_record and stage_record.started_at else now.timestamp())
+            else (stage_record.started_at.replace(tzinfo=__import__("datetime").timezone.utc).timestamp() if stage_record and stage_record.started_at else time.time())
         )
         db.commit()
         self.current = {
