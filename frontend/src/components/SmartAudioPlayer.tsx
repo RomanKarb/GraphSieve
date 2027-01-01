@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { AudioLines, Captions, Music2, Sparkles } from 'lucide-react';
@@ -29,7 +30,7 @@ interface AudioGraph {
 
 const audioGraphs = new WeakMap<HTMLMediaElement, AudioGraph>();
 
-function TranscriptPanel({ cues, visible }: { cues: TranscriptCue[]; visible: boolean }) {
+function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visible: boolean; host: HTMLDivElement }) {
   const currentTime = useMediaState('currentTime');
   const remote = useMediaRemote();
   const activeIndex = useMemo(
@@ -41,7 +42,7 @@ function TranscriptPanel({ cues, visible }: { cues: TranscriptCue[]; visible: bo
     activeRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [activeIndex]);
   if (!visible || !cues.length) return null;
-  return (
+  return createPortal(
     <aside className="gs-transcript-panel" aria-label="Транскрипция">
       <div className="gs-player-section-title"><Captions size={15} /> Транскрипция <span>{cues.length} фраз</span></div>
       <div className="gs-transcript-list">
@@ -59,7 +60,8 @@ function TranscriptPanel({ cues, visible }: { cues: TranscriptCue[]; visible: bo
           </button>
         ))}
       </div>
-    </aside>
+    </aside>,
+    host,
   );
 }
 
@@ -143,6 +145,7 @@ function AudioPlaybackClock() {
 
 export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = [], cues = [], className = '' }: SmartAudioPlayerProps) {
   const [transcriptVisible, setTranscriptVisible] = useState(false);
+  const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hasTranscript = cues.length > 0;
   return (
@@ -162,6 +165,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme="dark" />
           <AudioEffects rootRef={rootRef} />
           <AudioPlaybackClock />
+          {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
         </MediaPlayer>
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
@@ -169,7 +173,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           </button>
         )}
       </div>
-      {hasTranscript && <TranscriptPanel cues={cues} visible={transcriptVisible} />}
+      {hasTranscript && <div ref={setTranscriptHost} className="gs-transcript-host" aria-hidden={!transcriptVisible} />}
     </div>
   );
 }
