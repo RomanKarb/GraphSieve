@@ -99,7 +99,7 @@ class AdultContentAccessTests(TestCase):
         media = _media(
             is_adult=True, adult_classification="confirmed",
             adult_source="folder", adult_confidence=1.0,
-            path="C:/library/xxxtra-holiday/photo.jpg",
+            path="C:/library/summer-holiday/photo.jpg",
         )
         state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner", id=1), "session-1")
         self.assertEqual(state, "safe")
