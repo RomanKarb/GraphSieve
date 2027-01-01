@@ -4639,7 +4639,6 @@ def _processing_stage_summary_impl(
         if not stage_reached:
             counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": total, "failed": 0, "unverified": 0}
             inferred_completed = 0
-            eta_media = []
             error_samples = []
         stage_eta_seconds = 0.0
         stage_eta_samples = 0
