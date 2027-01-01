@@ -4581,6 +4581,10 @@ def _processing_stage_summary_impl(
                 resume_index = int(queued_stage.split(":", 1)[1]) if queued_stage.startswith("resume:") and queued_stage.split(":", 1)[1].isdigit() else 0
                 if resume_index and resume_index <= index:
                     stage_reached = True
+            elif job and job.status == "completed":
+                # Legacy completed jobs may not have a stage journal. Keep their
+                # state visible as unverified rather than inventing future progress.
+                stage_reached = True
             if prior_stage_failed:
                 # A file cannot enter a downstream stage until its failed or
                 # explicitly unverified predecessor has been repaired/retried.
