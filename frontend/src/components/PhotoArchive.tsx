@@ -25,7 +25,7 @@ function parseViewerTranscript(value:any){
    if(!Number.isFinite(start)||!Number.isFinite(end)||end<start)return [];
    const textStart=(match.index||0)+match[0].length;
    const textEnd=index+1<intervals.length?(intervals[index+1].index||source.length):source.length;
-   const spoken=source.slice(textStart,textEnd).trim();
+   const spoken=source.slice(textStart,textEnd).split(/\r?\n/,1)[0].trim();
    return spoken?[{startSeconds:start,endSeconds:end,speaker:String(match[3]||'').trim(),text:spoken}]:[];
   });
  }
@@ -38,7 +38,7 @@ function parseViewerTranscript(value:any){
    if(start===null)return [];
    const textStart=(match.index||0)+match[0].length;
    const textEnd=index+1<starts.length?(starts[index+1].index||source.length):source.length;
-   const spoken=source.slice(textStart,textEnd).trim();
+   const spoken=source.slice(textStart,textEnd).split(/\r?\n/,1)[0].trim();
    const next=index+1<starts.length?transcriptTimeToSeconds(starts[index+1][1]):start;
    return spoken?[{startSeconds:start,endSeconds:Math.max(start,next??start),speaker:'',text:spoken}]:[];
   });
