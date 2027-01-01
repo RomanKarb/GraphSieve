@@ -39,7 +39,6 @@ function formatTime(seconds: number): string {
 
 function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visible: boolean; host: HTMLDivElement }) {
   const currentTime = useMediaState('currentTime');
-  const duration = useMediaState('duration');
   const remote = useMediaRemote();
   const activeIndex = useMemo(
     () => cues.findIndex((cue) => currentTime >= cue.start && currentTime < cue.end),
