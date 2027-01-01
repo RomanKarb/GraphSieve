@@ -5433,9 +5433,21 @@ def _processing_stage_summary_impl(
         elif journal_sample_count:
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
+    stage8_waiting = bool(
+        not face_disabled and eligible_media_total > 0 and face_total == 0
+        and not face_processing and not face_done and not face_errors
+    )
+    if stage8_waiting:
+        stage8_state = "waiting_previous_stage"
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
+        "state_label": (
+            "Ожидает завершения этапа 7" if stage8_waiting
+            else "Пропущен" if face_disabled or eligible_media_total == 0
+            else "Выполняется" if face_processing else "Доступен"
+        ),
+        "waiting_for_stage": 7 if stage8_waiting else None,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
             if face_disabled else
@@ -5451,7 +5463,11 @@ def _processing_stage_summary_impl(
         "verified": face_done, "unverified": 0,
         "remaining": face_remaining,
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
-        "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
+        "progress": (
+            0 if stage8_waiting else
+            100 if face_disabled or not total else
+            round((face_processed + non_visual_skipped) * 100 / total)
+        ),
         "eta_seconds": round(eta_face_seconds, 1) if eta_face_estimated else (0.0 if not eta_face_media else None),
         "eta_sample_count": eta_face_samples,
         "eta_estimated_files": eta_face_estimated,
@@ -5469,7 +5485,38 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
+    # Stage 9 is a downstream global operation. Cached album states from an
+    # earlier run must not make it look complete before stage 8 has finished.
+    stage8_complete = bool(
+        face_disabled
+        or (
+            face_remaining == 0
+            and face_processing == 0
+            and face_errors == 0
+            and face_pending == 0
+        )
+    )
     album_stage_row = _archive_album_stage_projection(db, catalog_id, total, actor)
+    if not stage8_complete:
+        album_stage_row.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
+    else:
+        album_stage_row["state"] = "active"
+        album_stage_row["state_label"] = "Доступен"
     album_stage_row.update({
         "eta_seconds": eta_album_value,
         "eta_sample_count": album_eta_samples,
