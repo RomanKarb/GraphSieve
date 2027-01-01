@@ -15,9 +15,9 @@ function transcriptTimeToSeconds(value:string){
  return null;
 }
 function parseViewerTranscript(value:any){
- const source=String(value||'').replace(/^\\s*\\[language\\s*:\\s*[^\\]]+\\]\\s*/i,'').trim();
+ const source=String(value||'').replace(/^\s*\[language\s*:\s*[^\]]+\]\s*/i,'').trim();
  if(!source)return [];
- const intervalPattern=/(?<![\\w.])(\\d+(?:\\.\\d+)?)-(\\d+(?:\\.\\d+)?):\\s*(?:\\[([^\\]]+)\\]\\s*)?/g;
+ const intervalPattern=/(?<![\w.])(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?/g;
  const intervals=Array.from(source.matchAll(intervalPattern));
  if(intervals.length){
   return intervals.flatMap((match:any,index:number)=>{
@@ -30,7 +30,7 @@ function parseViewerTranscript(value:any){
   });
  }
  // Imported Whisper.cpp transcripts can concatenate cues as "0:07Text...0:10Next text".
- const startPattern=/(\\d{1,2}:[0-5]\\d(?:[.,]\\d{1,3})?)(?=\\s*[^\\d\\s])\\s*/g;
+ const startPattern=/(\d{1,2}:[0-5]\d(?:[.,]\d{1,3})?)(?=\s*[^\d\s])\s*/g;
  const starts=Array.from(source.matchAll(startPattern));
  if(starts.length){
   return starts.flatMap((match:any,index:number)=>{
@@ -43,7 +43,7 @@ function parseViewerTranscript(value:any){
    return spoken?[{startSeconds:start,endSeconds:Math.max(start,next??start),speaker:'',text:spoken}]:[];
   });
  }
- return source.split(/\\r?\\n/).map((line:string)=>line.trim()).filter(Boolean).map((text:string)=>({raw:true,text}));
+ return source.split(/\r?\n/).map((line:string)=>line.trim()).filter(Boolean).map((text:string)=>({raw:true,text}));
 }
 function formatTranscriptTime(seconds:number){
  const safe=Math.max(0,Math.floor(Number(seconds)||0));
