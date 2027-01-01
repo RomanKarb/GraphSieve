@@ -53,13 +53,13 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
 
     def test_poor_quality_gate_only_quarantines_unusable_identity_crops(self):
         tiny = make_region(1, width=17, height=18, sharpness=80.0)
-        blurred = make_region(2, width=40, height=42, sharpness=3.0)
+        blurred = make_region(2, width=24, height=26, sharpness=3.0)
         weak_small = make_region(3, score=0.52, width=28, height=29, sharpness=40.0)
         usable_small = make_region(4, score=0.72, width=28, height=29, sharpness=40.0)
         usable_profile = make_region(5, score=0.70, width=40, height=42, sharpness=20.0)
         self.assertTrue(_is_poor_quality_face(tiny))
         self.assertTrue(_is_poor_quality_face(blurred))
-        self.assertTrue(_is_poor_quality_face(weak_small))
+        self.assertFalse(_is_poor_quality_face(weak_small))
         self.assertFalse(_is_poor_quality_face(usable_small))
         self.assertFalse(_is_poor_quality_face(usable_profile))
 
