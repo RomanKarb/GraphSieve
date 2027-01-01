@@ -198,3 +198,6 @@
  .group-modal-backdrop .group-detail>.detail-body{padding:20px 14px}
  .group-gallery-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 }
+
+.adult-viewer-lock{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:min(460px,90%);min-height:320px;padding:32px;text-align:center;border:1px solid #6c4a3b;border-radius:18px;background:radial-gradient(circle at 50% 20%,#3b2730,#151a27 70%);color:#e8c1a8}
+.adult-viewer-lock p{max-width:320px;color:#aab3c2;font-size:12px;line-height:1.6}
