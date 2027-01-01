@@ -180,6 +180,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
               type="button"
               data-cue-index={index}
               data-distance={Math.min(distance, 4)}
+              data-side={index < (selectedIndex ?? activeIndex) ? 'before' : 'after'}
               className={`${isCurrent ? 'active' : ''} ${ended && !browsing ? 'is-ended' : ''}`}
               aria-current={isCurrent ? 'true' : undefined}
               onClick={() => {
