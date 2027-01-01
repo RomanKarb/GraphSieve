@@ -1,9 +1,9 @@
 {
-  "version": "0.17.79",
+  "version": "0.17.80",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T11:43:00Z",
-  "release_notes": "Calculate Bento media tile proportions using the displayed orientation of rotated portrait videos.",
+  "published_at": "2027-01-01T12:05:00Z",
+  "release_notes": "Read Display Matrix and legacy rotation metadata, persist displayed video dimensions, and autorotate generated thumbnails and AI frames.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

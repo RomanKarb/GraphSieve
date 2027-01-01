@@ -547,6 +547,12 @@ def _uninstall_context_menu() -> dict:
 def media_dict(f, adult_state: str = "safe"):
     if adult_state == "locked":
         return safe_media_payload(f, adult_state)
+    try:
+        stored_metadata = json.loads(getattr(f, "source_metadata", "{}") or "{}")
+        if not isinstance(stored_metadata, dict):
+            stored_metadata = {}
+    except (TypeError, ValueError):
+        stored_metadata = {}
     timeline_date=f.taken_at
     timeline_source=f.date_source or 'unknown'
     if timeline_date is None and f.mtime:
@@ -572,7 +578,15 @@ def media_dict(f, adult_state: str = "safe"):
         "location_city":getattr(f,"location_city",""),
         "location_label":getattr(f,"location_label",""),
         "thumbnail":f.thumbnail,"taken_at":f.taken_at.isoformat() if f.taken_at else None,"date_source":f.date_source,
-        "duration":f.duration,"width":f.width,"height":f.height,"visual_width":f.width,"visual_height":f.height,"gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
+        "duration":f.duration,"width":f.width,"height":f.height,"visual_width":f.width,"visual_height":f.height,
+        "display_width":int(stored_metadata.get("display_width") or f.width or 0),
+        "display_height":int(stored_metadata.get("display_height") or f.height or 0),
+        "coded_width":int(stored_metadata.get("coded_width") or f.width or 0),
+        "coded_height":int(stored_metadata.get("coded_height") or f.height or 0),
+        "rotation":int(stored_metadata.get("rotation") or 0),
+        "rotation_degrees":float(stored_metadata.get("rotation_degrees") or 0.0),
+        "rotation_source":str(stored_metadata.get("rotation_source") or "none"),
+        "gps_lat":f.gps_lat,"gps_lon":f.gps_lon,
         "is_raw":bool(getattr(f,"is_raw",False)),
         "audio_title":getattr(f,"audio_title",""),"audio_artist":getattr(f,"audio_artist",""),
         "audio_album":getattr(f,"audio_album",""),"audio_genre":getattr(f,"audio_genre",""),
@@ -2056,9 +2070,17 @@ def _recalculate_media_dimensions_sync():
                     height = int(metadata.get("height") or 0)
                     if width <= 0 or height <= 0:
                         raise ValueError("Не удалось определить визуальные размеры медиа.")
-                    if media.width != width or media.height != height:
+                    dimensions_changed = media.width != width or media.height != height
+                    if dimensions_changed:
                         media.width = width
                         media.height = height
+                    # Keep the same canonical metadata contract as a fresh stage-1
+                    # scan, including encoded dimensions and the source rotation tag.
+                    refreshed_metadata = json.dumps(metadata, ensure_ascii=False, default=str)
+                    metadata_changed = media.source_metadata != refreshed_metadata
+                    if metadata_changed:
+                        media.source_metadata = refreshed_metadata
+                    if dimensions_changed or metadata_changed:
                         _media_dimensions_state["updated"] += 1
                     try:
                         if media.media_type == "video":
