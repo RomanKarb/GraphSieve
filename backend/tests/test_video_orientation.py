@@ -13,9 +13,12 @@ from app.services.media_preview import create_video_thumbnail
 
 class RotatedVideoMetadataTests(unittest.TestCase):
     def _probe(self, stream):
+        return self._probe_streams([stream])
+
+    def _probe_streams(self, streams):
         payload = {
             "format": {"duration": "12.5", "tags": {"creation_time": "2024-01-02T03:04:05Z"}},
-            "streams": [stream],
+            "streams": streams,
         }
         with patch("app.services.modules.module_registry.binary_path", return_value="ffprobe"), patch(
             "app.services.metadata.subprocess.run",
@@ -54,16 +57,24 @@ class RotatedVideoMetadataTests(unittest.TestCase):
         self.assertEqual(result["rotation_source"], "stream_tag")
 
     def test_attached_cover_art_is_not_mistaken_for_the_video_stream(self):
-        result = self._probe({
-            "codec_type": "video",
-            "codec_name": "mjpeg",
-            "width": 1920,
-            "height": 1080,
-            "disposition": {"attached_pic": 1},
-        } | {})
-        # The fixture helper accepts one stream; a dedicated multi-stream case
-        # below verifies that the first real video stream is used instead.
-        self.assertEqual((result["width"], result["height"]), (1920, 1080))
+        result = self._probe_streams([
+            {
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "width": 1920,
+                "height": 1080,
+                "disposition": {"attached_pic": 1},
+            },
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": -90}],
+            },
+        ])
+        self.assertEqual((result["width"], result["height"]), (1080, 1920))
+        self.assertEqual(result["rotation_degrees"], -90)
 
     def test_no_rotation_preserves_coded_dimensions(self):
         result = self._probe({
