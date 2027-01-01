@@ -487,7 +487,9 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             stage5 = next(item for item in result["stages"] if item["index"] == 5)
             self.assertEqual(stage5["state"], "waiting_previous_stage")
             self.assertEqual(stage5["progress"], 0)
-            self.assertEqual(stage5["queued"], 2)
+            self.assertEqual(stage5["queued"], 0)
+            self.assertEqual(stage5["waiting_previous_stage_count"], 2)
+            self.assertEqual(stage5["remaining"], 2)
             self.assertEqual(stage5["processing"], 0)
             self.assertEqual(stage5["errors"], 0)
         finally:
