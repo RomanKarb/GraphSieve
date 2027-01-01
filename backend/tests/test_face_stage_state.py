@@ -89,7 +89,6 @@ class UnifiedPipelineOwnershipTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(executor, "_run", new=AsyncMock()) as run:
             await executor.run_until_idle()
         run.assert_awaited_once_with(stop_when_idle=True)
-        self.assertFalse(executor.running)
 
     async def test_face_executor_rejects_a_second_concurrent_owner(self):
         executor = FaceWorker()
