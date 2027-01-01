@@ -8625,7 +8625,9 @@ def get_backup_status():
 @router.post('/backups/config', dependencies=[Depends(require_admin)])
 def save_backup_config(payload: dict):
     try:
-        return backup_service.save(payload)
+        result = backup_service.save(payload)
+        _publish_settings_updated(("backup.enabled", "backup.destination", "backup.interval_hours", "backup.encrypt", "backup.retention_count"), source="backups")
+        return result
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc))
 
