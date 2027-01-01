@@ -83,8 +83,9 @@ function AppShell(){
         if(!current.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
         let secret='';
         if(current.unlock_mode==='per_media'){
-          secret=current.pin_set?await askInput('PIN-код 18+:'):current.password_set?await askInput('Пароль хранилища 18+:'):await askInput('Пароль аккаунта владельца:');
-          if(secret===null)return;
+          const entered=current.pin_set?await askInput('PIN-код 18+:'):current.password_set?await askInput('Пароль хранилища 18+:'):await askInput('Пароль аккаунта владельца:');
+          if(entered===null)return;
+          secret=entered;
           await api.unlockAdultMedia(id,secret);
         }else{
           if(current.pin_set)secret=await askInput('PIN-код 18+:')||'';
