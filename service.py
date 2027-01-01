@@ -487,6 +487,14 @@ def start_rollback_handoff(snapshot: dict, recovery: dict, log, request_metadata
     return proc.pid
 
 
+def _updater_python_path(project_root: Path, *, windows: bool | None = None) -> Path:
+    """Return the platform-specific venv interpreter path without string path arithmetic."""
+    use_windows_rules = os.name == "nt" if windows is None else windows
+    scripts_dir = "Scripts" if use_windows_rules else "bin"
+    executable = "python.exe" if use_windows_rules else "python"
+    return project_root / "backend" / ".venv" / scripts_dir / executable
+
+
 def _start_update_status_server(progress: dict, log) -> subprocess.Popen | None:
     """Launch a detached WebSocket bridge that survives Uvicorn and supervisor restarts."""
     try:
@@ -502,7 +510,7 @@ def _start_update_status_server(progress: dict, log) -> subprocess.Popen | None:
             raise FileNotFoundError(f"Missing updater progress server: {script}")
         compile(script.read_text(encoding="utf-8-sig"), str(script), "exec")
         python = _windowless_interpreter(
-            ROOT / "backend" / ".venv" / ("Scripts" / "python.exe" if os.name == "nt" else "bin" / "python")
+            _updater_python_path(ROOT)
         )
         if not python.is_file():
             python = _windowless_interpreter(Path(sys.executable))
