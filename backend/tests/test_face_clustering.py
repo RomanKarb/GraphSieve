@@ -16,6 +16,7 @@ from app.workers.face_worker import (
     _is_degraded_soft_face,
     _is_extreme_profile_pose,
     _is_poor_quality_face,
+    _is_face_quality_review_candidate,
     _split_cluster_by_cosine,
 )
 
@@ -46,6 +47,34 @@ def unit_vector(*values):
 
 
 class FaceCoreSoftClusteringTests(unittest.TestCase):
+    def test_soft_only_singleton_is_included_in_vision_quality_review(self):
+        # A soft-only singleton has no core centroid, but must still be checked
+        # for a false YuNet detection.
+        region = SimpleNamespace(
+            id=41,
+            profile_id=900,
+            status="clustered",
+            is_verified=False,
+            aligned_path="faces/aligned/face_41.jpg",
+            thumbnail_path="thumbnails/faces/face_41.jpg",
+        )
+        self.assertTrue(_is_face_quality_review_candidate(region, set()))
+
+    def test_verified_reviewed_or_crop_less_regions_are_not_sent_to_vision(self):
+        base = {
+            "id": 42,
+            "profile_id": 901,
+            "status": "clustered",
+            "is_verified": False,
+            "aligned_path": "faces/aligned/face_42.jpg",
+            "thumbnail_path": "",
+        }
+        self.assertFalse(_is_face_quality_review_candidate(SimpleNamespace(**{**base, "is_verified": True}), set()))
+        self.assertFalse(_is_face_quality_review_candidate(SimpleNamespace(**base), {42}))
+        self.assertFalse(_is_face_quality_review_candidate(
+            SimpleNamespace(**{**base, "aligned_path": "", "thumbnail_path": ""}), set()
+        ))
+
     def test_only_large_high_confidence_frontal_faces_can_seed_core(self):
         self.assertTrue(_is_core_face(make_region(1)))
         self.assertFalse(_is_core_face(make_region(2, score=0.74)))
