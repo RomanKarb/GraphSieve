@@ -138,7 +138,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
         )}
         {cues.map((cue, index) => {
-          const distance = selectedIndex < 0 || selectedIndex === null ? 99 : Math.abs(index - selectedIndex);
+          const distance = selectedIndex === null || selectedIndex < 0 ? 99 : Math.abs(index - selectedIndex);
           const isCurrent = !browsing && index === activeIndex;
           return (
             <button
