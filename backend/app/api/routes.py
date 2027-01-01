@@ -27,7 +27,8 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.runtime_config_guard import (
     ANALYSIS_RUNTIME_KEYS, pending_config_snapshot, runtime_guard_status,
     stage_runtime_config_changes,
-)from app.services.realtime import hub
+)
+from app.services.realtime import hub
 
 from app.services.discovery import discovery
 from app.services.modules import module_registry
