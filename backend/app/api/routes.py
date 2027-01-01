@@ -4557,7 +4557,7 @@ def _processing_stage_summary_impl(
         inferred_completed = 0
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
-        stage_reached = False
+        stage_reached = (index == 1)
         for media, job in rows:
             status = "pending"
             inferred_legacy_status = False
