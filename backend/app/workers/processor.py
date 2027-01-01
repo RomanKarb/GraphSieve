@@ -520,7 +520,7 @@ class Processor(ProcessingPipelineMixin):
                     media.analysis_fingerprint = ""
                     media.analyzed_at = None
                 if start_stage <= 5:
-                    db.query(MediaEvent).filter(MediaEvent.media_id == file_id).delete(synchronize_session=False)
+                    db.query(MediaEvent).filter(MediaEvent.file_id == file_id).delete(synchronize_session=False)
                     db.query(GroupFile).filter(GroupFile.file_id == file_id).delete(synchronize_session=False)
                 if start_stage <= 8:
                     media.face_count = 0
