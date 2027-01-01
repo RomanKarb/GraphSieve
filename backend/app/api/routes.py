@@ -4995,7 +4995,7 @@ def _processing_stage_summary_impl(
             if started_timestamp:
                 active_face_stage_elapsed = max(
                     0.0,
-                    datetime.utcnow().timestamp() - float(started_timestamp),
+                    time.time() - float(started_timestamp),
                 )
         except (TypeError, ValueError, OverflowError):
             active_face_stage_elapsed = 0.0
