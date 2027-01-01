@@ -5779,10 +5779,28 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         active_face_ids.add(int(active_one))
     face_processing = len(eligible_ids & active_face_ids) if not face_disabled else 0
     face_total = len(eligible_ids)
+    stage7_ready_ids = {
+        int(value) for value in db.scalars(
+            select(ProcessingStageRecord.file_id)
+            .join(Job, ProcessingStageRecord.job_id == Job.id)
+            .where(
+                ProcessingStageRecord.stage_index == 7,
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+                Job.status == "completed",
+            )
+        ).all() if value is not None
+    }
+    stage7_ready_ids.update(
+        int(media.id) for media, job in rows
+        if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
+    )
+    stage7_ready_total = len(eligible_ids & stage7_ready_ids)
     face_skipped = face_total if face_disabled else 0
     face_pending = max(0, face_total - face_processing - face_skipped)
+    stage8_waiting = bool(not face_disabled and face_total > 0 and stage7_ready_total == 0)
     stage8_state = (
         "skipped" if face_disabled or face_total == 0 else
+        "waiting_previous_stage" if stage8_waiting else
         "processing" if face_processing else "pending"
     )
     non_visual_skipped = max(0, total - face_total)
@@ -5794,7 +5812,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
         "eligible_total": face_total,
-        "stage7_ready_total": face_total,
+        "stage7_ready_total": stage7_ready_total,
         "completed": 0,
         "skipped": face_skipped + non_visual_skipped,
         "processed": face_skipped + non_visual_skipped,
@@ -5802,10 +5820,12 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "verified": 0,
         "unverified": 0,
         "remaining": face_pending,
-        "queued": face_pending,
+        "waiting_previous_stage_count": max(0, face_total - stage7_ready_total),
+        "waiting_for_stage": 7 if stage7_ready_total < face_total and not face_disabled else None,
+        "queued": max(0, stage7_ready_total - face_processing),
         "processing": face_processing,
         "errors": 0,
-        "progress": 100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total),
+        "progress": 0 if stage8_waiting else (100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total)),
         "eta_seconds": None if face_pending else 0.0,
         "eta_sample_count": 0,
         "eta_estimated_files": 0,
@@ -5822,7 +5842,25 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "current": face_current,
         "error_samples": [],
     })
-    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
+    album_stage = _archive_album_stage_projection(db, catalog_id, total, actor)
+    if not face_disabled and face_total > 0:
+        album_stage.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
+    stage_output.append(album_stage)
 
     return {
         "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
