@@ -105,6 +105,8 @@
 .gs-player-section-title span { margin-left: auto; color: var(--muted); font-size: 10px; font-weight: 450; }
 .gs-transcript-list {
   position: relative;
+  perspective: 900px;
+  perspective-origin: center center;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -125,6 +127,8 @@
 .gs-transcript-panel.is-following .gs-transcript-focus-frame { opacity: 1; }
 .gs-transcript-panel.is-browsing .gs-transcript-focus-frame { opacity: 0; }
 .gs-transcript-list button {
+  position: relative;
+  z-index: 1;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
@@ -147,7 +151,9 @@
 }
 .gs-transcript-list button[data-distance='1'] { opacity: .62; filter: blur(.55px); transform: rotateX(0deg) scale(.96); }
 .gs-transcript-list button[data-distance='2'] { opacity: .34; filter: blur(1.2px); transform: rotateX(0deg) scale(.92); }
-.gs-transcript-list button[data-distance='3'],.gs-transcript-list button[data-distance='4'] { opacity: .18; filter: blur(2px); transform: scale(.88); }\n.gs-transcript-panel.is-following .gs-transcript-list button[data-side='before']:not(.active) { transform: rotateX(18deg) scale(.94); transform-origin: center bottom; }\n.gs-transcript-panel.is-following .gs-transcript-list button[data-side='after']:not(.active) { transform: rotateX(-18deg) scale(.94); transform-origin: center top; }
+.gs-transcript-list button[data-distance='3'],.gs-transcript-list button[data-distance='4'] { opacity: .18; filter: blur(2px); transform: scale(.88); }
+.gs-transcript-panel.is-following .gs-transcript-list button[data-side='before']:not(.active) { transform: rotateX(18deg) scale(.94); transform-origin: center bottom; }
+.gs-transcript-panel.is-following .gs-transcript-list button[data-side='after']:not(.active) { transform: rotateX(-18deg) scale(.94); transform-origin: center top; }
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='3'],
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='4'] { opacity: 0; filter: blur(5px); transform: scale(.82); pointer-events: none; }
 .gs-transcript-panel.is-following .gs-transcript-list button:not(.active) time { opacity: 0; width: 0; height: 0; overflow: hidden; }
