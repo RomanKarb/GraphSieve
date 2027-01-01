@@ -11,11 +11,11 @@
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
-> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.66**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
+> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.67**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
 ### Что нового в последнем обновлении
 <!-- RELEASE_NOTES:START -->
-Fix authenticated audio/video playback, add a full-width audio timeline, improve synchronized transcript presentation, and make media players fit the gallery viewer without stretching video.
+Fix native range-streamed audio/video playback, center portrait video frames, and correctly detect/repair rotated video dimensions in the gallery.
 <!-- RELEASE_NOTES:END -->
 
 
