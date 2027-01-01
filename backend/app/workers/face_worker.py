@@ -310,11 +310,16 @@ def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
     A VLM-confirmed profile may contain several soft observations and still have
     no core centroid, so probe eligibility must not depend on passerby status.
     """
+    verified_profile_ids = select(FaceRegion.profile_id).where(
+        FaceRegion.profile_id.is_not(None),
+        FaceRegion.is_verified.is_(True),
+    ).distinct()
     rows = db.scalars(
         select(FaceRegion)
         .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
         .where(
             FaceProfile.manual_name.is_(False),
+            FaceProfile.id.not_in(verified_profile_ids),
             FaceProfile.centroid.is_(None),
             FaceRegion.status == "clustered",
             FaceRegion.feature.is_not(None),
@@ -2370,13 +2375,23 @@ class FaceWorker:
                     ).distinct()
                 ).all()
             }
-            verified_profile_ids = select(FaceRegion.profile_id).where(
-                FaceRegion.profile_id.is_not(None),
-                FaceRegion.is_verified.is_(True),
-            ).distinct()
-            # A profile with any user-confirmed region is a hard anchor and is
-            # never sent to the automatic VLM merge path.
-            unlocked_profiles = FaceProfile.id.not_in(verified_profile_ids)
+            verified_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceRegion.profile_id).where(
+                        FaceRegion.profile_id.is_not(None),
+                        FaceRegion.is_verified.is_(True),
+                    ).distinct()
+                ).all()
+            }
+            manual_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceProfile.id).where(FaceProfile.manual_name.is_(True))
+                ).all()
+            }
+            # A profile with any user-confirmed region or a manual name is a
+            # hard anchor and is never even considered by automatic VLM merging.
+            locked_profile_ids = verified_profile_ids | manual_profile_ids
+            unlocked_profiles = FaceProfile.id.not_in(locked_profile_ids)
             changed_profiles = db.scalars(
                 select(FaceProfile).where(
                     FaceProfile.id.in_(changed_profile_ids),
@@ -2598,7 +2613,11 @@ class FaceWorker:
             # The persisted centroids remain core-only. A temporary soft probe
             # pool allows small/low-score singletons to be compared, but only
             # after an explicit VLM pair confirmation can they be merged.
-            current_centroids = _profile_core_centroids(db)
+            current_centroids = {
+                profile_id: vector
+                for profile_id, vector in _profile_core_centroids(db).items()
+                if profile_id not in locked_profile_ids
+            }
             soft_probe_centroids = {
                 profile_id: vector
                 for profile_id, vector in _profile_soft_singleton_probes(db).items()
