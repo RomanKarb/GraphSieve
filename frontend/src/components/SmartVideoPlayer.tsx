@@ -2,7 +2,7 @@
 import { useMemo, useState, useEffect } from 'react';
 import { MediaPlayer, MediaProvider, Poster, Track, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultVideoLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
-import { RotateCcw, SlidersHorizontal } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import type { SubtitleTrackSource, TranscriptCue } from '../lib/mediaSubtitles';
 
 interface SmartVideoPlayerProps {
@@ -28,7 +28,6 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [saturate, setSaturate] = useState(100);
-  const [effectsOpen, setEffectsOpen] = useState(false);
   const transcriptTrack = useMemo(() => cues.length ? ({
     cues: cues.map((cue) => ({ startTime: cue.start, endTime: cue.end, text: cue.text })),
   }) : null, [cues]);
@@ -45,21 +44,23 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
           ))}
         </MediaProvider>
         <InitialSeek time={initialTime} />
-        <DefaultVideoLayout icons={defaultLayoutIcons} colorScheme="dark" />
+        <DefaultVideoLayout
+          icons={defaultLayoutIcons}
+          colorScheme="dark"
+          slots={{
+            settingsMenuItemsEnd: (
+              <div className="gs-video-effects-menu">
+                <div className="gs-player-section-title">Visual Effects</div>
+                <label>Яркость <output>{brightness}%</output><input type="range" min="40" max="160" value={brightness} onChange={(event) => setBrightness(Number(event.currentTarget.value))} /></label>
+                <label>Контраст <output>{contrast}%</output><input type="range" min="40" max="180" value={contrast} onChange={(event) => setContrast(Number(event.currentTarget.value))} /></label>
+                <label>Насыщенность <output>{saturate}%</output><input type="range" min="0" max="200" value={saturate} onChange={(event) => setSaturate(Number(event.currentTarget.value))} /></label>
+                <button type="button" className="gs-effects-reset" onClick={() => { setBrightness(100); setContrast(100); setSaturate(100); }}><RotateCcw size={13} /> Сбросить</button>
+              </div>
+            ),
+          }}
+        />
       </MediaPlayer>
-      <div className="gs-video-effects">
-        <button type="button" className={effectsOpen ? 'active' : ''} onClick={() => setEffectsOpen((open) => !open)} aria-expanded={effectsOpen}>
-          <SlidersHorizontal size={15} /> Visual Effects
-        </button>
-        {effectsOpen && (
-          <div className="gs-video-effects-panel">
-            <label>Яркость <output>{brightness}%</output><input type="range" min="40" max="160" value={brightness} onChange={(event) => setBrightness(Number(event.currentTarget.value))} /></label>
-            <label>Контраст <output>{contrast}%</output><input type="range" min="40" max="180" value={contrast} onChange={(event) => setContrast(Number(event.currentTarget.value))} /></label>
-            <label>Насыщенность <output>{saturate}%</output><input type="range" min="0" max="200" value={saturate} onChange={(event) => setSaturate(Number(event.currentTarget.value))} /></label>
-            <button type="button" className="gs-effects-reset" onClick={() => { setBrightness(100); setContrast(100); setSaturate(100); }}><RotateCcw size={13} /> Сбросить</button>
-          </div>
-        )}
-      </div>
+
     </div>
   );
 }
