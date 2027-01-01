@@ -887,6 +887,7 @@ def save_recovery_settings(payload: dict):
     }
     path = _recovery_preferences_path()
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    _publish_settings_updated(value.keys(), source="recovery")
     return {"saved": True, **value}
 
 
