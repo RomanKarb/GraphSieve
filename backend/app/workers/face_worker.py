@@ -233,6 +233,17 @@ def _best_centroid_match(
         return best_profile_id, best_score
     return None
 
+def _reevaluation_centroid_candidates(
+    profiles_by_id: dict[int, FaceProfile],
+    core_centroids: dict[int, np.ndarray],
+) -> dict[int, tuple[FaceProfile, np.ndarray]]:
+    """Keep every known core profile eligible, not just profiles touched by this batch."""
+    return {
+        int(profile_id): (profiles_by_id[int(profile_id)], centroid)
+        for profile_id, centroid in core_centroids.items()
+        if int(profile_id) in profiles_by_id
+    }
+
 
 def _split_cluster_by_cosine(
     members: list[FaceRegion],
@@ -2397,23 +2408,19 @@ class FaceWorker:
             return self._recompute_and_reevaluate_locked(profile_ids)
 
     def _recompute_and_reevaluate_locked(self, profile_ids: list[int] | None = None) -> int:
-        """Attach single observations only to frozen core centroids; never weak-to-weak."""
+        """Reconcile every singleton against every known core person, not only this batch."""
         moved = 0
         with SessionLocal() as db:
-            if profile_ids is None:
-                profiles = db.scalars(select(FaceProfile)).all()
-            else:
-                ids = sorted({int(value) for value in profile_ids if value is not None})
-                profiles = db.scalars(
-                    select(FaceProfile).where(FaceProfile.id.in_(ids))
-                ).all() if ids else []
+            # profile_ids describes which profiles caused the reconciliation to run;
+            # it must NOT restrict the candidate pool. A face from today's batch
+            # can belong to a person whose last appearance was processed months ago.
+            profiles = db.scalars(select(FaceProfile)).all()
             profiles_by_id = {int(profile.id): profile for profile in profiles}
-            core_centroids = _profile_core_centroids(db, list(profiles_by_id))
-            centroids = {
-                profile_id: (profiles_by_id[profile_id], vector)
-                for profile_id, vector in core_centroids.items()
-                if profile_id in profiles_by_id
-            }
+            core_centroids = _profile_core_centroids(db)
+            centroids = _reevaluation_centroid_candidates(
+                profiles_by_id,
+                core_centroids,
+            )
             if not centroids:
                 db.commit()
                 return 0
@@ -2449,7 +2456,7 @@ class FaceWorker:
                 )
                 if match is None:
                     continue
-                best_id, _score = match
+                best_id, best_score = match
                 old_id = int(region.profile_id or 0)
                 region.profile_id = best_id
                 region.is_single = False
@@ -2458,6 +2465,11 @@ class FaceWorker:
                 if old_id:
                     touched_profile_ids.add(old_id)
                 moved += 1
+                logger.info(
+                    "Stage 8 global singleton reconciliation: region=%s profile=%s "
+                    "cosine=%.4f candidate_profiles=%s",
+                    region.id, best_id, best_score, len(candidate_centroids),
+                )
 
             for profile_id in sorted(touched_profile_ids):
                 profile = db.get(FaceProfile, profile_id)

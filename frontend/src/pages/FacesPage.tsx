@@ -67,6 +67,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
   const [modelStatus, setModelStatus] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [reevaluating, setReevaluating] = useState(false);
   const [detail, setDetail] = useState<Profile | null>(null);
   const [nameDraft, setNameDraft] = useState('');
   const [regions, setRegions] = useState<FaceRegion[]>([]);
@@ -135,6 +136,20 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
     }, 2500);
     return () => window.clearInterval(timer);
   }, []);
+
+  const reevaluateSingles = async () => {
+    if (faceAnalysisActive || reevaluating) return;
+    setReevaluating(true);
+    try {
+      const result = await api.reevaluateFaces();
+      await load();
+      notify('Глобальная сверка завершена. Переназначено лиц: ' + Number(result.moved || 0) + '.');
+    } catch (error: any) {
+      notify(error.message || 'Не удалось повторно сопоставить одиночные лица.');
+    } finally {
+      setReevaluating(false);
+    }
+  };
 
   const openProfile = async (profile: Profile) => {
     setDetail(profile);
@@ -463,7 +478,12 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
 
       <div className="faces-section-heading">
         <div><h3>Люди</h3><p>{profiles.length} профилей · {data.total_singles || 0} одиночных</p></div>
-        <button className="subtle-btn" onClick={() => void load()} disabled={loading}><RefreshCw size={14} /> Обновить</button>
+        <div className="faces-section-actions">
+          <button className="subtle-btn" onClick={() => void reevaluateSingles()} disabled={loading || reevaluating || faceAnalysisActive}>
+            <Users size={14} /> {reevaluating ? 'Сверяю весь архив…' : 'Сверить одиночные со всеми людьми'}
+          </button>
+          <button className="subtle-btn" onClick={() => void load()} disabled={loading}><RefreshCw size={14} /> Обновить</button>
+        </div>
       </div>
 
       {loading ? (
