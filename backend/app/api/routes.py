@@ -6361,8 +6361,20 @@ async def restart_catalog_from_stage(
             if latest_job_id:
                 _reset_face_stage_for_media(db, media, int(latest_job_id))
             queued += 1
+        for grouping_scope in archive_grouping_catalog_scopes(db, catalog_id):
+            scope_key = archive_grouping_scope_key(grouping_scope)
+            album_state = db.get(ArchiveGroupingState, scope_key)
+            if album_state is None:
+                album_state = ArchiveGroupingState(scope_key=scope_key, catalog_id=grouping_scope)
+                db.add(album_state)
+            album_state.force_requested = True
+            album_state.status = "queued"
+            album_state.progress = 0
+            album_state.error = "Этап 8 перезапущен; ИИ-альбомы будут пересчитаны после его завершения."
         db.commit()
         face_worker.resume()
+        processor._last_archive_grouping_gate = None
+        processor.start()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
