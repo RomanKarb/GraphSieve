@@ -997,6 +997,42 @@ class FaceWorker:
                     stage_record.message = job.error
             db.commit()
 
+    def _record_vectorization_analytics(self, region_ids: list[int], elapsed_seconds: float) -> None:
+        """Attribute one archive-wide AdaFace batch to files by their face count.
+
+        The model runs on a batch, not once per file. Splitting the measured batch
+        wall time by each file's share of face crops gives ETA telemetry without
+        pretending that every face was processed serially.
+        """
+        ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        elapsed = max(0.0, float(elapsed_seconds or 0.0))
+        if not ids or elapsed <= 0:
+            return
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(FaceRegion.file_id, func.count(FaceRegion.id))
+                .where(FaceRegion.id.in_(ids))
+                .group_by(FaceRegion.file_id)
+            ).all()
+            media_ids = [int(file_id) for file_id, _count in rows]
+            media_rows = db.scalars(select(MediaFile).where(MediaFile.id.in_(media_ids))).all() if media_ids else []
+            media_by_id = {int(media.id): media for media in media_rows}
+        counts = {int(file_id): int(count) for file_id, count in rows}
+        total_faces = sum(counts.values())
+        if total_faces <= 0:
+            return
+        for file_id, count in counts.items():
+            media = media_by_id.get(file_id)
+            if media is None:
+                continue
+            record_operation(
+                "face_vectorization",
+                media.media_type,
+                media.size,
+                elapsed * count / total_faces,
+                media.duration,
+            )
+
     def _fail_region_batch(self, region_ids: list[int], message: str) -> int:
         """Persist a fatal AdaFace batch failure instead of retrying the same faces forever."""
         ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
@@ -1101,8 +1137,18 @@ class FaceWorker:
                                     media_id=scan["file_id"],
                                     file_name=scan.get("name"),
                                 )
+                            scan_started = time.perf_counter()
                             await asyncio.to_thread(self._scan_media, scan["file_id"])
+                            scan_elapsed = max(0.0, time.perf_counter() - scan_started)
                             await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
+                            await asyncio.to_thread(
+                                record_operation,
+                                "face_detection",
+                                scan.get("media_type", "image"),
+                                scan.get("size_bytes", 0),
+                                scan_elapsed,
+                                scan.get("duration", 0),
+                            )
                             if self.ai is not None:
                                 self.ai.trace(
                                     "<- Этап 8: обнаружение лиц завершено",
@@ -1161,9 +1207,16 @@ class FaceWorker:
                                     regions=len(region_ids),
                                     files=len(active_file_ids),
                                 )
+                            vectorization_started = time.perf_counter()
                             try:
                                 changed_profile_ids = await asyncio.to_thread(
                                     self._vectorize_and_cluster, region_ids
+                                )
+                                vectorization_elapsed = max(0.0, time.perf_counter() - vectorization_started)
+                                await asyncio.to_thread(
+                                    self._record_vectorization_analytics,
+                                    region_ids,
+                                    vectorization_elapsed,
                                 )
                             except asyncio.CancelledError:
                                 raise
