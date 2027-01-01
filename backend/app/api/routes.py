@@ -7298,6 +7298,8 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
             raise HTTPException(403,'Настройки приватности 18+ доступны только владельцу.')
         if key=='adult_password_required' and bool(value) and not settings.adult_vault_password_hash:
             raise HTTPException(409,'Сначала установи пароль хранилища 18+ в разделе защиты.')
+        if key=='adult_unlock_mode' and str(value)=='per_media' and not getattr(settings,'adult_pin_hash',''):
+            raise HTTPException(409,'Сначала установи PIN-код 18+, затем включай режим «Для каждого медиа отдельно».')
         if key in bool_keys:
             normalized = bool(value)
         elif key in int_ranges:
