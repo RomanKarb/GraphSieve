@@ -5001,6 +5001,7 @@ def _processing_stage_summary_impl(
     eta_face_measured_files = 0
     eta_face_missing = 0
     eta_face_overrun = False
+    active_face_file_eta_seconds = None
     for face_media in eta_face_media:
         # Stage 8 has two separately measured workloads: YuNet scans a media
         # file once; AdaFace vectorizes a batch of face crops. The batch duration
@@ -5025,6 +5026,7 @@ def _processing_stage_summary_impl(
             if active_face_stage_elapsed >= seconds:
                 eta_face_overrun = True
             seconds = max(0.0, seconds - active_face_stage_elapsed)
+            active_face_file_eta_seconds = round(seconds, 1)
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(detection.get("sample_count") or 0) + vector_samples
         eta_face_samples += prediction_samples
@@ -5326,6 +5328,7 @@ def _processing_stage_summary_impl(
         "eta_coverage_percent": eta_stage_values[8]["coverage_percent"],
         "eta_overrun": eta_face_overrun,
         "eta_complete": eta_face_complete,
+        "current_file_eta_seconds": active_face_file_eta_seconds,
         "detected_faces": 0 if face_disabled else region_counts.get("detected", 0),
         "clustered_faces": 0 if face_disabled else region_counts.get("clustered", 0),
         "stage8_state": stage8_state,
