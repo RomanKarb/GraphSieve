@@ -19,6 +19,7 @@ from app.workers.face_worker import (
     _is_face_quality_review_candidate,
     _is_soft_singleton_probe,
     _vision_invalid_region_ids,
+    _vision_pair_faces_valid,
     _split_cluster_by_cosine,
 )
 
@@ -104,6 +105,12 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
             _vision_invalid_region_ids([False], [1.01], [101]),
             set(),
         )
+
+    def test_vlm_pair_merge_requires_confident_positive_for_every_crop(self):
+        self.assertTrue(_vision_pair_faces_valid([True, True], [0.91, 0.95], 2))
+        self.assertFalse(_vision_pair_faces_valid([True, True], [0.91], 2))
+        self.assertFalse(_vision_pair_faces_valid([True, True], [0.91, 0.60], 2))
+        self.assertFalse(_vision_pair_faces_valid([True, False], [0.91, 0.99], 2))
 
     def test_only_large_high_confidence_frontal_faces_can_seed_core(self):
         self.assertTrue(_is_core_face(make_region(1)))
