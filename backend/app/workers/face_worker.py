@@ -303,17 +303,18 @@ def _is_soft_singleton_probe(region: FaceRegion) -> bool:
 
 
 def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
-    """Build temporary probe vectors for usable singleton faces lacking a core centroid.
+    """Build temporary probe vectors for usable soft-only profiles lacking a core centroid.
 
     These vectors are only used to shortlist possible VLM comparisons. They are
     never persisted as profile centroids and can never trigger an automatic merge.
+    A VLM-confirmed profile may contain several soft observations and still have
+    no core centroid, so probe eligibility must not depend on passerby status.
     """
     rows = db.scalars(
         select(FaceRegion)
         .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
         .where(
             FaceProfile.manual_name.is_(False),
-            FaceProfile.is_single_passerby.is_(True),
             FaceRegion.status == "clustered",
             FaceRegion.feature.is_not(None),
             FaceRegion.is_verified.is_(False),
