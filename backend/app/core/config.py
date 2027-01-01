@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     adult_shield_enabled: bool = True
     adult_password_required: bool = False
     adult_vault_password_hash: str = ""
+    # show | hidden_only | hide_everywhere; enforced before API serialization.
+    adult_visibility_mode: str = "show"
     discovery_throttle_ms: int = 20
     monitor_debounce_seconds: float = 2.0
     low_resource_mode: bool = True
