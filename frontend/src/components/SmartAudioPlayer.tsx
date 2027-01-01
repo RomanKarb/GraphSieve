@@ -39,31 +39,114 @@ function formatTime(seconds: number): string {
 
 function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visible: boolean; host: HTMLDivElement }) {
   const currentTime = useMediaState('currentTime');
+  const duration = useMediaState('duration');
   const remote = useMediaRemote();
   const activeIndex = useMemo(
-    () => cues.findIndex((cue, index) => currentTime >= cue.start && (currentTime < cue.end || index === cues.length - 1)),
+    () => cues.findIndex((cue) => currentTime >= cue.start && currentTime < cue.end),
     [cues, currentTime],
   );
+  const [browsing, setBrowsing] = useState(false);
+  const [browseIndex, setBrowseIndex] = useState<number | null>(null);
+  const [ended, setEnded] = useState(false);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const browseTimer = useRef<number | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
+  const firstCue = cues[0];
+  const lastCue = cues[cues.length - 1];
+  const countdown = firstCue && currentTime < firstCue.start && firstCue.start - currentTime <= 3
+    ? Math.max(1, Math.ceil(firstCue.start - currentTime))
+    : null;
+
+  const focusCue = (index: number, behavior: ScrollBehavior = 'smooth') => {
+    const list = listRef.current;
+    const item = list?.querySelector<HTMLButtonElement>(`[data-cue-index="${index}"]`);
+    if (!list || !item) return;
+    list.scrollTo({ top: item.offsetTop - list.clientHeight / 2 + item.offsetHeight / 2, behavior });
+  };
+
+  const leaveBrowseMode = () => {
+    if (browseTimer.current !== null) window.clearTimeout(browseTimer.current);
+    browseTimer.current = null;
+    setBrowsing(false);
+    setBrowseIndex(null);
+  };
+
+  const enterBrowseMode = () => {
+    setBrowsing(true);
+    if (browseTimer.current !== null) window.clearTimeout(browseTimer.current);
+    browseTimer.current = window.setTimeout(() => {
+      setBrowsing(false);
+      setBrowseIndex(null);
+      browseTimer.current = null;
+    }, 3000);
+  };
+
   useEffect(() => {
-    activeRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, [activeIndex]);
+    if (!visible || browsing || activeIndex < 0) return;
+    focusCue(activeIndex);
+  }, [activeIndex, browsing, visible]);
+
+  useEffect(() => {
+    if (!lastCue) return;
+    if (currentTime < lastCue.end) {
+      setEnded(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setEnded(true), 760);
+    return () => window.clearTimeout(timer);
+  }, [currentTime, lastCue]);
+
+  useEffect(() => () => {
+    if (browseTimer.current !== null) window.clearTimeout(browseTimer.current);
+  }, []);
+
   if (!visible || !cues.length) return null;
+  const selectedIndex = browsing ? browseIndex : activeIndex;
   return createPortal(
-    <aside className="gs-transcript-panel" aria-label="Транскрипция">
+    <aside className={`gs-transcript-panel ${browsing ? 'is-browsing' : 'is-following'}`} aria-label="Транскрипция">
       <div className="gs-player-section-title"><Captions size={15} /> Транскрипция <span>{cues.length} фраз</span></div>
-      <div className="gs-transcript-list">
+      <div
+        ref={listRef}
+        className="gs-transcript-list"
+        onWheel={enterBrowseMode}
+        onScroll={() => {
+          if (!browsing || !listRef.current) return;
+          const list = listRef.current;
+          const center = list.getBoundingClientRect().top + list.clientHeight / 2;
+          let nearest = 0;
+          let nearestDistance = Number.POSITIVE_INFINITY;
+          list.querySelectorAll<HTMLButtonElement>('[data-cue-index]').forEach((item) => {
+            const rect = item.getBoundingClientRect();
+            const distance = Math.abs(rect.top + rect.height / 2 - center);
+            if (distance < nearestDistance) {
+              nearestDistance = distance;
+              nearest = Number(item.dataset.cueIndex);
+            }
+          });
+          setBrowseIndex(nearest);
+          enterBrowseMode();
+        }}
+      >
+        {countdown !== null && activeIndex < 0 && !browsing && (
+          <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
+        )}
         {cues.map((cue, index) => {
-          const distance = activeIndex < 0 ? 99 : Math.abs(index - activeIndex);
+          const distance = selectedIndex < 0 || selectedIndex === null ? 99 : Math.abs(index - selectedIndex);
+          const isCurrent = !browsing && index === activeIndex;
           return (
             <button
               key={cue.start + '-' + index}
-              ref={index === activeIndex ? activeRef : null}
+              ref={isCurrent ? activeRef : null}
               type="button"
+              data-cue-index={index}
               data-distance={Math.min(distance, 4)}
-              className={index === activeIndex ? 'active' : ''}
-              aria-current={index === activeIndex ? 'true' : undefined}
-              onClick={() => remote.seek(cue.start)}
+              className={`${isCurrent ? 'active' : ''} ${ended && !browsing ? 'is-ended' : ''}`}
+              aria-current={isCurrent ? 'true' : undefined}
+              onClick={() => {
+                leaveBrowseMode();
+                remote.seek(cue.start);
+                focusCue(index);
+              }}
             >
               <time>{formatTime(cue.start)}</time>
               <span>{cue.text}</span>
