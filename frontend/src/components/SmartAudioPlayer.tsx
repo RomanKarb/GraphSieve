@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { AudioLines, Captions, Music2, Sparkles } from 'lucide-react';
-import type { TranscriptCue } from '../../lib/mediaSubtitles';
+import type { TranscriptCue } from '../lib/mediaSubtitles';
 
 interface SmartAudioPlayerProps {
   src: string;
