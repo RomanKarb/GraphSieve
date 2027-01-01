@@ -7261,7 +7261,10 @@ def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Dep
     unlocked=bool(sid and db.scalar(select(AdultUnlock.id).where(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid,AdultUnlock.expires_at>datetime.utcnow())))
     return {"can_view_adult":bool(actor.role=='owner' or actor.can_view_adult),"shield_enabled":bool(settings.adult_shield_enabled),
             "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required),"password_required":bool(settings.adult_password_required),
-            "password_set":bool(settings.adult_vault_password_hash),"visibility_mode":str(getattr(settings,"adult_visibility_mode","show") or "show"),
+            "password_set":bool(settings.adult_vault_password_hash),"pin_set":bool(getattr(settings,"adult_pin_hash","")),
+            "unlock_mode":str(getattr(settings,"adult_unlock_mode","session") or "session"),
+            "unlock_minutes":max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))),
+            "visibility_mode":str(getattr(settings,"adult_visibility_mode","show") or "show"),
             "classification_enabled":bool(settings.auto_classify_adult),
             "classification_threshold":float(settings.adult_classification_threshold)}
 
@@ -7280,7 +7283,7 @@ def adult_unlock(payload:dict,request:Request,actor:User=Depends(require_user),d
     if not sid: raise HTTPException(401,'Не удалось определить текущую сессию.')
     from datetime import timedelta
     item=db.scalar(select(AdultUnlock).where(AdultUnlock.session_id==sid))
-    expires=datetime.utcnow()+timedelta(minutes=20)
+    expires=datetime.utcnow()+timedelta(minutes=max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))))
     if item: item.user_id=actor.id; item.expires_at=expires
     else: db.add(AdultUnlock(user_id=actor.id,session_id=sid,expires_at=expires))
     db.commit()
