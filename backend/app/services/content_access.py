@@ -115,7 +115,7 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
             ))
         if not media_unlock:
             return "locked"
-    elif bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    elif bool(settings.adult_shield_enabled or settings.adult_password_required or getattr(settings, "adult_pin_hash", "")) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
 
@@ -168,6 +168,6 @@ def group_adult_state(db, group, user, session_id: str | None) -> str:
             return "forbidden"
         if mode == "password" and not _group_unlocked(db, group.id, user.id, session_id):
             return "locked"
-    if str(getattr(settings, "adult_unlock_mode", "session") or "session") != "per_media" and bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    if str(getattr(settings, "adult_unlock_mode", "session") or "session") != "per_media" and bool(settings.adult_shield_enabled or settings.adult_password_required or getattr(settings, "adult_pin_hash", "")) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
