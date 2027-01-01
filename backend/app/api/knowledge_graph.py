@@ -8,7 +8,7 @@ from collections import defaultdict
 from itertools import combinations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from app.db.database import get_db
 from app.db.models import (
@@ -100,11 +100,15 @@ def graph_network(
 
     path_filters = []
     selected_paths = [catalog_path] if catalog_path else sorted(allowed_paths)
-    for root in selected_paths:
-        root = os.path.normcase(os.path.abspath(root)).rstrip("\\\\/")
+    # Catalog paths can be persisted with different slash styles or casing
+    # (especially on Windows). Normalize both sides in SQL so a successfully
+    # analyzed catalog is not silently filtered out of the graph.
+    normalized_media_path = func.lower(func.replace(MediaFile.path, "\\\\", "/"))
+    for catalog_root in selected_paths:
+        root = os.path.normcase(os.path.abspath(catalog_root)).replace("\\\\", "/").casefold().rstrip("/")
         path_filters.extend((
-            MediaFile.path == root,
-            MediaFile.path.startswith(root + os.sep),
+            normalized_media_path == root,
+            func.substr(normalized_media_path, 1, len(root) + 1) == root + "/",
         ))
     if not path_filters:
         return {
