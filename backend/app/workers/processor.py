@@ -16,6 +16,7 @@ from app.services.processing_scope import processing_scope, catalog_path_filter,
 from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
 from app.services.analytics import record_operation, record_operation_in_session
+from app.services.runtime_config_guard import apply_pending_runtime_config
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -407,6 +408,24 @@ class Processor(ProcessingPipelineMixin):
                 self.task.cancel()
         return True
 
+    def _apply_pending_runtime_config_if_safe(self) -> None:
+        """Publish staged settings only when no face-worker operation owns stage 8."""
+        try:
+            from app.workers.face_worker import face_worker
+            face_status = face_worker.status()
+            if face_status.get("stage8_active") or face_status.get("stage8_state") == "processing":
+                return
+            applied = apply_pending_runtime_config()
+            if applied:
+                keys = sorted(applied)
+                self.ai.trace(
+                    "-> Безопасно применены отложенные настройки анализа",
+                    stage=(self.current or {}).get("stage"),
+                    changed_keys=keys,
+                )
+        except Exception:
+            logger.exception("Could not apply staged runtime configuration at a safe checkpoint.")
+
     def _check_reset_request(self):
         current_job_id = (self.current or {}).get("job_id")
         if self.reset_target_job_id is not None and current_job_id == self.reset_target_job_id:
@@ -414,6 +433,7 @@ class Processor(ProcessingPipelineMixin):
 
     async def _pause_checkpoint(self):
         """Pause, reset or yield a file only at safe boundaries."""
+        self._apply_pending_runtime_config_if_safe()
         self._check_reset_request()
         active_catalog_id = processing_scope.get_active_catalog_id()
         current_catalog_id = (self.current or {}).get("catalog_id")
@@ -517,6 +537,7 @@ class Processor(ProcessingPipelineMixin):
         while not self.stop_requested:
             try:
                 await self._loop_once()
+                self._apply_pending_runtime_config_if_safe()
                 return
             except asyncio.CancelledError:
                 self.stop_requested = False
@@ -541,6 +562,7 @@ class Processor(ProcessingPipelineMixin):
         self.running = True
         try:
             while not self.stop_requested:
+                self._apply_pending_runtime_config_if_safe()
                 if self.paused:
                     await asyncio.sleep(.4); continue
                 # Resolve an existing AI error before yielding to the independent
