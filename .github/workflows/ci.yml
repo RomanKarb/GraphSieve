@@ -33,7 +33,7 @@ jobs:
         env:
           PYTHONPATH: backend
           CI: "true"
-        run: python -m unittest tests.test_adult_content_access tests.test_processing_eta -v
+        run: python -m unittest discover -s tests -p "test_adult_content_access.py" -v && python -m unittest discover -s tests -p "test_processing_eta.py" -v
       - name: Run offline face-engine tests (no ONNX download)
         env:
           PYTHONPATH: backend
