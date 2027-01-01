@@ -401,6 +401,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <MediaPlayer key={mediaSource.attempt} className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
             <MediaProvider />
             <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
+            <AudioEffects rootRef={rootRef} />
             {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
           </MediaPlayer>
         ) : (
@@ -408,7 +409,6 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
             {mediaSource.error ? <><span>{mediaSource.error}</span><button type="button" onClick={mediaSource.retry}>Повторить загрузку</button></> : <><AudioLines size={22} /><span>Загрузка аудио{mediaSource.progress !== null && mediaSource.progress > 0 ? ` · ${mediaSource.progress}%` : '…'}</span></>}
           </div>
         )}
-        {mediaSource.url && <AudioEffects rootRef={rootRef} />}
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
             <Captions size={16} /> {transcriptVisible ? 'Скрыть текст' : 'CC · Текст'}
