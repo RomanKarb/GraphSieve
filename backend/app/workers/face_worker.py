@@ -1928,6 +1928,25 @@ class FaceWorker:
                 if profile.manual_name or profile_id in verified_profile_ids
             }
 
+            # Keep genuinely unusable crops out of the identity graph. They
+            # remain visible in a dedicated review bucket and can be rescanned;
+            # they never become fake "people" or contaminate centroids.
+            poor_quality_count = 0
+            for row in valid_rows:
+                old_profile_id = int(row.profile_id or 0)
+                if (
+                    old_profile_id not in anchor_profile_ids
+                    and not row.is_verified
+                    and _is_poor_quality_face(row)
+                ):
+                    row.profile_id = None
+                    row.status = "poor_quality"
+                    row.is_single = False
+                    row.is_single_passerby = False
+                    row.error = "Недостаточно деталей для надёжного распознавания (размер/резкость/уверенность)."
+                    poor_quality_count += 1
+            valid_rows = [row for row in valid_rows if row.status != "poor_quality"]
+
             # User-confirmed regions and every region in a renamed profile are
             # immutable anchors. New observations may join them, but clustering
             # never moves or renames the anchor examples themselves.
@@ -2103,7 +2122,12 @@ class FaceWorker:
                 20,
                 35,
             )
-            core_centroids = _core_centroids_from_rows(valid_rows, all_vectors_by_id)
+            # Second pass: merge only unambiguous duplicate core identities.
+            # Dates are deliberately not used as a gate: a person photographed
+            # in 2016 and 2026 must remain comparable. Clothing/body context is
+            # never allowed to override facial identity.
+            core_hac_merges = _merge_duplicate_core_profiles(db, profiles_by_id)
+            core_centroids = _profile_core_centroids(db)
 
             # Stage 8.2: one-way soft assignment against the frozen Stage-8.1 centroids.
             # Weak faces are never compared with each other and never update these centroids.
@@ -2149,12 +2173,15 @@ class FaceWorker:
             )
             logger.info(
                 "Stage 8 two-pass clustering: core_candidates=%s core_clusters=%s "
-                "soft_candidates=%s soft_assigned=%s soft_singletons=%s",
+                "soft_candidates=%s soft_assigned=%s soft_singletons=%s "
+                "poor_quality=%s core_hac_merges=%s",
                 len(core_candidates),
                 len(core_clusters),
                 len(soft_candidates),
                 soft_assigned,
                 len(soft_singletons),
+                poor_quality_count,
+                core_hac_merges,
             )
 
             # Anchors remain assigned to their original profile. Recompute all
