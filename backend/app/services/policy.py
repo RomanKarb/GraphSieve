@@ -46,7 +46,7 @@ PRESETS = {
 POLICY_KEYS = {
     "workload_preset", "monitor_folders", "auto_discover_folders", "auto_ai_analysis",
     "auto_create_groups", "auto_fill_groups", "auto_classify_adult", "adult_classification_threshold",
-    "adult_shield_enabled", "adult_password_required", "discovery_throttle_ms",
+    "adult_shield_enabled", "adult_password_required", "adult_visibility_mode", "discovery_throttle_ms",
     "monitor_debounce_seconds", "low_resource_mode", "full_scan_include_removable",
     "block_analysis_on_stage_errors",
 }
