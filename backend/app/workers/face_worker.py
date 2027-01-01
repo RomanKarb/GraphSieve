@@ -59,7 +59,7 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
 
 
 def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
-    """Rebuild a 512D weighted profile centroid and its unique-frame passerby flag."""
+    """Rebuild a core-only, L2-normalized 512D identity centroid and passerby state."""
     regions = db.scalars(
         select(FaceRegion).where(
             FaceRegion.profile_id == profile.id,
@@ -67,25 +67,17 @@ def recompute_profile_centroid(db, profile: FaceProfile) -> np.ndarray | None:
             FaceRegion.status == "clustered",
         )
     ).all()
-    weighted = []
+    # Soft-assigned crops are useful observations for the person card, but must
+    # never reshape the identity reference used for later matching.
+    core_vectors = []
     for region in regions:
         vector = feature_from_blob(region.feature)
-        if vector is not None:
-            weighted.append((vector, 2.5 if region.is_verified else 1.0))
-    if not weighted:
-        profile.centroid = None
-        profile.is_single = True
-        profile.is_single_passerby = True
-        profile.updated_at = datetime.utcnow()
-        return None
-    average = np.average(
-        np.stack([item[0] for item in weighted]),
-        axis=0,
-        weights=np.asarray([item[1] for item in weighted], dtype=np.float32),
-    )
-    norm = float(np.linalg.norm(average))
-    centroid = (average / norm).astype(np.float32) if norm > 1e-12 else None
+        if vector is not None and (region.is_verified or _is_core_face(region)):
+            core_vectors.append(vector)
+    centroid = _normalized_mean(core_vectors)
     profile.centroid = centroid.tobytes() if centroid is not None else None
+
+    # Passerby state is based on every assigned observation, not just core crops.
     unique_frames = {
         face_observation_key(region.file_id, region.frame_time)
         for region in regions
@@ -129,6 +121,169 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
     vector = np.frombuffer(profile.centroid, dtype=np.float32).copy()
     norm = float(np.linalg.norm(vector))
     return vector / norm if vector.size == 512 and norm > 1e-12 else None
+
+
+# Stage 8.1: only these observations may create or shape a person's identity core.
+CORE_FACE_SCORE_THRESHOLD = 0.75
+CORE_FACE_MIN_SIZE = 48
+CORE_CLUSTER_COSINE_THRESHOLD = 0.52
+
+# Stage 8.2: weak/small/profile observations can only attach to a frozen core centroid.
+SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.44
+SOFT_ASSIGNMENT_MIN_MARGIN = 0.06
+PROFILE_POSE_NOSE_OFFSET_RATIO = 0.22
+
+
+def _is_extreme_profile_pose(region: FaceRegion) -> bool:
+    """Conservatively identify strong yaw from the nose displacement between the eyes."""
+    try:
+        values = np.asarray(json.loads(str(region.landmarks or "[]")), dtype=np.float32).reshape(5, 2)
+        if not np.isfinite(values).all():
+            return False
+        eye_distance = float(np.linalg.norm(values[1] - values[0]))
+        if eye_distance <= 1e-6:
+            return False
+        eye_midpoint_x = float((values[0, 0] + values[1, 0]) / 2.0)
+        nose_offset_ratio = abs(float(values[2, 0]) - eye_midpoint_x) / eye_distance
+        return nose_offset_ratio >= PROFILE_POSE_NOSE_OFFSET_RATIO
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _is_core_face(region: FaceRegion) -> bool:
+    """Whether this face is sufficiently large, confident and frontal to seed a person."""
+    return bool(
+        float(region.score or 0.0) >= CORE_FACE_SCORE_THRESHOLD
+        and int(region.width or 0) >= CORE_FACE_MIN_SIZE
+        and int(region.height or 0) >= CORE_FACE_MIN_SIZE
+        and not _is_extreme_profile_pose(region)
+    )
+
+
+def _normalized_mean(vectors) -> np.ndarray | None:
+    usable = []
+    for value in vectors or []:
+        vector = np.asarray(value, dtype=np.float32).reshape(-1)
+        if vector.size != 512 or not np.isfinite(vector).all():
+            continue
+        norm = float(np.linalg.norm(vector))
+        if norm > 1e-12:
+            usable.append(vector / norm)
+    if not usable:
+        return None
+    average = np.mean(np.stack(usable), axis=0)
+    norm = float(np.linalg.norm(average))
+    return (average / norm).astype(np.float32) if norm > 1e-12 else None
+
+
+def _core_centroids_from_rows(rows, vectors_by_id: dict[int, np.ndarray]) -> dict[int, np.ndarray]:
+    """Build frozen identity centroids from core observations and explicit user confirmations only."""
+    grouped: dict[int, list[np.ndarray]] = {}
+    for row in rows:
+        profile_id = int(row.profile_id or 0)
+        if not profile_id or not (row.is_verified or _is_core_face(row)):
+            continue
+        vector = vectors_by_id.get(int(row.id))
+        if vector is not None:
+            grouped.setdefault(profile_id, []).append(vector)
+    return {
+        profile_id: centroid
+        for profile_id, values in grouped.items()
+        if (centroid := _normalized_mean(values)) is not None
+    }
+
+
+def _profile_core_centroids(db, profile_ids=None) -> dict[int, np.ndarray]:
+    """Read profile centroids without allowing previously attached weak faces to reshape them."""
+    query = select(FaceRegion).where(
+        FaceRegion.profile_id.is_not(None),
+        FaceRegion.status == "clustered",
+        FaceRegion.feature.is_not(None),
+    )
+    if profile_ids is not None:
+        ids = sorted({int(value) for value in profile_ids if value is not None})
+        if not ids:
+            return {}
+        query = query.where(FaceRegion.profile_id.in_(ids))
+    rows = db.scalars(query.order_by(FaceRegion.id)).all()
+    vectors_by_id = {}
+    for row in rows:
+        vector = feature_from_blob(row.feature)
+        if vector is not None:
+            vectors_by_id[int(row.id)] = vector
+    return _core_centroids_from_rows(rows, vectors_by_id)
+
+
+def _best_centroid_match(
+    vector: np.ndarray,
+    centroids: dict[int, np.ndarray],
+    threshold: float,
+    min_margin: float,
+) -> tuple[int, float] | None:
+    scored = [
+        (float(np.dot(vector, centroid)), int(profile_id))
+        for profile_id, centroid in centroids.items()
+    ]
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    best_score, best_profile_id = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else -1.0
+    if best_score >= threshold and (best_score - second_score) >= min_margin:
+        return best_profile_id, best_score
+    return None
+
+def _reevaluation_centroid_candidates(
+    profiles_by_id: dict[int, FaceProfile],
+    core_centroids: dict[int, np.ndarray],
+) -> dict[int, tuple[FaceProfile, np.ndarray]]:
+    """Keep every known core profile eligible, not just profiles touched by this batch."""
+    return {
+        int(profile_id): (profiles_by_id[int(profile_id)], centroid)
+        for profile_id, centroid in core_centroids.items()
+        if int(profile_id) in profiles_by_id
+    }
+
+
+def _split_cluster_by_cosine(
+    members: list[FaceRegion],
+    vectors_by_id: dict[int, np.ndarray],
+    threshold: float = CORE_CLUSTER_COSINE_THRESHOLD,
+) -> list[list[FaceRegion]]:
+    """Apply a complete-link cosine guard so HDBSCAN cannot chain unrelated people together."""
+    ordered = sorted(
+        members,
+        key=lambda row: (
+            -float(row.score or 0.0),
+            -min(int(row.width or 0), int(row.height or 0)),
+            -float(row.sharpness or 0.0),
+            int(row.id),
+        ),
+    )
+    groups: list[list[FaceRegion]] = []
+    for row in ordered:
+        vector = vectors_by_id.get(int(row.id))
+        if vector is None:
+            continue
+        best_group = None
+        best_worst_similarity = -2.0
+        for group in groups:
+            similarities = [
+                float(np.dot(vector, vectors_by_id[int(member.id)]))
+                for member in group
+                if int(member.id) in vectors_by_id
+            ]
+            if not similarities:
+                continue
+            worst_similarity = min(similarities)
+            if worst_similarity >= threshold and worst_similarity > best_worst_similarity:
+                best_group = group
+                best_worst_similarity = worst_similarity
+        if best_group is None:
+            groups.append([row])
+        else:
+            best_group.append(row)
+    return groups
 
 
 class FaceWorker:
@@ -1173,8 +1328,7 @@ class FaceWorker:
             job.status = "processing"
             job.attempts = int(job.attempts or 0) + 1
             job.error = ""
-            scan_started_at = datetime.utcnow()
-            job.updated_at = scan_started_at
+            job.updated_at = datetime.utcnow()
             media = db.get(MediaFile, job.file_id)
             if not media or media.is_missing or not Path(media.path).is_file():
                 job.status = "error"
@@ -1223,18 +1377,22 @@ class FaceWorker:
                 ))
                 if stage_record:
                     stage_record.status = "processing"
-                    # A retry is a new live attempt; never reuse an old timestamp.
-                    stage_record.started_at = scan_started_at
+                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 stage_one = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 1,
                 ))
-                # Stage 8 is an independent worker. Its visible timers begin when
-                # this worker claims the scan, not when the original AI Job was created.
-                result["file_started_at"] = scan_started_at.timestamp()
-                result["stage_started_at"] = scan_started_at.timestamp()
+                result["file_started_at"] = (
+                    stage_one.started_at.timestamp()
+                    if stage_one and stage_one.started_at else
+                    (job.created_at.timestamp() if job.created_at else datetime.utcnow().timestamp())
+                )
+                result["stage_started_at"] = (
+                    stage_record.started_at.timestamp()
+                    if stage_record and stage_record.started_at else datetime.utcnow().timestamp()
+                )
             db.commit()
             return result
 
@@ -1624,18 +1782,28 @@ class FaceWorker:
                 if centroid is not None:
                     anchor_centroids[profile_id] = (profile, centroid)
 
-            # Attach high-confidence candidates to locked people first. Ambiguous
-            # cases stay in the global density pass instead of being forced.
-            unassigned_rows = []
+            prior_profile_by_region_id = {
+                int(row.id): int(row.profile_id or 0) for row in valid_rows
+            }
+            core_candidates = [row for row in movable_rows if _is_core_face(row)]
+            soft_candidates = [row for row in movable_rows if not _is_core_face(row)]
+
+            # Core observations may first join an immutable user-confirmed person.
+            # Weak observations are deliberately held back until every core centroid is frozen.
+            core_unassigned = []
             changed_profile_ids = set(anchor_profile_ids)
-            for row in movable_rows:
+            for row in core_candidates:
                 vector = all_vectors_by_id[int(row.id)]
                 scored = []
                 for profile_id, (profile, centroid) in anchor_centroids.items():
                     similarity = float(np.dot(vector, centroid))
-                    threshold = MANUAL_PROFILE_THRESHOLD if (profile.manual_name or profile_id in verified_profile_ids) else AUTOMATIC_PROFILE_THRESHOLD
+                    threshold = (
+                        MANUAL_PROFILE_THRESHOLD
+                        if (profile.manual_name or profile_id in verified_profile_ids)
+                        else AUTOMATIC_PROFILE_THRESHOLD
+                    )
                     scored.append((similarity, threshold, profile_id))
-                scored.sort(reverse=True)
+                scored.sort(key=lambda item: (-item[0], item[2]))
                 if scored:
                     best_score, threshold, best_id = scored[0]
                     margin = best_score - (scored[1][0] if len(scored) > 1 else -1.0)
@@ -1645,22 +1813,33 @@ class FaceWorker:
                         row.error = ""
                         changed_profile_ids.add(best_id)
                         continue
-                unassigned_rows.append(row)
+                core_unassigned.append(row)
 
-            self._set_stage8_phase("clustering", "Глобальная кластеризация всех 512D-векторов", 35)
-            clusters: list[list[FaceRegion]] = []
-            if len(unassigned_rows) == 1:
-                clusters = [unassigned_rows]
-            elif len(unassigned_rows) > 1:
-                matrix = np.stack([all_vectors_by_id[int(row.id)] for row in unassigned_rows]).astype(np.float32)
+            self._set_stage8_phase(
+                "clustering",
+                "8.1 · Сборка чистых ядер людей (только score ≥ 0.75, лицо ≥ 48×48)",
+                5,
+            )
+            core_clusters: list[list[FaceRegion]] = []
+            if len(core_unassigned) == 1:
+                core_clusters = [core_unassigned]
+            elif len(core_unassigned) > 1:
+                matrix = np.stack([
+                    all_vectors_by_id[int(row.id)] for row in core_unassigned
+                ]).astype(np.float32)
                 labels = None
                 try:
                     import hdbscan
+                    # L2-normalized embeddings: Euclidean distance sqrt(2 - 2*cos)
+                    # is the exact conversion of the requested cosine boundary.
                     clusterer = hdbscan.HDBSCAN(
                         min_cluster_size=2,
                         min_samples=1,
                         metric="euclidean",
                         cluster_selection_method="eom",
+                        cluster_selection_epsilon=float(
+                            np.sqrt(2.0 * (1.0 - CORE_CLUSTER_COSINE_THRESHOLD))
+                        ),
                         approx_min_span_tree=True,
                         core_dist_n_jobs=1,
                     )
@@ -1672,81 +1851,141 @@ class FaceWorker:
                             n_clusters=None,
                             metric="cosine",
                             linkage="average",
-                            distance_threshold=1.0 - AUTOMATIC_PROFILE_THRESHOLD,
+                            distance_threshold=1.0 - CORE_CLUSTER_COSINE_THRESHOLD,
                         ).fit_predict(matrix)
                     except ImportError:
-                        # Dependency-free fallback for minimal/offline installs.
-                        # It is conservative and deterministic; HDBSCAN is used when
-                        # the optional advanced dependency is installed.
-                        groups: list[dict] = []
-                        for row, vector in zip(unassigned_rows, matrix):
-                            best = None
-                            best_score = -1.0
-                            for group in groups:
-                                score = float(np.dot(vector, group["centroid"]))
-                                if score > best_score:
-                                    best, best_score = group, score
-                            if best is not None and best_score >= AUTOMATIC_PROFILE_THRESHOLD:
-                                best["members"].append(row)
-                                avg = np.mean([all_vectors_by_id[int(member.id)] for member in best["members"]], axis=0)
-                                best["centroid"] = avg / max(float(np.linalg.norm(avg)), 1e-12)
-                            else:
-                                groups.append({"members": [row], "centroid": vector})
-                        clusters = [group["members"] for group in groups]
+                        # Conservative deterministic fallback: every member must
+                        # match every existing group member at cosine >= 0.52.
+                        core_clusters = _split_cluster_by_cosine(
+                            core_unassigned, all_vectors_by_id
+                        )
                 if labels is not None:
                     grouped_labels: dict[int, list[FaceRegion]] = {}
-                    for row, label in zip(unassigned_rows, labels):
+                    noise_rows = []
+                    for row, label in zip(core_unassigned, labels):
                         label = int(label)
                         if label < 0:
-                            # HDBSCAN noise is retained as individual people;
-                            # singleton observations are not silently discarded.
-                            clusters.append([row])
+                            # HDBSCAN noise remains a singleton; never let noise
+                            # observations seed a second weak-face clustering pass.
+                            noise_rows.append(row)
                         else:
                             grouped_labels.setdefault(label, []).append(row)
-                    clusters.extend(grouped_labels.values())
+                    for members in grouped_labels.values():
+                        core_clusters.extend(
+                            _split_cluster_by_cosine(members, all_vectors_by_id)
+                        )
+                    core_clusters.extend([[row] for row in noise_rows])
 
-            # Reuse automatic profile IDs by maximum prior membership overlap.
-            # This keeps card identity stable across idempotent global rebuilds.
+            # Keep stable automatic profile IDs by maximum overlap with the previous run.
             old_members: dict[int, set[int]] = {}
             for row in valid_rows:
-                old_profile_id = int(row.profile_id or 0)
+                old_profile_id = prior_profile_by_region_id.get(int(row.id), 0)
                 if old_profile_id and old_profile_id not in anchor_profile_ids:
                     old_members.setdefault(old_profile_id, set()).add(int(row.id))
             reusable_profiles = {
-                profile_id: profile for profile_id, profile in profiles_by_id.items()
+                profile_id: profile
+                for profile_id, profile in profiles_by_id.items()
                 if profile_id not in anchor_profile_ids and not profile.manual_name
             }
-            used_profile_ids = set()
-            clusters.sort(key=lambda group: min(int(row.id) for row in group))
-            total_clusters = max(1, len(clusters))
-            for cluster_index, members in enumerate(clusters):
-                member_ids = {int(row.id) for row in members}
-                overlap_candidates = [
-                    (len(member_ids & prior_ids), profile_id)
-                    for profile_id, prior_ids in old_members.items()
-                    if profile_id in reusable_profiles and profile_id not in used_profile_ids
-                ]
-                overlap_candidates.sort(key=lambda item: (-item[0], item[1]))
-                if overlap_candidates and overlap_candidates[0][0] > 0:
-                    profile_id = overlap_candidates[0][1]
-                    profile = reusable_profiles[profile_id]
+            used_profile_ids: set[int] = set()
+
+            def assign_automatic_groups(groups, phase_label: str, progress_start: int, progress_span: int):
+                groups = sorted(
+                    groups,
+                    key=lambda group: min(int(row.id) for row in group),
+                )
+                total_groups = max(1, len(groups))
+                for group_index, members in enumerate(groups):
+                    member_ids = {int(row.id) for row in members}
+                    overlap_candidates = [
+                        (len(member_ids & prior_ids), profile_id)
+                        for profile_id, prior_ids in old_members.items()
+                        if profile_id in reusable_profiles and profile_id not in used_profile_ids
+                    ]
+                    overlap_candidates.sort(key=lambda item: (-item[0], item[1]))
+                    if overlap_candidates and overlap_candidates[0][0] > 0:
+                        profile_id = overlap_candidates[0][1]
+                        profile = reusable_profiles[profile_id]
+                    else:
+                        profile = create_face_profile(db)
+                        profile_id = int(profile.id)
+                        reusable_profiles[profile_id] = profile
+                    used_profile_ids.add(profile_id)
+                    changed_profile_ids.add(profile_id)
+                    for row in members:
+                        row.profile_id = profile_id
+                        row.status = "clustered"
+                        row.error = ""
+                        row.is_single = len(members) == 1
+                        row.is_single_passerby = len(members) == 1
+                    self._set_stage8_phase(
+                        "clustering",
+                        f"{phase_label}: сохранение назначений",
+                        progress_start + int(
+                            progress_span * (group_index + 1) / total_groups
+                        ),
+                    )
+
+            # Stage 8.1: HDBSCAN sees only strong, large, non-extreme-profile faces.
+            assign_automatic_groups(
+                core_clusters,
+                "8.1 · Чистые ядра людей",
+                20,
+                35,
+            )
+            core_centroids = _core_centroids_from_rows(valid_rows, all_vectors_by_id)
+
+            # Stage 8.2: one-way soft assignment against the frozen Stage-8.1 centroids.
+            # Weak faces are never compared with each other and never update these centroids.
+            self._set_stage8_phase(
+                "clustering",
+                "8.2 · Притягивание мелких лиц и сложных ракурсов (Soft Assignment)",
+                60,
+            )
+            soft_singletons: list[list[FaceRegion]] = []
+            soft_assigned = 0
+            for index, row in enumerate(soft_candidates):
+                vector = all_vectors_by_id[int(row.id)]
+                match = _best_centroid_match(
+                    vector,
+                    core_centroids,
+                    SOFT_ASSIGNMENT_COSINE_THRESHOLD,
+                    SOFT_ASSIGNMENT_MIN_MARGIN,
+                )
+                if match is None:
+                    # No match means a standalone passerby observation. Do not
+                    # form weak-to-weak clusters, even if several look similar.
+                    soft_singletons.append([row])
                 else:
-                    profile = create_face_profile(db)
-                    profile_id = int(profile.id)
-                    reusable_profiles[profile_id] = profile
-                used_profile_ids.add(profile_id)
-                changed_profile_ids.add(profile_id)
-                for row in members:
+                    profile_id, _score = match
                     row.profile_id = profile_id
                     row.status = "clustered"
                     row.error = ""
-                    row.is_single = len(members) == 1
-                    row.is_single_passerby = len(members) == 1
-                self._set_stage8_phase(
-                    "clustering",
-                    "Сопоставление кластеров и сохранение назначений",
-                    35 + int(60 * (cluster_index + 1) / total_clusters),
-                )
+                    changed_profile_ids.add(profile_id)
+                    soft_assigned += 1
+                if (index + 1) % 32 == 0 or index + 1 == len(soft_candidates):
+                    self._set_stage8_phase(
+                        "clustering",
+                        "8.2 · Soft Assignment: сопоставление со стабильными центроидами",
+                        60 + int(25 * (index + 1) / max(1, len(soft_candidates))),
+                    )
+
+            # Each unmatched weak observation gets its own passerby profile.
+            assign_automatic_groups(
+                soft_singletons,
+                "8.2 · Одиночные сложные лица",
+                86,
+                9,
+            )
+            logger.info(
+                "Stage 8 two-pass clustering: core_candidates=%s core_clusters=%s "
+                "soft_candidates=%s soft_assigned=%s soft_singletons=%s",
+                len(core_candidates),
+                len(core_clusters),
+                len(soft_candidates),
+                soft_assigned,
+                len(soft_singletons),
+            )
 
             # Anchors remain assigned to their original profile. Recompute all
             # touched centroids and exact unique-frame passerby state in one commit.
@@ -1828,6 +2067,12 @@ class FaceWorker:
                 ).order_by(FaceProfile.id)
             ).all()
             profiles_by_id = {int(profile.id): profile for profile in all_profiles}
+            core_centroid_ids = set(_profile_core_centroids(db, list(profiles_by_id)))
+            profiles_by_id = {
+                profile_id: profile
+                for profile_id, profile in profiles_by_id.items()
+                if profile_id in core_centroid_ids
+            }
             changed_profiles = [
                 profile for profile in changed_profiles
                 if int(profile.id) in profiles_by_id
@@ -1857,11 +2102,6 @@ class FaceWorker:
                     "thumbnail": str(region.thumbnail_path or ""),
                 })
 
-            centroids = {}
-            for profile in all_profiles:
-                vector = _normalized_centroid(profile)
-                if vector is not None:
-                    centroids[int(profile.id)] = vector
 
         data_root = resolve_data_path(settings.data_dir)
 
@@ -1988,20 +2228,9 @@ class FaceWorker:
         # Compare only the few closest automatic profile centroids near the AdaFace
         # decision boundary. Strong matches were already merged mathematically.
         with SessionLocal() as db:
-            profiles = db.scalars(
-                select(FaceProfile).where(
-                    FaceProfile.manual_name.is_(False),
-                    FaceProfile.centroid.is_not(None),
-                ).order_by(FaceProfile.id)
-            ).all()
-            current_centroids = {
-                int(profile.id): _normalized_centroid(profile)
-                for profile in profiles
-            }
-            current_centroids = {
-                profile_id: vector for profile_id, vector in current_centroids.items()
-                if vector is not None
-            }
+            # Soft-assigned samples must never pull automatic profiles together
+            # through a centroid that they themselves have already influenced.
+            current_centroids = _profile_core_centroids(db)
 
         candidate_pairs = []
         lower_bound = max(0.18, AUTOMATIC_PROFILE_THRESHOLD - 0.16)
@@ -2179,18 +2408,19 @@ class FaceWorker:
             return self._recompute_and_reevaluate_locked(profile_ids)
 
     def _recompute_and_reevaluate_locked(self, profile_ids: list[int] | None = None) -> int:
-        """Rebuild weighted centroids and pull matching, non-verified singleton faces."""
+        """Reconcile every singleton against every known core person, not only this batch."""
         moved = 0
         with SessionLocal() as db:
-            if profile_ids is None:
-                profiles = db.scalars(select(FaceProfile)).all()
-            else:
-                profiles = db.scalars(select(FaceProfile).where(FaceProfile.id.in_(profile_ids))).all()
-            centroids = {}
-            for profile in profiles:
-                centroid = recompute_profile_centroid(db, profile)
-                if centroid is not None:
-                    centroids[profile.id] = (profile, centroid)
+            # profile_ids describes which profiles caused the reconciliation to run;
+            # it must NOT restrict the candidate pool. A face from today's batch
+            # can belong to a person whose last appearance was processed months ago.
+            profiles = db.scalars(select(FaceProfile)).all()
+            profiles_by_id = {int(profile.id): profile for profile in profiles}
+            core_centroids = _profile_core_centroids(db)
+            centroids = _reevaluation_centroid_candidates(
+                profiles_by_id,
+                core_centroids,
+            )
             if not centroids:
                 db.commit()
                 return 0
@@ -2203,32 +2433,49 @@ class FaceWorker:
                     FaceRegion.is_verified.is_(False),
                 ).order_by(FaceRegion.id)
             ).all()
+            touched_profile_ids = set()
             for region in singles:
                 vector = feature_from_blob(region.feature)
                 if vector is None:
                     continue
-                scored = []
-                for profile_id, (profile, centroid) in centroids.items():
-                    if region.profile_id == profile_id:
-                        continue
-                    score = float(np.dot(vector, centroid))
-                    threshold = MANUAL_PROFILE_THRESHOLD if profile.manual_name else AUTOMATIC_PROFILE_THRESHOLD
-                    scored.append((score, threshold, profile_id))
-                scored.sort(reverse=True)
-                if not scored:
+                candidate_centroids = {
+                    profile_id: centroid
+                    for profile_id, (_profile, centroid) in centroids.items()
+                    if profile_id != int(region.profile_id or 0)
+                }
+                threshold = (
+                    CORE_CLUSTER_COSINE_THRESHOLD
+                    if _is_core_face(region)
+                    else SOFT_ASSIGNMENT_COSINE_THRESHOLD
+                )
+                match = _best_centroid_match(
+                    vector,
+                    candidate_centroids,
+                    threshold,
+                    SOFT_ASSIGNMENT_MIN_MARGIN,
+                )
+                if match is None:
                     continue
-                best_score, threshold, best_id = scored[0]
-                margin = best_score - (scored[1][0] if len(scored) > 1 else -1.0)
-                if best_score >= threshold and margin >= 0.02:
-                    region.profile_id = best_id
-                    region.is_single = False
-                    moved += 1
-            for profile_id in set(centroids) | {region.profile_id for region in singles if region.profile_id}:
+                best_id, best_score = match
+                old_id = int(region.profile_id or 0)
+                region.profile_id = best_id
+                region.is_single = False
+                region.is_single_passerby = False
+                touched_profile_ids.add(best_id)
+                if old_id:
+                    touched_profile_ids.add(old_id)
+                moved += 1
+                logger.info(
+                    "Stage 8 global singleton reconciliation: region=%s profile=%s "
+                    "cosine=%.4f candidate_profiles=%s",
+                    region.id, best_id, best_score, len(candidate_centroids),
+                )
+
+            for profile_id in sorted(touched_profile_ids):
                 profile = db.get(FaceProfile, profile_id)
                 if profile:
                     recompute_profile_centroid(db, profile)
             db.commit()
         return moved
-
 
 face_worker = FaceWorker()
