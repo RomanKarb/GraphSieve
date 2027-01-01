@@ -819,7 +819,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
          <span>Ошибки: <b>{stage.errors}</b></span>
          {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
          {Number(stage.unverified)>0&&<span>Не проверено (старые задачи): <b>{stage.unverified}</b></span>}
-         <span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>
+         {stage.state==='waiting_previous_stage'?<span>ETA: <b>После предыдущего этапа</b></span>:<span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>}
         </div>
         {!!stage.error_samples?.length&&<div style={{marginTop:9,padding:9,borderRadius:8,background:'rgba(239,68,68,.08)',fontSize:11,color:'var(--muted, #94a3b8)'}}>
          {stage.error_samples.map((item:any,index:number)=><div key={index}><b>{item.file}:</b> {item.message}</div>)}
