@@ -2070,13 +2070,18 @@ def _recalculate_media_dimensions_sync():
                     height = int(metadata.get("height") or 0)
                     if width <= 0 or height <= 0:
                         raise ValueError("Не удалось определить визуальные размеры медиа.")
-                    if media.width != width or media.height != height:
+                    dimensions_changed = media.width != width or media.height != height
+                    if dimensions_changed:
                         media.width = width
                         media.height = height
-                        _media_dimensions_state["updated"] += 1
                     # Keep the same canonical metadata contract as a fresh stage-1
                     # scan, including encoded dimensions and the source rotation tag.
-                    media.source_metadata = json.dumps(metadata, ensure_ascii=False, default=str)
+                    refreshed_metadata = json.dumps(metadata, ensure_ascii=False, default=str)
+                    metadata_changed = media.source_metadata != refreshed_metadata
+                    if metadata_changed:
+                        media.source_metadata = refreshed_metadata
+                    if dimensions_changed or metadata_changed:
+                        _media_dimensions_state["updated"] += 1
                     try:
                         if media.media_type == "video":
                             media.thumbnail = create_video_thumbnail(source, media.id, frame_time=0.2)
