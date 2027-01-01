@@ -5508,7 +5508,8 @@ def _processing_stage_summary_impl(
     stage8_complete = bool(
         face_disabled
         or (
-            face_remaining == 0
+            not stage8_waiting
+            and face_remaining == 0
             and face_processing == 0
             and face_errors == 0
             and face_pending == 0
