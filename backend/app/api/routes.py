@@ -2833,7 +2833,7 @@ def hash_jobs(
         media=db.get(MediaFile,job.file_id)
         if not media:
             continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden':
             continue
         items.append({
@@ -2860,7 +2860,7 @@ def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),reques
     for item in rows:
         media=db.get(MediaFile,item.file_id)
         if not media: continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden': continue
         output.append({'id':item.id,'file_id':item.file_id,
                        'file':'Контент 18+' if state=='locked' else media.name,
@@ -3481,7 +3481,7 @@ def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admi
         raise HTTPException(404,'Файл не найден')
     if media.media_type!='image':
         raise HTTPException(415,'Повторное OCR поддерживается только для изображений.')
-    if media_adult_state(db,media,actor,_current_session(request))!='safe':
+    if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
         raise HTTPException(404,'OCR недоступен или заблокирован.')
     source=Path(media.path)
     if not source.is_file():
@@ -3632,7 +3632,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
 def media_content(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     f=db.get(MediaFile,file_id)
     if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
-    if media_adult_state(db,f,actor,_current_session(request))!='safe':
+    if media_adult_state(db,f,actor,_current_session(request),surface="hidden" if f.is_hidden else "normal")!='safe':
         raise HTTPException(404,'Файл недоступен или заблокирован.')
     path=Path(f.path)
     if not path.is_file(): raise HTTPException(410,'Исходный файл недоступен. Возможно, диск отключён или файл перемещён.')
@@ -4052,7 +4052,7 @@ def jobs(
         media=db.get(MediaFile,job.file_id)
         if not media:
             continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden':
             continue
         output.append({
@@ -11310,7 +11310,7 @@ def hash_jobs(
         media=db.get(MediaFile,job.file_id)
         if not media:
             continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden':
             continue
         items.append({
@@ -11337,7 +11337,7 @@ def hash_errors(offset:int=Query(0,ge=0),limit:int=Query(100,ge=1,le=500),reques
     for item in rows:
         media=db.get(MediaFile,item.file_id)
         if not media: continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden': continue
         output.append({'id':item.id,'file_id':item.file_id,
                        'file':'Контент 18+' if state=='locked' else media.name,
@@ -11938,7 +11938,7 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
-    state=media_adult_state(db,media,actor,_current_session(request))
+    state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
     if state!='safe':
         raise HTTPException(404,'OCR недоступен или заблокирован.')
     blocks=db.scalars(
@@ -11958,7 +11958,7 @@ def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admi
         raise HTTPException(404,'Файл не найден')
     if media.media_type!='image':
         raise HTTPException(415,'Повторное OCR поддерживается только для изображений.')
-    if media_adult_state(db,media,actor,_current_session(request))!='safe':
+    if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
         raise HTTPException(404,'OCR недоступен или заблокирован.')
     source=Path(media.path)
     if not source.is_file():
@@ -12013,7 +12013,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
-    if media_adult_state(db,media,actor,_current_session(request))!='safe':
+    if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
         raise HTTPException(404,'Предпросмотр недоступен или заблокирован.')
     source=Path(media.path)
     if not source.is_file():
@@ -12109,7 +12109,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
 def media_content(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     f=db.get(MediaFile,file_id)
     if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
-    if media_adult_state(db,f,actor,_current_session(request))!='safe':
+    if media_adult_state(db,f,actor,_current_session(request),surface="hidden" if f.is_hidden else "normal")!='safe':
         raise HTTPException(404,'Файл недоступен или заблокирован.')
     path=Path(f.path)
     if not path.is_file(): raise HTTPException(410,'Исходный файл недоступен. Возможно, диск отключён или файл перемещён.')
@@ -12529,7 +12529,7 @@ def jobs(
         media=db.get(MediaFile,job.file_id)
         if not media:
             continue
-        state=media_adult_state(db,media,actor,_current_session(request))
+        state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
         if state=='forbidden':
             continue
         output.append({
