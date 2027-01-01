@@ -38,13 +38,13 @@ ANALYSIS_RUNTIME_KEYS = {
 }
 
 _STAGE_CONFIG_KEYS = {
-    "metadata": {"enable_reverse_geocoding"},
+    "metadata": {"enable_reverse_geocoding", "enable_perceptual_hash"},
     "preprocessing": {"vision_image_size", "video_frame_interval", "video_max_frames", "enable_scene_detection", "scene_detection_threshold", "scene_min_seconds"},
     "transcription": {"whisper_model", "compute_device_mode", "resource_cpu_limit", "resource_memory_limit", "resource_gpu_free_mb"},
     "ocr": {"enable_ocr", "ocr_profile", "compute_device_mode"},
-    "visual_analysis": {"vision_model", "vision_image_size", "vision_thinking", "ollama_keep_alive", "enable_ollama_nsfw_review", "nsfw_ollama_full_check", "nsfw_score_threshold", "auto_classify_adult", "adult_classification_threshold"},
+    "visual_analysis": {"vision_model", "vision_image_size", "vision_thinking", "ollama_keep_alive", "enable_ollama_nsfw_review", "nsfw_ollama_full_check", "nsfw_score_threshold", "auto_classify_adult", "adult_classification_threshold", "enable_nudenet", "nudenet_threshold"},
     "summarization": {"text_model", "chat_model", "vision_thinking", "ollama_keep_alive"},
-    "grouping": {"auto_create_groups", "auto_fill_groups", "auto_grouping", "grouping_thinking", "text_model", "chat_model"},
+    "grouping": {"auto_create_groups", "auto_fill_groups", "auto_grouping", "grouping_thinking", "text_model", "chat_model", "low_resource_mode", "block_analysis_on_stage_errors"},
     "embedding": {"embedding_model", "enable_siglip", "siglip_model", "siglip_device", "compute_device_mode"},
     "graph": {"auto_create_groups", "auto_fill_groups", "auto_grouping"},
     "stage_8_wait": {"enable_face_detection"},
