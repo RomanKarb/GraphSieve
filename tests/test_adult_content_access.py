@@ -43,8 +43,10 @@ class AdultContentAccessTests(TestCase):
             "adult_unlock_mode": self.settings.adult_unlock_mode,
             "adult_shield_enabled": self.settings.adult_shield_enabled,
             "adult_password_required": self.settings.adult_password_required,
+            "adult_classification_threshold": self.settings.adult_classification_threshold,
         }
         self.settings.adult_visibility_mode = "show"
+        self.settings.adult_classification_threshold = 0.86
         self.settings.adult_unlock_mode = "session"
         self.settings.adult_shield_enabled = False
         self.settings.adult_password_required = False
@@ -70,6 +72,34 @@ class AdultContentAccessTests(TestCase):
 
     def test_show_mode_keeps_adult_media_visible_when_shield_is_disabled(self):
         state = self.media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
+        self.assertEqual(state, "safe")
+
+    def test_low_confidence_ai_suspect_does_not_lock_ordinary_media(self):
+        self.settings.adult_shield_enabled = True
+        media = _media(
+            is_adult=True, adult_classification="suspected",
+            adult_source="ai_suspected", adult_confidence=0.22,
+        )
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        self.assertEqual(state, "safe")
+        self.assertFalse(media._adult_guard)
+
+    def test_high_confidence_ai_suspect_remains_protected(self):
+        self.settings.adult_shield_enabled = True
+        media = _media(
+            is_adult=True, adult_classification="suspected",
+            adult_source="ai_suspected", adult_confidence=0.94,
+        )
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        self.assertEqual(state, "locked")
+
+    def test_xxx_inside_an_unrelated_filename_is_not_an_adult_marker(self):
+        media = _media(
+            is_adult=False, adult_classification="unknown",
+            adult_source="none", adult_confidence=0.0,
+            path="C:/library/xxxtra-holiday/photo.jpg",
+        )
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
         self.assertEqual(state, "safe")
 
     def test_locked_placeholder_keeps_chronological_date_without_leaking_identity(self):
