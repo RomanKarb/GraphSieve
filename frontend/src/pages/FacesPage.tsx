@@ -19,6 +19,21 @@ type Profile = {
   thumbnail_url?: string | null;
 };
 
+type PoorQualityFace = {
+  id: number;
+  file_id: number;
+  name: string;
+  media_type: 'image' | 'video';
+  taken_at?: string | null;
+  frame_time?: number | null;
+  width: number;
+  height: number;
+  score: number;
+  sharpness: number;
+  thumbnail_url: string;
+  reason: string;
+};
+
 type FaceRegion = {
   id: number;
   file_id: number;
@@ -84,6 +99,7 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
 
   const profiles: Profile[] = data.profiles || [];
   const singles: Profile[] = data.singles || [];
+  const poorQuality: PoorQualityFace[] = data.poor_quality || [];
   const allProfiles = useMemo(() => [...profiles, ...singles], [profiles, singles]);
   const filteredProfiles = useMemo(() => allProfiles.filter((profile) => profile.name.toLocaleLowerCase('ru').includes(profileSearch.trim().toLocaleLowerCase('ru'))), [allProfiles, profileSearch]);
   const worker = data.worker || {};
@@ -477,6 +493,28 @@ export function FacesPage({ notify, askConfirm, askInput }: Props) {
           <span>После детекции и векторизации здесь появятся профили, объединённые по сходству лиц.</span>
         </div>
       )}
+
+      <details className="faces-singles faces-poor-quality">
+        <summary>
+          <span><AlertCircle size={17} /> Плохого качества — не участвуют в распознавании</span>
+          <b>{Number(data.total_poor_quality || poorQuality.length)}</b>
+          <ChevronDown size={16} />
+        </summary>
+        <p>Слишком маленькие, сильно размытые или ненадёжно обнаруженные кропы. Они сохранены отдельно для проверки, не создают карточки людей и не могут испортить центроиды. Дата съёмки не ограничивает поиск: снимки одного человека за 2016 и 2026 годы сравниваются по лицевым признакам.</p>
+        {poorQuality.length
+          ? <div className="faces-profile-grid">{poorQuality.map((face) => (
+            <button className="face-profile-card" key={face.id} onClick={() => window.dispatchEvent(new CustomEvent('rosh:open-media', { detail: { id: face.file_id, seek_to: face.frame_time } }))}>
+              <div className="face-profile-avatar">{face.thumbnail_url ? <img src={face.thumbnail_url} alt="" loading="lazy" /> : <UserRound size={30} />}</div>
+              <div className="face-profile-info">
+                <b title={face.name}>{face.name || 'Медиафайл'}</b>
+                <span>{face.width}×{face.height} px · score {Number(face.score || 0).toFixed(2)}</span>
+                <small>{dateLabel(face.taken_at)} · резкость {Number(face.sharpness || 0).toFixed(1)}</small>
+              </div>
+              <ChevronRight className="face-profile-arrow" size={17} />
+            </button>
+          ))}</div>
+          : <div className="faces-single-empty">Кропов с недостаточным качеством нет.</div>}
+      </details>
 
       <details className="faces-singles">
         <summary>
