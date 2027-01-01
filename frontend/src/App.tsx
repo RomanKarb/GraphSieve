@@ -81,9 +81,18 @@ function AppShell(){
       try{
         const current=await api.adultStatus();
         if(!current.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
-        const secret=current.pin_set?await askInput('PIN-код 18+:'):current.password_set?await askInput('Пароль хранилища 18+:'):await askInput('Пароль аккаунта владельца:');
-        if(secret===null)return;
-        await api.unlockAdultMedia(id,secret);
+        let secret='';
+        if(current.unlock_mode==='per_media'){
+          secret=current.pin_set?await askInput('PIN-код 18+:'):current.password_set?await askInput('Пароль хранилища 18+:'):await askInput('Пароль аккаунта владельца:');
+          if(secret===null)return;
+          await api.unlockAdultMedia(id,secret);
+        }else{
+          if(current.pin_set)secret=await askInput('PIN-код 18+:')||'';
+          else if(current.password_required)secret=await askInput('Пароль хранилища 18+:')||'';
+          if((current.pin_set||current.password_required)&&!secret)return;
+          await api.unlockAdult(secret);
+          setAdultAccess(await api.adultStatus());
+        }
         const media=await api.mediaDetail(id);
         window.dispatchEvent(new CustomEvent('rosh:adult-media-unlocked',{detail:{id,media}}));
       }catch(error:any){notify(error.message||'Не удалось разблокировать медиа')}
@@ -1192,7 +1201,7 @@ function Groups({notify,currentUser}:any){
   const unlockAndShow=async(g:any)=>{
     try{
       const status=await api.adultStatus();
-      if(g.adult_locked||status.shield_enabled||status.password_required){
+      if(g.adult_locked||(status.unlock_mode!=='per_media'&&(status.shield_enabled||status.password_required))){
         if(!status.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
         if(!status.unlocked&&(status.shield_enabled||status.password_required)){
           const pass=status.password_required?await askInput('Пароль хранилища 18+:'):'';
