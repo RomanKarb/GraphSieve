@@ -11,11 +11,11 @@
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
-> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.77**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
+> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.78**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
 ### Что нового в последнем обновлении
 <!-- RELEASE_NOTES:START -->
-Restore the native transcript scrollbar and stabilize drum browsing while keeping the focus frame fixed at the center.
+Show the transcript focus frame only while a phrase is active, then show a three-second end countdown above center.
 <!-- RELEASE_NOTES:END -->
 
 
