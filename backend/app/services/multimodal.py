@@ -129,8 +129,8 @@ def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
         if start is None:
             continue
         text_end = starts[index + 1].start() if index + 1 < len(starts) else len(source)
-            chunk = source[match.end():text_end].splitlines()
-            spoken = chunk[0].strip() if chunk else ""
+        chunk = source[match.end():text_end].splitlines()
+        spoken = chunk[0].strip() if chunk else ""
         if not spoken:
             continue
         next_start = _transcript_timecode_seconds(starts[index + 1].group(1)) if index + 1 < len(starts) else start
