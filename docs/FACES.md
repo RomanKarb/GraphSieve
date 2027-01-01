@@ -20,6 +20,12 @@ The transform is applied with `cv2.warpAffine`. If a five-point affine transform
 
 Video detection reuses the bounded scene/key-frame extractor and stores frame timestamps in seconds. A distinct observation is identified by `(media_id, frame_time_ms)`; a still image uses a null timestamp. Existing `ignored_faces` boxes continue to be filtered by media, timestamp (±250 ms) and IoU > 0.5. YuNet failures remain isolated file errors.
 
+## Stage 4 — independent Ollama Vision face audit
+
+The local Vision model may return `vision_face_present`, `vision_face_count` and `vision_face_confidence` alongside the ordinary media description. These values are normalized and stored under `source_metadata.vision_face_audit`; the normal media API exposes that audit object as `vision_face_audit`. For still images, the audit records YuNet's persisted detector count and the difference between the two estimates. A mismatch sets `review_recommended=true` only when Vision confidence is at least 0.65.
+
+This is an advisory cross-check, not ground truth. Ollama never overwrites `MediaFile.face_count`, does not create embeddings, and does not directly delete or merge regions. An omitted audit is stored as unavailable rather than incorrectly interpreted as zero faces. Video frame counts are not compared to the number of unique detections because one person can appear in many sampled frames.
+
 ## Stage 8 — HF AdaFace IR-101 WebFace12M
 
 The embedding model is **AdaFace IR-101 trained on WebFace12M**, with 512D output. GraphSieve uses the author's Hugging Face backbone file, not the 1.53 GB training `.ckpt`:
@@ -78,7 +84,9 @@ The worker globally re-clusters every valid vector for the current model version
 
 Renaming a profile sets `manual_name=true`; confirming a face sets `is_verified=true`. These profiles/regions are immutable clustering anchors: a global rebuild does not move or rename them. New observations can join an anchor only above the conservative similarity threshold with a clear best-match margin. Persisted identity centroids are the L2-normalized arithmetic mean of core-quality embeddings (plus explicitly user-verified anchors); soft-assigned observations never reshape the identity reference. Moving or merging faces remains an explicit user action.
 
-For ambiguous candidates, the existing local Ollama/VLM review runs after vectorization and clustering when a local Vision model is configured. It reviews selected high-quality crops and borderline profile pairs; a VLM timeout/error never destroys the deterministic embedding result. User-confirmed profiles are excluded from automatic VLM merge actions.
+For ambiguous candidates, the local Ollama/VLM review runs after vectorization and clustering when a local Vision model is configured. The face-validity pass reviews every new unverified detection in batches of up to eight, including soft-only/singleton profiles without a core centroid. It receives the unwarped context crop first so it can distinguish a real face from a body fragment that may look misleading after alignment. Only a confident negative result (confidence >= 0.85) is quarantined; missing, malformed or timed-out VLM responses leave the deterministic detection unchanged.
+
+The pair-arbitration pass also shortlists usable soft-only singleton profiles with temporary AdaFace probe vectors. These vectors never modify a saved identity centroid and never trigger a merge by cosine similarity alone. The local VLM must confirm that every compared crop is a real human face and that both profiles depict the same person with confidence >= 0.88 when a soft probe is involved. Core-only comparisons retain their existing threshold. User-confirmed profiles remain excluded from automatic VLM merge actions.
 
 ## «Одиночные лица (прохожие)»
 
