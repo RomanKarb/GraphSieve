@@ -854,5 +854,35 @@ class OllamaNetworkMessageTests(unittest.TestCase):
         self.assertEqual(message, "Не удалось подключиться к серверу Ollama.")
 
 
+class OllamaVisionFaceAuditTests(unittest.TestCase):
+    def test_normalizes_independent_face_count_and_confidence(self):
+        result = normalize_llm_payload({
+            "description": "На фотографии видны люди.",
+            "vision_face_present": True,
+            "vision_face_count": 3,
+            "vision_face_confidence": 0.91,
+        })
+        self.assertEqual(result["vision_face_audit"], {
+            "available": True,
+            "face_present": True,
+            "face_count": 3,
+            "confidence": 0.91,
+        })
+
+    def test_missing_face_audit_is_not_mistaken_for_zero_faces(self):
+        result = normalize_llm_payload({"description": "Обычное изображение."})
+        self.assertIsNone(result["vision_face_audit"])
+
+    def test_face_count_and_confidence_are_clamped(self):
+        result = normalize_llm_payload({
+            "description": "Изображение.",
+            "vision_face_present": True,
+            "vision_face_count": 999,
+            "vision_face_confidence": 1.7,
+        })
+        self.assertEqual(result["vision_face_audit"]["face_count"], 50)
+        self.assertEqual(result["vision_face_audit"]["confidence"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
