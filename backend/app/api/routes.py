@@ -2006,17 +2006,18 @@ _media_dimensions_state = {
 
 
 def _recalculate_media_dimensions_sync():
-    from app.services.metadata import extract_image_metadata
-    from app.services.media_preview import create_media_thumbnail
+    from app.services.metadata import extract_image_metadata, extract_video_metadata
+    from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
 
     _media_dimensions_state.update({
         "running": True, "processed": 0, "total": 0, "updated": 0,
         "thumbnails": 0, "skipped": 0, "errors": 0, "last_error": "",
     })
+    supported_types = ("image", "video")
     with SessionLocal() as db:
         _media_dimensions_state["total"] = db.scalar(
             select(func.count(MediaFile.id)).where(
-                MediaFile.media_type == "image",
+                MediaFile.media_type.in_(supported_types),
                 MediaFile.is_missing.is_(False),
             )
         ) or 0
@@ -2028,7 +2029,7 @@ def _recalculate_media_dimensions_sync():
             batch = db.scalars(
                 select(MediaFile)
                 .where(
-                    MediaFile.media_type == "image",
+                    MediaFile.media_type.in_(supported_types),
                     MediaFile.is_missing.is_(False),
                     MediaFile.id > last_id,
                 )
@@ -2046,16 +2047,24 @@ def _recalculate_media_dimensions_sync():
                     _media_dimensions_state["processed"] += 1
                     continue
                 try:
-                    metadata = extract_image_metadata(str(source))
+                    metadata = (
+                        extract_video_metadata(str(source))
+                        if media.media_type == "video"
+                        else extract_image_metadata(str(source))
+                    )
                     width = int(metadata.get("width") or 0)
                     height = int(metadata.get("height") or 0)
                     if width <= 0 or height <= 0:
-                        raise ValueError("Не удалось определить визуальные размеры изображения.")
-                    media.width = width
-                    media.height = height
-                    _media_dimensions_state["updated"] += 1
+                        raise ValueError("Не удалось определить визуальные размеры медиа.")
+                    if media.width != width or media.height != height:
+                        media.width = width
+                        media.height = height
+                        _media_dimensions_state["updated"] += 1
                     try:
-                        media.thumbnail = create_media_thumbnail(source, media.id, max_side=640, quality=82)
+                        if media.media_type == "video":
+                            media.thumbnail = create_video_thumbnail(source, media.id, frame_time=0.2)
+                        else:
+                            media.thumbnail = create_media_thumbnail(source, media.id, max_side=640, quality=82)
                         _media_dimensions_state["thumbnails"] += 1
                     except Exception as thumbnail_error:
                         _media_dimensions_state["errors"] += 1
@@ -2069,7 +2078,6 @@ def _recalculate_media_dimensions_sync():
                     _media_dimensions_state["processed"] += 1
 
             db.commit()
-
 
 async def _run_media_dimensions_repair():
     try:

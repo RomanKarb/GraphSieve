@@ -191,7 +191,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           {metadata.length > 0 && <div className="gs-audio-metadata">{metadata.map((item) => <span key={item}>{item}</span>)}</div>}
         </div>
         {mediaSource.url ? (
-          <MediaPlayer className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
+          <MediaPlayer key={mediaSource.attempt} className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
             <MediaProvider />
             <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
             <AudioTimeline />

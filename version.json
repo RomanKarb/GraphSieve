@@ -1,9 +1,9 @@
 {
-  "version": "0.17.66",
+  "version": "0.17.67",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T10:00:00Z",
-  "release_notes": "Fix authenticated audio/video playback, add a full-width audio timeline, improve synchronized transcript presentation, and make media players fit the gallery viewer without stretching video.",
+  "published_at": "2027-01-01T10:30:00Z",
+  "release_notes": "Fix native range-streamed audio/video playback, center portrait video frames, and correctly detect/repair rotated video dimensions in the gallery.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

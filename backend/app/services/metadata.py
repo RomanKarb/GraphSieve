@@ -177,7 +177,7 @@ def extract_video_metadata(path: str):
                 '-v', 'error',
                 '-show_entries',
                 'format=duration,bit_rate:format_tags:'
-                'stream=codec_type,codec_name,width,height,duration:stream_tags',
+                'stream=codec_type,codec_name,width,height,duration:stream_tags:stream_side_data=rotation',
                 '-of', 'json', path,
             ],
             capture_output=True, text=True, timeout=30,
@@ -210,12 +210,28 @@ def extract_video_metadata(path: str):
             except (TypeError, ValueError, OverflowError):
                 result['duration'] = 0.0
             for s in streams:
-                if not isinstance(s, dict):
+                if not isinstance(s, dict) or s.get('codec_type') != 'video':
                     continue
                 try:
-                    if s.get('width') and s.get('height'):
-                        result['width'], result['height'] = int(s['width']), int(s['height'])
-                        break
+                    width, height = int(s.get('width') or 0), int(s.get('height') or 0)
+                    if width <= 0 or height <= 0:
+                        continue
+                    rotation = 0.0
+                    # Phone videos often store landscape-coded frames with a
+                    # display-matrix rotation. Use displayed, not coded, geometry.
+                    for side_data in s.get('side_data_list') or []:
+                        if isinstance(side_data, dict) and side_data.get('rotation') is not None:
+                            rotation = float(side_data.get('rotation') or 0)
+                            break
+                    if not rotation:
+                        stream_tags = s.get('tags') or {}
+                        rotation = float(stream_tags.get('rotate') or 0)
+                    normalized_rotation = int(round(rotation / 90.0)) * 90 % 360
+                    if normalized_rotation in (90, 270):
+                        width, height = height, width
+                    result['width'], result['height'] = width, height
+                    result['rotation'] = normalized_rotation
+                    break
                 except (TypeError, ValueError, OverflowError):
                     continue
             tags = fmt.get('tags') or {}
