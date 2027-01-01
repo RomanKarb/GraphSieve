@@ -802,12 +802,16 @@ export function Processing({status,notify,askConfirm,Empty}:any){
        <button key={stage.index} type="button" onClick={()=>setSelectedStage(Number(stage.index))}
         style={{textAlign:'left',padding:13,borderRadius:12,border:selectedStage===Number(stage.index)?'1px solid var(--accent, #e87932)':'1px solid var(--line, rgba(148,163,184,.18))',background:selectedStage===Number(stage.index)?'rgba(232,121,50,.09)':'rgba(15,23,42,.35)',color:'inherit',cursor:'pointer'}}>
         <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
-         <b>{stage.index}. {stage.label}</b>
-         <span className="badge">{stage.progress}%</span>
+         <span style={{display:'flex',alignItems:'center',gap:8,minWidth:0}}>
+          <b>{stage.index}. {stage.label}</b>
+          {stage.state_label&&stage.state==='waiting_previous_stage'&&<small className="muted">{stage.state_label}</small>}
+         </span>
+         <span className="badge">{stage.state==='waiting_previous_stage'?'Ожидание':String(stage.progress)+'%'}</span>
         </div>
         <div className="progress-track" style={{marginTop:9}}><i style={{width:`${stage.progress}%`}}/></div>
         <div style={{display:'flex',flexWrap:'wrap',gap:12,marginTop:8,fontSize:12,color:'var(--muted, #94a3b8)'}}>
-         <span>Обработано подтверждённо: <b>{stage.processed}</b></span>
+         {stage.state!=='waiting_previous_stage'&&<span>Обработано подтверждённо: <b>{stage.processed}</b></span>}
+         {stage.state==='waiting_previous_stage'&&<span>Запуск после этапа <b>{stage.waiting_for_stage??(Number(stage.index)-1)}</b></span>}
          {Number(stage.inferred)>0&&<span>По текущему/старому статусу: <b>{stage.inferred}</b></span>}
          <span>Осталось: <b>{stage.remaining}</b></span>
          <span>В очереди: <b>{stage.queued}</b></span>
