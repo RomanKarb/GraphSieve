@@ -5681,6 +5681,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
+        stage_reached = index == 1
         for media, job in rows:
             status = "pending"
             inferred = False
@@ -5688,15 +5689,20 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 stage_key = str(job.stage or "")
                 resume_text = stage_key.split(":", 1)[1] if stage_key.startswith("resume:") else ""
                 resume_index = int(resume_text) if resume_text.isdigit() else 0
-                if resume_index and index < resume_index:
-                    status = "unverified"
-                    inferred = True
+                if resume_index:
+                    if index <= resume_index:
+                        stage_reached = True
+                    if index < resume_index:
+                        status = "unverified"
+                        inferred = True
             elif job is not None and job.status == "processing":
                 active_index = (
                     _STAGE_INDEX_BY_KEY.get(str(job.stage or ""))
                     or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
                 )
                 if active_index:
+                    if active_index >= index:
+                        stage_reached = True
                     if index < active_index:
                         status = "unverified"
                         inferred = True
@@ -5705,6 +5711,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 else:
                     status = "unverified"
             elif job is not None and job.status == "completed":
+                stage_reached = True
                 status = "unverified"
                 inferred = True
             elif job is not None and job.status in {"error", "failed"}:
@@ -5713,6 +5720,9 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             if inferred:
                 inferred_completed += 1
 
+        if not stage_reached:
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": total, "failed": 0, "unverified": 0}
+            inferred_completed = 0
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
         remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(
@@ -5722,6 +5732,9 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             "index": index,
             "key": f"stage_{index}",
             "label": label,
+            "state": "active" if stage_reached else "waiting_previous_stage",
+            "state_label": "Выполняется" if counts["processing"] else ("Доступен" if stage_reached else "Ожидает предыдущий этап"),
+            "waiting_for_stage": None if stage_reached else max(1, index - 1),
             "total": total,
             "completed": counts["completed"],
             "skipped": counts["skipped"],
