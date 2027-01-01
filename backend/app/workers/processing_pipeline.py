@@ -245,10 +245,14 @@ class ProcessingPipelineMixin:
             if same_file and previous.get("file_started_at")
             else time.time()
         )
+        # The live clock belongs to this worker attempt. Never seed it from a
+        # durable SQLite timestamp: old rows may have been written by versions
+        # that mixed local-naive and UTC-naive datetimes (e.g. an exact +8h drift).
+        # Keep the existing clock only while this same file remains in this stage.
         stage_started_at = (
             previous.get("stage_started_at")
             if same_file and int(previous.get("stage_index") or 0) == stage_index and previous.get("stage_started_at")
-            else (stage_record.started_at.replace(tzinfo=timezone.utc).timestamp() if stage_record and stage_record.started_at else time.time())
+            else time.time()
         )
         db.commit()
         self.current = {
