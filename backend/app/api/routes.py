@@ -600,7 +600,7 @@ def media_dict(f, adult_state: str = "safe"):
         "audio_bitrate":int(getattr(f,"audio_bitrate",0) or 0),
         "audio_has_vocals":bool(getattr(f,"audio_has_vocals",False)),
         "audio_features":json.loads(getattr(f,"audio_features","{}") or "{}"),
-        "face_count":f.face_count,"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
+        "face_count":f.face_count,"vision_face_audit":stored_metadata.get("vision_face_audit"),"duplicate_of":f.duplicate_of,"sha256":f.sha256,"error":f.error,"content_url":f'/api/media/{f.id}/content',
         "thumbnail_url":f'/api/media/{f.id}/preview' if f.media_type in ('image','audio') else f'/api/thumbs/{Path(f.thumbnail).name}' if f.thumbnail else f'/api/media/{f.id}/preview',"timeline_at":timeline_date.isoformat() if timeline_date else None,"timeline_date_source":timeline_source,"fast_hash":f.fast_hash,"perceptual_hash":f.perceptual_hash,"visual_embedding_status":f.visual_embedding_status,"is_hidden":bool(f.is_hidden),"is_favorite":bool(f.is_favorite),
         "is_adult":bool(getattr(f, '_adult_guard', f.is_adult)),"adult_classification":f.adult_classification,"adult_confidence":f.adult_confidence,
         "adult_reason":f.adult_reason,"adult_source":f.adult_source,"adult_locked":False,"is_missing":bool(f.is_missing)}
