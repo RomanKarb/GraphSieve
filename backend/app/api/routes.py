@@ -5042,7 +5042,7 @@ def _processing_stage_summary_impl(
                 else:
                     if vector_samples and active_face_stage_elapsed >= vector_seconds:
                         eta_face_overrun = True
-                    eta_face_missing += 1
+                        eta_face_missing += 1
                     seconds = 0.0
             else:
                 # During YuNet, subtract elapsed time only from its own measured
@@ -5055,7 +5055,6 @@ def _processing_stage_summary_impl(
                         active_estimate = vector_seconds
                         seconds = vector_seconds
                     else:
-                        eta_face_missing += 1
                         seconds = 0.0
                 elif vector_samples:
                     active_estimate = (detection_seconds - active_face_stage_elapsed) + vector_seconds
@@ -5063,7 +5062,6 @@ def _processing_stage_summary_impl(
                 else:
                     active_estimate = None
                     seconds = detection_seconds - active_face_stage_elapsed
-                    eta_face_missing += 1
             active_face_file_eta_seconds = round(active_estimate, 1) if active_estimate is not None else None
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(detection.get("sample_count") or 0) + vector_samples
@@ -5327,10 +5325,13 @@ def _processing_stage_summary_impl(
                 current_file_fallback_stages += 1
             if active_face_stage_elapsed >= estimated_face_seconds:
                 current_file_overrun = True
-            if active_face_stage_elapsed >= estimated_face_seconds:
-                current_file_overrun = True
-            current_file_eta_seconds = round(max(0.0, estimated_face_seconds - active_face_stage_elapsed), 1)
-            current_file_eta_complete = True
+                # The historical mean has been exceeded; zero is not a valid
+                # completion estimate while the face worker is still running.
+                current_file_eta_seconds = None
+                current_file_eta_complete = False
+            else:
+                current_file_eta_seconds = round(estimated_face_seconds - active_face_stage_elapsed, 1)
+                current_file_eta_complete = True
 
     if fallback_eta_count:
         if saved_sample_count and journal_sample_count:
