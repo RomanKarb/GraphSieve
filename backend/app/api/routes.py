@@ -672,6 +672,7 @@ def get_database_performance_settings(actor:User=Depends(require_admin)):
 def update_database_performance_settings(payload:dict, actor:User=Depends(require_admin)):
     try:
         updated = save_database_settings(payload)
+        _publish_settings_updated(updated.keys() if isinstance(updated, dict) else payload.keys(), source="database_performance")
         # Apply a changed cache_size to new SQLite connections immediately.
         from app.db.database import engine
         engine.dispose()
