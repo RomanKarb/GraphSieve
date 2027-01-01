@@ -5537,9 +5537,6 @@ def _processing_stage_summary_impl(
             "eta_coverage_percent": 0,
             "eta_complete": False,
         })
-    else:
-        album_stage_row["state"] = "active"
-        album_stage_row["state_label"] = "Доступен"
     album_stage_row.update({
         "eta_seconds": eta_album_value,
         "eta_sample_count": album_eta_samples,
