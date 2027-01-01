@@ -617,7 +617,8 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     const connect=()=>{
       if(disposed)return;
       const scheme=window.location.protocol==='https:'?'wss:':'ws:';
-      const host=window.location.hostname;
+      const rawHost=window.location.hostname;
+      const host=rawHost.includes(':')&&!rawHost.startsWith('[')?`[${rawHost}]`:rawHost;
       const url=`${scheme}//${host}:${Number(socketConfig.port)}${socketConfig.path||'/ws'}?token=${encodeURIComponent(String(socketConfig.token))}`;
       try{
         socket=new WebSocket(url);
@@ -625,7 +626,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
         socket.onmessage=event=>{
           try{
             const value=JSON.parse(event.data);
-            if(flow.attemptId&&value?.attempt_id!==flow.attemptId)return;
+            if(flow.attemptId&&flow.attemptId!=='pending'&&value?.attempt_id!==flow.attemptId)return;
             setProgress(value);
             onProgress?.(value);
           }catch{}
@@ -657,7 +658,10 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
   useEffect(()=>{
     // The dedicated updater WebSocket is the primary progress source.
     // REST is only a reconnect fallback while that socket is unavailable.
-    if(flow.status!=='installing'||socketConnected)return;
+    // Once the detached bridge credentials are known, never poll the old API:
+    // that API is intentionally stopped during handoff. Reconnect directly to
+    // the bridge until the new supervisor publishes a terminal event.
+    if(flow.status!=='installing'||socketConnected||socketConfig?.port)return;
     let disposed=false;
     let timer:number|undefined;
     const poll=async()=>{
@@ -683,7 +687,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
       disposed=true;
       if(timer!==undefined)window.clearTimeout(timer);
     };
-  },[flow.status,flow.attemptId,socketConnected]);
+  },[flow.status,flow.attemptId,socketConnected,socketConfig?.port]);
 
   useEffect(()=>{
     if(flow.status!=='installing')return;

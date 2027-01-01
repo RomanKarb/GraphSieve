@@ -50,8 +50,15 @@ def _same_secret(candidate: str, expected: str) -> bool:
 
 async def _handle_connection(websocket, service_dir: Path, expected_token: str) -> None:
     try:
-        request_path = websocket.request.path
+        request = getattr(websocket, "request", None)
+        request_path = (
+            request.path if request is not None
+            else getattr(websocket, "path", "")
+        )
+        if not request_path:
+            raise ValueError("WebSocket request path is unavailable")
     except Exception:
+        logger.warning("Rejected updater WebSocket connection without a request path")
         await websocket.close(code=1008, reason="Invalid WebSocket request")
         return
 
@@ -61,6 +68,7 @@ async def _handle_connection(websocket, service_dir: Path, expected_token: str) 
         await websocket.close(code=4401, reason="Unauthorized update progress client")
         return
 
+    logger.info("Updater WebSocket client authenticated")
     last_payload = None
     terminal_seen_at = None
     try:
@@ -83,6 +91,7 @@ async def _handle_connection(websocket, service_dir: Path, expected_token: str) 
                     terminal_seen_at = None
             await asyncio.sleep(0.45)
     except websockets.ConnectionClosed:
+        logger.info("Updater WebSocket client disconnected")
         return
     except asyncio.CancelledError:
         raise
