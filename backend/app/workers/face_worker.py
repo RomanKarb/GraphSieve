@@ -235,6 +235,159 @@ def _best_centroid_match(
         return best_profile_id, best_score
     return None
 
+# Faces below these identity-utility limits are retained for review, but
+# cannot create people or influence any identity centroid. The detector still
+# keeps its low candidate floor so a small-but-informative face can be rescued
+# by a strong match against an established person.
+POOR_FACE_MIN_SIDE = 18
+POOR_FACE_BLUR_SIDE = 48
+POOR_FACE_MIN_SHARPNESS = 8.0
+POOR_FACE_LOW_SCORE = 0.55
+POOR_FACE_LOW_SCORE_SIDE = 32
+
+
+def _is_poor_quality_face(region: FaceRegion) -> bool:
+    """Reject only observations with too little usable identity information."""
+    if bool(region.is_verified):
+        return False
+    min_side = min(int(region.width or 0), int(region.height or 0))
+    score = float(region.score or 0.0)
+    sharpness = float(region.sharpness or 0.0)
+    if min_side < POOR_FACE_MIN_SIDE:
+        return True
+    if min_side < POOR_FACE_BLUR_SIDE and sharpness < POOR_FACE_MIN_SHARPNESS:
+        return True
+    if min_side < POOR_FACE_LOW_SCORE_SIDE and score < POOR_FACE_LOW_SCORE:
+        return True
+    return False
+
+
+def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
+    """Return only high-utility face embeddings; never use dates or weak crops as identity evidence."""
+    if not profiles_by_id:
+        return {}
+    rows = db.scalars(
+        select(FaceRegion).where(
+            FaceRegion.profile_id.in_(list(profiles_by_id)),
+            FaceRegion.status == "clustered",
+            FaceRegion.feature.is_not(None),
+        ).order_by(FaceRegion.id)
+    ).all()
+    grouped: dict[int, list[tuple[tuple[float, int, float], np.ndarray]]] = {}
+    for row in rows:
+        profile_id = int(row.profile_id or 0)
+        profile = profiles_by_id.get(profile_id)
+        if profile is None or profile.manual_name or row.is_verified or not _is_core_face(row):
+            continue
+        vector = feature_from_blob(row.feature)
+        if vector is None:
+            continue
+        quality = (
+            float(row.score or 0.0),
+            min(int(row.width or 0), int(row.height or 0)),
+            float(row.sharpness or 0.0),
+        )
+        grouped.setdefault(profile_id, []).append((quality, vector))
+    # Bound pairwise work for very large profiles while retaining their best
+    # quality exemplars. Sorting is deterministic, independent of file dates.
+    result = {}
+    for profile_id, entries in grouped.items():
+        entries.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2]))
+        result[profile_id] = [vector for _quality, vector in entries[:12]]
+    return result
+
+
+def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -> int:
+    """Apple-Photos-inspired conservative second pass over core-only profile exemplars.
+
+    Uses median cross-cluster cosine linkage and reciprocal nearest-neighbour
+    agreement. This consolidates repeated high-quality singleton identities
+    without ever allowing soft/poor crops or capture dates to drive a merge.
+    """
+    merged = 0
+    while True:
+        vectors_by_profile = _profile_core_vectors(db, profiles_by_id)
+        profile_ids = sorted(vectors_by_profile)
+        if len(profile_ids) < 2:
+            break
+        pair_scores: dict[tuple[int, int], float] = {}
+        best_by_profile: dict[int, list[tuple[float, int]]] = {pid: [] for pid in profile_ids}
+        for left_index, left_id in enumerate(profile_ids):
+            left_vectors = vectors_by_profile[left_id]
+            for right_id in profile_ids[left_index + 1:]:
+                right_vectors = vectors_by_profile[right_id]
+                similarities = [
+                    float(np.dot(left, right))
+                    for left in left_vectors for right in right_vectors
+                ]
+                if not similarities:
+                    continue
+                score = float(np.median(np.asarray(similarities, dtype=np.float32)))
+                # A profile with several exemplars needs broad agreement, not
+                # one accidental high-scoring pair.
+                if len(similarities) >= 4 and float(np.percentile(similarities, 25)) < 0.48:
+                    continue
+                pair_scores[(left_id, right_id)] = score
+                best_by_profile[left_id].append((score, right_id))
+                best_by_profile[right_id].append((score, left_id))
+        if not pair_scores:
+            break
+        ranked = {}
+        for profile_id, candidates in best_by_profile.items():
+            candidates.sort(key=lambda item: (-item[0], item[1]))
+            if not candidates:
+                continue
+            best_score, best_id = candidates[0]
+            second_score = candidates[1][0] if len(candidates) > 1 else -1.0
+            ranked[profile_id] = (best_id, best_score, best_score - second_score)
+        mutual_pairs = []
+        for (left_id, right_id), score in pair_scores.items():
+            left_best = ranked.get(left_id)
+            right_best = ranked.get(right_id)
+            # Single-exemplar identities require a higher bar than robust clusters.
+            left_n = len(vectors_by_profile[left_id])
+            right_n = len(vectors_by_profile[right_id])
+            threshold = 0.60 if left_n == 1 and right_n == 1 else 0.57
+            if (
+                score >= threshold
+                and left_best is not None and left_best[0] == right_id and left_best[2] >= 0.035
+                and right_best is not None and right_best[0] == left_id and right_best[2] >= 0.035
+            ):
+                mutual_pairs.append((score, left_id, right_id))
+        if not mutual_pairs:
+            break
+        mutual_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+        _score, left_id, right_id = mutual_pairs[0]
+        left_profile = profiles_by_id.get(left_id)
+        right_profile = profiles_by_id.get(right_id)
+        if left_profile is None or right_profile is None:
+            break
+        left_count = int(db.scalar(select(func.count(FaceRegion.id)).where(
+            FaceRegion.profile_id == left_id, FaceRegion.status == "clustered"
+        )) or 0)
+        right_count = int(db.scalar(select(func.count(FaceRegion.id)).where(
+            FaceRegion.profile_id == right_id, FaceRegion.status == "clustered"
+        )) or 0)
+        target_id, source_id = (
+            (left_id, right_id) if left_count >= right_count else (right_id, left_id)
+        )
+        target = profiles_by_id[target_id]
+        source = profiles_by_id[source_id]
+        db.query(FaceRegion).filter(
+            FaceRegion.profile_id == source_id,
+            FaceRegion.status == "clustered",
+        ).update({"profile_id": target_id}, synchronize_session=False)
+        recompute_profile_centroid(db, target)
+        db.delete(source)
+        profiles_by_id.pop(source_id, None)
+        merged += 1
+        logger.info(
+            "Stage 8 core-profile HAC merge: %s -> %s (median cosine=%.4f)",
+            source_id, target_id, _score,
+        )
+    return merged
+
+
 def _reevaluation_centroid_candidates(
     profiles_by_id: dict[int, FaceProfile],
     core_centroids: dict[int, np.ndarray],
