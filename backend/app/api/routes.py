@@ -2074,6 +2074,9 @@ def _recalculate_media_dimensions_sync():
                         media.width = width
                         media.height = height
                         _media_dimensions_state["updated"] += 1
+                    # Keep the same canonical metadata contract as a fresh stage-1
+                    # scan, including encoded dimensions and the source rotation tag.
+                    media.source_metadata = json.dumps(metadata, ensure_ascii=False, default=str)
                     try:
                         if media.media_type == "video":
                             media.thumbnail = create_video_thumbnail(source, media.id, frame_time=0.2)
