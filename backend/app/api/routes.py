@@ -7964,6 +7964,56 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
     sort_key=lambda item:(item["name"].casefold(),item["id"])
     people.sort(key=sort_key)
     singles.sort(key=sort_key)
+
+    # Poor-quality detections are retained for transparent review, but are
+    # never represented as a person profile or included in identity clustering.
+    poor_quality = []
+    poor_quality_total = int(db.scalar(
+        select(func.count(FaceRegion.id))
+        .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+        .where(
+            FaceRegion.status == "poor_quality",
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+        )
+    ) or 0)
+    poor_rows = db.execute(
+        select(FaceRegion, MediaFile)
+        .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+        .where(
+            FaceRegion.status == "poor_quality",
+            MediaFile.is_missing.is_(False),
+            MediaFile.is_hidden.is_(False),
+        )
+        .order_by(FaceRegion.id.desc())
+        .limit(500)
+    ).all()
+    for region, media in poor_rows:
+        if media_adult_state(db, media, actor, session_id) != "safe":
+            continue
+        thumbnail_url = None
+        if region.thumbnail_path:
+            try:
+                thumbnail_path = (face_thumb_root / Path(region.thumbnail_path)).resolve()
+                thumbnail_path.relative_to(face_thumb_root)
+                if thumbnail_path.is_file() and thumbnail_path.stat().st_size > 128:
+                    thumbnail_url = f"/api/faces/regions/{region.id}/thumbnail"
+            except (OSError, ValueError):
+                thumbnail_url = None
+        poor_quality.append({
+            "id": int(region.id),
+            "file_id": int(media.id),
+            "name": str(media.name or ""),
+            "media_type": str(media.media_type or "image"),
+            "taken_at": media.taken_at.isoformat() if media.taken_at else None,
+            "frame_time": region.frame_time,
+            "score": float(region.score or 0.0),
+            "width": int(region.width or 0),
+            "height": int(region.height or 0),
+            "sharpness": float(region.sharpness or 0.0),
+            "thumbnail_url": thumbnail_url or f"/api/media/{media.id}/preview",
+            "reason": str(region.error or ""),
+        })
     worker_status = face_worker.status()
     stage8_state = str(worker_status.get("stage8_state") or "pending")
     stage8_messages = {
@@ -7976,8 +8026,10 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
         "enabled":bool(settings.enable_face_detection),
         "profiles":people,
         "singles":singles,
+        "poor_quality":poor_quality,
         "total_profiles":len(people),
         "total_singles":len(singles),
+        "total_poor_quality":poor_quality_total,
         "stage8_status": {
             "state": stage8_state,
             "message": stage8_messages.get(stage8_state, stage8_messages["pending"]),
