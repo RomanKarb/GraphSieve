@@ -28,6 +28,7 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [saturate, setSaturate] = useState(100);
+  const hasExternalDefault = subtitleTracks.some((track) => track.default === true);
   const transcriptTrack = useMemo(() => cues.length ? ({
     cues: cues.map((cue) => ({ startTime: cue.start, endTime: cue.end, text: cue.text })),
   }) : null, [cues]);
@@ -38,7 +39,7 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
       <MediaPlayer className="gs-video-media" style={playerStyle} title={title} src={src} viewType="video" streamType="on-demand" playsInline>
         <MediaProvider>
           {poster && <Poster src={poster} alt={title} />}
-          {transcriptTrack && <Track content={transcriptTrack} type="json" kind="subtitles" label="Русский · GraphSieve" lang="ru" default />}
+          {transcriptTrack && <Track content={transcriptTrack} type="json" kind="subtitles" label="Русский · GraphSieve" lang="ru" default={!hasExternalDefault} />}
           {subtitleTracks.map((track) => (
             <Track key={track.src} src={track.src} type={track.format ?? 'vtt'} kind="subtitles" label={track.label} lang={track.language ?? 'ru'} default={track.default ?? false} />
           ))}
