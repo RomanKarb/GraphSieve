@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.53 — Global face reconciliation and reliable updater handoff
+
+- Stage 8 now uses the complete AdaFace embedding archive for global identity clustering, including already-clustered profiles and one-observation passerby profiles; singleton reconciliation compares against every known core identity, not only profiles touched by the current batch.
+- Weak/small/profile observations remain soft-assigned only to frozen core centroids. Ambiguous or unmatched observations remain separate passerby profiles; weak faces do not become identity centroids.
+- The detached updater WebSocket is confirmed listening before the old API/frontend are stopped. The browser reconnects directly to that bridge through handoff, ignores only genuinely mismatched attempt IDs, and no longer floods the stopped API with REST polling when the bridge is configured.
+- Added regression coverage for global candidate-pool retention and two-stage face clustering.
+
 ## 0.11.4 — Sidebar, workspace menu and storage clarity
 
 - Desktop sidebar is permanently pinned; hamburger and close controls are hidden above the mobile breakpoint.
