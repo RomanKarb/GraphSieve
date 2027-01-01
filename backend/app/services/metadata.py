@@ -207,7 +207,8 @@ def extract_video_metadata(path: str):
                 '-show_entries',
                 'format=duration,bit_rate:format_tags=creation_time:'
                 'stream=codec_type,codec_name,width,height,duration:'
-                'stream_tags=rotate:stream_side_data=side_data_type,rotation',
+                'stream_tags=rotate:stream_side_data=side_data_type,rotation:'
+                'stream_disposition=attached_pic',
                 '-of', 'json', path,
             ],
             capture_output=True, text=True, timeout=30,
@@ -231,6 +232,7 @@ def extract_video_metadata(path: str):
                         "duration": stream.get("duration"),
                         "tags": _metadata_primitive(stream.get("tags") or {}),
                         "side_data_list": _metadata_primitive(stream.get("side_data_list") or []),
+                        "disposition": _metadata_primitive(stream.get("disposition") or {}),
                     }
                     for stream in streams[:16] if isinstance(stream, dict)
                 ],
@@ -243,6 +245,8 @@ def extract_video_metadata(path: str):
 
             for stream in streams:
                 if not isinstance(stream, dict) or stream.get('codec_type') != 'video':
+                    continue
+                if bool((stream.get("disposition") or {}).get("attached_pic")):
                     continue
                 try:
                     coded_width = int(stream.get('width') or 0)
