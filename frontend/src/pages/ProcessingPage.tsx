@@ -829,8 +829,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      </div>}
      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
       <small className="muted">Порядок: 6 — векторизация/Qdrant → 7 — граф связей KùzuDB → 8 — глобальная кластеризация лиц → 9 — макро-кластеризация и ИИ-альбомы.</small>
-      <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
-       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Начать с этапа ${selectedStage}`}
+      <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId||stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage)?.state==='waiting_previous_stage'}>
+       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage)?.state==='waiting_previous_stage'?`Ожидает этап ${selectedStage-1}`:`Начать с этапа ${selectedStage}`}
       </button>
      </div>
     </div>
