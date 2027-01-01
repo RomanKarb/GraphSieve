@@ -5024,7 +5024,7 @@ def _processing_stage_summary_impl(
         vector_seconds = max(0.0, float(vectorization.get("average_seconds") or 0.0)) if vector_samples else 0.0
         seconds = detection_seconds + vector_seconds
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
-            if active_face_kind in {"vectorization", "vision_review"} or active_face_current_phase == "vectorization":
+            if active_face_kind in {"vectorization", "vision_review"}:
                 # YuNet has already finished for this file; only the remaining
                 # AdaFace batch work belongs in its current-file ETA.
                 seconds = max(0.0, vector_seconds - active_face_stage_elapsed) if vector_samples else 0.1
