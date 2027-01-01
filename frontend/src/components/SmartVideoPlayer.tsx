@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useMemo, useState, useEffect, type CSSProperties } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import { MediaPlayer, MediaProvider, Poster, Track, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultVideoLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
-import type { SubtitleTrackSource, TranscriptCue } from '../../lib/mediaSubtitles';
+import type { SubtitleTrackSource, TranscriptCue } from '../lib/mediaSubtitles';
 
 interface SmartVideoPlayerProps {
   src: string;
@@ -33,7 +33,7 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
     cues: cues.map((cue) => ({ startTime: cue.start, endTime: cue.end, text: cue.text })),
   }) : null, [cues]);
   const filter = `brightness(${brightness}%) contrast(${contrast}%) saturate(${saturate}%)`;
-  const playerStyle = { '--gs-video-filter': filter } as CSSProperties;
+  const playerStyle = { '--gs-video-filter': filter };
   return (
     <div className={`gs-smart-video ${className}`}>
       <MediaPlayer className="gs-video-media" style={playerStyle} title={title} src={src} viewType="video" streamType="on-demand" playsInline>
