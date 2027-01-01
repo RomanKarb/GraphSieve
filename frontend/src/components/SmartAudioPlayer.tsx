@@ -19,6 +19,7 @@ interface SmartAudioPlayerProps {
 interface AudioGraph {
   context: AudioContext;
   source: MediaElementAudioSourceNode;
+  element: HTMLMediaElement;
   highPass: BiquadFilterNode;
   voice: BiquadFilterNode;
   bass: BiquadFilterNode;
@@ -75,10 +76,11 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
   const graphRef = useRef<AudioGraph | null>(null);
 
   useEffect(() => {
-    if (!canPlay || (!voiceEnabled && bass === 0 && boost === 0)) return;
+    if (!canPlay) return;
     const element = rootRef.current?.querySelector('audio');
     if (!element) return;
-    let graph = audioGraphs.get(element);
+    let graph = graphRef.current ?? audioGraphs.get(element);
+    if (!graph && !voiceEnabled && bass === 0 && boost === 0) return;
     if (!graph) {
       const context = new AudioContext();
       const source = context.createMediaElementSource(element);
@@ -100,7 +102,7 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
       compressor.release.value = 0.22;
       const gain = context.createGain();
       source.connect(highPass).connect(voice).connect(bassFilter).connect(compressor).connect(gain).connect(context.destination);
-      graph = { context, source, highPass, voice, bass: bassFilter, compressor, gain };
+      graph = { context, source, element, highPass, voice, bass: bassFilter, compressor, gain };
       audioGraphs.set(element, graph);
     }
     graphRef.current = graph;
@@ -114,6 +116,7 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     const graph = graphRef.current;
     if (!graph) return;
     graph.source.disconnect();
+    audioGraphs.delete(graph.element);
     graph.highPass.disconnect();
     graph.voice.disconnect();
     graph.bass.disconnect();
