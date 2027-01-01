@@ -9,6 +9,7 @@ import logging
 import shutil
 import uuid
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, 
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
 from app.services.processing_scope import processing_scope, catalog_path_filter
+from app.services.analytics import record_operation
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
     MANUAL_PROFILE_THRESHOLD,
@@ -1366,29 +1368,25 @@ class FaceWorker:
                     media.id,
                 )
                 return None
+            stage_started = datetime.utcnow()
             if latest_job_id:
                 stage_record = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 8,
                 ))
                 if stage_record:
+                    # Each retry starts a fresh measured Stage-8 attempt.
                     stage_record.status = "processing"
-                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                    stage_record.started_at = stage_started
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 stage_one = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 1,
                 ))
-                result["file_started_at"] = (
-                    stage_one.started_at.timestamp()
-                    if stage_one and stage_one.started_at else
-                    (job.created_at.timestamp() if job.created_at else datetime.utcnow().timestamp())
-                )
-                result["stage_started_at"] = (
-                    stage_record.started_at.timestamp()
-                    if stage_record and stage_record.started_at else datetime.utcnow().timestamp()
-                )
+                # Never use the age of the source file's Stage-1 record here.
+                result["file_started_at"] = stage_started.timestamp()
+                result["stage_started_at"] = stage_started.timestamp()
             db.commit()
             return result
 
@@ -1568,10 +1566,12 @@ class FaceWorker:
             stage_by_job = {int(record.job_id): record for record in stage_records}
 
             # Update the stage journal in a batch rather than doing per-face queries.
+            vector_batch_started = datetime.utcnow()
             for record in stage_records:
                 record.stage_key = "face_ai"
+                if record.status != "processing" or record.started_at is None:
+                    record.started_at = vector_batch_started
                 record.status = "processing"
-                record.started_at = record.started_at or datetime.utcnow()
                 record.completed_at = None
                 record.message = "AdaFace PyTorch: построение 512D эмбеддингов и глобальная кластеризация."
 
@@ -1594,12 +1594,9 @@ class FaceWorker:
                 "media_type": first_media.media_type if first_media else "image",
                 "size_bytes": int(first_media.size or 0) if first_media else 0,
                 "duration": float(first_media.duration or 0) if first_media else 0,
-                "file_started_at": (
-                    first_stage_one.started_at.timestamp()
-                    if first_stage_one and first_stage_one.started_at
-                    else (first_ai_job.created_at.timestamp() if first_ai_job and first_ai_job.created_at else None)
-                ),
-                "stage_started_at": first_stage.started_at.timestamp() if first_stage and first_stage.started_at else None,
+                # Display elapsed time for the current batch, not Stage 1 age.
+                "file_started_at": vector_batch_started.timestamp(),
+                "stage_started_at": vector_batch_started.timestamp(),
             })
             db.commit()
             return result
