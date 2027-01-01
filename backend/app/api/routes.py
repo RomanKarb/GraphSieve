@@ -3598,6 +3598,7 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
     state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
     if state!='safe':
         raise HTTPException(404,'OCR недоступен или заблокирован.')
@@ -3616,6 +3617,7 @@ def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admi
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
     if media.media_type!='image':
         raise HTTPException(415,'Повторное OCR поддерживается только для изображений.')
     if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
