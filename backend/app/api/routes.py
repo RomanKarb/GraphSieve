@@ -749,7 +749,9 @@ async def save_system_analytics_settings(request: Request):
     payload = await request.json()
     if not isinstance(payload, dict):
         raise HTTPException(400, "Ожидается объект настроек аналитики.")
-    return save_analytics_settings(payload)
+    saved = save_analytics_settings(payload)
+    _publish_settings_updated(saved.keys() if isinstance(saved, dict) else payload.keys(), source="analytics")
+    return saved
 
 
 @router.get('/system/analytics/summary', dependencies=[Depends(require_admin)])
