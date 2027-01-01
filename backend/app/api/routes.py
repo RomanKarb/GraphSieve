@@ -6462,6 +6462,41 @@ async def restart_catalog_from_stage(
         media.progress = progress_by_stage[resume_stage]
         media.error = ""
 
+        # Roll back durable products of this stage and every descendant, while
+        # retaining outputs from earlier completed stages.
+        if resume_stage <= 3:
+            media.transcript = ""
+            media.ocr_text = ""
+        if resume_stage <= 4:
+            media.description = ""
+            media.tags = "[]"
+            media.objects = "[]"
+            media.scene = ""
+            media.analysis_quality = "complete"
+            media.analysis_error = ""
+            media.ai_raw_response = ""
+            media.analysis_fingerprint = ""
+            media.analyzed_at = None
+        if resume_stage <= 5:
+            db.query(MediaEvent).filter(
+                MediaEvent.file_id == media.id,
+                MediaEvent.event_id.in_(select(Event.id).where(Event.source != "manual")),
+            ).delete(synchronize_session=False)
+            db.query(GroupFile).filter(
+                GroupFile.file_id == media.id,
+                GroupFile.source != "manual",
+            ).delete(synchronize_session=False)
+        if resume_stage <= 6:
+            try:
+                processor.vectors.delete(int(media.id))
+            except Exception:
+                logger.warning("Could not clear stale vectors for file %s during stage restart.", media.id, exc_info=True)
+        if resume_stage <= 7:
+            try:
+                processor.graph.delete_media(int(media.id))
+            except Exception:
+                logger.warning("Could not clear stale graph links for file %s during stage restart.", media.id, exc_info=True)
+
         # Keep records before the selected stage; delete records from the selected
         # stage onward so they are freshly written by the resumed worker.
         existing_indexes = set()
@@ -6485,13 +6520,13 @@ async def restart_catalog_from_stage(
             _reset_face_stage_for_media(db, media, int(job.id))
         queued += 1
 
-    if stage_index <= 6:
+    if stage_index <= 7:
         grouping_state = db.get(ArchiveGroupingState, archive_grouping_scope_key(catalog_id))
         if grouping_state:
             grouping_state.force_requested = True
 
     db.commit()
-    if stage_index <= 6:
+    if stage_index <= 7:
         processor._last_archive_grouping_gate = None
     processing_scope.set_active_catalog_id(catalog_id)
     hash_worker.resume()
