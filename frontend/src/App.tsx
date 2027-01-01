@@ -30,7 +30,7 @@ function AppShell(){
   const [sharedViewer,setSharedViewer]=useState<any>(null);
   const [dialog,setDialog]=useState<DialogRequest|null>(null);const [dialogValue,setDialogValue]=useState('');const [updateNotice,setUpdateNotice]=useState<any>(null);
   const [rollbackOffer,setRollbackOffer]=useState<any>(null);
-  const [updateFlow,setUpdateFlow]=useState<any>({status:'idle',version:'',message:''});
+  const [updateFlow,setUpdateFlow]=useState<any>(()=>{try{const saved=JSON.parse(window.localStorage.getItem('graphsieve:update-flow')||'null');if(saved?.status==='installing'&&saved?.attemptId)return saved}catch{}return {status:'idle',version:'',message:''}});
   const updateFlowRef=useRef<any>(updateFlow);updateFlowRef.current=updateFlow;
   const updateDisconnectedRef=useRef(false);
   const updateVerificationRef=useRef(false);
@@ -38,6 +38,13 @@ function AppShell(){
   const updateAttemptStorageKey='graphsieve:update-active-attempt';
   const rememberUpdateAttempt=(attemptId:string)=>{try{if(attemptId)window.sessionStorage.setItem(updateAttemptStorageKey,attemptId)}catch{}};
   const isCurrentTabUpdate=(value:any)=>{try{const active=window.sessionStorage.getItem(updateAttemptStorageKey);return !!active&&(active==='pending'||!value?.attempt_id||active===String(value.attempt_id))}catch{return false}};
+  useEffect(()=>{
+    try{
+      if(updateFlow.status==='installing')window.localStorage.setItem('graphsieve:update-flow',JSON.stringify(updateFlow));
+      else window.localStorage.removeItem('graphsieve:update-flow');
+    }catch{}
+  },[updateFlow]);
+
   const [mobile,setMobile]=useState(false);
   const [workspaceOpen,setWorkspaceOpen]=useState(false);
   const [query,setQuery]=useState('');
@@ -70,6 +77,7 @@ function AppShell(){
         await api.unlockAdult(password);
         setAdultAccess(await api.adultStatus());
       }
+      setRefresh((value:number)=>value+1);
     }catch(error:any){notify(error.message||'Не удалось изменить доступ 18+')}
     finally{setAdultToggleBusy(false)}
   };
@@ -78,7 +86,7 @@ function AppShell(){
     let active=true;
     const refreshAdult=()=>api.adultStatus().then((value:any)=>{if(active)setAdultAccess(value)}).catch(()=>{});
     refreshAdult();
-    const onChanged=()=>refreshAdult();
+    const onChanged=()=>{refreshAdult();setRefresh((value:number)=>value+1)};
     const onMediaUnlock=async(event:Event)=>{
       const id=Number((event as CustomEvent<any>).detail?.id);
       if(!Number.isInteger(id)||id<=0)return;
@@ -212,6 +220,7 @@ function AppShell(){
           progress:value.update_progress||null,
           statusWs:value.update_status_ws||null,
         };
+        try{window.localStorage.setItem('graphsieve:update-flow',JSON.stringify(next))}catch{}
         setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
         // The initiating owner/admin may reconcile the event against the durable
         // API state. Other authenticated devices receive the same progress over
@@ -517,9 +526,23 @@ function AppShell(){
   const activeLabel=t(`nav.${page}`)||active.label;
   const canManageSharedMedia=user?.role==='owner'||user?.role==='admin';
   const groups=useMemo(()=>{let a:string[]=[];visibleNav.forEach(n=>{if(!a.includes(n.section))a.push(n.section)});return a},[user?.role]);
-  if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
-  if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
-  if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
+  const resumeUpdateProgress=(progress:any)=>{
+    const current=updateFlowRef.current;
+    if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
+    const terminal=String(progress?.status||'');
+    const next={...current,status:terminal==='completed'?'complete':(['failed','rolled_back'].includes(terminal)?'failed':'installing'),progress,message:progress?.message||current.message,rollbackCompleted:terminal==='rolled_back'||progress?.rollback_completed===true};
+    setUpdateFlow(next);updateFlowRef.current=next;
+  };
+  const resumeUpdateReturn=()=>{
+    try{window.localStorage.removeItem('graphsieve:update-flow');window.sessionStorage.removeItem(updateAttemptStorageKey)}catch{}
+    const idle={status:'idle',version:'',message:'',attemptId:''};setUpdateFlow(idle);updateFlowRef.current=idle;
+  };
+  const resumeUpdateOverlay=updateFlow.status==='installing'||updateFlow.status==='complete'||updateFlow.status==='failed'||updateFlow.status==='recovered'
+    ?<UpdateFlowScreen flow={updateFlow} onProgress={resumeUpdateProgress} onReturn={resumeUpdateReturn}/>
+    :null;
+  if(!authReady)return <><div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>{resumeUpdateOverlay}</>;
+  if(setupRequired&&!user)return <><AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>{resumeUpdateOverlay}</>;
+  if(!user)return <><AuthScreen mode="login" onAuthenticated={setUser}/>{resumeUpdateOverlay}</>;
   const handleUpdateProgress=(progress:any)=>{
     const current=updateFlowRef.current;
     if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
@@ -555,6 +578,7 @@ function AppShell(){
       return;
     }
     const next={...current,progress,message:progress?.message||current.message};
+    try{window.localStorage.setItem('graphsieve:update-flow',JSON.stringify(next))}catch{}
     setUpdateFlow(next);updateFlowRef.current=next;
   };
   const returnFromUpdate=async()=>{
@@ -590,7 +614,7 @@ function AppShell(){
       <div className="page-wrap">
         <div className="page-heading"><div><div className="eyebrow">PERSONAL AI ARCHIVE <span>·</span> LOCAL FIRST</div><h1>{activeLabel}</h1><p>{pageSubtitle(page)}</p></div>{page==='overview'&&user.role!=='viewer'&&<button className="primary-btn" onClick={()=>setPage('catalogs')}><FolderPlus size={16}/> Подключить папку</button>}</div>
         <AnimatePresence mode="wait" initial={false}>
-          <motion.div className="route-transition" key={location.pathname} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} transition={{duration:.18,ease:'easeOut'}}>
+          <motion.div className="route-transition" key={location.pathname+':'+refresh} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} transition={{duration:.18,ease:'easeOut'}}>
             <Routes location={location}>
               <Route path="/" element={<Navigate to="/overview" replace/>}/>
               <Route path="/overview" element={<Overview data={data} status={status} setPage={setPage}/>}/>
@@ -863,11 +887,11 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           }}/>
         </div>
         <p style={{fontSize:12,margin:'9px 0 0',opacity:.88}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
-        <div style={{display:'flex',justifyContent:'center',gap:14,flexWrap:'wrap',marginTop:8}}>
-          <small style={{opacity:.72}}>{elapsedLabel}</small>
-          <small style={{color:socketConnected?'#22c55e':'#f59e0b'}}>{socketConnected?'Канал обновлений подключён':'Канал обновлений переподключается…'}</small>
+        <div style={{display:'grid',gridTemplateColumns:'1fr minmax(0,2fr) 1fr',alignItems:'center',gap:10,marginTop:8,minWidth:0}}>
+          <small style={{opacity:.72,textAlign:'left',fontVariantNumeric:'tabular-nums'}}>{elapsedLabel}</small>
+          <small style={{opacity:.72,textAlign:'center',overflowWrap:'anywhere'}}>{progressDetail||'Выполняю текущую операцию обновления'}</small>
+          <small style={{color:socketConnected?'#22c55e':'#f59e0b',textAlign:'right',whiteSpace:'nowrap'}}>{socketConnected?'Канал обновлений подключён':'Канал переподключается…'}</small>
         </div>
-        {progressDetail&&<small style={{display:'block',marginTop:7,opacity:.7,overflowWrap:'anywhere'}}>{progressDetail}</small>}
       </>}
       {failed&&<>
         <p style={{fontSize:13,margin:'12px 0 4px'}}>{flow.message||'Обновление не завершилось.'}</p>
