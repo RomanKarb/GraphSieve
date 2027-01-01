@@ -164,10 +164,39 @@ def extract_image_metadata(path: str):
     except Exception: pass
     return result
 
+def _rotation_degrees(stream: dict) -> tuple[float, str]:
+    """Read the display-matrix rotation, falling back to the legacy rotate tag."""
+    side_data = stream.get("side_data_list") or []
+    for item in side_data:
+        if not isinstance(item, dict) or item.get("rotation") is None:
+            continue
+        try:
+            return float(item["rotation"]), str(item.get("side_data_type") or "display_matrix")
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    tags = stream.get("tags") or {}
+    for key, value in tags.items():
+        if str(key).casefold() == "rotate" and value is not None:
+            try:
+                return float(value), "stream_tag"
+            except (TypeError, ValueError, OverflowError):
+                break
+    return 0.0, "none"
+
+
+def _normalize_video_rotation(rotation: float) -> int:
+    """Snap FFprobe's signed angle to a canonical clockwise quarter-turn."""
+    return (int(round(float(rotation) / 90.0)) * 90) % 360
+
+
 def extract_video_metadata(path: str):
     result = {
         'taken_at': None, 'date_source': 'unknown', 'duration': 0.0,
-        'width': 0, 'height': 0, 'source_metadata': {},
+        'width': 0, 'height': 0, 'display_width': 0, 'display_height': 0,
+        'coded_width': 0, 'coded_height': 0, 'rotation': 0,
+        'rotation_degrees': 0.0, 'rotation_source': 'none',
+        'source_metadata': {},
     }
     try:
         from app.services.modules import module_registry
@@ -176,8 +205,9 @@ def extract_video_metadata(path: str):
                 module_registry.binary_path('ffprobe', 'ffprobe'),
                 '-v', 'error',
                 '-show_entries',
-                'format=duration,bit_rate:format_tags:'
-                'stream=codec_type,codec_name,width,height,duration:stream_tags:stream_side_data=rotation',
+                'format=duration,bit_rate:format_tags=creation_time:'
+                'stream=codec_type,codec_name,width,height,duration:'
+                'stream_tags=rotate:stream_side_data=side_data_type,rotation',
                 '-of', 'json', path,
             ],
             capture_output=True, text=True, timeout=30,
@@ -200,6 +230,7 @@ def extract_video_metadata(path: str):
                         "height": stream.get("height"),
                         "duration": stream.get("duration"),
                         "tags": _metadata_primitive(stream.get("tags") or {}),
+                        "side_data_list": _metadata_primitive(stream.get("side_data_list") or []),
                     }
                     for stream in streams[:16] if isinstance(stream, dict)
                 ],
@@ -209,41 +240,50 @@ def extract_video_metadata(path: str):
                 result['duration'] = float(fmt.get('duration') or 0)
             except (TypeError, ValueError, OverflowError):
                 result['duration'] = 0.0
-            for s in streams:
-                if not isinstance(s, dict) or s.get('codec_type') != 'video':
+
+            for stream in streams:
+                if not isinstance(stream, dict) or stream.get('codec_type') != 'video':
                     continue
                 try:
-                    width, height = int(s.get('width') or 0), int(s.get('height') or 0)
-                    if width <= 0 or height <= 0:
+                    coded_width = int(stream.get('width') or 0)
+                    coded_height = int(stream.get('height') or 0)
+                    if coded_width <= 0 or coded_height <= 0:
                         continue
-                    rotation = 0.0
-                    # Phone videos often store landscape-coded frames with a
-                    # display-matrix rotation. Use displayed, not coded, geometry.
-                    for side_data in s.get('side_data_list') or []:
-                        if isinstance(side_data, dict) and side_data.get('rotation') is not None:
-                            rotation = float(side_data.get('rotation') or 0)
-                            break
-                    if not rotation:
-                        stream_tags = s.get('tags') or {}
-                        rotation = float(stream_tags.get('rotate') or 0)
-                    normalized_rotation = int(round(rotation / 90.0)) * 90 % 360
+
+                    raw_rotation, rotation_source = _rotation_degrees(stream)
+                    normalized_rotation = _normalize_video_rotation(raw_rotation)
+                    display_width, display_height = coded_width, coded_height
                     if normalized_rotation in (90, 270):
-                        width, height = height, width
-                    result['width'], result['height'] = width, height
-                    result['rotation'] = normalized_rotation
+                        display_width, display_height = coded_height, coded_width
+
+                    result.update({
+                        # width/height remain the backwards-compatible, displayed geometry.
+                        'width': display_width,
+                        'height': display_height,
+                        'display_width': display_width,
+                        'display_height': display_height,
+                        'coded_width': coded_width,
+                        'coded_height': coded_height,
+                        'rotation': normalized_rotation,
+                        'rotation_degrees': raw_rotation,
+                        'rotation_source': rotation_source,
+                    })
                     break
                 except (TypeError, ValueError, OverflowError):
                     continue
+
             tags = fmt.get('tags') or {}
             if not tags:
-                for s in streams:
-                    tags = s.get('tags') or {}
-                    if tags.get('creation_time'): break
+                for stream in streams:
+                    tags = stream.get('tags') or {}
+                    if tags.get('creation_time'):
+                        break
             dt = _parse_date(tags.get('creation_time'))
             if dt:
                 result['taken_at'] = dt
                 result['date_source'] = 'video_creation_time'
-    except Exception: pass
+    except Exception:
+        pass
     return result
 
 def extract_metadata(path: str, media_id: int | None = None):
