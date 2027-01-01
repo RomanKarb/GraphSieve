@@ -8374,9 +8374,12 @@ def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Sessio
             try: effective_date=datetime.fromtimestamp(float(f.mtime))
             except (TypeError, ValueError, OSError): effective_date=None
         if effective_date is None: effective_date=f.created_at
-        if effective_date and effective_date.year==year and not f.is_hidden and media_adult_state(db,f,actor,_current_session(request))=='safe':
+        state=media_adult_state(db,f,actor,_current_session(request))
+        # Locked adult items still occupy their real calendar day in the normal
+        # visible mode; only safe media may contribute a thumbnail sample.
+        if effective_date and effective_date.year==year and not f.is_hidden and state in {'safe','locked'}:
             key=effective_date.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
-            if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
+            if state=='safe' and key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
     return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
 
 @router.get('/events')
