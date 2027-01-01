@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     adult_vault_password_hash: str = ""
     # show | hidden_only | hide_everywhere; enforced before API serialization.
     adult_visibility_mode: str = "show"
+    adult_unlock_mode: str = "session"  # session | per_media
+    adult_unlock_minutes: int = 20
+    adult_pin_hash: str = ""
     discovery_throttle_ms: int = 20
     monitor_debounce_seconds: float = 2.0
     low_resource_mode: bool = True
