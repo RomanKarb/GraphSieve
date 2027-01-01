@@ -58,7 +58,13 @@ Stage 8 no longer runs HDBSCAN over every face embedding.
 
 For each resulting person, GraphSieve creates a frozen 512D centroid from the arithmetic mean of that person's eligible core embeddings, followed by L2 normalization. Existing user-confirmed/renamed profiles remain protected anchors.
 
-**8.2 — Soft Assignment.** Every non-core observation (small face, confidence below `0.75`, or strong profile) is compared independently with the frozen core centroids. It is attached only when the best cosine similarity is `>= 0.44` and exceeds the second-best centroid by at least `0.06`. Soft observations are never clustered against each other and never participate in the core centroid used during the current run. If no unambiguous core match exists, the observation receives its own one-observation profile in «Одиночные лица (прохожие)». Later singleton reconciliation and VLM pair arbitration also use core-only centroids, preventing soft observations from indirectly pulling two people together.
+**8.1b — Conservative second-pass core reconciliation.** After the first-pass groups have been formed, the worker compares automatic profiles using only their best core exemplars. It uses median cross-profile cosine linkage, a higher threshold for singleton-to-singleton links (`0.60`; `0.57` when either side has multiple core exemplars), a lower-quartile guard for larger comparisons, and reciprocal nearest-neighbour agreement with a `0.035` uniqueness margin. It merges one best pair at a time and recomputes the target centroid before the next comparison. This is inspired by the two-pass gallery-building approach Apple has publicly described, but is an independent GraphSieve implementation, not Apple's proprietary algorithm. It specifically lets duplicate singleton profiles converge without allowing weak crops to merge identities.
+
+**8.2 — Soft Assignment.** Every non-core observation (small face, confidence below `0.75`, or strong profile) is compared independently with the frozen core centroids. It is attached only when the best cosine similarity is `>= 0.44` and exceeds the second-best centroid by at least `0.06`. Soft observations are never clustered against each other and never participate in the core centroid used during the current run. If no unambiguous core match exists, a usable observation receives its own one-observation profile in «Одиночные лица (прохожие)».
+
+**Identity-quality quarantine.** Embeddings from unusable crops are not promoted to people and cannot influence clustering. Crops are placed in the separate «Плохого качества» review section when the face is extremely small (`<18px`), or combines insufficient resolution with strong blur / low detector confidence. The candidate detector floor remains permissive so small-but-informative distant faces can still reach AdaFace and be rescued by a strong, unambiguous core match. User-verified observations are never automatically quarantined. Poor-quality observations remain stored and can be inspected; they are not silently deleted.
+
+Neither core-profile consolidation nor soft assignment uses capture date as an identity cutoff. A face from 2016 remains eligible to match a face from 2026. Capture time is used only as media metadata and to distinguish separate video-frame observations; temporary clothing/body context is not treated as a decade-spanning identity signal. Later singleton reconciliation and VLM pair arbitration use core-only centroids, preventing soft observations from indirectly pulling two people together.
 
 Because earlier detector versions discarded sub-48px / sub-0.78 detections before saving them, newly discoverable distant faces require a face rescan after this update (`POST /api/faces/rescan`); they cannot be reconstructed from old aligned crops.
 
@@ -103,7 +109,7 @@ Migrations clear vectors created by other model versions and invalidate their ce
 
 ## API surface
 
-- `GET /api/faces` — main people profiles and the passerby section.
+- `GET /api/faces` — main people profiles, «Одиночные лица (прохожие)» and the separate «Плохого качества» review section.
 - `GET /api/faces/models`, `POST /api/faces/models/download`, `POST /api/faces/models/verify` — model status, installation and explicit checksum verification.
 - `GET /api/faces/profiles/{id}/regions?after=0&limit=48&view=faces|media` — paginated face or media view.
 - `PATCH /api/faces/profiles/{id}` — persistent rename/anchor.
