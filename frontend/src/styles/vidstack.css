@@ -124,11 +124,16 @@
   flex-direction: column;
   justify-content: flex-start;
   gap: 9px;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--accent) 55%, transparent) transparent;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   scroll-behavior: smooth;
   scroll-padding-block: 50%;
   mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 78%, transparent 100%);
+}
+.gs-transcript-list::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 .gs-transcript-list::before,.gs-transcript-list::after { content: ''; display: block; flex: 0 0 calc(50% - 55px); pointer-events: none; }
 .gs-transcript-focus-frame {
