@@ -524,7 +524,8 @@ class Processor(ProcessingPipelineMixin):
                     db.query(GroupFile).filter(GroupFile.file_id == file_id).delete(synchronize_session=False)
                 if start_stage <= 8:
                     media.face_count = 0
-                    db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
+                    if start_stage == 1:
+                        db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
             if job:
                 db.query(ProcessingStageRecord).filter(
                     ProcessingStageRecord.job_id == job_id,
