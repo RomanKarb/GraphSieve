@@ -100,7 +100,7 @@ def scene_frames(video_path: str, output_dir: str, *, interval_seconds: int = 12
         import subprocess
         for index, seconds in enumerate(candidates):
             target = out / f'scene_{index:04d}.jpg'
-            cmd = [module_registry.binary_path('ffmpeg','ffmpeg'),'-hide_banner','-loglevel','error','-ss',str(max(0,seconds)),'-i',video_path,'-frames:v','1','-vf','scale=min(1024\\,iw):-2','-q:v','3','-y',str(target)]
+            cmd = [module_registry.binary_path('ffmpeg','ffmpeg'),'-hide_banner','-loglevel','error','-ss',str(max(0,seconds)),'-autorotate','-i',video_path,'-frames:v','1','-vf','scale=min(1024\\,iw):-2','-q:v','3','-y',str(target)]
             subprocess.run(cmd, capture_output=True, timeout=90, check=False)
             if target.is_file() and target.stat().st_size:
                 results.append((str(target), float(seconds)))
