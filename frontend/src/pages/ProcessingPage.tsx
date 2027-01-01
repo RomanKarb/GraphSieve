@@ -443,9 +443,13 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   if(!Number.isFinite(startedAtMs)||startedAtMs<=0||startedAtMs>clockNow+60_000)return null;
   return Math.max(0,(clockNow-startedAtMs)/1000);
  };
- const fileElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.file_started_at:current.file_started_at);
  const stageElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at);
  const etaSummary=liveSummaryData?.eta;
+ const fileElapsed=isFaceStage
+  ?elapsedSince(faceWorkerCurrent.file_started_at)
+  :(etaSummary?.current_file_elapsed_seconds!=null
+   ?Math.max(0,Number(etaSummary.current_file_elapsed_seconds))
+   :elapsedSince(current.file_started_at));
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
   :null;
@@ -456,9 +460,10 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    :null);
  const stageEtaOverrun=Boolean(liveStage?.eta_overrun);
  const currentFileEtaOverrun=isFaceStage?Boolean(liveStage?.eta_overrun):Boolean(etaSummary?.current_file_overrun);
+ const catalogEtaIsPartial=!etaSummary?.catalog_eta_complete&&etaSummary?.catalog_partial_seconds!=null;
  const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
   ?Number(etaSummary.catalog_seconds)
-  :null;
+  :catalogEtaIsPartial?Number(etaSummary.catalog_partial_seconds):null;
  const catalogEtaMissingLabels=(Array.isArray(etaSummary?.catalog_eta_missing_stages)?etaSummary.catalog_eta_missing_stages:[]).map((value:string)=>{
   const labels:Record<string,string>={
    stage_1_to_7:'этапы 1–7',
@@ -622,7 +627,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     </div>
     <div>
      <small>До завершения всего каталога · ETA</small>
-     <b>{formatDuration(catalogRemainingEstimate!==null&&Number.isFinite(catalogRemainingEstimate)?catalogRemainingEstimate:null)}</b>
+     <b>{catalogEtaIsPartial?'≥ ':''}{formatDuration(catalogRemainingEstimate!==null&&Number.isFinite(catalogRemainingEstimate)?catalogRemainingEstimate:null)}</b>
      <span>
       {etaSummary?.catalog_eta_complete
        ?(etaSummary.source_label||'Последовательный прогноз: этапы 1–7 → лица → ИИ-альбомы')+(etaSummary.analytics_collection_enabled?' · сбор статистики включён':' · без сбора телеметрии')

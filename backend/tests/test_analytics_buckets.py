@@ -14,6 +14,7 @@ from app.services import analytics as analytics_service
 from app.services.analytics import (
     _enable_untouched_legacy_default,
     estimate_operation_seconds,
+    estimate_image_ocr_stage_seconds,
     fallback_operation_seconds,
     file_size_bucket,
     media_duration_bucket,
@@ -348,3 +349,45 @@ def test_stage_journal_eta_samples_must_start_and_finish_after_reset():
     assert stage_sample_is_after_reset(before_reset, after_reset, None)
     assert not stage_sample_is_after_reset(None, after_reset, reset_at)
 
+
+
+
+def test_image_ocr_eta_uses_operation_timings_not_legacy_stage_wall_clock():
+    buckets = [
+        {
+            "operation": "ocr", "media_type": "image",
+            "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+            "sample_count": 3, "average_seconds": 0.8, "total_seconds": 2.4,
+        },
+        {
+            "operation": "inline_face_detection", "media_type": "image",
+            "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+            "sample_count": 2, "average_seconds": 0.4, "total_seconds": 0.8,
+        },
+        {
+            # Old combined samples may include unrelated work and must not
+            # inflate the still-image OCR estimate.
+            "operation": "stage_3", "media_type": "image",
+            "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+            "sample_count": 1, "average_seconds": 900.0, "total_seconds": 900.0,
+        },
+    ]
+    estimate = estimate_image_ocr_stage_seconds(
+        buckets, "image", 3 * 1024**2, face_detection_enabled=True
+    )
+    assert estimate["average_seconds"] == 1.2
+    assert estimate["sample_count"] == 2
+    assert estimate["precision"] == "measured_components"
+
+
+def test_image_ocr_eta_excludes_face_detection_when_disabled():
+    buckets = [{
+        "operation": "ocr", "media_type": "image",
+        "size_bucket": "1–5 MB", "duration_bucket": "not_applicable",
+        "sample_count": 4, "average_seconds": 0.6, "total_seconds": 2.4,
+    }]
+    estimate = estimate_image_ocr_stage_seconds(
+        buckets, "image", 3 * 1024**2, face_detection_enabled=False
+    )
+    assert estimate["average_seconds"] == 0.6
+    assert estimate["sample_count"] == 4

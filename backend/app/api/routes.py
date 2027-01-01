@@ -30,7 +30,8 @@ from app.services.backups import backup_service
 from app.services.processing_stage_summary import processing_stage_rows_query
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
-    estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
+    estimate_operation_seconds, estimate_image_ocr_stage_seconds,
+    fallback_operation_seconds, merge_estimation_buckets,
     file_size_bucket, media_duration_bucket, reset_analytics_data,
     stage_sample_is_after_reset,
 )
@@ -4473,6 +4474,21 @@ def _processing_stage_summary_impl(
 
     def predict_stage_seconds(media_row: MediaFile, stage_index: int) -> dict[str, Any]:
         nonlocal fallback_eta_count
+        # Still-image stage 3 is two distinct operations, not one generic wall
+        # clock: OCR has its own perf_counter sample and inline face detection is
+        # measured separately. Ignore legacy stage_3 image averages that may
+        # include unrelated waiting/persistence time.
+        if stage_index == 3 and str(media_row.media_type or "").lower() == "image":
+            prediction = estimate_image_ocr_stage_seconds(
+                eta_buckets,
+                media_row.media_type,
+                media_row.size,
+                media_row.duration,
+                face_detection_enabled=bool(settings.enable_face_detection),
+            )
+            if int(prediction.get("sample_count") or 0) <= 0:
+                fallback_eta_count += 1
+            return prediction
         prediction = estimate_operation_seconds(
             eta_buckets,
             f"stage_{stage_index}",
@@ -5250,6 +5266,49 @@ def _processing_stage_summary_impl(
     current_file_overrun = False
     current_pipeline_job_id = int(pipeline_current.get("job_id") or 0)
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
+    current_file_elapsed_seconds = None
+    if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
+        # Reconstruct elapsed work for this file from completed stage durations
+        # plus the live active-stage clock. Subtracting each stored start/end pair
+        # is timezone-offset invariant, unlike subtracting an old naive timestamp
+        # from the current wall clock.
+        prior_stage_seconds = 0.0
+        prior_stages_complete = True
+        for prior_index in range(1, current_pipeline_stage):
+            prior_record = record_map.get((current_pipeline_job_id, prior_index))
+            if not prior_record or prior_record.status not in {"completed", "skipped"}:
+                prior_stages_complete = False
+                break
+            prior_started = prior_record.started_at
+            prior_finished = prior_record.completed_at or prior_record.updated_at
+            if prior_started is None or prior_finished is None:
+                prior_stages_complete = False
+                break
+            try:
+                prior_duration = (prior_finished - prior_started).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                prior_stages_complete = False
+                break
+            if not math.isfinite(prior_duration) or not 0.0 <= prior_duration <= 24 * 60 * 60:
+                prior_stages_complete = False
+                break
+            prior_stage_seconds += prior_duration
+        active_started_timestamp = pipeline_current.get("stage_started_at")
+        try:
+            active_stage_seconds = time.time() - float(active_started_timestamp)
+            if not math.isfinite(active_stage_seconds) or not 0.0 <= active_stage_seconds <= 24 * 60 * 60:
+                active_stage_seconds = None
+        except (TypeError, ValueError, OverflowError):
+            active_stage_seconds = None
+        if prior_stages_complete and active_stage_seconds is not None:
+            current_file_elapsed_seconds = round(prior_stage_seconds + active_stage_seconds, 1)
+        elif pipeline_current.get("file_started_at"):
+            try:
+                fallback_file_elapsed = time.time() - float(pipeline_current["file_started_at"])
+                if math.isfinite(fallback_file_elapsed) and 0.0 <= fallback_file_elapsed <= 24 * 60 * 60:
+                    current_file_elapsed_seconds = round(fallback_file_elapsed, 1)
+            except (TypeError, ValueError, OverflowError):
+                pass
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
         current_pair = next(
             ((media, job) for media, job in rows if job is not None and int(job.id) == current_pipeline_job_id),
@@ -5277,21 +5336,20 @@ def _processing_stage_summary_impl(
                     current_file_fallback_stages += 1
                 if estimate_stage == current_pipeline_stage:
                     elapsed = 0.0
-                    started_at = (
-                        stage_record.started_at
-                        if stage_record and stage_record.started_at
-                        else None
-                    )
-                    if started_at:
+                    # The live worker clock is authoritative for the active
+                    # attempt. SQLite timestamps may predate this run or carry a
+                    # legacy timezone interpretation; only use them as fallback.
+                    started_timestamp = pipeline_current.get("stage_started_at")
+                    if started_timestamp:
                         try:
-                            elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                            age = time.time() - float(started_timestamp)
+                            if 0.0 <= age <= 24 * 60 * 60:
+                                elapsed = age
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
-                    else:
+                    elif stage_record and stage_record.started_at:
                         try:
-                            started_timestamp = pipeline_current.get("stage_started_at")
-                            if started_timestamp:
-                                elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                            elapsed = max(0.0, (eta_now - stage_record.started_at).total_seconds())
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
                     if elapsed >= seconds:
@@ -5436,6 +5494,7 @@ def _processing_stage_summary_impl(
             "required_estimates": eta_required if eta_enabled else 0,
             "missing_predictions": eta_missing if eta_enabled else 0,
             "current_file_id": current_file_eta_id,
+            "current_file_elapsed_seconds": current_file_elapsed_seconds,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
             "current_file_precision_samples": current_file_precision_samples if eta_enabled else 0,
