@@ -11,11 +11,11 @@
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
-> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.75**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
+> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.76**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
 ### Что нового в последнем обновлении
 <!-- RELEASE_NOTES:START -->
-Persist audio equalizer and effects settings; initialize and unlock the Web Audio processing graph correctly; center transcript drum cues consistently at the beginning and end with a fixed focus frame and 3D scrolling.
+Keep the transcript focus frame fixed outside the scrolling drum and prevent equalizer slider values from changing the panel width.
 <!-- RELEASE_NOTES:END -->
 
 
