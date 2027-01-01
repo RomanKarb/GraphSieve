@@ -9,6 +9,7 @@ import logging
 import shutil
 import uuid
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, 
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
 from app.services.processing_scope import processing_scope, catalog_path_filter
+from app.services.analytics import record_operation
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
     MANUAL_PROFILE_THRESHOLD,
@@ -995,6 +997,33 @@ class FaceWorker:
                     stage_record.message = job.error
             db.commit()
 
+    def _record_vectorization_analytics(self, region_ids: list[int], elapsed_seconds: float) -> None:
+        """Attribute one AdaFace batch duration to source files by their face-crop counts."""
+        ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
+        elapsed = max(0.0, float(elapsed_seconds or 0.0))
+        if not ids or elapsed <= 0:
+            return
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(FaceRegion.file_id, func.count(FaceRegion.id))
+                .where(FaceRegion.id.in_(ids))
+                .group_by(FaceRegion.file_id)
+            ).all()
+            media_ids = [int(file_id) for file_id, _count in rows]
+            media_rows = db.scalars(select(MediaFile).where(MediaFile.id.in_(media_ids))).all() if media_ids else []
+            media_by_id = {int(media.id): media for media in media_rows}
+        counts = {int(file_id): int(count) for file_id, count in rows}
+        total_faces = sum(counts.values())
+        if total_faces <= 0:
+            return
+        for file_id, count in counts.items():
+            media = media_by_id.get(file_id)
+            if media is not None:
+                record_operation(
+                    "face_vectorization", media.media_type, media.size,
+                    elapsed * count / total_faces, media.duration,
+                )
+
     def _fail_region_batch(self, region_ids: list[int], message: str) -> int:
         """Persist a fatal AdaFace batch failure instead of retrying the same faces forever."""
         ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
@@ -1099,8 +1128,15 @@ class FaceWorker:
                                     media_id=scan["file_id"],
                                     file_name=scan.get("name"),
                                 )
+                            scan_started = time.perf_counter()
                             await asyncio.to_thread(self._scan_media, scan["file_id"])
+                            scan_elapsed = max(0.0, time.perf_counter() - scan_started)
                             await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
+                            await asyncio.to_thread(
+                                record_operation, "face_detection",
+                                scan.get("media_type", "image"), scan.get("size_bytes", 0),
+                                scan_elapsed, scan.get("duration", 0),
+                            )
                             if self.ai is not None:
                                 self.ai.trace(
                                     "<- Этап 8: обнаружение лиц завершено",
@@ -1159,9 +1195,14 @@ class FaceWorker:
                                     regions=len(region_ids),
                                     files=len(active_file_ids),
                                 )
+                            vectorization_started = time.perf_counter()
                             try:
                                 changed_profile_ids = await asyncio.to_thread(
                                     self._vectorize_and_cluster, region_ids
+                                )
+                                vectorization_elapsed = max(0.0, time.perf_counter() - vectorization_started)
+                                await asyncio.to_thread(
+                                    self._record_vectorization_analytics, region_ids, vectorization_elapsed
                                 )
                             except asyncio.CancelledError:
                                 raise
@@ -1371,24 +1412,21 @@ class FaceWorker:
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 8,
                 ))
+                stage_started = datetime.utcnow()
                 if stage_record:
+                    # Each retry starts a fresh measured Stage-8 attempt.
                     stage_record.status = "processing"
-                    stage_record.started_at = stage_record.started_at or datetime.utcnow()
+                    stage_record.started_at = stage_started
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 stage_one = db.scalar(select(ProcessingStageRecord).where(
                     ProcessingStageRecord.job_id == latest_job_id,
                     ProcessingStageRecord.stage_index == 1,
                 ))
-                result["file_started_at"] = (
-                    stage_one.started_at.timestamp()
-                    if stage_one and stage_one.started_at else
-                    (job.created_at.timestamp() if job.created_at else datetime.utcnow().timestamp())
-                )
-                result["stage_started_at"] = (
-                    stage_record.started_at.timestamp()
-                    if stage_record and stage_record.started_at else datetime.utcnow().timestamp()
-                )
+                # Stage 1 may have completed hours earlier; the visible timer
+                # starts when this face-analysis attempt is actually claimed.
+                result["file_started_at"] = stage_started.timestamp()
+                result["stage_started_at"] = stage_started.timestamp()
             db.commit()
             return result
 
@@ -1568,10 +1606,12 @@ class FaceWorker:
             stage_by_job = {int(record.job_id): record for record in stage_records}
 
             # Update the stage journal in a batch rather than doing per-face queries.
+            vector_batch_started = datetime.utcnow()
             for record in stage_records:
                 record.stage_key = "face_ai"
+                if record.status != "processing" or record.started_at is None:
+                    record.started_at = vector_batch_started
                 record.status = "processing"
-                record.started_at = record.started_at or datetime.utcnow()
                 record.completed_at = None
                 record.message = "AdaFace PyTorch: построение 512D эмбеддингов и глобальная кластеризация."
 
@@ -1594,12 +1634,9 @@ class FaceWorker:
                 "media_type": first_media.media_type if first_media else "image",
                 "size_bytes": int(first_media.size or 0) if first_media else 0,
                 "duration": float(first_media.duration or 0) if first_media else 0,
-                "file_started_at": (
-                    first_stage_one.started_at.timestamp()
-                    if first_stage_one and first_stage_one.started_at
-                    else (first_ai_job.created_at.timestamp() if first_ai_job and first_ai_job.created_at else None)
-                ),
-                "stage_started_at": first_stage.started_at.timestamp() if first_stage and first_stage.started_at else None,
+                # Display the active AdaFace batch duration, not source-file age.
+                "file_started_at": vector_batch_started.timestamp(),
+                "stage_started_at": vector_batch_started.timestamp(),
             })
             db.commit()
             return result
