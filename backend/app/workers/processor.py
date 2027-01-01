@@ -680,15 +680,6 @@ class Processor(ProcessingPipelineMixin):
                             or face_progress["processing"]
                             or face_runtime_status.get("stage8_active")
                         ):
-                            with SessionLocal() as stage8_timing_db:
-                                stage8_started_at = stage8_timing_db.scalar(
-                                    select(func.min(ProcessingStageRecord.started_at)).where(
-                                        ProcessingStageRecord.file_id.in_(face_file_ids),
-                                        ProcessingStageRecord.stage_index == 8,
-                                        ProcessingStageRecord.started_at.is_not(None),
-                                        ProcessingStageRecord.status.in_(("pending", "processing")),
-                                    )
-                                )
                             # Keep a stable catalog-stage clock across the wait loop.
                             # The per-file Face Worker timer is supplied independently
                             # by face_worker.current and must never inherit an old queue row.
