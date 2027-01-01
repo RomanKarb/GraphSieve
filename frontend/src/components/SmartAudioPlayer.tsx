@@ -5,6 +5,7 @@ import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vids
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { AudioLines, Captions, Music2, Sparkles } from 'lucide-react';
 import type { TranscriptCue } from '../lib/mediaSubtitles';
+import { useI18n } from '../i18n';
 
 interface SmartAudioPlayerProps {
   src: string;
@@ -144,6 +145,7 @@ function AudioPlaybackClock() {
 }
 
 export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = [], cues = [], className = '' }: SmartAudioPlayerProps) {
+  const { prefs } = useI18n();
   const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -162,7 +164,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
         </div>
         <MediaPlayer className="gs-audio-media" title={title} src={src} viewType="audio" streamType="on-demand" playsInline>
           <MediaProvider />
-          <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme="dark" />
+          <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
           <AudioEffects rootRef={rootRef} />
           <AudioPlaybackClock />
           {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
