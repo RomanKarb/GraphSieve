@@ -1,5 +1,7 @@
 ﻿param(
     [string]$Version = 'новая версия',
+    [string]$Status = 'completed',
+    [string]$Message = '',
     [string]$ProjectRoot = '',
     [string]$LogPath = '',
     [string]$PreferencesPath = '',
@@ -175,22 +177,33 @@ function Start-LegacySupervisorBootstrap {
 }
 
 function Show-GraphSieveToast {
+    param([string]$ToastStatus, [string]$ToastVersion, [string]$ToastMessage)
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
     $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
-    $safeVersion = [System.Security.SecurityElement]::Escape($Version)
+    $safeVersion = [System.Security.SecurityElement]::Escape($ToastVersion)
+    $safeMessage = [System.Security.SecurityElement]::Escape($ToastMessage)
+    $title = switch ($ToastStatus) {
+        'completed' { 'Обновление успешно установлено' }
+        'rolled_back' { 'Обновление не удалось — версия восстановлена' }
+        'restored' { 'Рабочая версия GraphSieve восстановлена' }
+        default { 'Ошибка обновления GraphSieve' }
+    }
+    $safeTitle = [System.Security.SecurityElement]::Escape($title)
     $xmlText = @'
 <toast>
   <visual>
     <binding template="ToastGeneric">
-      <text>Система GraphSieve обновлена</text>
-      <text>Успешно установлена версия VERSION_PLACEHOLDER.</text>
-      <text>Приложение снова запущено и готово к работе.</text>
+      <text>TITLE_PLACEHOLDER</text>
+      <text>GraphSieve · версия VERSION_PLACEHOLDER</text>
+      <text>MESSAGE_PLACEHOLDER</text>
     </binding>
   </visual>
 </toast>
 '@
+    $xmlText = $xmlText.Replace('TITLE_PLACEHOLDER', $safeTitle)
     $xmlText = $xmlText.Replace('VERSION_PLACEHOLDER', $safeVersion)
+    $xmlText = $xmlText.Replace('MESSAGE_PLACEHOLDER', $safeMessage)
     $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
     $xml.LoadXml($xmlText)
     $notification = [Windows.UI.Notifications.ToastNotification]::new($xml)
@@ -226,7 +239,16 @@ if ($identityReady -and $bootstrapSucceeded) {
         exit 0
     }
     try {
-        Show-GraphSieveToast
+        $message = $Message
+        if ([string]::IsNullOrWhiteSpace($message)) {
+            $message = switch ($Status) {
+                'completed' { 'Приложение снова запущено и готово к работе.' }
+                'rolled_back' { 'Предыдущая рабочая версия восстановлена.' }
+                'restored' { 'Рабочая версия восстановлена.' }
+                default { 'Проверь журнал обновления в .runtime\\service\\.' }
+            }
+        }
+        Show-GraphSieveToast -ToastStatus $Status -ToastVersion $Version -ToastMessage $message
         Write-NotificationLog "Native Windows toast submitted successfully for version $Version (AUMID=$Aumid)."
         exit 0
     } catch {
