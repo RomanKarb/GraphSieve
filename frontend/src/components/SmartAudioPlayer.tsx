@@ -92,6 +92,11 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   const countdown = firstCue && currentTime < firstCue.start && firstCue.start - currentTime <= 3
     ? Math.max(1, Math.ceil(firstCue.start - currentTime))
     : null;
+  const endCountdown = lastCue && currentTime >= lastCue.end && currentTime - lastCue.end < 3
+    ? Math.max(1, Math.ceil(3 - (currentTime - lastCue.end)))
+    : null;
+  const hasStarted = Boolean(firstCue && currentTime >= firstCue.start);
+  const hasEnded = Boolean(lastCue && currentTime >= lastCue.end);
 
   const focusCue = (index: number, behavior: ScrollBehavior = 'smooth') => {
     const list = listRef.current;
@@ -142,7 +147,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   if (!visible || !cues.length) return null;
   const selectedIndex = browsing ? browseIndex : activeIndex;
   return createPortal(
-    <aside className={`gs-transcript-panel ${browsing ? 'is-browsing' : 'is-following'}`} aria-label="Транскрипция">
+    <aside className={`gs-transcript-panel ${browsing ? 'is-browsing' : 'is-following'} ${hasStarted ? 'has-started' : ''} ${hasEnded ? 'has-ended' : ''}`} aria-label="Транскрипция">
       <div className="gs-player-section-title"><Captions size={15} /> Транскрипция <span>{cues.length} фраз</span></div>
       <div className="gs-transcript-stage">
       <div
@@ -171,8 +176,10 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           if (browsing) enterBrowseMode();
         }}
       >
-        {countdown !== null && activeIndex < 0 && !browsing && (
-          <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
+        {(endCountdown !== null || (countdown !== null && activeIndex < 0)) && !browsing && (
+          <div className={`gs-transcript-countdown ${endCountdown !== null ? 'is-end-countdown' : ''}`} key={endCountdown ?? countdown}>
+            {endCountdown ?? countdown}
+          </div>
         )}
         {cues.map((cue, index) => {
           const distance = selectedIndex === null || selectedIndex < 0 ? 99 : Math.abs(index - selectedIndex);
