@@ -4410,7 +4410,10 @@ def _processing_stage_summary_impl(
     for media_row, job_row in rows:
         if job_row is None:
             continue
-        for observed_index in range(1, 9):
+        # Stage 8 is an archive-wide worker with separate YuNet/AdaFace
+        # measurements below. Its per-file journal timestamps include batch
+        # waiting time and must never be treated as execution-duration samples.
+        for observed_index in range(1, 8):
             timing_record = record_map.get((int(job_row.id), observed_index))
             if not timing_record or timing_record.status not in {"completed", "skipped"}:
                 continue
