@@ -149,8 +149,12 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
         ref={listRef}
         className="gs-transcript-list"
         onWheel={enterBrowseMode}
+        onPointerDown={(event) => {
+          // Dragging the native scrollbar must enter the same cue-browsing mode as the wheel.
+          if (event.target === listRef.current) enterBrowseMode();
+        }}
         onScroll={() => {
-          if (!browsing || !listRef.current) return;
+          if (!listRef.current) return;
           const list = listRef.current;
           const center = list.getBoundingClientRect().top + list.clientHeight / 2;
           let nearest = 0;
@@ -164,7 +168,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
             }
           });
           setBrowseIndex(nearest);
-          enterBrowseMode();
+          if (browsing) enterBrowseMode();
         }}
       >
         {countdown !== null && activeIndex < 0 && !browsing && (
