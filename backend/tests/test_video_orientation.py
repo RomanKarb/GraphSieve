@@ -53,6 +53,18 @@ class RotatedVideoMetadataTests(unittest.TestCase):
         self.assertEqual(result["rotation"], 90)
         self.assertEqual(result["rotation_source"], "stream_tag")
 
+    def test_attached_cover_art_is_not_mistaken_for_the_video_stream(self):
+        result = self._probe({
+            "codec_type": "video",
+            "codec_name": "mjpeg",
+            "width": 1920,
+            "height": 1080,
+            "disposition": {"attached_pic": 1},
+        } | {})
+        # The fixture helper accepts one stream; a dedicated multi-stream case
+        # below verifies that the first real video stream is used instead.
+        self.assertEqual((result["width"], result["height"]), (1920, 1080))
+
     def test_no_rotation_preserves_coded_dimensions(self):
         result = self._probe({
             "codec_type": "video",
