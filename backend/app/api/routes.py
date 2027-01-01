@@ -4611,7 +4611,7 @@ def _processing_stage_summary_impl(
                     try:
                         started_timestamp = pipeline_current.get("stage_started_at")
                         if started_timestamp:
-                            elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                            elapsed = max(0.0, time.time() - float(started_timestamp))
                     except (TypeError, ValueError, OverflowError):
                         elapsed = 0.0
                 # Remaining time must move down with elapsed time. When the observed
@@ -5184,7 +5184,7 @@ def _processing_stage_summary_impl(
             try:
                 album_elapsed = max(
                     0.0,
-                    eta_now.timestamp() - float(pipeline_current.get("stage_started_at") or eta_now.timestamp()),
+                    time.time() - float(pipeline_current.get("stage_started_at") or time.time()),
                 )
             except (TypeError, ValueError, OverflowError):
                 album_elapsed = 0.0
