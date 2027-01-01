@@ -135,6 +135,35 @@ def test_eta_without_any_samples_is_unknown_not_zero():
     }
 
 
+def test_face_stage_uses_independent_yunet_and_adatface_measurements():
+    buckets = [
+        {
+            "operation": "face_detection",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 4,
+            "average_seconds": 2.5,
+            "total_seconds": 10.0,
+        },
+        {
+            "operation": "face_vectorization",
+            "media_type": "image",
+            "size_bucket": "1–5 MB",
+            "duration_bucket": "not_applicable",
+            "sample_count": 3,
+            "average_seconds": 1.25,
+            "total_seconds": 3.75,
+        },
+    ]
+    detection = estimate_operation_seconds(buckets, "face_detection", "image", 3 * 1024**2)
+    vectorization = estimate_operation_seconds(buckets, "face_vectorization", "image", 3 * 1024**2)
+    assert detection["average_seconds"] == 2.5
+    assert detection["sample_count"] == 4
+    assert vectorization["average_seconds"] == 1.25
+    assert vectorization["sample_count"] == 3
+
+
 
 def test_legacy_auto_created_off_default_is_upgraded_to_enabled():
     created = datetime(2026, 1, 1, 12, 0, 0)
