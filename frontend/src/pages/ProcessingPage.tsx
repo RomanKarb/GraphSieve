@@ -449,8 +449,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
   :null;
- const currentFileRemainingEstimate=isFaceStage&&liveStage?.current_file_eta_seconds!=null
-  ?Number(liveStage.current_file_eta_seconds)
+ const currentFileRemainingEstimate=isFaceStage
+  ?(liveStage?.current_file_eta_seconds!=null?Number(liveStage.current_file_eta_seconds):null)
   :(etaSummary?.current_file_complete&&etaSummary?.current_file_seconds!=null
    ?Number(etaSummary.current_file_seconds)
    :null);
@@ -474,13 +474,9 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    ?'Это общий этап каталога, а не обработка отдельного файла'
    :'Остаток персональных этапов этого файла';
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
- const currentFileLabel=String(
-  (isFaceStage&&faceWorkerCurrent.name)||current.name||
-  (isFaceStage&&faceWorkerCurrent.path?String(faceWorkerCurrent.path).split(/[\\/]/).pop():'')||
-  (current.path?String(current.path).split(/[\\/]/).pop():'')||
-  activeCatalog?.current_file||
-  (current.stage==='archive_grouping_batch'?'Генерация ИИ-альбомов каталога':'')||
-  ''
+ const currentFileLabel=String(isFaceStage
+  ?(faceWorkerCurrent.name||(faceWorkerCurrent.path?String(faceWorkerCurrent.path).split(/[\\/]/).pop():'')||'Ожидание файла')
+  :(current.name||(current.path?String(current.path).split(/[\\/]/).pop():'')||activeCatalog?.current_file||(current.stage==='archive_grouping_batch'?'Генерация ИИ-альбомов каталога':''))
  ).trim();
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/9 остановлен`
