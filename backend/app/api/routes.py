@@ -5468,9 +5468,10 @@ def _processing_stage_summary_impl(
         "state_label": (
             "Ожидает завершения этапа 7" if stage8_waiting
             else "Пропущен" if face_disabled or eligible_media_total == 0
+            else "Часть файлов ещё ожидает этап 7" if face_total < eligible_media_total
             else "Выполняется" if face_processing else "Доступен"
         ),
-        "waiting_for_stage": 7 if stage8_waiting else None,
+        "waiting_for_stage": 7 if face_total < eligible_media_total and not face_disabled else None,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
             if face_disabled else
