@@ -447,7 +447,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const stageElapsed=(
   !isFaceStage&&etaSummary?.current_stage_elapsed_seconds!=null
    ?Math.max(0,Number(etaSummary.current_stage_elapsed_seconds))
-   :elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at)
+   :elapsedSince(current.stage_started_at)
  );
  const fileElapsed=isFaceStage
   ?elapsedSince(faceWorkerCurrent.file_started_at)
