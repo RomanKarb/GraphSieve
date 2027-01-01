@@ -254,10 +254,23 @@ def estimate_operation_seconds(
     ]
     precision = "none"
     selected: list[dict[str, Any]] = []
-    for precision, rows in candidates:
-        if rows:
-            selected = rows
+    fallback_candidate: tuple[str, list[dict[str, Any]]] | None = None
+    # A single exact-bucket observation is too fragile to override a stable
+    # broader history bucket. Prefer specificity only after at least 3 samples.
+    for candidate_precision, candidate_rows in candidates:
+        if not candidate_rows:
+            continue
+        if fallback_candidate is None:
+            fallback_candidate = (candidate_precision, candidate_rows)
+        candidate_samples = sum(
+            max(0, int(row.get("sample_count") or 0))
+            for row in candidate_rows
+        )
+        if candidate_samples >= 3:
+            precision, selected = candidate_precision, candidate_rows
             break
+    if not selected and fallback_candidate is not None:
+        precision, selected = fallback_candidate
     if not selected:
         return {
             "average_seconds": None,
