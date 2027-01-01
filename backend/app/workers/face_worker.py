@@ -240,14 +240,14 @@ def _best_centroid_match(
 # keeps its low candidate floor so a small-but-informative face can be rescued
 # by a strong match against an established person.
 POOR_FACE_MIN_SIDE = 18
-POOR_FACE_BLUR_SIDE = 48
-POOR_FACE_MIN_SHARPNESS = 8.0
-POOR_FACE_LOW_SCORE = 0.55
-POOR_FACE_LOW_SCORE_SIDE = 32
+POOR_FACE_BLUR_SIDE = 28
+POOR_FACE_MIN_SHARPNESS = 5.0
+POOR_FACE_LOW_SCORE = 0.52
+POOR_FACE_LOW_SCORE_SIDE = 24
 
 
 def _is_poor_quality_face(region: FaceRegion) -> bool:
-    """Reject only observations with too little usable identity information."""
+    """Reject only crops with almost no recoverable identity information."""
     if bool(region.is_verified):
         return False
     min_side = min(int(region.width or 0), int(region.height or 0))
@@ -257,9 +257,23 @@ def _is_poor_quality_face(region: FaceRegion) -> bool:
         return True
     if min_side < POOR_FACE_BLUR_SIDE and sharpness < POOR_FACE_MIN_SHARPNESS:
         return True
-    if min_side < POOR_FACE_LOW_SCORE_SIDE and score < POOR_FACE_LOW_SCORE:
+    if min_side < POOR_FACE_LOW_SCORE_SIDE and score < POOR_FACE_LOW_SCORE and sharpness < 10.0:
+        return True
+    # Severe blur can destroy identity details even on a larger detection.
+    if min_side < 64 and sharpness < 2.5:
         return True
     return False
+
+
+def _is_degraded_soft_face(region: FaceRegion) -> bool:
+    """Borderline but still potentially identifiable observations need a stricter match."""
+    min_side = min(int(region.width or 0), int(region.height or 0))
+    return bool(
+        min_side < CORE_FACE_MIN_SIZE
+        or float(region.score or 0.0) < 0.62
+        or float(region.sharpness or 0.0) < 12.0
+        or _is_extreme_profile_pose(region)
+    )
 
 
 def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
@@ -2191,11 +2205,12 @@ class FaceWorker:
             soft_assigned = 0
             for index, row in enumerate(soft_candidates):
                 vector = all_vectors_by_id[int(row.id)]
+                degraded = _is_degraded_soft_face(row)
                 match = _best_centroid_match(
                     vector,
                     core_centroids,
-                    SOFT_ASSIGNMENT_COSINE_THRESHOLD,
-                    SOFT_ASSIGNMENT_MIN_MARGIN,
+                    0.50 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
+                    0.08 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
                 )
                 if match is None:
                     # No match means a standalone passerby observation. Do not
