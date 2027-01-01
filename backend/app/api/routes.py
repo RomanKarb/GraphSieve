@@ -7298,7 +7298,7 @@ def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Dep
     sid=_current_session(request)
     unlocked=bool(sid and db.scalar(select(AdultUnlock.id).where(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid,AdultUnlock.expires_at>datetime.utcnow())))
     return {"can_view_adult":bool(actor.role=='owner' or actor.can_view_adult),"shield_enabled":bool(settings.adult_shield_enabled),
-            "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required),"password_required":bool(settings.adult_password_required),
+            "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required or getattr(settings,"adult_pin_hash","")),"password_required":bool(settings.adult_password_required),
             "password_set":bool(settings.adult_vault_password_hash),"pin_set":bool(getattr(settings,"adult_pin_hash","")),
             "unlock_mode":str(getattr(settings,"adult_unlock_mode","session") or "session"),
             "unlock_minutes":max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))),
@@ -7382,6 +7382,10 @@ def set_adult_password(payload:dict,request:Request,actor:User=Depends(require_a
     if len(password)<12 or len(password)>256: raise HTTPException(400,'Пароль должен содержать от 12 до 256 символов.')
     settings.adult_vault_password_hash=password_hasher.hash(password)
     settings.adult_password_required=True
+    db.query(AdultUnlock).delete(synchronize_session=False)
+    db.query(AdultMediaUnlock).delete(synchronize_session=False)
+    db.query(AdultSettingsUnlock).delete(synchronize_session=False)
+    db.commit()
     save_config()
     return {"ok":True,"password_set":True,"password_required":True}
 
@@ -7419,7 +7423,7 @@ def verify_adult_settings(payload:dict,request:Request,actor:User=Depends(requir
 
 
 @router.post('/adult/pin', dependencies=[Depends(require_admin)])
-def set_adult_pin(payload:dict,actor:User=Depends(require_admin)):
+def set_adult_pin(payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if actor.role!='owner':
         raise HTTPException(403,'Настроить PIN 18+ может только владелец.')
     current=str(payload.get("owner_password") or "")
@@ -7431,6 +7435,10 @@ def set_adult_pin(payload:dict,actor:User=Depends(require_admin)):
     if not pin.isdigit() or not 4 <= len(pin) <= 12:
         raise HTTPException(400,'PIN должен содержать от 4 до 12 цифр.')
     settings.adult_pin_hash=password_hasher.hash(pin)
+    db.query(AdultUnlock).delete(synchronize_session=False)
+    db.query(AdultMediaUnlock).delete(synchronize_session=False)
+    db.query(AdultSettingsUnlock).delete(synchronize_session=False)
+    db.commit()
     save_config()
     return {"ok":True,"pin_set":True}
 
@@ -7445,6 +7453,10 @@ def clear_adult_password(request:Request,actor:User=Depends(require_admin),db:Se
     if not verified: raise HTTPException(428,'Сначала подтверди изменение настроек PIN-кодом или паролем владельца.')
     settings.adult_vault_password_hash=''
     settings.adult_password_required=False
+    db.query(AdultUnlock).delete(synchronize_session=False)
+    db.query(AdultMediaUnlock).delete(synchronize_session=False)
+    db.query(AdultSettingsUnlock).delete(synchronize_session=False)
+    db.commit()
     save_config()
     return {"ok":True,"password_set":False,"password_required":False}
 
