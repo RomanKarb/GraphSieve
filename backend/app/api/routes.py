@@ -30,7 +30,8 @@ from app.services.backups import backup_service
 from app.services.processing_stage_summary import processing_stage_rows_query
 from app.services.analytics import (
     get_analytics_settings, save_analytics_settings, analytics_summary,
-    estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets,
+    estimate_operation_seconds, estimate_image_ocr_stage_seconds,
+    fallback_operation_seconds, merge_estimation_buckets,
     file_size_bucket, media_duration_bucket, reset_analytics_data,
     stage_sample_is_after_reset,
 )
@@ -4473,6 +4474,21 @@ def _processing_stage_summary_impl(
 
     def predict_stage_seconds(media_row: MediaFile, stage_index: int) -> dict[str, Any]:
         nonlocal fallback_eta_count
+        # Still-image stage 3 is two distinct operations, not one generic wall
+        # clock: OCR has its own perf_counter sample and inline face detection is
+        # measured separately. Ignore legacy stage_3 image averages that may
+        # include unrelated waiting/persistence time.
+        if stage_index == 3 and str(media_row.media_type or "").lower() == "image":
+            prediction = estimate_image_ocr_stage_seconds(
+                eta_buckets,
+                media_row.media_type,
+                media_row.size,
+                media_row.duration,
+                face_detection_enabled=bool(settings.enable_face_detection),
+            )
+            if int(prediction.get("sample_count") or 0) <= 0:
+                fallback_eta_count += 1
+            return prediction
         prediction = estimate_operation_seconds(
             eta_buckets,
             f"stage_{stage_index}",
@@ -5277,21 +5293,20 @@ def _processing_stage_summary_impl(
                     current_file_fallback_stages += 1
                 if estimate_stage == current_pipeline_stage:
                     elapsed = 0.0
-                    started_at = (
-                        stage_record.started_at
-                        if stage_record and stage_record.started_at
-                        else None
-                    )
-                    if started_at:
+                    # The live worker clock is authoritative for the active
+                    # attempt. SQLite timestamps may predate this run or carry a
+                    # legacy timezone interpretation; only use them as fallback.
+                    started_timestamp = pipeline_current.get("stage_started_at")
+                    if started_timestamp:
                         try:
-                            elapsed = max(0.0, (eta_now - started_at).total_seconds())
+                            age = time.time() - float(started_timestamp)
+                            if 0.0 <= age <= 24 * 60 * 60:
+                                elapsed = age
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
-                    else:
+                    elif stage_record and stage_record.started_at:
                         try:
-                            started_timestamp = pipeline_current.get("stage_started_at")
-                            if started_timestamp:
-                                elapsed = max(0.0, eta_now.timestamp() - float(started_timestamp))
+                            elapsed = max(0.0, (eta_now - stage_record.started_at).total_seconds())
                         except (TypeError, ValueError, OverflowError):
                             elapsed = 0.0
                     if elapsed >= seconds:
