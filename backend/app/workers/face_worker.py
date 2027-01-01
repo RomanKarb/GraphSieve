@@ -276,6 +276,23 @@ def _is_degraded_soft_face(region: FaceRegion) -> bool:
     )
 
 
+def _is_face_quality_review_candidate(region: FaceRegion, reviewed_ids: set[int] | None = None) -> bool:
+    """Include soft/singleton profiles in quality review; identity-core membership is irrelevant."""
+    try:
+        region_id = int(region.id)
+        return bool(
+            region_id not in (reviewed_ids or set())
+            and not bool(region.is_verified)
+            and str(region.status or "") == "clustered"
+            and (
+                bool(str(region.thumbnail_path or "").strip())
+                or bool(str(region.aligned_path or "").strip())
+            )
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
     """Return only high-utility face embeddings; never use dates or weak crops as identity evidence."""
     if not profiles_by_id:
@@ -2305,9 +2322,6 @@ class FaceWorker:
                     ).distinct()
                 ).all()
             }
-            if not changed_profile_ids:
-                return
-
             verified_profile_ids = select(FaceRegion.profile_id).where(
                 FaceRegion.profile_id.is_not(None),
                 FaceRegion.is_verified.is_(True),
@@ -2366,11 +2380,31 @@ class FaceWorker:
                     "thumbnail": str(region.thumbnail_path or ""),
                 })
 
+            # Quality review is intentionally independent from profile centroids.
+            # Soft-only/singleton profiles have no core centroid but still need
+            # to be checked for false detections.
+            quality_rows = db.scalars(
+                select(FaceRegion).where(
+                    FaceRegion.id.in_(ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.is_verified.is_(False),
+                    or_(
+                        and_(FaceRegion.aligned_path.is_not(None), FaceRegion.aligned_path != ""),
+                        and_(FaceRegion.thumbnail_path.is_not(None), FaceRegion.thumbnail_path != ""),
+                    ),
+                ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+            ).all()
+
 
         data_root = resolve_data_path(settings.data_dir)
 
-        def encode_sample(sample):
-            for value in (sample.get("path"), sample.get("thumbnail")):
+        def encode_sample(sample, *, context_first=False):
+            # For face-validity checks, use the unwarped context crop first.
+            # A 112x112 aligned crop can make a body fragment look face-like
+            # after a landmark transform; the context crop preserves the evidence.
+            keys = ("thumbnail", "path") if context_first else ("path", "thumbnail")
+            for key in keys:
+                value = sample.get(key)
                 if not value:
                     continue
                 try:
@@ -2381,68 +2415,89 @@ class FaceWorker:
                     continue
             return ""
 
-        # First reject obvious non-human detections (statues, posters, drawings,
-        # and crops without a usable face). Four provisional people fit one prompt.
+        # Validate every new unverified detection in bounded batches, including
+        # weak/singleton profiles that have no identity-core centroid.
         quality_candidates = []
-        for profile in changed_profiles:
-            profile_id = int(profile.id)
-            for sample in samples_by_profile.get(profile_id, [])[:2]:
-                if sample["id"] in self._vision_reviewed_regions:
-                    continue
-                encoded = encode_sample(sample)
-                if encoded:
-                    quality_candidates.append((profile_id, sample, encoded))
-        quality_candidates = quality_candidates[:8]
+        for region in quality_rows:
+            if not _is_face_quality_review_candidate(region, self._vision_reviewed_regions):
+                continue
+            sample = {
+                "id": int(region.id),
+                "file_id": int(region.file_id),
+                "path": str(region.aligned_path or ""),
+                "thumbnail": str(region.thumbnail_path or ""),
+            }
+            encoded = encode_sample(sample, context_first=True)
+            if encoded:
+                quality_candidates.append((sample, encoded))
 
         invalid_region_ids: set[int] = set()
-        if quality_candidates:
-            quality_images = [item[2] for item in quality_candidates]
-            quality_prompt = (
-                "Проверь отдельные кропы автоматического детектора лиц. Каждый кадр может "
-                "быть настоящим человеческим лицом, статуей, портретом на плакате/экране, "
-                "рисунком, частью предмета или размытым пятном. Не устанавливай личность и "
-                "не делай выводов о чувствительных признаках. Для каждого индекса верни, "
-                "видно ли на изображении настоящее лицо живого человека и достаточно ли "
-                "чётко оно различимо. Верни только JSON вида "
-                '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}. '
-                "Используй confidence от 0 до 1. Не исключай реального человека только "
-                "из-за очков, поворота головы, освещения или необычного ракурса."
-            )
-            quality_raw = await self.ai.generate(
-                quality_prompt,
-                settings.vision_model,
-                images=quality_images,
-                thinking_role="vision",
-                thinking_override=False,
-                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
-                response_format="json",
-                stream_context={
-                    "media_id": "faces:quality-review",
-                    "file_name": "Проверка качества обнаруженных лиц",
-                    "is_final": True,
-                },
-            )
+        quality_prompt = (
+            "Проверь каждый отдельный исходный контекстный кроп вокруг предполагаемого лица. "
+            "Определи, есть ли в нём реальное человеческое лицо, а не тело, плечо, часть предмета, "
+            "животное, рисунок, статуя, случайная текстура или размытое пятно. "
+            "Не устанавливай личность и не делай выводов о чувствительных признаках. "
+            "Не отвергай реальное лицо только из-за очков, поворота головы, профиля, освещения "
+            "или частичного перекрытия. Если кроп показывает только часть настоящего лица, "
+            "считай его допустимым, когда видимые признаки действительно принадлежат лицу. "
+            "Для каждого индекса верни boolean valid_human_face и confidence от 0 до 1. "
+            "Верни только JSON вида "
+            '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}.'
+        )
+        quality_reviewed = 0
+        for offset in range(0, len(quality_candidates), 8):
+            batch = quality_candidates[offset:offset + 8]
             try:
+                quality_raw = await self.ai.generate(
+                    quality_prompt,
+                    settings.vision_model,
+                    images=[item[1] for item in batch],
+                    thinking_role="vision",
+                    thinking_override=False,
+                    options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 360},
+                    response_format="json",
+                    stream_context={
+                        "media_id": "faces:quality-review",
+                        "file_name": f"Проверка качества обнаруженных лиц · {offset + 1}-{offset + len(batch)}",
+                        "is_final": True,
+                    },
+                )
                 quality_result = self.ai.parse_json(quality_raw, strict=True)
             except Exception:
-                quality_result = None
-                logger.warning("Vision quality response is not valid JSON", exc_info=True)
-            if isinstance(quality_result, dict) and isinstance(quality_result.get("items"), list):
-                for item in quality_result["items"]:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        index = int(item.get("index"))
-                        confidence = float(item.get("confidence") or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 <= index < len(quality_candidates):
-                        sample_id = int(quality_candidates[index][1]["id"])
-                        self._vision_reviewed_regions.add(sample_id)
-                        if item.get("valid_human_face") is False and confidence >= 0.85:
-                            invalid_region_ids.add(sample_id)
-            else:
-                logger.warning("Vision quality response did not contain an items array")
+                logger.warning(
+                    "Vision face-quality batch failed (offset=%s, size=%s); detections remain unmodified.",
+                    offset, len(batch), exc_info=True,
+                )
+                continue
+
+            items = quality_result.get("items") if isinstance(quality_result, dict) else None
+            if not isinstance(items, list):
+                logger.warning("Vision quality response did not contain an items array (offset=%s)", offset)
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    index = int(item.get("index"))
+                    confidence = float(item.get("confidence") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not 0 <= index < len(batch) or not isinstance(item.get("valid_human_face"), bool):
+                    continue
+                sample_id = int(batch[index][0]["id"])
+                self._vision_reviewed_regions.add(sample_id)
+                quality_reviewed += 1
+                if item["valid_human_face"] is False and confidence >= 0.85:
+                    invalid_region_ids.add(sample_id)
+
+        if quality_reviewed or quality_candidates:
+            logger.info(
+                "Stage 8 VLM face-quality review: candidates=%s reviewed=%s rejected=%s batches=%s",
+                len(quality_candidates),
+                quality_reviewed,
+                len(invalid_region_ids),
+                (len(quality_candidates) + 7) // 8,
+            )
 
         if invalid_region_ids:
             with self._mutation_lock, SessionLocal() as db:
