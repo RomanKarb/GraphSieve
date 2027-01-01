@@ -1419,10 +1419,6 @@ class FaceWorker:
                     stage_record.started_at = stage_started
                     stage_record.completed_at = None
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
-                stage_one = db.scalar(select(ProcessingStageRecord).where(
-                    ProcessingStageRecord.job_id == latest_job_id,
-                    ProcessingStageRecord.stage_index == 1,
-                ))
                 # Stage 1 may have completed hours earlier; the visible timer
                 # starts when this face-analysis attempt is actually claimed.
                 result["file_started_at"] = stage_started.timestamp()
@@ -1620,13 +1616,6 @@ class FaceWorker:
             first_file_id = int(rows[0].file_id)
             first_media = db.get(MediaFile, first_file_id)
             first_job_id = job_id_by_media.get(first_file_id)
-            first_stage = stage_by_job.get(first_job_id) if first_job_id else None
-            first_stage_one = db.scalar(select(ProcessingStageRecord).where(
-                ProcessingStageRecord.job_id == first_job_id,
-                ProcessingStageRecord.stage_index == 1,
-            )) if first_job_id else None
-            first_ai_job = db.get(Job, first_job_id) if first_job_id else None
-
             result = [{"id": row.id, "file_id": int(row.file_id)} for row in rows]
             result[0].update({
                 "name": first_media.name if first_media else "",
