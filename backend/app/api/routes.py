@@ -4543,6 +4543,7 @@ def _processing_stage_summary_impl(
         inferred_completed = 0
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
+        stage_reached = False
         for media, job in rows:
             status = "pending"
             inferred_legacy_status = False
@@ -4554,6 +4555,18 @@ def _processing_stage_summary_impl(
                 and prior_record.status in {"failed", "unverified"}
                 for prior_index in range(1, index)
             )
+            active_index_for_file = (
+                _STAGE_INDEX_BY_KEY.get(str(job.stage or "")) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+            ) if job else 0
+            if record and record.status in {"processing", "completed", "skipped", "failed"}:
+                stage_reached = True
+            elif job and job.status == "processing" and active_index_for_file >= index:
+                stage_reached = True
+            elif job and job.status == "queued":
+                queued_stage = str(job.stage or "")
+                resume_index = int(queued_stage.split(":", 1)[1]) if queued_stage.startswith("resume:") and queued_stage.split(":", 1)[1].isdigit() else 0
+                if resume_index and resume_index <= index:
+                    stage_reached = True
             if prior_stage_failed:
                 # A file cannot enter a downstream stage until its failed or
                 # explicitly unverified predecessor has been repaired/retried.
@@ -4602,6 +4615,14 @@ def _processing_stage_summary_impl(
                     "file": media.name,
                     "message": (record.message if record else "")[:500],
                 })
+        # A pending journal row is often pre-created for every stage. It is not
+        # evidence that the worker has reached that stage. Hide future queues and
+        # stale/inferred completion until a real stage operation has started.
+        if not stage_reached:
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": total, "failed": 0, "unverified": 0}
+            inferred_completed = 0
+            eta_media = []
+            error_samples = []
         stage_eta_seconds = 0.0
         stage_eta_samples = 0
         stage_eta_estimated = 0
@@ -4682,6 +4703,9 @@ def _processing_stage_summary_impl(
         }
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
+            "state": "active" if stage_reached else "waiting_previous_stage",
+            "state_label": "Выполняется" if counts["processing"] else ("Доступен" if stage_reached else "Ожидает предыдущий этап"),
+            "waiting_for_stage": None if stage_reached else max(1, index - 1),
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
             "processed": processed, "estimated_processed": estimated_processed,
             "inferred": inferred_completed, "verified": processed, "unverified": counts["unverified"],
