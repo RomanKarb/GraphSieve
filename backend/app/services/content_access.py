@@ -9,7 +9,7 @@ ADULT_MARKERS = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'по
 def _has_adult_marker(*values) -> bool:
     text = ' '.join(str(value or '') for value in values).casefold()
     return any(marker in text for marker in ADULT_MARKERS)
-from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock
+from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock
 from app.security.auth import decode_access_token, token_from_request
 
 
@@ -72,6 +72,14 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
     if not is_adult:
         return "safe"
 
+    # Visibility modes are enforced centrally before media enters any API,
+    # gallery, search, timeline, map, or AI context.
+    visibility_mode = str(getattr(settings, "adult_visibility_mode", "show") or "show")
+    if visibility_mode == "hide_everywhere":
+        return "forbidden"
+    if visibility_mode == "hidden_only" and not bool(getattr(media, "is_hidden", False)):
+        return "forbidden"
+
     is_owner = user.role == "owner"
     can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
     if not can_adult:
@@ -95,7 +103,19 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
         else:
             return "forbidden"
 
-    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    unlock_mode = str(getattr(settings, "adult_unlock_mode", "session") or "session")
+    if unlock_mode == "per_media":
+        media_unlock = None
+        if session_id:
+            media_unlock = db.scalar(select(AdultMediaUnlock.id).where(
+                AdultMediaUnlock.media_id == media.id,
+                AdultMediaUnlock.user_id == user.id,
+                AdultMediaUnlock.session_id == session_id,
+                AdultMediaUnlock.expires_at > datetime.utcnow(),
+            ))
+        if not media_unlock:
+            return "locked"
+    elif bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
 
@@ -107,7 +127,21 @@ def safe_media_payload(media, state: str) -> dict:
             "id": media.id, "name": "Контент 18+", "path": "", "extension": media.extension,
             "media_type": media.media_type, "size": 0, "status": "locked", "stage": "locked",
             "progress": 0, "description": "", "transcript": "", "ocr_text": "", "tags": [],
-            "objects": [], "scene": "", "thumbnail": "", "taken_at": None, "date_source": "",
+            "objects": [], "scene": "", "thumbnail": "",
+            # Keep safe date metadata so locked placeholders retain their chronological position.
+            "taken_at": media.taken_at.isoformat() if getattr(media, "taken_at", None) else None,
+            "timeline_at": (
+                media.taken_at.isoformat() if getattr(media, "taken_at", None)
+                else datetime.fromtimestamp(float(getattr(media, "mtime", 0) or 0)).isoformat()
+                if float(getattr(media, "mtime", 0) or 0) > 0
+                else media.created_at.isoformat() if getattr(media, "created_at", None) else None
+            ),
+            "timeline_date_source": (
+                getattr(media, "date_source", "") or "taken_at" if getattr(media, "taken_at", None)
+                else "file_mtime" if float(getattr(media, "mtime", 0) or 0) > 0
+                else "indexed_at"
+            ),
+            "date_source": getattr(media, "date_source", "") or "",
             "duration": 0, "width": 0, "height": 0, "visual_width": 0, "visual_height": 0, "gps_lat": None, "gps_lon": None,
             "face_count": 0, "duplicate_of": None, "sha256": None, "error": "",
             "content_url": None, "thumbnail_url": None, "is_adult": True, "adult_locked": True,
@@ -120,6 +154,8 @@ def group_adult_state(db, group, user, session_id: str | None) -> str:
     is_adult_group = bool(group.is_adult or _has_adult_marker(group.name, group.description, group.rules, group.auto_created_from))
     if not is_adult_group:
         return "safe"
+    if str(getattr(settings, "adult_visibility_mode", "show") or "show") != "show":
+        return "forbidden"
     is_owner = user.role == "owner"
     can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
     if not can_adult:
@@ -132,6 +168,6 @@ def group_adult_state(db, group, user, session_id: str | None) -> str:
             return "forbidden"
         if mode == "password" and not _group_unlocked(db, group.id, user.id, session_id):
             return "locked"
-    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    if str(getattr(settings, "adult_unlock_mode", "session") or "session") != "per_media" and bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
