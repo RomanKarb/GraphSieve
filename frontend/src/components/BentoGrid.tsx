@@ -15,6 +15,12 @@ export type BentoMediaItem = {
   height?: number | null;
   visual_width?: number | null;
   visual_height?: number | null;
+  /** Container/display-matrix rotation reported by ffprobe for video streams. */
+  rotation?: number | string | null;
+  rotation_degrees?: number | string | null;
+  rotate?: number | string | null;
+  video_rotation?: number | string | null;
+  display_rotation?: number | string | null;
   media_type?: string;
   face_count?: number | null;
   face_regions?: BentoFaceRegion[] | null;
@@ -47,10 +53,33 @@ function clamp(value: number, min: number, max: number): number {
 function getVisualDimensions(item: BentoMediaItem): { width: number; height: number } {
   const visualWidth = Number(item.visual_width);
   const visualHeight = Number(item.visual_height);
-  return {
-    width: visualWidth > 0 ? visualWidth : Number(item.width) || 0,
-    height: visualHeight > 0 ? visualHeight : Number(item.height) || 0,
-  };
+
+  // visual_width/height are already display-oriented (including EXIF or stream
+  // transforms), so never apply a second rotation to them.
+  if (visualWidth > 0 && visualHeight > 0) {
+    return { width: visualWidth, height: visualHeight };
+  }
+
+  let width = Number(item.width) || 0;
+  let height = Number(item.height) || 0;
+
+  // ffprobe commonly reports the encoded frame dimensions (e.g. 1920×1080)
+  // while a 90°/270° display matrix tells players to show it as portrait.
+  // The Bento packer must use the displayed orientation, not the coded one.
+  if (item.media_type === 'video' && width > 0 && height > 0) {
+    const rawRotation =
+      item.rotation ?? item.rotation_degrees ?? item.video_rotation ??
+      item.display_rotation ?? item.rotate;
+    const parsedRotation = typeof rawRotation === 'string'
+      ? Number.parseFloat(rawRotation.replace(/[^0-9+-.]/g, ''))
+      : Number(rawRotation);
+    if (Number.isFinite(parsedRotation)) {
+      const angle = ((Math.round(parsedRotation) % 360) + 360) % 360;
+      if (angle === 90 || angle === 270) [width, height] = [height, width];
+    }
+  }
+
+  return { width, height };
 }
 
 /** Pick a square-cell footprint from EXIF-corrected, visually displayed dimensions. */
