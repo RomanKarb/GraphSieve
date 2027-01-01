@@ -661,7 +661,10 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
     // Once the detached bridge credentials are known, never poll the old API:
     // that API is intentionally stopped during handoff. Reconnect directly to
     // the bridge until the new supervisor publishes a terminal event.
-    if(flow.status!=='installing'||socketConnected||socketConfig?.port)return;
+    // Keep the durable API fallback active until the detached updater
+    // socket has actually completed its WebSocket handshake. Having credentials
+    // or a port is not proof that the bridge is listening/reachable.
+    if(flow.status!=='installing'||socketConnected)return;
     let disposed=false;
     let timer:number|undefined;
     const poll=async()=>{
@@ -677,6 +680,12 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           if(latest&&(!flow.attemptId||flow.attemptId==='pending'||latestAttempt===flow.attemptId)){
             setProgress(latest);
             onProgress?.(latest);
+          }
+          // The API can publish the bridge endpoint after a page reload or
+          // when the initial apply response raced with the installing event.
+          const bridge=value?.update_status_ws;
+          if(bridge?.port&&bridge?.token&&(!flow.attemptId||flow.attemptId==='pending'||latestAttempt===flow.attemptId)){
+            window.dispatchEvent(new CustomEvent('rosh:update-bridge',{detail:bridge}));
           }
         }
       }catch{}
