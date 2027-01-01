@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, HiddenAlbumPermission, HiddenAlbumUnlock, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -63,6 +63,19 @@ from update_progress import (
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+def _publish_adult_access_changed(actor, unlocked: bool):
+    """Broadcast adult-access changes without making websocket availability part of API success."""
+    try:
+        hub.publish_threadsafe({
+            "type": "adult.access.changed",
+            "user_id": int(actor.id),
+            "unlocked": bool(unlocked),
+            "updated_at": time.time(),
+        })
+    except Exception:
+        logger.debug("Could not publish adult access change.", exc_info=True)
+
 
 def _publish_settings_updated(keys, source="settings"):
     try:
