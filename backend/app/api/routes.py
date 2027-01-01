@@ -6244,7 +6244,7 @@ def _reset_face_stage_for_media(db: Session, media: MediaFile, job_id: int) -> N
 
 
 @router.post('/processing/catalogs/{catalog_id}/restart-from-stage')
-def restart_catalog_from_stage(
+async def restart_catalog_from_stage(
     catalog_id: int,
     payload: dict,
     actor: User = Depends(require_admin),
@@ -6335,8 +6335,45 @@ def restart_catalog_from_stage(
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
     active = processor.current or {}
-    if active.get("job_id") and int(active.get("catalog_id") or 0) == catalog_id:
-        raise HTTPException(409, "Сначала дождись завершения текущего AI-файла или поставь каталог на паузу.")
+    active_job_id = int(active.get("job_id") or 0)
+    active_catalog_matches = bool(active_job_id and int(active.get("catalog_id") or 0) == catalog_id)
+    if active_catalog_matches:
+        if stage_index > 7:
+            raise HTTPException(409, "Этапы 8–9 используют отдельные фоновые workers. Дождись завершения текущей операции этого worker и повтори запуск.")
+        processor.pause()
+        try:
+            request = processor.request_restart_current_at_stage(
+                stage_index,
+                expected_job_id=active_job_id,
+            )
+        except RuntimeError as exc:
+            processor.resume()
+            raise HTTPException(409, str(exc)) from exc
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            if processor.reset_target_job_id is None and not (
+                int((processor.current or {}).get("job_id") or 0) == active_job_id
+            ):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            processor.resume()
+            raise HTTPException(
+                504,
+                "Текущая операция не достигла безопасной границы за 90 секунд. Анализ возобновлён; повтори запуск этапа позже.",
+            )
+    elif processor.running:
+        processor.pause()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            current = processor.current or {}
+            if not current.get("job_id"):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            processor.resume()
+            raise HTTPException(504, "Не удалось безопасно приостановить очередь перед перезапуском этапа.")
+
     scope_filter = catalog_path_filter(db, catalog_id)
     media_rows = db.scalars(select(MediaFile).where(
         scope_filter, MediaFile.is_missing.is_(False)
