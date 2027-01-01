@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import asyncio, hashlib, json, os, shutil, subprocess, logging, time, traceback
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_, func, and_
@@ -248,7 +248,7 @@ class ProcessingPipelineMixin:
         stage_started_at = (
             previous.get("stage_started_at")
             if same_file and int(previous.get("stage_index") or 0) == stage_index and previous.get("stage_started_at")
-            else (stage_record.started_at.replace(tzinfo=__import__("datetime").timezone.utc).timestamp() if stage_record and stage_record.started_at else time.time())
+            else (stage_record.started_at.replace(tzinfo=timezone.utc).timestamp() if stage_record and stage_record.started_at else time.time())
         )
         db.commit()
         self.current = {
