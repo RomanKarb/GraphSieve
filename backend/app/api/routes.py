@@ -7100,7 +7100,7 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 
 
 @router.post('/model-config')
-def set_model_config(payload:dict, actor:User=Depends(require_admin)):
+def set_model_config(payload:dict, request:Request, actor:User=Depends(require_admin), db:Session=Depends(get_db)):
     pending_before = pending_config_snapshot()
     previous_auto_fill = bool(pending_before.get('auto_fill_groups', settings.auto_fill_groups))
     previous_siglip_runtime = (
@@ -7162,6 +7162,22 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
         alias = bool(desired.get('auto_fill_groups', settings.auto_fill_groups))
         updates['auto_grouping'] = alias
         desired['auto_grouping'] = alias
+
+    adult_setting_keys = {
+        'adult_shield_enabled','adult_password_required','adult_visibility_mode',
+        'adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode',
+        'auto_classify_adult','adult_classification_threshold','nsfw_score_threshold',
+        'enable_nudenet','nudenet_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check',
+    }
+    if actor.role == 'owner' and adult_setting_keys.intersection(updates):
+        sid = _current_session(request)
+        verified = bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+            AdultSettingsUnlock.session_id == sid,
+            AdultSettingsUnlock.user_id == actor.id,
+            AdultSettingsUnlock.expires_at > datetime.utcnow(),
+        )))
+        if not verified:
+            raise HTTPException(428, 'Подтверди PIN 18+ или пароль владельца перед изменением настроек защиты.')
 
     try:
         stage8_active = bool(face_worker.status().get('stage8_active'))
