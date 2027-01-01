@@ -869,7 +869,9 @@ def get_system_notification_settings():
 @router.post('/system/notifications', dependencies=[Depends(require_admin)])
 def update_system_notification_settings(payload: dict):
     try:
-        return {"saved": True, **save_notification_settings(payload or {})}
+        saved = save_notification_settings(payload or {})
+        _publish_settings_updated(saved.keys() if isinstance(saved, dict) else ("enabled",), source="system_notifications")
+        return {"saved": True, **saved}
     except Exception as exc:
         logger.exception("Could not save Windows notification preferences.")
         raise HTTPException(500, "Не удалось сохранить настройки уведомлений Windows.") from exc
