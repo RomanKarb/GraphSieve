@@ -2619,7 +2619,7 @@ class FaceWorker:
                     continue
                 score = float(np.dot(left, right))
                 uses_soft_probe = profile_id in soft_profile_ids or other_id in soft_profile_ids
-                upper_bound = 0.82 if uses_soft_probe else AUTOMATIC_PROFILE_THRESHOLD + 0.08
+                upper_bound = 1.01 if uses_soft_probe else AUTOMATIC_PROFILE_THRESHOLD + 0.08
                 if lower_bound <= score < upper_bound:
                     candidate_pairs.append((score, pair, uses_soft_probe))
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
