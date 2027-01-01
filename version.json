@@ -2,7 +2,7 @@
   "version": "0.16.53",
   "minimum_supported_version": "0.11.4",
   "channel": "stable",
-  "published_at": "2027-01-01T03:30:00Z",
+  "published_at": "2027-01-01T03:12:00Z",
   "release_notes": "Этап 8 теперь векторизирует и повторно сопоставляет весь архив лиц, включая одиночные профили, с глобальной сверкой против всех известных людей; одиночные лица остаются незнакомцами только при отсутствии однозначного совпадения. Исправлен независимый WebSocket-канал updater: подтверждение запуска сервера до остановки старых служб, совместимость WebSocket handler, корректная обработка pending attempt ID и отказ от бесполезного опроса уже остановленного API при наличии отдельного канала.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
