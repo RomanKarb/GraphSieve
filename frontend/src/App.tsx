@@ -687,7 +687,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
       disposed=true;
       if(timer!==undefined)window.clearTimeout(timer);
     };
-  },[flow.status,flow.attemptId,socketConnected]);
+  },[flow.status,flow.attemptId,socketConnected,socketConfig?.port]);
 
   useEffect(()=>{
     if(flow.status!=='installing')return;
