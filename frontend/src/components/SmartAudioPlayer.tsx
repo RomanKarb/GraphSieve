@@ -39,20 +39,22 @@ function formatTime(seconds: number): string {
 
 function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visible: boolean; host: HTMLDivElement }) {
   const currentTime = useMediaState('currentTime');
-  const duration = useMediaState('duration');
   const remote = useMediaRemote();
-  const activeIndex = useMemo(
-    () => cues.findIndex((cue) => currentTime >= cue.start && currentTime < cue.end),
-    [cues, currentTime],
-  );
+  const [ended, setEnded] = useState(false);
+  const firstCue = cues[0];
+  const lastCue = cues[cues.length - 1];
+  const activeIndex = useMemo(() => {
+    const current = cues.findIndex((cue) => currentTime >= cue.start && currentTime < cue.end);
+    if (current >= 0) return current;
+    // Keep the final phrase centered during its 760 ms exit animation.
+    if (!ended && lastCue && currentTime >= lastCue.end) return cues.length - 1;
+    return -1;
+  }, [cues, currentTime, ended, lastCue]);
   const [browsing, setBrowsing] = useState(false);
   const [browseIndex, setBrowseIndex] = useState<number | null>(null);
-  const [ended, setEnded] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const browseTimer = useRef<number | null>(null);
   const activeRef = useRef<HTMLButtonElement | null>(null);
-  const firstCue = cues[0];
-  const lastCue = cues[cues.length - 1];
   const countdown = firstCue && currentTime < firstCue.start && firstCue.start - currentTime <= 3
     ? Math.max(1, Math.ceil(firstCue.start - currentTime))
     : null;
