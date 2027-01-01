@@ -5528,6 +5528,23 @@ def _processing_stage_summary_impl(
         "eta_overrun": album_eta_overrun,
         "eta_scope_details": album_eta_scopes[:20],
     })
+    if not stage8_complete:
+        album_stage_row.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
     stage_output.append(album_stage_row)
     current = processor.current or {}
     return {
