@@ -110,6 +110,7 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     }
     graphRef.current = graph;
     if (graph.context.state === 'suspended') void graph.context.resume();
+    graph.highPass.frequency.setTargetAtTime(voiceEnabled ? 75 : 10, graph.context.currentTime, 0.08);
     graph.voice.gain.setTargetAtTime(voiceEnabled ? 3.5 : 0, graph.context.currentTime, 0.08);
     graph.bass.gain.setTargetAtTime(bass, graph.context.currentTime, 0.08);
     graph.gain.gain.setTargetAtTime(1 + boost / 100, graph.context.currentTime, 0.08);
