@@ -9,6 +9,11 @@ from pathlib import Path
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".aiff"}
 
+def whisper_vad_filter_for_path(path: str) -> bool:
+    """Never use VAD as a gate for music files: quiet vocals can be discarded."""
+    return Path(path).suffix.lower() not in AUDIO_EXT
+
+
 
 def _first(value):
     if isinstance(value, (list, tuple)):
