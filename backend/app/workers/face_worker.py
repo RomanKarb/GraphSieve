@@ -520,43 +520,30 @@ class FaceWorker:
         self._vision_reviewed_pairs: set[tuple[int, int]] = set()
 
     def start(self, loop=None):
+        """Compatibility entry point: wake the sole catalog Processing Worker."""
         if loop is not None:
             self.loop_ref = loop
-        elif self.loop_ref is None:
-            self.loop_ref = asyncio.get_running_loop()
-        if self.loop_ref is None or not self.loop_ref.is_running():
-            return
-        try:
-            current_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            current_loop = None
-        if current_loop is self.loop_ref:
-            self._start_on_loop()
-        else:
-            self.loop_ref.call_soon_threadsafe(self._start_on_loop)
+        from app.workers.processor import processor
+        processor.start()
 
     def _start_on_loop(self):
-        if self.task and not self.task.done():
-            return
-        self._stop = False
-        self.task = self.loop_ref.create_task(self._run())
+        # Kept for older integrations; never creates a second stage-8 task.
+        self.start(self.loop_ref)
 
     def stop(self):
+        """Stage 8 has no independent lifecycle; cancellation belongs to Processor."""
         self._stop = True
-        if self.task and not self.task.done():
-            self.task.cancel()
 
     def resume(self):
         self.paused = False
-        if not self.task or self.task.done():
-            self.start()
+        self.start()
 
     def pause(self):
         self.paused = True
 
     def wake(self):
-        if not self.task or self.task.done():
-            self.start()
+        # Enqueueing stage-8 work wakes the same owner that handles stages 1–7 and 9.
+        self.start()
 
     def status(self) -> dict:
         with SessionLocal() as db:
