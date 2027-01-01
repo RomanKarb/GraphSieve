@@ -52,8 +52,9 @@ function normalizeSegment(segment: RawTranscriptSegment, duration: number): Tran
 export function mapGraphSieveTranscript(value: unknown, mediaDuration = 0): TranscriptCue[] {
   const duration = Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 0;
   if (Array.isArray(value)) {
-    return value
-      .map((item) => item && typeof item === 'object' ? normalizeSegment(item as RawTranscriptSegment, duration) : null)
+    const items: unknown[] = value;
+    return items
+      .map((item: unknown) => item && typeof item === 'object' ? normalizeSegment(item as RawTranscriptSegment, duration) : null)
       .filter((cue): cue is TranscriptCue => cue !== null)
       .sort((a, b) => a.start - b.start);
   }
