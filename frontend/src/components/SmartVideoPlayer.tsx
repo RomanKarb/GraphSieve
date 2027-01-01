@@ -4,6 +4,7 @@ import { MediaPlayer, MediaProvider, Poster, Track, useMediaRemote, useMediaStat
 import { DefaultVideoLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { RotateCcw } from 'lucide-react';
 import type { SubtitleTrackSource, TranscriptCue } from '../lib/mediaSubtitles';
+import { useI18n } from '../i18n';
 
 interface SmartVideoPlayerProps {
   src: string;
@@ -25,6 +26,7 @@ function InitialSeek({ time }: { time: number }) {
 }
 
 export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks = [], initialTime = 0, className = '' }: SmartVideoPlayerProps) {
+  const { prefs } = useI18n();
   const [brightness, setBrightness] = useState(100);
   const [contrast, setContrast] = useState(100);
   const [saturate, setSaturate] = useState(100);
@@ -47,7 +49,7 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
         <InitialSeek time={initialTime} />
         <DefaultVideoLayout
           icons={defaultLayoutIcons}
-          colorScheme="dark"
+          colorScheme={prefs.theme}
           slots={{
             settingsMenuItemsEnd: (
               <div className="gs-video-effects-menu">
