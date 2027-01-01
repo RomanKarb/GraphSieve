@@ -18,6 +18,7 @@ from app.workers.face_worker import (
     _is_poor_quality_face,
     _is_face_quality_review_candidate,
     _is_soft_singleton_probe,
+    _vision_invalid_region_ids,
     _split_cluster_by_cosine,
 )
 
@@ -89,6 +90,20 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
         verified = make_region(54, score=0.66, width=40, height=44, sharpness=16.0)
         verified.is_verified = True
         self.assertFalse(_is_soft_singleton_probe(verified))
+
+    def test_vlm_pair_reject_requires_per_crop_confidence(self):
+        self.assertEqual(
+            _vision_invalid_region_ids([False, False, True], [0.91, 0.60, 0.99], [101, 102, 103]),
+            {101},
+        )
+        self.assertEqual(
+            _vision_invalid_region_ids([False], [], [101]),
+            set(),
+        )
+        self.assertEqual(
+            _vision_invalid_region_ids([False], [1.01], [101]),
+            set(),
+        )
 
     def test_only_large_high_confidence_frontal_faces_can_seed_core(self):
         self.assertTrue(_is_core_face(make_region(1)))
