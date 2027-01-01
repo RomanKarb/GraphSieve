@@ -3429,7 +3429,7 @@ def set_media_favorite(file_id:int,payload:dict,actor:User=Depends(require_admin
 @router.get('/hidden/count')
 def hidden_count(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     rows=db.scalars(select(MediaFile).where(MediaFile.is_hidden.is_(True),MediaFile.is_missing.is_(False))).all()
-    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request))=='safe')
+    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request)) in {'safe','locked'})
     return {'count':count}
 
 @router.post('/media/{file_id}/hidden')
