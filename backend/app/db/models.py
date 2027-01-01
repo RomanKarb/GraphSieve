@@ -387,6 +387,16 @@ class AdultUnlock(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class AdultSettingsUnlock(Base):
+    """Short-lived server authorization to modify adult privacy settings."""
+    __tablename__ = "adult_settings_unlocks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id", ondelete="CASCADE"), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class AdultMediaUnlock(Base):
     """Per-media authorization for the strict 18+ unlock mode."""
     __tablename__ = "adult_media_unlocks"
