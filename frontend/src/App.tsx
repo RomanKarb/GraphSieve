@@ -429,6 +429,7 @@ function AppShell(){
           }
           if(event.type==='discovery.progress')window.dispatchEvent(new CustomEvent('rosh:discovery-progress',{detail:event.data}));
           if(event.type==='catalog.progress')window.dispatchEvent(new CustomEvent('rosh:catalog-progress',{detail:event}));
+          if(event.type==='settings.updated')window.dispatchEvent(new CustomEvent('rosh:settings-updated',{detail:event}));
           if(event.type?.startsWith('module.install.'))window.dispatchEvent(new CustomEvent('rosh:module-event',{detail:event}));
           if(event.type?.startsWith('model.pull.'))window.dispatchEvent(new CustomEvent('rosh:model-pull',{detail:event}));
           if(event.type?.startsWith('ollama.generation.'))window.dispatchEvent(new CustomEvent('rosh:ollama-generation',{detail:event}));
@@ -1494,6 +1495,15 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     },350);
     return()=>{active=false;window.clearTimeout(timer)};
   },[updatePrefs.enabled,updatePrefs.mode,updatePrefsReady]);
+  useEffect(()=>{
+    const onSettingsUpdated=(event:Event)=>{
+      const detail=(event as CustomEvent<any>).detail||{};
+      const keys=Array.isArray(detail.keys)?detail.keys:[];
+      notify(keys.length?('Настройки обновлены: '+keys.join(', ')):'Настройка обновлена');
+    };
+    window.addEventListener('rosh:settings-updated',onSettingsUpdated);
+    return()=>window.removeEventListener('rosh:settings-updated',onSettingsUpdated);
+  },[notify]);
   useEffect(()=>{
     if(!cfgHydratedRef.current)return;
     const payload={...cfg};
