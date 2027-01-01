@@ -535,12 +535,12 @@ def _start_update_status_server(progress: dict, log) -> subprocess.Popen | None:
                 time.sleep(0.10)
         if not ready:
             if proc.poll() is None:
-                log.write(f"[{utc_now()}] [ERROR] updater WebSocket did not bind port={port} within 8s; keeping REST fallback available\\n")
+                log.write(f"[{utc_now()}] [ERROR] updater WebSocket did not bind port={port} within 8s; keeping REST fallback available\n")
             else:
-                log.write(f"[{utc_now()}] [ERROR] updater WebSocket exited before binding port={port}; rc={proc.returncode}\\n")
+                log.write(f"[{utc_now()}] [ERROR] updater WebSocket exited before binding port={port}; rc={proc.returncode}\n")
             log.flush()
             return None
-        log.write(f"[{utc_now()}] [SYSTEM_EVENT] detached update WebSocket is listening pid={proc.pid} port={port} attempt={attempt_id}\\n")
+        log.write(f"[{utc_now()}] [SYSTEM_EVENT] detached update WebSocket is listening pid={proc.pid} port={port} attempt={attempt_id}\n")
         log.flush()
         return proc
     except Exception as exc:
@@ -1078,7 +1078,7 @@ def serve() -> int:
                                     "progress_percent": 100,
                                 })
                             except Exception:
-                                manager_log.write(f"[{utc_now()}] [WARNING] could not persist update handoff failure progress\\n")
+                                manager_log.write(f"[{utc_now()}] [WARNING] could not persist update handoff failure progress\n")
                         update_snapshot = None
                         update_version = None
                         update_attempt_id = ""
