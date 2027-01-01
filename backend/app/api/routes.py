@@ -3776,7 +3776,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
     return send_thumbnail(final_path)
 
 
-@router.get('/media/{file_id}/content')
+@router.api_route('/media/{file_id}/content', methods=['GET', 'HEAD'])
 def media_content(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     f=db.get(MediaFile,file_id)
     if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
@@ -3785,6 +3785,29 @@ def media_content(file_id:int,request:Request,actor:User=Depends(require_user),d
         raise HTTPException(404,'Файл недоступен или заблокирован.')
     path=Path(f.path)
     if not path.is_file(): raise HTTPException(410,'Исходный файл недоступен. Возможно, диск отключён или файл перемещён.')
+    # Chromium's media stack and some player integrations probe the resource with
+    # HEAD before issuing the actual GET/Range requests. A GET-only route returns
+    # 405 for that harmless probe and Vidstack can leave the player in a loading
+    # state even though opening the URL directly works.
+    if request.method == 'HEAD':
+        import mimetypes
+        from email.utils import formatdate
+        from app.services.metadata import RAW_EXT
+        is_raw = path.suffix.lower() in RAW_EXT
+        stat = path.stat()
+        headers = {
+            'Cache-Control': 'private, no-store',
+            'Accept-Ranges': 'bytes' if not is_raw else 'none',
+            'Last-Modified': formatdate(stat.st_mtime, usegmt=True),
+            'Content-Disposition': 'inline',
+        }
+        if is_raw:
+            headers['Content-Type'] = 'image/jpeg'
+        else:
+            headers['Content-Type'] = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+            headers['Content-Length'] = str(stat.st_size)
+        from fastapi.responses import Response
+        return Response(status_code=200, headers=headers)
     # Browsers cannot display camera RAW containers; render a high-quality, bounded
     # 2048px JPEG directly from the developed RAW without persisting another copy.
     from app.services.metadata import RAW_EXT
