@@ -28,7 +28,7 @@
 .gs-audio-heading p { color: var(--muted); font-size: 12px; margin: 0; }
 .gs-audio-metadata { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
 .gs-audio-metadata span { border: 1px solid var(--border); background: var(--surface); border-radius: 99px; padding: 4px 8px; color: var(--muted); font-size: 10px; }
-.gs-audio-media { display: block; width: min(640px, 100%); max-width: 100%; color-scheme: dark; }
+.gs-audio-media { display: block; width: min(640px, 100%); max-width: 100%; }
 .gs-audio-media .vds-audio-layout { --audio-brand: var(--accent); --audio-bg: var(--surface); --audio-border: 1px solid var(--border); --audio-controls-color: #edf1fa; --audio-focus-ring-color: var(--accent); --audio-font-family: inherit; --audio-cue-bg: var(--panel2); border-radius: 14px; }
 .gs-audio-media .vds-audio-layout[data-size='sm'] { --audio-button-size: 34px; }
 .gs-audio-clock { display: none; }
