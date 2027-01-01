@@ -598,7 +598,17 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
   const [progress,setProgress]=useState<any>(flow.progress||null);
   const [socketConnected,setSocketConnected]=useState(false);
   const [clockNow,setClockNow]=useState(Date.now());
-  const socketConfig=flow.statusWs||null;
+  const [bridgeConfig,setBridgeConfig]=useState<any>(flow.statusWs||null);
+  const socketConfig=bridgeConfig||flow.statusWs||null;
+  useEffect(()=>{if(flow.statusWs)setBridgeConfig(flow.statusWs)},[flow.statusWs]);
+  useEffect(()=>{
+    const receive=(event:any)=>{
+      const value=event.detail;
+      if(value?.port&&value?.token)setBridgeConfig(value);
+    };
+    window.addEventListener('rosh:update-bridge',receive);
+    return()=>window.removeEventListener('rosh:update-bridge',receive);
+  },[]);
   useEffect(()=>{
     const previousOverflow=document.body.style.overflow;
     document.body.style.overflow='hidden';
