@@ -4566,6 +4566,7 @@ def _processing_stage_summary_impl(
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
         stage_reached = (index == 1)
+        waiting_previous_stage_count = 0
         for media, job in rows:
             status = "pending"
             inferred_legacy_status = False
@@ -4645,7 +4646,8 @@ def _processing_stage_summary_impl(
         # evidence that the worker has reached that stage. Hide future queues and
         # stale/inferred completion until a real stage operation has started.
         if not stage_reached:
-            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": total, "failed": 0, "unverified": 0}
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+            waiting_previous_stage_count = total
             inferred_completed = 0
             error_samples = []
         stage_eta_seconds = 0.0
@@ -4707,7 +4709,7 @@ def _processing_stage_summary_impl(
         eta_core_seconds += stage_eta_seconds
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
+        remaining = waiting_previous_stage_count + counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         coverage_denominator = len(eta_media) + stage_blocked_files
         stage_eta_coverage = (
             round(stage_eta_measured_files * 100 / coverage_denominator)
@@ -4734,7 +4736,8 @@ def _processing_stage_summary_impl(
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
             "processed": processed, "estimated_processed": estimated_processed,
             "inferred": inferred_completed, "verified": processed, "unverified": counts["unverified"],
-            "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
+            "remaining": remaining, "waiting_previous_stage_count": waiting_previous_stage_count,
+            "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(estimated_processed * 100 / total) if total else 100,
             "eta_seconds": (
@@ -5682,6 +5685,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
         stage_reached = index == 1
+        waiting_previous_stage_count = 0
         for media, job in rows:
             status = "pending"
             inferred = False
@@ -5721,11 +5725,12 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 inferred_completed += 1
 
         if not stage_reached:
-            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": total, "failed": 0, "unverified": 0}
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+            waiting_previous_stage_count = total
             inferred_completed = 0
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(
+        remaining = waiting_previous_stage_count + counts["pending"] + counts["processing"] + counts["failed"] + max(
             0, counts["unverified"] - inferred_completed
         )
         stage_output.append({
@@ -5744,6 +5749,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             "verified": processed,
             "unverified": counts["unverified"],
             "remaining": remaining,
+            "waiting_previous_stage_count": waiting_previous_stage_count,
             "queued": counts["pending"],
             "processing": counts["processing"],
             "errors": counts["failed"],
