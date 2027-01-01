@@ -315,6 +315,7 @@ def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
         .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
         .where(
             FaceProfile.manual_name.is_(False),
+            FaceProfile.centroid.is_(None),
             FaceRegion.status == "clustered",
             FaceRegion.feature.is_not(None),
             FaceRegion.is_verified.is_(False),
