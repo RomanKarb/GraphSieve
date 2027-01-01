@@ -582,7 +582,7 @@ function AppShell(){
         <div className="profile"><div className="avatar">{(user.display_name||user.username||'R').slice(0,1).toUpperCase()}</div><div><b>{user.display_name||user.username}</b><small>{user.role==='owner'?'Владелец':user.role==='admin'?'Администратор':'Только просмотр'}</small></div><button className="icon-btn logout-btn" title="Выйти" onClick={logout}><LogOut size={15}/></button><span className="online-dot"/></div>
       </div>
     </aside>
-    <main className="main"><header className="topbar"><button className="icon-btn menu-btn" onClick={()=>setMobile(true)}><Menu/></button><div className="breadcrumbs">GraphSieve <ChevronRight size={14}/><b>{activeLabel}</b></div><div className="top-actions"><div className="system-pill"><i/>{status.running?(status.paused?'На паузе':'Обработка активна'):'Система готова'}</div>{adultAccess?.can_view_adult&&adultAccess?.unlock_mode!=='per_media'&&(adultAccess?.shield_enabled||adultAccess?.password_required)&&adultAccess?.visibility_mode!=='hidden_only'&&adultAccess?.visibility_mode!=='hide_everywhere'&&<button className={`subtle-btn adult-navbar-toggle ${adultAccess.unlocked?'adult-enabled':''}`} onClick={toggleAdultAccess} disabled={adultToggleBusy} title="Переключить доступ к контенту 18+">{adultAccess.unlocked?<Eye size={15}/>:<EyeOff size={15}/>} 18+ {adultAccess.unlocked?'Открыто':'Скрыто'}</button>}<button className="icon-btn" title="Обновить" onClick={()=>setRefresh(x=>x+1)}><RefreshCw size={17}/></button>{user.role!=='viewer'&&<button className="top-add" onClick={()=>setPage('catalogs')}><Plus size={16}/> Добавить каталог</button>}</div></header>
+    <main className="main"><header className="topbar"><button className="icon-btn menu-btn" onClick={()=>setMobile(true)}><Menu/></button><div className="breadcrumbs">GraphSieve <ChevronRight size={14}/><b>{activeLabel}</b></div><div className="top-actions"><div className="system-pill"><i/>{status.running?(status.paused?'На паузе':'Обработка активна'):'Система готова'}</div>{adultAccess?.can_view_adult&&adultAccess?.unlock_mode!=='per_media'&&(adultAccess?.shield_enabled||adultAccess?.password_required||adultAccess?.pin_set)&&adultAccess?.visibility_mode!=='hidden_only'&&adultAccess?.visibility_mode!=='hide_everywhere'&&<button className={`subtle-btn adult-navbar-toggle ${adultAccess.unlocked?'adult-enabled':''}`} onClick={toggleAdultAccess} disabled={adultToggleBusy} title="Переключить доступ к контенту 18+">{adultAccess.unlocked?<Eye size={15}/>:<EyeOff size={15}/>} 18+ {adultAccess.unlocked?'Открыто':'Скрыто'}</button>}<button className="icon-btn" title="Обновить" onClick={()=>setRefresh(x=>x+1)}><RefreshCw size={17}/></button>{user.role!=='viewer'&&<button className="top-add" onClick={()=>setPage('catalogs')}><Plus size={16}/> Добавить каталог</button>}</div></header>
       <div className="page-wrap">
         <div className="page-heading"><div><div className="eyebrow">PERSONAL AI ARCHIVE <span>·</span> LOCAL FIRST</div><h1>{activeLabel}</h1><p>{pageSubtitle(page)}</p></div>{page==='overview'&&user.role!=='viewer'&&<button className="primary-btn" onClick={()=>setPage('catalogs')}><FolderPlus size={16}/> Подключить папку</button>}</div>
         <AnimatePresence mode="wait" initial={false}>
@@ -1200,9 +1200,9 @@ function Groups({notify,currentUser}:any){
   const unlockAndShow=async(g:any)=>{
     try{
       const status=await api.adultStatus();
-      if(g.adult_locked||(status.unlock_mode!=='per_media'&&(status.shield_enabled||status.password_required))){
+      if(g.adult_locked||(status.unlock_mode!=='per_media'&&(status.shield_enabled||status.password_required||status.pin_set))){
         if(!status.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
-        if(status.unlock_mode!=='per_media'&&!status.unlocked&&(status.shield_enabled||status.password_required)){
+        if(status.unlock_mode!=='per_media'&&!status.unlocked&&(status.shield_enabled||status.password_required||status.pin_set)){
           const pass=status.pin_set?await askInput('PIN-код 18+:'):status.password_required?await askInput('Пароль хранилища 18+:'):'';
           if((status.pin_set||status.password_required)&&pass===null)return;
           await api.unlockAdult(pass||'');
@@ -1218,7 +1218,7 @@ function Groups({notify,currentUser}:any){
       if(status.unlock_mode!=='per_media'&&(result.items||[]).some((item:any)=>item.adult_locked)){
         const fresh=await api.adultStatus();
         if(!fresh.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
-        if(fresh.unlock_mode!=='per_media'&&!fresh.unlocked&&(fresh.shield_enabled||fresh.password_required)){
+        if(fresh.unlock_mode!=='per_media'&&!fresh.unlocked&&(fresh.shield_enabled||fresh.password_required||fresh.pin_set)){
           const pass=fresh.pin_set?await askInput('PIN-код 18+:'):fresh.password_required?await askInput('Пароль хранилища 18+:'):'';
           if((fresh.pin_set||fresh.password_required)&&pass===null)return;
           await api.unlockAdult(pass||'');
