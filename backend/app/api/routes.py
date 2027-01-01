@@ -27,7 +27,8 @@ from app.services.policy import public_config, save_config, apply_preset, PRESET
 from app.services.runtime_config_guard import (
     ANALYSIS_RUNTIME_KEYS, pending_config_snapshot, runtime_guard_status,
     stage_runtime_config_changes,
-)
+)from app.services.realtime import hub
+
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
@@ -61,6 +62,18 @@ from update_progress import (
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+def _publish_settings_updated(keys, source="settings"):
+    try:
+        hub.publish_threadsafe({
+            "type": "settings.updated",
+            "source": str(source),
+            "keys": sorted(str(key) for key in (keys or [])),
+            "updated_at": time.time(),
+        })
+    except Exception:
+        logger.debug("Could not publish settings.updated websocket event.", exc_info=True)
+
 _UPDATE_APPLY_LOCK = asyncio.Lock()
 
 
@@ -6911,6 +6924,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
+    _publish_settings_updated(updates.keys(), source='model_config')
     result = public_config(overrides=pending)
     result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
     return result
@@ -6958,6 +6972,7 @@ def set_workload_preset(payload:dict):
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
+    _publish_settings_updated(updates.keys(), source='workload_preset')
     result = public_config(overrides=pending)
     result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
     return result
