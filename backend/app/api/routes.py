@@ -6575,19 +6575,60 @@ async def restart_catalog_from_stage(
         # retaining outputs from earlier completed stages.
         if resume_stage <= 1:
             media.source_metadata = "{}"
+            media.taken_at = None
+            media.date_source = "unknown"
+            media.width = 0
+            media.height = 0
+            media.gps_lat = None
+            media.gps_lon = None
+            media.location_country = ""
+            media.location_region = ""
+            media.location_city = ""
+            media.location_label = ""
+            media.audio_title = ""
+            media.audio_artist = ""
+            media.audio_album = ""
+            media.audio_genre = ""
+            media.audio_year = ""
+            media.audio_type = ""
+            media.audio_metadata = "{}"
+        if resume_stage <= 2:
+            media.thumbnail = ""
         if resume_stage <= 3:
             media.transcript = ""
             media.ocr_text = ""
+            media.audio_features = "{}"
+            media.audio_bpm = None
+            media.audio_key = ""
+            media.audio_scale = ""
+            media.audio_mood = ""
+            media.audio_energy = 0.0
+            media.audio_rms = 0.0
+            media.audio_spectral_centroid = 0.0
+            media.audio_sample_rate = 0
+            media.audio_bitrate = 0
+            media.audio_has_vocals = False
+            db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id == media.id).delete(synchronize_session=False)
+            db.query(TranscriptSegment).filter(TranscriptSegment.media_id == media.id).delete(synchronize_session=False)
         if resume_stage <= 4:
             media.description = ""
             media.tags = "[]"
             media.objects = "[]"
             media.scene = ""
+            media.semantic_note = ""
+            media.ai_media_type = ""
+            media.is_nsfw = False
+            media.nsfw_category = "unknown"
+            media.nsfw_nudenet_score = 0.0
+            media.nsfw_llm_score = 0.0
+            media.nsfw_final_score = 0.0
             media.analysis_quality = "complete"
             media.analysis_error = ""
             media.ai_raw_response = ""
             media.analysis_fingerprint = ""
             media.analyzed_at = None
+        if resume_stage <= 6:
+            media.visual_embedding_status = "pending"
         if resume_stage <= 5:
             db.query(MediaEvent).filter(
                 MediaEvent.file_id == media.id,
