@@ -414,10 +414,11 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  // The global Job queue is a whole-pipeline state and stays queued between stage barriers.
  const hasLiveStageCounts=!!(stageIsAi&&liveStage&&Number(liveStage.total||0)>0);
  const isFaceStage=currentStageIndex===8;
+ const faceWorkerCurrent=isFaceStage?(liveStage?.current||{}):{};
  const counts={
   // Stage 8 is one archive-wide worker, not a file-parallel queue.
   queued:isFaceStage?0:(hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0)),
-  processing:isFaceStage?(current?.file_id?1:0):(hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0)),
+  processing:isFaceStage?(faceWorkerCurrent?.file_id?1:0):(hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0)),
   completed:hasLiveStageCounts?Number(liveStage.completed||0):Number(jobCounts.completed||0),
   error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
  };
@@ -442,7 +443,6 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   if(!Number.isFinite(startedAtMs)||startedAtMs<=0||startedAtMs>clockNow+60_000)return null;
   return Math.max(0,(clockNow-startedAtMs)/1000);
  };
- const faceWorkerCurrent=isFaceStage?(liveStage?.current||{}):{};
  const fileElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.file_started_at:current.file_started_at);
  const stageElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at);
  const etaSummary=liveSummaryData?.eta;
