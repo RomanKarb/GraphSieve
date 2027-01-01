@@ -6739,7 +6739,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
         stage8_active = bool(face_worker.status().get('stage8_active'))
     except Exception:
         stage8_active = False
-    analysis_busy = bool(processor.running or stage8_active)
+    analysis_busy = bool(processor.running or (processor.task and not processor.task.done()) or stage8_active)
     deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
     pending = stage_runtime_config_changes(updates, deferred_keys)
 
@@ -6789,7 +6789,7 @@ def set_workload_preset(payload:dict):
         stage8_active = bool(face_worker.status().get('stage8_active'))
     except Exception:
         stage8_active = False
-    analysis_busy = bool(processor.running or stage8_active)
+    analysis_busy = bool(processor.running or (processor.task and not processor.task.done()) or stage8_active)
     deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
     pending = stage_runtime_config_changes(updates, deferred_keys)
     save_config(overrides=pending)
