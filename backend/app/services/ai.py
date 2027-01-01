@@ -255,11 +255,13 @@ def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text=""
             "available": True,
             "face_present": ensure_bool(source.get("vision_face_present"), raw_count > 0),
             "face_count": int(round(raw_count)),
-            "confidence": ensure_float(
-                source.get("vision_face_confidence"),
-                0.0,
-                minimum=0.0,
-                maximum=1.0,
+            "confidence": min(
+                1.0,
+                ensure_float(
+                    source.get("vision_face_confidence"),
+                    0.0,
+                    minimum=0.0,
+                ),
             ),
         }
     else:
