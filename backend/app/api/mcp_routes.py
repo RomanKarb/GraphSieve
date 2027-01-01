@@ -22,6 +22,7 @@ from app.services.mcp_core import (
     save_mcp_config,
 )
 from app.security.auth import require_admin
+from app.services.realtime import hub
 
 router = APIRouter(
     prefix="/api/mcp",
@@ -121,6 +122,14 @@ def update_mcp_settings(payload: MCPSettingsPayload) -> dict[str, Any]:
                 **updates["tools_permissions"],
             }
         saved = save_mcp_config(merged)
+        try:
+            hub.publish_threadsafe({
+                "type": "settings.updated",
+                "source": "mcp",
+                "keys": sorted(str(key) for key in updates),
+            })
+        except Exception:
+            pass
         return {"ok": True, "settings": saved}
     except (TypeError, ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
