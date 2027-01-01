@@ -5038,7 +5038,9 @@ def _processing_stage_summary_impl(
         face_processed = face_done + face_skipped
         face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
         face_remaining = face_pending + face_errors
-        face_queued = face_pending
+        # Only files whose stage 7 is complete are actually queued for Face
+        # Worker. The rest remain in the stage-7 prerequisite backlog.
+        face_queued = max(0, face_total - face_done - face_processing - face_errors)
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
@@ -5487,7 +5489,7 @@ def _processing_stage_summary_impl(
         "processed": face_processed + non_visual_skipped,
         "estimated_processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
-        "remaining": face_remaining + max(0, eligible_media_total - face_total),
+        "remaining": face_remaining,
         "waiting_previous_stage_count": max(0, eligible_media_total - face_total),
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
         "progress": (
