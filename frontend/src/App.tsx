@@ -1717,13 +1717,18 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
   const roots=discovery.roots||[];const rootProgress=roots.length?Math.max(0,Math.min(100,((Number(discovery.root_index||0)-1)/roots.length)*100)):0;
   const authorizeAdultSettings=async()=>{
     if(!isOwner)return false;
-    if(adult?.settings_verified)return true;
-    const credential=cfg.adult_settings_auth_mode==='pin'
-      ?await askInput('Подтверди настройки PIN-кодом 18+:')
-      :await askInput('Подтверди настройки паролем аккаунта владельца:');
-    if(credential===null)return false;
-    try{await api.verifyAdultSettings(credential);setAdult(await api.adultStatus());return true}
-    catch(error:any){notify(error.message||'Не удалось подтвердить доступ к настройкам');return false}
+    try{
+      const current=await api.adultStatus();
+      setAdult(current);
+      if(current.settings_verified)return true;
+      const credential=(current.settings_auth_mode||cfg.adult_settings_auth_mode)==='pin'
+        ?await askInput('Подтверди настройки PIN-кодом 18+:')
+        :await askInput('Подтверди настройки паролем аккаунта владельца:');
+      if(credential===null)return false;
+      await api.verifyAdultSettings(credential);
+      setAdult(await api.adultStatus());
+      return true;
+    }catch(error:any){notify(error.message||'Не удалось подтвердить доступ к настройкам');return false}
   };
   const policy=(key:string,label:string,description:string,disabled=false)=><label className={`policy-toggle ${disabled?'is-disabled':''}`} key={key}><span><b>{label}</b><small>{description}</small></span><input type="checkbox" checked={!!cfg[key]} disabled={disabled} onChange={async e=>{if((key.startsWith('adult_')||key==='auto_classify_adult')&&!await authorizeAdultSettings())return;setCfg((v:any)=>({...v,[key]:e.target.checked}))}}/><i/></label>;
   const presetEntries=Object.entries(cfg.presets||{});
