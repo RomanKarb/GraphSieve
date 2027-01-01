@@ -6294,6 +6294,16 @@ async def restart_catalog_from_stage(
         }
 
     if stage_index == 8:
+        face_worker.pause()
+        face_deadline = time.monotonic() + 90.0
+        while face_worker.current and time.monotonic() < face_deadline:
+            await asyncio.sleep(0.1)
+        if face_worker.current:
+            face_worker.resume()
+            raise HTTPException(
+                504,
+                "Face Worker не достиг безопасной границы за 90 секунд. Его обработка возобновлена; повтори запуск этапа позже.",
+            )
         scope_filter = catalog_path_filter(db, catalog_id)
         latest_restart_jobs = (
             select(
@@ -6335,7 +6345,7 @@ async def restart_catalog_from_stage(
                 _reset_face_stage_for_media(db, media, int(latest_job_id))
             queued += 1
         db.commit()
-        face_worker.wake()
+        face_worker.resume()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
