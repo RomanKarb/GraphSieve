@@ -326,6 +326,32 @@ def _vision_invalid_region_ids(
     return invalid_ids
 
 
+def _vision_pair_faces_valid(
+    valid_values,
+    confidence_values,
+    expected_count: int,
+    threshold: float = 0.85,
+) -> bool:
+    """Require a high-confidence positive face check for every crop before VLM may merge profiles."""
+    if (
+        not isinstance(valid_values, list)
+        or not isinstance(confidence_values, list)
+        or len(valid_values) < expected_count
+        or len(confidence_values) < expected_count
+    ):
+        return False
+    for valid, raw_confidence in zip(valid_values[:expected_count], confidence_values[:expected_count]):
+        if valid is not True:
+            return False
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            return False
+        if not np.isfinite(confidence) or not threshold <= confidence <= 1.0:
+            return False
+    return True
+
+
 def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
     """Build temporary probe vectors for usable soft-only profiles lacking a core centroid.
 
@@ -2761,10 +2787,10 @@ class FaceWorker:
                 pair_result.get("valid_human_face_confidence"),
                 [int(item[0]) for item in encoded_pair],
             )
-            pair_valid = bool(
-                isinstance(valid_values, list)
-                and len(valid_values) >= len(encoded_pair)
-                and all(value is True for value in valid_values[:len(encoded_pair)])
+            pair_valid = _vision_pair_faces_valid(
+                valid_values,
+                pair_result.get("valid_human_face_confidence"),
+                len(encoded_pair),
             )
 
             self._vision_reviewed_pairs.add(pair)
