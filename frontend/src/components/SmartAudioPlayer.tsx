@@ -144,6 +144,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   return createPortal(
     <aside className={`gs-transcript-panel ${browsing ? 'is-browsing' : 'is-following'}`} aria-label="Транскрипция">
       <div className="gs-player-section-title"><Captions size={15} /> Транскрипция <span>{cues.length} фраз</span></div>
+      <div className="gs-transcript-stage">
       <div
         ref={listRef}
         className="gs-transcript-list"
@@ -166,7 +167,6 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           enterBrowseMode();
         }}
       >
-        <div className="gs-transcript-focus-frame" aria-hidden="true" />
         {countdown !== null && activeIndex < 0 && !browsing && (
           <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
         )}
@@ -194,6 +194,8 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
             </button>
           );
         })}
+      </div>
+      <div className="gs-transcript-focus-frame" aria-hidden="true" />
       </div>
     </aside>,
     host,
