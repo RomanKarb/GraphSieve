@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
-import { AudioLines, Captions, Music2, Sparkles } from 'lucide-react';
+import { AudioLines, Captions, Music2, Sparkles, SlidersHorizontal, Waves, X } from 'lucide-react';
 import type { TranscriptCue } from '../lib/mediaSubtitles';
 import { useAuthenticatedMediaSource } from '../lib/useAuthenticatedMediaSource';
 import { useI18n } from '../i18n';
@@ -23,14 +23,19 @@ interface AudioGraph {
   context: AudioContext;
   source: MediaElementAudioSourceNode;
   element: HTMLMediaElement;
-  highPass: BiquadFilterNode;
-  voice: BiquadFilterNode;
-  bass: BiquadFilterNode;
+  filters: BiquadFilterNode[];
   compressor: DynamicsCompressorNode;
-  gain: GainNode;
+  convolver: ConvolverNode;
+  reverbGain: GainNode;
+  delay: DelayNode;
+  delayFeedback: GainNode;
+  delayGain: GainNode;
+  dryGain: GainNode;
+  output: GainNode;
 }
-
 const audioGraphs = new WeakMap<HTMLMediaElement, AudioGraph>();
+const EQ_BANDS = [60, 120, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000];
+const EQ_LABELS = ['60', '120', '250', '500', '1k', '2k', '4k', '8k', '12k', '16k'];
 
 function formatTime(seconds: number): string {
   const value = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
@@ -133,7 +138,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
         )}
         {cues.map((cue, index) => {
-          const distance = selectedIndex < 0 || selectedIndex === null ? 99 : Math.abs(index - selectedIndex);
+          const distance = selectedIndex === null || selectedIndex < 0 ? 99 : Math.abs(index - selectedIndex);
           const isCurrent = !browsing && index === activeIndex;
           return (
             <button
@@ -161,35 +166,16 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   );
 }
 
-function AudioTimeline() {
-  const currentTime = useMediaState('currentTime');
-  const duration = useMediaState('duration');
-  const remote = useMediaRemote();
-  const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
-  const progress = safeDuration > 0 ? Math.min(100, currentTime / safeDuration * 100) : 0;
-  return (
-    <div className="gs-audio-timeline">
-      <input
-        aria-label="Позиция воспроизведения"
-        type="range"
-        min={0}
-        max={safeDuration || 1}
-        step={0.1}
-        value={Math.min(currentTime, safeDuration || 0)}
-        style={{ '--gs-audio-progress': progress + '%' } as CSSProperties}
-        onChange={(event) => remote.seek(Number(event.currentTarget.value))}
-        disabled={!safeDuration}
-      />
-      <div><time>{formatTime(currentTime)}</time><time>{formatTime(safeDuration)}</time></div>
-    </div>
-  );
-}
-
-function AudioEffects({ rootRef, host }: { rootRef: RefObject<HTMLDivElement | null>; host: HTMLDivElement }) {
+function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }) {
   const canPlay = useMediaState('canPlay');
-  const [voiceEnabled, setVoiceEnabled] = useState(false);
-  const [bass, setBass] = useState(0);
-  const [boost, setBoost] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const [tab, setTab] = useState<'equalizer' | 'effects'>('equalizer');
+  const [preset, setPreset] = useState('flat');
+  const [bands, setBands] = useState<number[]>(EQ_BANDS.map(() => 0));
+  const [reverb, setReverb] = useState(0);
+  const [echo, setEcho] = useState(0);
+  const [voice, setVoice] = useState(false);
+  const [compression, setCompression] = useState(true);
   const graphRef = useRef<AudioGraph | null>(null);
 
   useEffect(() => {
@@ -197,61 +183,139 @@ function AudioEffects({ rootRef, host }: { rootRef: RefObject<HTMLDivElement | n
     const element = rootRef.current?.querySelector('audio');
     if (!element) return;
     let graph = graphRef.current ?? audioGraphs.get(element);
-    if (!graph && !voiceEnabled && bass === 0 && boost === 0) return;
+    const needsGraph = bands.some((value) => value !== 0) || reverb > 0 || echo > 0 || voice || !compression;
+    if (!graph && !needsGraph) return;
     if (!graph) {
       const context = new AudioContext();
       const source = context.createMediaElementSource(element);
-      const highPass = context.createBiquadFilter();
-      highPass.type = 'highpass';
-      highPass.frequency.value = 75;
-      const voice = context.createBiquadFilter();
-      voice.type = 'peaking';
-      voice.frequency.value = 2500;
-      voice.Q.value = 1.05;
-      const bassFilter = context.createBiquadFilter();
-      bassFilter.type = 'lowshelf';
-      bassFilter.frequency.value = 110;
+      const filters = EQ_BANDS.map((frequency) => {
+        const filter = context.createBiquadFilter();
+        filter.type = 'peaking';
+        filter.frequency.value = frequency;
+        filter.Q.value = 1.15;
+        return filter;
+      });
       const compressor = context.createDynamicsCompressor();
-      compressor.threshold.value = -12;
-      compressor.knee.value = 18;
-      compressor.ratio.value = 4;
-      compressor.attack.value = 0.004;
-      compressor.release.value = 0.22;
-      const gain = context.createGain();
-      source.connect(highPass).connect(voice).connect(bassFilter).connect(compressor).connect(gain).connect(context.destination);
-      graph = { context, source, element, highPass, voice, bass: bassFilter, compressor, gain };
+      compressor.threshold.value = -18;
+      compressor.knee.value = 20;
+      compressor.ratio.value = 3;
+      compressor.attack.value = 0.006;
+      compressor.release.value = 0.24;
+      const convolver = context.createConvolver();
+      const impulseLength = Math.floor(context.sampleRate * 1.8);
+      const impulse = context.createBuffer(2, impulseLength, context.sampleRate);
+      for (let channel = 0; channel < 2; channel++) {
+        const data = impulse.getChannelData(channel);
+        for (let i = 0; i < impulseLength; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / impulseLength, 2.4);
+      }
+      convolver.buffer = impulse;
+      const dryGain = context.createGain();
+      const reverbGain = context.createGain();
+      const delay = context.createDelay(1);
+      delay.delayTime.value = 0.24;
+      const delayFeedback = context.createGain();
+      delayFeedback.gain.value = 0.28;
+      const delayGain = context.createGain();
+      const output = context.createGain();
+      source.connect(filters[0]);
+      filters.forEach((filter, index) => { if (index < filters.length - 1) filter.connect(filters[index + 1]); });
+      const lastFilter = filters[filters.length - 1];
+      lastFilter.connect(compressor);
+      compressor.connect(dryGain).connect(output);
+      compressor.connect(convolver).connect(reverbGain).connect(output);
+      compressor.connect(delay).connect(delayGain).connect(output);
+      delay.connect(delayFeedback).connect(delay);
+      output.connect(context.destination);
+      graph = { context, source, element, filters, compressor, convolver, reverbGain, delay, delayFeedback, delayGain, dryGain, output };
       audioGraphs.set(element, graph);
     }
     graphRef.current = graph;
     if (graph.context.state === 'suspended') void graph.context.resume();
-    graph.highPass.frequency.setTargetAtTime(voiceEnabled ? 75 : 10, graph.context.currentTime, 0.08);
-    graph.voice.gain.setTargetAtTime(voiceEnabled ? 3.5 : 0, graph.context.currentTime, 0.08);
-    graph.bass.gain.setTargetAtTime(bass, graph.context.currentTime, 0.08);
-    graph.gain.gain.setTargetAtTime(1 + boost / 100, graph.context.currentTime, 0.08);
-  }, [bass, boost, canPlay, rootRef, voiceEnabled]);
+    bands.forEach((value, index) => graph!.filters[index].gain.setTargetAtTime(value, graph!.context.currentTime, 0.06));
+    graph.compressor.threshold.setTargetAtTime(compression ? -18 : 0, graph.context.currentTime, 0.08);
+    graph.compressor.ratio.setTargetAtTime(compression ? 3 : 1, graph.context.currentTime, 0.08);
+    graph.reverbGain.gain.setTargetAtTime(reverb / 100 * 0.42, graph.context.currentTime, 0.12);
+    graph.delayGain.gain.setTargetAtTime(echo / 100 * 0.34, graph.context.currentTime, 0.12);
+    graph.delayFeedback.gain.setTargetAtTime(0.12 + echo / 100 * 0.38, graph.context.currentTime, 0.12);
+    const voiceFilter = graph.filters[5];
+    voiceFilter.gain.setTargetAtTime(bands[5] + (voice ? 3.5 : 0), graph.context.currentTime, 0.08);
+    graph.filters[0].gain.setTargetAtTime(bands[0] + (voice ? -1.5 : 0), graph.context.currentTime, 0.08);
+  }, [bands, canPlay, compression, echo, reverb, rootRef, voice]);
 
   useEffect(() => () => {
     const graph = graphRef.current;
     if (!graph) return;
     graph.source.disconnect();
-    audioGraphs.delete(graph.element);
-    graph.highPass.disconnect();
-    graph.voice.disconnect();
-    graph.bass.disconnect();
+    graph.filters.forEach((filter) => filter.disconnect());
     graph.compressor.disconnect();
-    graph.gain.disconnect();
+    graph.convolver.disconnect();
+    graph.reverbGain.disconnect();
+    graph.delay.disconnect();
+    graph.delayFeedback.disconnect();
+    graph.delayGain.disconnect();
+    graph.dryGain.disconnect();
+    graph.output.disconnect();
+    audioGraphs.delete(graph.element);
     void graph.context.close();
     graphRef.current = null;
   }, []);
 
-  return createPortal(
-    <div className="gs-audio-effects">
-      <div className="gs-player-section-title"><Sparkles size={14} /> Аудиоэффекты</div>
-      <label className="gs-effect-toggle"><input type="checkbox" checked={voiceEnabled} onChange={(event) => setVoiceEnabled(event.currentTarget.checked)} /> Чёткий голос <small>фильтр 2.5 кГц</small></label>
-      <label className="gs-effect-range">Басы <output>{bass > 0 ? '+' : ''}{bass} dB</output><input type="range" min="-6" max="9" step="1" value={bass} onChange={(event) => setBass(Number(event.currentTarget.value))} /></label>
-      <label className="gs-effect-range">Усиление <output>{boost}%</output><input type="range" min="0" max="35" step="1" value={boost} onChange={(event) => setBoost(Number(event.currentTarget.value))} /></label>
-    </div>,
-    host,
+  const setBand = (index: number, value: number) => {
+    setBands((current) => current.map((item, i) => i === index ? value : item));
+    setPreset('custom');
+  };
+  const applyPreset = (value: string) => {
+    const presets: Record<string, number[]> = {
+      flat: EQ_BANDS.map(() => 0),
+      bass: [5, 4, 3, 1, 0, -1, -1, 0, 1, 1],
+      vocal: [-2, -1, 0, 1, 3, 4, 3, 1, 0, -1],
+      electronic: [4, 3, 1, 0, -1, 1, 2, 3, 3, 2],
+      acoustic: [2, 1, 0, 1, 2, 2, 1, 2, 2, 1],
+    };
+    setBands(presets[value] ?? presets.flat);
+    setPreset(value);
+  };
+
+  return (
+    <section className={`gs-audio-effects ${expanded ? 'is-expanded' : ''}`}>
+      <button className={`gs-effects-trigger ${expanded ? 'active' : ''}`} type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+        <Sparkles size={15} /> Аудиоэффекты <span>{expanded ? 'Свернуть' : 'Настроить звук'}</span>
+        {expanded ? <X size={15} /> : <SlidersHorizontal size={15} />}
+      </button>
+      {expanded && (
+        <div className="gs-effects-content">
+          <div className="gs-effects-tabs" role="tablist" aria-label="Настройки звука">
+            <button type="button" role="tab" aria-selected={tab === 'equalizer'} className={tab === 'equalizer' ? 'active' : ''} onClick={() => setTab('equalizer')}><SlidersHorizontal size={14} /> Эквалайзер</button>
+            <button type="button" role="tab" aria-selected={tab === 'effects'} className={tab === 'effects' ? 'active' : ''} onClick={() => setTab('effects')}><Waves size={14} /> Эффекты</button>
+          </div>
+          {tab === 'equalizer' ? (
+            <div className="gs-eq-panel">
+              <div className="gs-eq-toolbar">
+                <label>Пресет <select value={preset} onChange={(event) => applyPreset(event.currentTarget.value)}><option value="flat">Flat</option><option value="bass">Bass Boost</option><option value="vocal">Vocal</option><option value="electronic">Electronic</option><option value="acoustic">Acoustic</option><option value="custom">Custom</option></select></label>
+                <button type="button" onClick={() => applyPreset('flat')}>Сбросить</button>
+              </div>
+              <div className="gs-eq-bands">
+                {EQ_BANDS.map((frequency, index) => (
+                  <label className="gs-eq-band" key={frequency}>
+                    <output>{bands[index] > 0 ? '+' : ''}{bands[index]} dB</output>
+                    <input aria-label={`Эквалайзер ${frequency} Гц`} type="range" min="-12" max="12" step="1" value={bands[index]} onChange={(event) => setBand(index, Number(event.currentTarget.value))} />
+                    <span>{EQ_LABELS[index]}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="gs-effects-grid">
+              <label className="gs-effect-card"><span><b>Пространство</b><small>Алгоритмическая реверберация</small></span><output>{reverb}%</output><input type="range" min="0" max="100" value={reverb} onChange={(event) => setReverb(Number(event.currentTarget.value))} /></label>
+              <label className="gs-effect-card"><span><b>Эхо</b><small>Задержка с обратной связью</small></span><output>{echo}%</output><input type="range" min="0" max="100" value={echo} onChange={(event) => setEcho(Number(event.currentTarget.value))} /></label>
+              <label className="gs-effect-card"><span><b>Чёткий голос</b><small>Подъём присутствия речи</small></span><input type="checkbox" checked={voice} onChange={(event) => setVoice(event.currentTarget.checked)} /></label>
+              <label className="gs-effect-card"><span><b>Компрессор</b><small>Выравнивание динамики</small></span><input type="checkbox" checked={compression} onChange={(event) => setCompression(event.currentTarget.checked)} /></label>
+              <p className="gs-effects-note">Обработка выполняется в реальном времени через Web Audio API. Эффекты применяются только к этому проигрывателю.</p>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -260,7 +324,6 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
   const mediaSource = useAuthenticatedMediaSource(src);
   const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
-  const [effectsHost, setEffectsHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hasTranscript = cues.length > 0;
   return (
@@ -279,8 +342,6 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <MediaPlayer key={mediaSource.attempt} className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
             <MediaProvider />
             <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
-            <AudioTimeline />
-            {effectsHost && <AudioEffects rootRef={rootRef} host={effectsHost} />}
             {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
           </MediaPlayer>
         ) : (
@@ -288,7 +349,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
             {mediaSource.error ? <><span>{mediaSource.error}</span><button type="button" onClick={mediaSource.retry}>Повторить загрузку</button></> : <><AudioLines size={22} /><span>Загрузка аудио{mediaSource.progress !== null && mediaSource.progress > 0 ? ` · ${mediaSource.progress}%` : '…'}</span></>}
           </div>
         )}
-        <div ref={setEffectsHost} className="gs-audio-effects-host" />
+        {mediaSource.url && <AudioEffects rootRef={rootRef} />}
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
             <Captions size={16} /> {transcriptVisible ? 'Скрыть текст' : 'CC · Текст'}
