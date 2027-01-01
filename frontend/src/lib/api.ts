@@ -218,6 +218,8 @@ export const api = {
   setWorkloadPreset: (name: string) => request<any>('/workload-preset', { method: 'POST', body: JSON.stringify({ name }) }),
   adultStatus: () => request<any>('/adult/status'),
   unlockAdult: (password = '') => request<any>('/adult/unlock', { method: 'POST', body: JSON.stringify({ password }) }),
+  unlockAdultMedia: (id: number, password = '') => request<any>(`/adult/media/${id}/unlock`, { method: 'POST', body: JSON.stringify({ password }) }),
+  setAdultPin: (pin: string, owner_password: string) => request<any>('/adult/pin', { method: 'POST', body: JSON.stringify({ pin, owner_password }) }),
   lockAdult: () => request<any>('/adult/lock', { method: 'POST' }),
   setAdultPassword: (password: string) => request<any>('/adult/password', { method: 'POST', body: JSON.stringify({ password }) }),
   clearAdultPassword: () => request<any>('/adult/password', { method: 'DELETE' }),
