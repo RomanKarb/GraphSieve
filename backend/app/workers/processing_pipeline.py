@@ -1790,7 +1790,12 @@ class ProcessingPipelineMixin:
                             float(audit["confidence"] or 0.0) >= 0.65
                             and int(audit["count_delta"]) != 0
                         )
-                    stored_source_metadata["vision_face_audit"] = audit
+                    # Keep the compact audit at the front so oversized EXIF
+                    # metadata cannot evict it from _metadata_json's bounded form.
+                    stored_source_metadata = {
+                        "vision_face_audit": audit,
+                        **stored_source_metadata,
+                    }
                     media.source_metadata = _metadata_json(stored_source_metadata)
                     logger.info(
                         "Vision face audit media_id=%s: ollama=%s (confidence=%.2f), yunet=%s, review=%s",
