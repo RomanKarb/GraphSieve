@@ -33,5 +33,35 @@ class MultimodalScoringTests(unittest.TestCase):
         self.assertEqual(rows[0]["speaker"], "ROMA")
         self.assertEqual(rows[0]["start_seconds"], 84.0)
 
+    def test_transcript_parser_handles_language_header_and_multiple_inline_segments(self):
+        rows = parse_transcript_segments(
+            8,
+            "[language: en] 0.18-15.79: It's a common notion, perpetual emotion. "
+            "15.79-26.00: But I don't need the comfort of any lie.",
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertAlmostEqual(rows[0]["start_seconds"], 0.18)
+        self.assertEqual(rows[0]["text"], "It's a common notion, perpetual emotion.")
+        self.assertAlmostEqual(rows[1]["start_seconds"], 15.79)
+        self.assertEqual(rows[1]["text"], "But I don't need the comfort of any lie.")
+
+    def test_transcript_parser_handles_single_inline_segment_after_language_header(self):
+        rows = parse_transcript_segments(9, "[language: ru] 0.00-5.00: Я не знаю, там турники, всякая тема.")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["text"], "Я не знаю, там турники, всякая тема.")
+        self.assertEqual(rows[0]["start_seconds"], 0.0)
+
+    def test_transcript_parser_handles_compact_minute_second_cues(self):
+        rows = parse_transcript_segments(
+            10,
+            "[language: ru] 0:07Тебя точно так же, только чуть-чуть другой"
+            "0:10Стеснялась все снимать руки, прикрою поленькой рукой"
+            "0:13Я смотрю зеркало все так же, но не стану собой",
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row["start_seconds"] for row in rows], [7.0, 10.0, 13.0])
+        self.assertTrue(rows[0]["text"].startswith("Тебя точно так же"))
+        self.assertTrue(rows[1]["text"].startswith("Стеснялась все снимать"))
+
 if __name__ == "__main__":
     unittest.main()

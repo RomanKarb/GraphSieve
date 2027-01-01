@@ -71,23 +71,72 @@ def combine_nsfw_scores(nudenet_score: Any, llm_score: Any = None,
     return nude
 
 
+def _transcript_timecode_seconds(value: str) -> float | None:
+    """Convert M:SS[.mmm] or H:MM:SS[.mmm] into seconds."""
+    try:
+        parts = value.replace(",", ".").split(":")
+        if len(parts) == 2:
+            minutes, seconds = parts
+            if int(seconds.split(".")[0]) >= 60:
+                return None
+            return float(int(minutes) * 60 + float(seconds))
+        if len(parts) == 3:
+            hours, minutes, seconds = parts
+            if int(minutes) >= 60 or int(seconds.split(".")[0]) >= 60:
+                return None
+            return float(int(hours) * 3600 + int(minutes) * 60 + float(seconds))
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
 def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
-    """Parse GraphSieve's stored Whisper timestamp and speaker representation."""
+    """Parse timestamped Whisper text, including legacy inline and start-only formats."""
+    source = re.sub(r"^\s*\[language\s*:\s*[^\]]+\]\s*", "", str(transcript or ""), count=1, flags=re.IGNORECASE)
     segments: list[dict] = []
-    pattern = re.compile(r"^\s*(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?(.*)$")
-    for index, line in enumerate(str(transcript or "").splitlines()):
-        match = pattern.match(line)
-        if not match:
+
+    # Canonical faster-whisper / WhisperX format. Older records may contain
+    # several timestamped chunks on one line, so parse globally, not line-by-line.
+    interval_pattern = re.compile(
+        r"(?<![\w.])(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?"
+    )
+    interval_matches = list(interval_pattern.finditer(source))
+    if interval_matches:
+        for index, match in enumerate(interval_matches):
+            start, end = float(match.group(1)), float(match.group(2))
+            if end < start:
+                continue
+            text_end = interval_matches[index + 1].start() if index + 1 < len(interval_matches) else len(source)
+            chunk = source[match.end():text_end].splitlines()
+            spoken = chunk[0].strip() if chunk else ""
+            if not spoken:
+                continue
+            segments.append({
+                "id": f"{int(media_id)}:{start:.3f}:{index}", "media_id": int(media_id),
+                "start_seconds": start, "end_seconds": end, "text": spoken,
+                "speaker": (match.group(3) or "").strip()[:80],
+            })
+        return segments
+
+    # Legacy Whisper.cpp/VTT-like exports may concatenate cues as
+    # "0:07Text...0:10Next text", without a hyphen or separator.
+    start_pattern = re.compile(
+        r"(?<![\d:])(\d{1,2}:([0-5]\d)(?:[.,]\d{1,3})?)(?=\s*[^\d\s])\s*"
+    )
+    starts = list(start_pattern.finditer(source))
+    for index, match in enumerate(starts):
+        start = _transcript_timecode_seconds(match.group(1))
+        if start is None:
             continue
-        start, end = float(match.group(1)), float(match.group(2))
-        if end < start:
+        text_end = starts[index + 1].start() if index + 1 < len(starts) else len(source)
+        chunk = source[match.end():text_end].splitlines()
+        spoken = chunk[0].strip() if chunk else ""
+        if not spoken:
             continue
-        text = (match.group(4) or "").strip()
-        if not text:
-            continue
+        next_start = _transcript_timecode_seconds(starts[index + 1].group(1)) if index + 1 < len(starts) else start
+        end = max(start, next_start if next_start is not None else start)
         segments.append({
             "id": f"{int(media_id)}:{start:.3f}:{index}", "media_id": int(media_id),
-            "start_seconds": start, "end_seconds": end, "text": text,
-            "speaker": (match.group(3) or "").strip()[:80],
+            "start_seconds": start, "end_seconds": end, "text": spoken, "speaker": "",
         })
     return segments

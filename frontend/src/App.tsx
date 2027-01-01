@@ -886,7 +886,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
             animation:progressPercent==null?'update-progress-indeterminate 1.4s ease-in-out infinite':'none',
           }}/>
         </div>
-        <p style={{fontSize:12,margin:'9px 0 0',opacity:.88}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
+        <p style={{fontSize:12,margin:'9px 0 0',opacity:.88,textAlign:'center',width:'100%'}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
         <div style={{display:'grid',gridTemplateColumns:'1fr minmax(0,2fr) 1fr',alignItems:'center',gap:10,marginTop:8,minWidth:0}}>
           <small style={{opacity:.72,textAlign:'left',fontVariantNumeric:'tabular-nums'}}>{elapsedLabel}</small>
           <small style={{opacity:.72,textAlign:'center',overflowWrap:'anywhere'}}>{progressDetail||'Выполняю текущую операцию обновления'}</small>
