@@ -3,7 +3,9 @@ import sys
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
-from app.services.analytics import estimate_operation_seconds
+def estimate_operation_seconds(*args, **kwargs):
+    from app.services.analytics import estimate_operation_seconds as estimate
+    return estimate(*args, **kwargs)
 
 def test_sparse_exact_bucket_does_not_override_stable_type_size_history():
     buckets = [
