@@ -4984,6 +4984,7 @@ def _processing_stage_summary_impl(
     ]
     face_current_eta = face_status.get("current") or {}
     active_face_file_id = face_current_eta.get("file_id")
+    active_face_kind = str(face_current_eta.get("kind") or face_current_eta.get("phase") or "")
     active_face_stage_elapsed = 0.0
     if active_face_file_id is not None and str(active_face_file_id).isdigit():
         started_timestamp = face_current_eta.get("stage_started_at")
@@ -5018,14 +5019,21 @@ def _processing_stage_summary_impl(
             eta_buckets, "face_vectorization", face_media.media_type,
             face_media.size, face_media.duration,
         )
-        seconds = max(0.1, float(detection.get("average_seconds") or 0.1))
+        detection_seconds = max(0.1, float(detection.get("average_seconds") or 0.1))
         vector_samples = int(vectorization.get("sample_count") or 0)
-        if vector_samples:
-            seconds += max(0.0, float(vectorization.get("average_seconds") or 0.0))
+        vector_seconds = max(0.0, float(vectorization.get("average_seconds") or 0.0)) if vector_samples else 0.0
+        seconds = detection_seconds + vector_seconds
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
-            if active_face_stage_elapsed >= seconds:
-                eta_face_overrun = True
-            seconds = max(0.0, seconds - active_face_stage_elapsed)
+            if active_face_kind in {"vectorization", "vision_review"} or active_face_current_phase == "vectorization":
+                # YuNet has already finished for this file; only the remaining
+                # AdaFace batch work belongs in its current-file ETA.
+                seconds = max(0.0, vector_seconds - active_face_stage_elapsed) if vector_samples else 0.1
+            else:
+                # During YuNet, subtract elapsed scan time only from YuNet's
+                # measured average; keep the later AdaFace share intact.
+                if active_face_stage_elapsed >= detection_seconds:
+                    eta_face_overrun = True
+                seconds = max(0.0, detection_seconds - active_face_stage_elapsed) + vector_seconds
             active_face_file_eta_seconds = round(seconds, 1)
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(detection.get("sample_count") or 0) + vector_samples
