@@ -1638,8 +1638,8 @@ class FaceWorker:
                     stage_record.message = "YuNet: обнаружение и AdaFace: векторизация/группировка."
                 # Stage 1 may have completed hours earlier; the visible timer
                 # starts when this face-analysis attempt is actually claimed.
-                result["file_started_at"] = stage_started.timestamp()
-                result["stage_started_at"] = stage_started.timestamp()
+                result["file_started_at"] = time.time()
+                result["stage_started_at"] = result["file_started_at"]
             db.commit()
             return result
 
@@ -1841,8 +1841,8 @@ class FaceWorker:
                 "size_bytes": int(first_media.size or 0) if first_media else 0,
                 "duration": float(first_media.duration or 0) if first_media else 0,
                 # Display the active AdaFace batch duration, not source-file age.
-                "file_started_at": vector_batch_started.timestamp(),
-                "stage_started_at": vector_batch_started.timestamp(),
+                "file_started_at": time.time(),
+                "stage_started_at": time.time(),
             })
             db.commit()
             return result
