@@ -7238,13 +7238,30 @@ def set_workload_preset(payload:dict):
     return result
 
 
+def _publish_adult_access_changed(actor: User, unlocked: bool) -> None:
+    """Broadcast session access changes so other tabs update their navbar toggle."""
+    try:
+        from app.services.realtime import hub
+        async def publish():
+            await hub.publish({"type":"adult.access.changed","user_id":int(actor.id),"unlocked":bool(unlocked)})
+        try:
+            asyncio.run(publish())
+        except RuntimeError:
+            # A running event loop is not expected in sync FastAPI handlers; keep
+            # the security operation successful even if a notification is missed.
+            logger.debug("Could not broadcast adult access state change")
+    except Exception:
+        logger.debug("Could not broadcast adult access state change", exc_info=True)
+
+
 @router.get('/adult/status')
 def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     sid=_current_session(request)
     unlocked=bool(sid and db.scalar(select(AdultUnlock.id).where(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid,AdultUnlock.expires_at>datetime.utcnow())))
     return {"can_view_adult":bool(actor.role=='owner' or actor.can_view_adult),"shield_enabled":bool(settings.adult_shield_enabled),
             "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required),"password_required":bool(settings.adult_password_required),
-            "password_set":bool(settings.adult_vault_password_hash),"classification_enabled":bool(settings.auto_classify_adult),
+            "password_set":bool(settings.adult_vault_password_hash),"visibility_mode":str(getattr(settings,"adult_visibility_mode","show") or "show"),
+            "classification_enabled":bool(settings.auto_classify_adult),
             "classification_threshold":float(settings.adult_classification_threshold)}
 
 
@@ -7263,6 +7280,7 @@ def adult_unlock(payload:dict,request:Request,actor:User=Depends(require_user),d
     if item: item.user_id=actor.id; item.expires_at=expires
     else: db.add(AdultUnlock(user_id=actor.id,session_id=sid,expires_at=expires))
     db.commit()
+    _publish_adult_access_changed(actor, True)
     return {"ok":True,"unlocked":True,"expires_at":expires.isoformat(),"message":"Защита 18+ временно снята для этой сессии на 20 минут."}
 
 
@@ -7273,6 +7291,7 @@ def adult_lock(request:Request,actor:User=Depends(require_user),db:Session=Depen
         db.query(AdultUnlock).filter(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid).delete(synchronize_session=False)
         db.query(GroupUnlock).filter(GroupUnlock.user_id==actor.id,GroupUnlock.session_id==sid).delete(synchronize_session=False)
         db.commit()
+    _publish_adult_access_changed(actor, False)
     return {"ok":True,"locked":True}
 
 
