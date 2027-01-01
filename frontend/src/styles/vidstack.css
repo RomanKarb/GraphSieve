@@ -65,3 +65,6 @@
   .gs-transcript-panel { min-height: 180px; max-height: 320px; }
   .gs-audio-effects { grid-template-columns: 1fr; }
 }
+
+.gs-transcript-host { min-width: 0; min-height: 0; }
+.gs-transcript-host:empty { display: none; }
