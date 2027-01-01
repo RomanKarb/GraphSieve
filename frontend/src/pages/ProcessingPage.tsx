@@ -443,8 +443,12 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   if(!Number.isFinite(startedAtMs)||startedAtMs<=0||startedAtMs>clockNow+60_000)return null;
   return Math.max(0,(clockNow-startedAtMs)/1000);
  };
- const stageElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at);
  const etaSummary=liveSummaryData?.eta;
+ const stageElapsed=(
+  !isFaceStage&&etaSummary?.current_stage_elapsed_seconds!=null
+   ?Math.max(0,Number(etaSummary.current_stage_elapsed_seconds))
+   :elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at)
+ );
  const fileElapsed=isFaceStage
   ?elapsedSince(faceWorkerCurrent.file_started_at)
   :(etaSummary?.current_file_elapsed_seconds!=null
