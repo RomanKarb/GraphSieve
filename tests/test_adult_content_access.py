@@ -93,6 +93,24 @@ class AdultContentAccessTests(TestCase):
         state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner", id=1), "session-1")
         self.assertEqual(state, "locked")
 
+    def test_stale_folder_flag_from_old_substring_match_does_not_lock_media(self):
+        self.settings.adult_shield_enabled = True
+        media = _media(
+            is_adult=True, adult_classification="confirmed",
+            adult_source="folder", adult_confidence=1.0,
+            path="C:/library/xxxtra-holiday/photo.jpg",
+        )
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        self.assertEqual(state, "safe")
+        self.assertFalse(media._adult_guard)
+
+    def test_stale_group_flag_without_a_protected_group_does_not_lock_media(self):
+        self.settings.adult_shield_enabled = True
+        media = _media(is_adult=True, adult_classification="confirmed", adult_source="group", adult_confidence=1.0)
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        self.assertEqual(state, "safe")
+        self.assertFalse(media._adult_guard)
+
     def test_xxx_inside_an_unrelated_filename_is_not_an_adult_marker(self):
         media = _media(
             is_adult=False, adult_classification="unknown",
