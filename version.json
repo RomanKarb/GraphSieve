@@ -1,9 +1,9 @@
 {
-  "version": "0.17.73",
+  "version": "0.17.74",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
   "published_at": "2027-01-01T10:30:00Z",
-  "release_notes": "Upgrade ui audio player.",
+  "release_notes": "Fix frontend production build; replace duplicate audio timeline with a collapsible 10-band equalizer and real-time audio effects.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
