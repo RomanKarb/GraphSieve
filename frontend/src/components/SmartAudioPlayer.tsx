@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { MediaPlayer, MediaProvider, useMediaRemote, useMediaState } from '@vidstack/react';
 import { DefaultAudioLayout, defaultLayoutIcons } from '@vidstack/react/player/layouts/default';
 import { AudioLines, Captions, Music2, Sparkles } from 'lucide-react';
 import type { TranscriptCue } from '../lib/mediaSubtitles';
+import { useAuthenticatedMediaSource } from '../lib/useAuthenticatedMediaSource';
 import { useI18n } from '../i18n';
 
 interface SmartAudioPlayerProps {
@@ -31,6 +32,11 @@ interface AudioGraph {
 
 const audioGraphs = new WeakMap<HTMLMediaElement, AudioGraph>();
 
+function formatTime(seconds: number): string {
+  const value = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  return Math.floor(value / 60) + ':' + String(value % 60).padStart(2, '0');
+}
+
 function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visible: boolean; host: HTMLDivElement }) {
   const currentTime = useMediaState('currentTime');
   const remote = useMediaRemote();
@@ -40,38 +46,61 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   );
   const activeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    activeRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    activeRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, [activeIndex]);
   if (!visible || !cues.length) return null;
   return createPortal(
     <aside className="gs-transcript-panel" aria-label="Транскрипция">
       <div className="gs-player-section-title"><Captions size={15} /> Транскрипция <span>{cues.length} фраз</span></div>
       <div className="gs-transcript-list">
-        {cues.map((cue, index) => (
-          <button
-            key={cue.start + '-' + index}
-            ref={index === activeIndex ? activeRef : null}
-            type="button"
-            className={index === activeIndex ? 'active' : ''}
-            aria-current={index === activeIndex ? 'true' : undefined}
-            onClick={() => remote.seek(cue.start)}
-          >
-            <time>{formatTime(cue.start)}</time>
-            <span>{cue.text}</span>
-          </button>
-        ))}
+        {cues.map((cue, index) => {
+          const distance = activeIndex < 0 ? 99 : Math.abs(index - activeIndex);
+          return (
+            <button
+              key={cue.start + '-' + index}
+              ref={index === activeIndex ? activeRef : null}
+              type="button"
+              data-distance={Math.min(distance, 4)}
+              className={index === activeIndex ? 'active' : ''}
+              aria-current={index === activeIndex ? 'true' : undefined}
+              onClick={() => remote.seek(cue.start)}
+            >
+              <time>{formatTime(cue.start)}</time>
+              <span>{cue.text}</span>
+            </button>
+          );
+        })}
       </div>
     </aside>,
     host,
   );
 }
 
-function formatTime(seconds: number): string {
-  const value = Math.max(0, Math.floor(seconds));
-  return Math.floor(value / 60) + ':' + String(value % 60).padStart(2, '0');
+function AudioTimeline() {
+  const currentTime = useMediaState('currentTime');
+  const duration = useMediaState('duration');
+  const remote = useMediaRemote();
+  const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
+  const progress = safeDuration > 0 ? Math.min(100, currentTime / safeDuration * 100) : 0;
+  return (
+    <div className="gs-audio-timeline">
+      <input
+        aria-label="Позиция воспроизведения"
+        type="range"
+        min={0}
+        max={safeDuration || 1}
+        step={0.1}
+        value={Math.min(currentTime, safeDuration || 0)}
+        style={{ '--gs-audio-progress': progress + '%' } as CSSProperties}
+        onChange={(event) => remote.seek(Number(event.currentTarget.value))}
+        disabled={!safeDuration}
+      />
+      <div><time>{formatTime(currentTime)}</time><time>{formatTime(safeDuration)}</time></div>
+    </div>
+  );
 }
 
-function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }) {
+function AudioEffects({ rootRef, host }: { rootRef: RefObject<HTMLDivElement | null>; host: HTMLDivElement }) {
   const canPlay = useMediaState('canPlay');
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [bass, setBass] = useState(0);
@@ -130,25 +159,23 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     graphRef.current = null;
   }, []);
 
-  return (
+  return createPortal(
     <div className="gs-audio-effects">
       <div className="gs-player-section-title"><Sparkles size={14} /> Аудиоэффекты</div>
       <label className="gs-effect-toggle"><input type="checkbox" checked={voiceEnabled} onChange={(event) => setVoiceEnabled(event.currentTarget.checked)} /> Чёткий голос <small>фильтр 2.5 кГц</small></label>
       <label className="gs-effect-range">Басы <output>{bass > 0 ? '+' : ''}{bass} dB</output><input type="range" min="-6" max="9" step="1" value={bass} onChange={(event) => setBass(Number(event.currentTarget.value))} /></label>
       <label className="gs-effect-range">Усиление <output>{boost}%</output><input type="range" min="0" max="35" step="1" value={boost} onChange={(event) => setBoost(Number(event.currentTarget.value))} /></label>
-    </div>
+    </div>,
+    host,
   );
-}
-
-function AudioPlaybackClock() {
-  const currentTime = useMediaState('currentTime');
-  return <span className="gs-audio-clock" aria-live="off">{formatTime(currentTime)}</span>;
 }
 
 export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = [], cues = [], className = '' }: SmartAudioPlayerProps) {
   const { prefs } = useI18n();
+  const mediaSource = useAuthenticatedMediaSource(src);
   const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
+  const [effectsHost, setEffectsHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hasTranscript = cues.length > 0;
   return (
@@ -163,13 +190,20 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <p>{[artist, album].filter(Boolean).join(' · ') || 'Исполнитель не указан'}</p>
           {metadata.length > 0 && <div className="gs-audio-metadata">{metadata.map((item) => <span key={item}>{item}</span>)}</div>}
         </div>
-        <MediaPlayer className="gs-audio-media" title={title} src={src} viewType="audio" streamType="on-demand" playsInline>
-          <MediaProvider />
-          <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
-          <AudioEffects rootRef={rootRef} />
-          <AudioPlaybackClock />
-          {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
-        </MediaPlayer>
+        {mediaSource.url ? (
+          <MediaPlayer className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
+            <MediaProvider />
+            <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
+            <AudioTimeline />
+            {effectsHost && <AudioEffects rootRef={rootRef} host={effectsHost} />}
+            {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
+          </MediaPlayer>
+        ) : (
+          <div className="gs-media-source-state" role={mediaSource.error ? 'alert' : 'status'}>
+            {mediaSource.error ? <><span>{mediaSource.error}</span><button type="button" onClick={mediaSource.retry}>Повторить загрузку</button></> : <><AudioLines size={22} /><span>Загрузка аудио{mediaSource.progress !== null && mediaSource.progress > 0 ? ` · ${mediaSource.progress}%` : '…'}</span></>}
+          </div>
+        )}
+        <div ref={setEffectsHost} className="gs-audio-effects-host" />
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
             <Captions size={16} /> {transcriptVisible ? 'Скрыть текст' : 'CC · Текст'}
