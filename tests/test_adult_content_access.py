@@ -44,28 +44,28 @@ class AdultContentAccessTests(TestCase):
             "adult_shield_enabled": self.settings.adult_shield_enabled,
             "adult_password_required": self.settings.adult_password_required,
         }
-        settings.adult_visibility_mode = "show"
-        settings.adult_unlock_mode = "session"
-        settings.adult_shield_enabled = False
-        settings.adult_password_required = False
+        self.settings.adult_visibility_mode = "show"
+        self.settings.adult_unlock_mode = "session"
+        self.settings.adult_shield_enabled = False
+        self.settings.adult_password_required = False
 
     def tearDown(self):
         for key, value in self.original.items():
             setattr(self.settings, key, value)
 
     def test_hide_everywhere_removes_adult_media_server_side(self):
-        settings.adult_visibility_mode = "hide_everywhere"
-        state = self.media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
+        self.settings.adult_visibility_mode = "hide_everywhere"
+        state = self.self.media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
         self.assertEqual(state, "forbidden")
 
     def test_hidden_only_exposes_adult_media_only_from_hidden_collection(self):
-        settings.adult_visibility_mode = "hidden_only"
+        self.settings.adult_visibility_mode = "hidden_only"
         owner = SimpleNamespace(role="owner")
-        self.assertEqual(self.media_adult_state(_db_without_groups(), _media(is_hidden=False), owner, "session-1"), "forbidden")
-        self.assertEqual(media_adult_state(_db_without_groups(), _media(is_hidden=True), owner, "session-1"), "safe")
+        self.assertEqual(self.self.media_adult_state(_db_without_groups(), _media(is_hidden=False), owner, "session-1"), "forbidden")
+        self.assertEqual(self.media_adult_state(_db_without_groups(), _media(is_hidden=True), owner, "session-1"), "safe")
 
     def test_show_mode_keeps_adult_media_visible_when_shield_is_disabled(self):
-        state = media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
+        state = self.media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
         self.assertEqual(state, "safe")
 
     def test_locked_placeholder_keeps_chronological_date_without_leaking_identity(self):
