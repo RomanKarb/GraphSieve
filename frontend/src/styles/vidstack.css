@@ -105,11 +105,13 @@
 .gs-player-section-title span { margin-left: auto; color: var(--muted); font-size: 10px; font-weight: 450; }
 .gs-transcript-list {
   position: relative;
+  perspective: 900px;
+  perspective-origin: center center;
   flex: 1;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 38% 12px;
+  padding: 0 12px;
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
@@ -117,10 +119,16 @@
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--accent) 55%, transparent) transparent;
   scroll-behavior: smooth;
-  scroll-padding-block: 42%;
+  scroll-padding-block: 50%;
   mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 78%, transparent 100%);
 }
+.gs-transcript-list::before,.gs-transcript-list::after { content: ''; display: block; flex: 0 0 calc(50% - 55px); pointer-events: none; }
+ .gs-transcript-focus-frame { position: absolute; z-index: 0; pointer-events: none; top: 50%; left: 12px; right: 12px; height: 92px; transform: translateY(-50%); border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: 0 10px 28px #0003, inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); opacity: 0; transition: opacity .25s ease; }
+.gs-transcript-panel.is-following .gs-transcript-focus-frame { opacity: 1; }
+.gs-transcript-panel.is-browsing .gs-transcript-focus-frame { opacity: 0; }
 .gs-transcript-list button {
+  position: relative;
+  z-index: 1;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
@@ -138,12 +146,14 @@
   line-height: 1.5;
   opacity: .34;
   filter: blur(1.3px);
-  transform: scale(.91);
+  transform: perspective(900px) rotateX(0deg) scale(.91);
   transition: opacity .24s ease, filter .24s ease, transform .24s ease, background .24s ease, border-color .24s ease;
 }
-.gs-transcript-list button[data-distance='1'] { opacity: .62; filter: blur(.55px); transform: scale(.96); }
-.gs-transcript-list button[data-distance='2'] { opacity: .34; filter: blur(1.2px); transform: scale(.92); }
+.gs-transcript-list button[data-distance='1'] { opacity: .62; filter: blur(.55px); transform: rotateX(0deg) scale(.96); }
+.gs-transcript-list button[data-distance='2'] { opacity: .34; filter: blur(1.2px); transform: rotateX(0deg) scale(.92); }
 .gs-transcript-list button[data-distance='3'],.gs-transcript-list button[data-distance='4'] { opacity: .18; filter: blur(2px); transform: scale(.88); }
+.gs-transcript-panel.is-following .gs-transcript-list button[data-side='before']:not(.active) { transform: rotateX(18deg) scale(.94); transform-origin: center bottom; }
+.gs-transcript-panel.is-following .gs-transcript-list button[data-side='after']:not(.active) { transform: rotateX(-18deg) scale(.94); transform-origin: center top; }
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='3'],
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='4'] { opacity: 0; filter: blur(5px); transform: scale(.82); pointer-events: none; }
 .gs-transcript-panel.is-following .gs-transcript-list button:not(.active) time { opacity: 0; width: 0; height: 0; overflow: hidden; }
@@ -161,11 +171,13 @@
   min-height: 92px;
   opacity: 1;
   filter: none;
-  transform: scale(1);
+  transform: rotateX(0deg) translateZ(0) scale(1);
   background: color-mix(in srgb, var(--accent) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
   color: #fff;
-  box-shadow: 0 12px 32px #0004, inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: none;
+  border-color: transparent;
+  background: transparent;
   font-size: clamp(15px, 1.25vw, 19px);
   font-weight: 650;
 }
@@ -282,6 +294,8 @@
   .gs-smart-audio.has-transcript { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(260px, 1fr); }
   .gs-audio-main { height: auto; }
   .gs-transcript-panel { min-height: 260px; }
-  .gs-eq-bands { gap: 2px; padding-inline: 3px; }\n  .gs-eq-band input { height: 62px; }\n  .gs-effects-grid { grid-template-columns: 1fr; }
+  .gs-eq-bands { gap: 2px; padding-inline: 3px; }
+  .gs-eq-band input { height: 62px; }
+  .gs-effects-grid { grid-template-columns: 1fr; }
   .gs-smart-video,.gs-video-media { min-height: 45vh; }
 }

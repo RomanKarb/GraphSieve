@@ -36,6 +36,35 @@ interface AudioGraph {
 const audioGraphs = new WeakMap<HTMLMediaElement, AudioGraph>();
 const EQ_BANDS = [60, 120, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000];
 const EQ_LABELS = ['60', '120', '250', '500', '1k', '2k', '4k', '8k', '12k', '16k'];
+const AUDIO_SETTINGS_KEY = 'graphsieve:audio-effects:v1';
+interface AudioSettings {
+  preset: string;
+  bands: number[];
+  reverb: number;
+  echo: number;
+  voice: boolean;
+  compression: boolean;
+}
+const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
+  preset: 'flat', bands: EQ_BANDS.map(() => 0), reverb: 0, echo: 0, voice: false, compression: true,
+};
+function loadAudioSettings(): AudioSettings {
+  try {
+    const raw = window.localStorage.getItem(AUDIO_SETTINGS_KEY);
+    if (!raw) return DEFAULT_AUDIO_SETTINGS;
+    const value = JSON.parse(raw) as Partial<AudioSettings>;
+    return {
+      preset: typeof value.preset === 'string' ? value.preset : 'flat',
+      bands: Array.isArray(value.bands) && value.bands.length === EQ_BANDS.length
+        ? value.bands.map((band) => Math.max(-12, Math.min(12, Number(band) || 0)))
+        : DEFAULT_AUDIO_SETTINGS.bands,
+      reverb: Math.max(0, Math.min(100, Number(value.reverb) || 0)),
+      echo: Math.max(0, Math.min(100, Number(value.echo) || 0)),
+      voice: Boolean(value.voice),
+      compression: value.compression !== false,
+    };
+  } catch { return DEFAULT_AUDIO_SETTINGS; }
+}
 
 function formatTime(seconds: number): string {
   const value = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
@@ -68,7 +97,10 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
     const list = listRef.current;
     const item = list?.querySelector<HTMLButtonElement>(`[data-cue-index="${index}"]`);
     if (!list || !item) return;
-    list.scrollTo({ top: item.offsetTop - list.clientHeight / 2 + item.offsetHeight / 2, behavior });
+    const listRect = list.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const delta = itemRect.top + itemRect.height / 2 - (listRect.top + listRect.height / 2);
+    list.scrollTo({ top: list.scrollTop + delta, behavior });
   };
 
   const leaveBrowseMode = () => {
@@ -134,6 +166,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           enterBrowseMode();
         }}
       >
+        <div className="gs-transcript-focus-frame" aria-hidden="true" />
         {countdown !== null && activeIndex < 0 && !browsing && (
           <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
         )}
@@ -147,6 +180,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
               type="button"
               data-cue-index={index}
               data-distance={Math.min(distance, 4)}
+              data-side={index < (selectedIndex ?? activeIndex) ? 'before' : 'after'}
               className={`${isCurrent ? 'active' : ''} ${ended && !browsing ? 'is-ended' : ''}`}
               aria-current={isCurrent ? 'true' : undefined}
               onClick={() => {
@@ -166,25 +200,30 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
   );
 }
 
-function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }) {
+function AudioEffects({ rootRef, host }: { rootRef: RefObject<HTMLDivElement | null>; host: HTMLDivElement | null }) {
   const canPlay = useMediaState('canPlay');
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<'equalizer' | 'effects'>('equalizer');
-  const [preset, setPreset] = useState('flat');
-  const [bands, setBands] = useState<number[]>(EQ_BANDS.map(() => 0));
-  const [reverb, setReverb] = useState(0);
-  const [echo, setEcho] = useState(0);
-  const [voice, setVoice] = useState(false);
-  const [compression, setCompression] = useState(true);
+  const [settings, setSettings] = useState<AudioSettings>(loadAudioSettings);
+  const { preset, bands, reverb, echo, voice, compression } = settings;
+  const setPreset = (value: string) => setSettings((current) => ({ ...current, preset: value }));
+  const setBands = (value: number[] | ((current: number[]) => number[])) =>
+    setSettings((current) => ({ ...current, bands: typeof value === 'function' ? value(current.bands) : value }));
+  const setReverb = (value: number) => setSettings((current) => ({ ...current, reverb: value }));
+  const setEcho = (value: number) => setSettings((current) => ({ ...current, echo: value }));
+  const setVoice = (value: boolean) => setSettings((current) => ({ ...current, voice: value }));
+  const setCompression = (value: boolean) => setSettings((current) => ({ ...current, compression: value }));
   const graphRef = useRef<AudioGraph | null>(null);
+
+  useEffect(() => {
+    try { window.localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage may be disabled */ }
+  }, [settings]);
 
   useEffect(() => {
     if (!canPlay) return;
     const element = rootRef.current?.querySelector('audio');
     if (!element) return;
     let graph = graphRef.current ?? audioGraphs.get(element);
-    const needsGraph = bands.some((value) => value !== 0) || reverb > 0 || echo > 0 || voice || !compression;
-    if (!graph && !needsGraph) return;
     if (!graph) {
       const context = new AudioContext();
       const source = context.createMediaElementSource(element);
@@ -210,12 +249,15 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
       }
       convolver.buffer = impulse;
       const dryGain = context.createGain();
+      dryGain.gain.value = 1;
       const reverbGain = context.createGain();
+      reverbGain.gain.value = 0;
       const delay = context.createDelay(1);
       delay.delayTime.value = 0.24;
       const delayFeedback = context.createGain();
       delayFeedback.gain.value = 0.28;
       const delayGain = context.createGain();
+      delayGain.gain.value = 0;
       const output = context.createGain();
       source.connect(filters[0]);
       filters.forEach((filter, index) => { if (index < filters.length - 1) filter.connect(filters[index + 1]); });
@@ -230,7 +272,8 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
       audioGraphs.set(element, graph);
     }
     graphRef.current = graph;
-    if (graph.context.state === 'suspended') void graph.context.resume();
+    // Do not try to unlock Web Audio outside a user gesture. The media element's
+    // play/pointer events below resume the context after the user interacts.
     bands.forEach((value, index) => graph!.filters[index].gain.setTargetAtTime(value, graph!.context.currentTime, 0.06));
     graph.compressor.threshold.setTargetAtTime(compression ? -18 : 0, graph.context.currentTime, 0.08);
     graph.compressor.ratio.setTargetAtTime(compression ? 3 : 1, graph.context.currentTime, 0.08);
@@ -241,6 +284,24 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     voiceFilter.gain.setTargetAtTime(bands[5] + (voice ? 3.5 : 0), graph.context.currentTime, 0.08);
     graph.filters[0].gain.setTargetAtTime(bands[0] + (voice ? -1.5 : 0), graph.context.currentTime, 0.08);
   }, [bands, canPlay, compression, echo, reverb, rootRef, voice]);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    const element = root?.querySelector('audio');
+    const graph = graphRef.current;
+    if (!root || !element || !graph) return;
+    const resume = () => {
+      if (graph.context.state === 'suspended') void graph.context.resume().catch(() => undefined);
+    };
+    root.addEventListener('pointerdown', resume, true);
+    root.addEventListener('keydown', resume, true);
+    element.addEventListener('play', resume);
+    return () => {
+      root.removeEventListener('pointerdown', resume, true);
+      root.removeEventListener('keydown', resume, true);
+      element.removeEventListener('play', resume);
+    };
+  }, [canPlay, rootRef]);
 
   useEffect(() => () => {
     const graph = graphRef.current;
@@ -276,7 +337,8 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
     setPreset(value);
   };
 
-  return (
+  if (!host) return null;
+  return createPortal(
     <section className={`gs-audio-effects ${expanded ? 'is-expanded' : ''}`}>
       <button className={`gs-effects-trigger ${expanded ? 'active' : ''}`} type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
         <Sparkles size={15} /> Аудиоэффекты <span>{expanded ? 'Свернуть' : 'Настроить звук'}</span>
@@ -315,7 +377,8 @@ function AudioEffects({ rootRef }: { rootRef: RefObject<HTMLDivElement | null> }
           )}
         </div>
       )}
-    </section>
+    </section>,
+    host,
   );
 }
 
@@ -324,6 +387,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
   const mediaSource = useAuthenticatedMediaSource(src);
   const [transcriptVisible, setTranscriptVisible] = useState(false);
   const [transcriptHost, setTranscriptHost] = useState<HTMLDivElement | null>(null);
+  const [effectsHost, setEffectsHost] = useState<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hasTranscript = cues.length > 0;
   return (
@@ -342,6 +406,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
           <MediaPlayer key={mediaSource.attempt} className="gs-audio-media" title={title} src={mediaSource.url} viewType="audio" streamType="on-demand" playsInline preload="metadata">
             <MediaProvider />
             <DefaultAudioLayout icons={defaultLayoutIcons} colorScheme={prefs.theme} />
+            <AudioEffects rootRef={rootRef} host={effectsHost} />
             {hasTranscript && transcriptHost && <TranscriptPanel cues={cues} visible={transcriptVisible} host={transcriptHost} />}
           </MediaPlayer>
         ) : (
@@ -349,7 +414,7 @@ export function SmartAudioPlayer({ src, title, artist, album, cover, metadata = 
             {mediaSource.error ? <><span>{mediaSource.error}</span><button type="button" onClick={mediaSource.retry}>Повторить загрузку</button></> : <><AudioLines size={22} /><span>Загрузка аудио{mediaSource.progress !== null && mediaSource.progress > 0 ? ` · ${mediaSource.progress}%` : '…'}</span></>}
           </div>
         )}
-        {mediaSource.url && <AudioEffects rootRef={rootRef} />}
+        {mediaSource.url && <div ref={setEffectsHost} className="gs-audio-effects-host" />}
         {hasTranscript && (
           <button className={`gs-cc-toggle ${transcriptVisible ? 'active' : ''}`} type="button" aria-pressed={transcriptVisible} onClick={() => setTranscriptVisible((visible) => !visible)}>
             <Captions size={16} /> {transcriptVisible ? 'Скрыть текст' : 'CC · Текст'}
