@@ -59,7 +59,7 @@ const ForceGraphCanvas: any = ForceGraph2D;
 
 const COLORS: Record<string, string> = {
   media: '#8fa8d8',
-  group: '#b18cff',
+  group: '#d58a48',
   event: '#f0a35e',
   tag: '#e5b66f',
   person: '#e879a8',
