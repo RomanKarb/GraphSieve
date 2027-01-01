@@ -520,7 +520,27 @@ def _start_update_status_server(progress: dict, log) -> subprocess.Popen | None:
             creationflags=flags,
             close_fds=True,
         )
-        log.write(f"[{utc_now()}] [SYSTEM_EVENT] detached update WebSocket started pid={proc.pid} port={port} attempt={attempt_id}\n")
+        # Do not stop the old API/frontend until the independent progress bridge
+        # has completed its TCP bind. Popen() alone only confirms process creation.
+        deadline = time.monotonic() + 8.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.10)
+        if not ready:
+            if proc.poll() is None:
+                log.write(f"[{utc_now()}] [ERROR] updater WebSocket did not bind port={port} within 8s; keeping REST fallback available\\n")
+            else:
+                log.write(f"[{utc_now()}] [ERROR] updater WebSocket exited before binding port={port}; rc={proc.returncode}\\n")
+            log.flush()
+            return None
+        log.write(f"[{utc_now()}] [SYSTEM_EVENT] detached update WebSocket is listening pid={proc.pid} port={port} attempt={attempt_id}\\n")
         log.flush()
         return proc
     except Exception as exc:
