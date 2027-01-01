@@ -37,6 +37,9 @@ const OPERATION_LABELS: Record<string, string> = {
   stage_6: 'Этап 6 · эмбеддинги',
   stage_7: 'Этап 7 · граф',
   stage_8: 'Этап 8 · лица',
+  face_detection: 'Этап 8 · YuNet · обнаружение лиц',
+  face_vectorization: 'Этап 8 · AdaFace · пакетная векторизация',
+  stage_9: 'Этап 9 · генерация групп и ИИ-альбомов',
 };
 
 function secondsLabel(value: number) {
