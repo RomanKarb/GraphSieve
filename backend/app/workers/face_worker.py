@@ -2597,7 +2597,11 @@ class FaceWorker:
             # pool allows small/low-score singletons to be compared, but only
             # after an explicit VLM pair confirmation can they be merged.
             current_centroids = _profile_core_centroids(db)
-            soft_probe_centroids = _profile_soft_singleton_probes(db)
+            soft_probe_centroids = {
+                profile_id: vector
+                for profile_id, vector in _profile_soft_singleton_probes(db).items()
+                if profile_id not in current_centroids
+            }
 
         candidate_centroids = {**current_centroids, **soft_probe_centroids}
         soft_profile_ids = set(soft_probe_centroids)
