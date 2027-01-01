@@ -2236,13 +2236,16 @@ class ProcessingPipelineMixin:
                 for key, value in values.items():
                     setattr(state, key, value)
                 completed_now = str(values.get("status") or "") in {"completed", "empty"}
-                if completed_now and not was_completed and attempt_started is not None:
-                    elapsed = max(0.0, (datetime.utcnow() - attempt_started).total_seconds())
-                    if elapsed >= 0.1:
-                        # One aggregate sample per catalogue generation, not one
-                        # synthetic sample per file or per generated group.
-                        record_operation("stage_9", "catalog", max(1, media_count) * 1024, elapsed)
+                elapsed = (
+                    max(0.0, (datetime.utcnow() - attempt_started).total_seconds())
+                    if completed_now and not was_completed and attempt_started is not None
+                    else 0.0
+                )
                 state_db.commit()
+                if elapsed >= 0.1:
+                    # Commit the durable state before writing telemetry in its
+                    # own session; SQLite must not see two concurrent writers.
+                    record_operation("stage_9", "catalog", max(1, media_count) * 1024, elapsed)
                 current = self.current or {}
                 if int(current.get("stage_index") or 0) == 9:
                     self.current = {
