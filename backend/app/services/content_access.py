@@ -78,7 +78,11 @@ def media_adult_state(db, media, user, session_id: str | None, *, surface: str =
     confidence = float(getattr(media, "adult_confidence", 0.0) or 0.0)
     threshold = max(0.0, min(1.0, float(getattr(settings, "adult_classification_threshold", 0.86) or 0.86)))
     low_confidence_ai_suspect = source == "ai_suspected" and confidence < threshold
-    stored_adult_flag = bool(getattr(media, "is_adult", False)) and not low_confidence_ai_suspect
+    # Folder/group flags are derived from live path/group metadata. Do not keep
+    # stale flags created by the old substring matcher after that source no longer
+    # contains an explicit marker or the media has left its protected group.
+    derived_flag_is_stale = (source == "folder" and not path_hint) or (source == "group" and not adult_groups)
+    stored_adult_flag = bool(getattr(media, "is_adult", False)) and not low_confidence_ai_suspect and not derived_flag_is_stale
     is_adult = bool(stored_adult_flag or adult_groups or path_hint)
     # Used only while serializing this already-authorized response; no DB state is
     # mutated. This also protects media indexed by an older RoSH release.
