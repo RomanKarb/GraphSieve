@@ -142,12 +142,12 @@
   line-height: 1.5;
   opacity: .34;
   filter: blur(1.3px);
-  transform: scale(.91);
+  transform: perspective(900px) rotateX(0deg) scale(.91);
   transition: opacity .24s ease, filter .24s ease, transform .24s ease, background .24s ease, border-color .24s ease;
 }
-.gs-transcript-list button[data-distance='1'] { opacity: .62; filter: blur(.55px); transform: scale(.96); }
-.gs-transcript-list button[data-distance='2'] { opacity: .34; filter: blur(1.2px); transform: scale(.92); }
-.gs-transcript-list button[data-distance='3'],.gs-transcript-list button[data-distance='4'] { opacity: .18; filter: blur(2px); transform: scale(.88); }
+.gs-transcript-list button[data-distance='1'] { opacity: .62; filter: blur(.55px); transform: rotateX(0deg) scale(.96); }
+.gs-transcript-list button[data-distance='2'] { opacity: .34; filter: blur(1.2px); transform: rotateX(0deg) scale(.92); }
+.gs-transcript-list button[data-distance='3'],.gs-transcript-list button[data-distance='4'] { opacity: .18; filter: blur(2px); transform: scale(.88); }\n.gs-transcript-panel.is-following .gs-transcript-list button[data-side='before']:not(.active) { transform: rotateX(18deg) scale(.94); transform-origin: center bottom; }\n.gs-transcript-panel.is-following .gs-transcript-list button[data-side='after']:not(.active) { transform: rotateX(-18deg) scale(.94); transform-origin: center top; }
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='3'],
 .gs-transcript-panel.is-following .gs-transcript-list button[data-distance='4'] { opacity: 0; filter: blur(5px); transform: scale(.82); pointer-events: none; }
 .gs-transcript-panel.is-following .gs-transcript-list button:not(.active) time { opacity: 0; width: 0; height: 0; overflow: hidden; }
@@ -165,7 +165,7 @@
   min-height: 92px;
   opacity: 1;
   filter: none;
-  transform: scale(1);
+  transform: rotateX(0deg) translateZ(0) scale(1);
   background: color-mix(in srgb, var(--accent) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 70%, var(--border));
   color: #fff;
