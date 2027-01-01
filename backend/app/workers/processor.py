@@ -702,7 +702,7 @@ class Processor(ProcessingPipelineMixin):
                                 "completed": face_progress["completed"],
                                 "detected": face_progress["detected"],
                                 "errors": face_progress["errors"],
-                                "stage_started_at": stage8_started_at.timestamp() if stage8_started_at else time.time(),
+                                "stage_started_at": time.time(),
                             }
                             break
 
