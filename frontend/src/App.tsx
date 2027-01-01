@@ -1347,12 +1347,14 @@ function DatabaseTuningRange(props:any){
 }
 function DatabasePerformanceSettings({notify}:any){
   const [snapshot,setSnapshot]=useState<any>({settings:DATABASE_TUNING_DEFAULTS,storage:{}});
+  const savedSettingsRef=useRef(JSON.stringify(DATABASE_TUNING_DEFAULTS));
+  const saveSerialRef=useRef(0);
   const [sync,setSync]=useState<any>({running:false,processed:0,total:0,error:''});
   const [busy,setBusy]=useState('');
   const [message,setMessage]=useState('');
   const load=async()=>{
     const result=await api.databasePerformance();
-    setSnapshot({settings:{...DATABASE_TUNING_DEFAULTS,...result.settings,weights:{...DATABASE_TUNING_DEFAULTS.weights,...(result.settings?.weights||{})}},storage:result.storage||{}});
+    const normalized={...DATABASE_TUNING_DEFAULTS,...result.settings,weights:{...DATABASE_TUNING_DEFAULTS.weights,...(result.settings?.weights||{})}};setSnapshot({settings:normalized,storage:result.storage||{}});savedSettingsRef.current=JSON.stringify(normalized);
     setSync(result.graph_resync||{running:false,processed:0,total:0,error:''});
   };
   useEffect(()=>{load().catch((e:any)=>setMessage(e.message||'Не удалось загрузить состояние БД'))},[]);
@@ -1362,6 +1364,23 @@ function DatabasePerformanceSettings({notify}:any){
     return()=>window.clearInterval(timer);
   },[sync.running]);
   const settings=snapshot.settings||DATABASE_TUNING_DEFAULTS;
+  useEffect(()=>{
+    const next=JSON.stringify(settings);
+    if(next===savedSettingsRef.current)return;
+    const serial=++saveSerialRef.current;
+    const timer=window.setTimeout(async()=>{
+      try{
+        const result=await api.saveDatabasePerformance(settings);
+        if(serial!==saveSerialRef.current)return;
+        const normalized=result.settings||settings;
+        savedSettingsRef.current=JSON.stringify(normalized);
+        setSnapshot((v:any)=>({...v,settings:normalized,storage:result.storage||v.storage}));
+      }catch(error:any){
+        if(serial===saveSerialRef.current)notify(error.message||'Не удалось обновить настройки БД.');
+      }
+    },500);
+    return()=>window.clearTimeout(timer);
+  },[settings,notify]);
   const setField=(key:string,value:any)=>setSnapshot((v:any)=>({...v,settings:{...v.settings,[key]:value,profile:'custom'}}));
   const setWeight=(key:string,value:number)=>setSnapshot((v:any)=>({...v,settings:{...v.settings,profile:'custom',weights:{...v.settings.weights,[key]:value}}}));
   const selectProfile=(profile:string)=>{
@@ -1448,7 +1467,7 @@ function DatabasePerformanceSettings({notify}:any){
       <div className="settings-card service-control" style={{marginTop:14}}><div className="service-control-copy"><b>Пересинхронизировать граф Kùzu с SQLite</b><p>Пересобрать узлы и связи людей, групп, мест и медиа по актуальным данным SQLite. Исходные файлы и векторы не затрагиваются.</p><small>{sync.running?'Обработано '+Number(sync.processed||0).toLocaleString('ru-RU')+' из '+Number(sync.total||0).toLocaleString('ru-RU'):sync.error?'Ошибка: '+sync.error:sync.finished_at?'Последняя синхронизация завершена':'Синхронизация не запускалась'}</small></div><button className="primary-btn" onClick={resync} disabled={!!busy||!!sync.running}>{sync.running?'Синхронизирую…':'Пересинхронизировать граф'}</button></div>
     </div>
     {message&&<div className="hint-box"><span>{message}</span></div>}
-    <div className="settings-actions"><button className="primary-btn" onClick={save} disabled={!!busy}>{busy==='save'?'Сохраняю…':'Сохранить настройки БД и поиска'}</button></div>
+    <div className="settings-actions"><span className="muted">Настройки БД и поиска сохраняются автоматически.</span></div>
   </section>;
 }
 
