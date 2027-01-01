@@ -6476,6 +6476,8 @@ async def restart_catalog_from_stage(
 
         # Roll back durable products of this stage and every descendant, while
         # retaining outputs from earlier completed stages.
+        if resume_stage <= 1:
+            media.source_metadata = "{}"
         if resume_stage <= 3:
             media.transcript = ""
             media.ocr_text = ""
