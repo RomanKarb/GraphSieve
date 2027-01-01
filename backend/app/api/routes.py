@@ -1568,6 +1568,7 @@ def save_update_settings(payload: dict):
         raise HTTPException(400, "Неизвестный режим обновлений.")
     value = {"enabled": bool(payload.get("enabled", True)), "mode": mode}
     _update_preferences_path().write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    _publish_settings_updated(value.keys(), source="update_preferences")
     return {"settings": value, "saved": True}
 
 
