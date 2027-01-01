@@ -7,7 +7,7 @@ from sqlalchemy import select, or_, func, and_
 from app.db.database import SessionLocal
 from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord, ArchiveGroupingState
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
-from app.services.audio_analysis import analyze_audio
+from app.services.audio_analysis import analyze_audio, whisper_vad_filter_for_path
 from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
 from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
 from app.services.multimodal import parse_transcript_segments
@@ -4026,7 +4026,14 @@ class ProcessingPipelineMixin:
                     self._whisper_model=await asyncio.to_thread(WhisperModel,model_name,device='cpu',compute_type='int8')
                 self._whisper_name=cache_key
             def run():
-                segments,info=self._whisper_model.transcribe(path,language=None,vad_filter=True,beam_size=3)
+                # Music vocals are often misclassified as non-speech by VAD when the
+                # instrumental is louder than the singer. Always transcribe complete
+                # audio tracks without a VAD gate; keep VAD for video dialogue.
+                use_vad = whisper_vad_filter_for_path(path)
+                segments,info=self._whisper_model.transcribe(
+                    path, language=None, vad_filter=use_vad, beam_size=5,
+                    condition_on_previous_text=False,
+                )
                 return '\n'.join(f"{s.start:.2f}-{s.end:.2f}: {s.text.strip()}" for s in segments),info.language
             text,language=await asyncio.to_thread(run)
             return f"[language: {language}]\n{text}" if text else ''
