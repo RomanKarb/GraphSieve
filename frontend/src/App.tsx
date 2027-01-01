@@ -220,6 +220,7 @@ function AppShell(){
           progress:value.update_progress||null,
           statusWs:value.update_status_ws||null,
         };
+        try{window.localStorage.setItem('graphsieve:update-flow',JSON.stringify(next))}catch{}
         setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
         // The initiating owner/admin may reconcile the event against the durable
         // API state. Other authenticated devices receive the same progress over
@@ -577,6 +578,7 @@ function AppShell(){
       return;
     }
     const next={...current,progress,message:progress?.message||current.message};
+    try{window.localStorage.setItem('graphsieve:update-flow',JSON.stringify(next))}catch{}
     setUpdateFlow(next);updateFlowRef.current=next;
   };
   const returnFromUpdate=async()=>{
