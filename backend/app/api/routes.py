@@ -5025,19 +5025,46 @@ def _processing_stage_summary_impl(
         detection_seconds = max(0.1, float(detection.get("average_seconds") or 0.1))
         vector_samples = int(vectorization.get("sample_count") or 0)
         vector_seconds = max(0.0, float(vectorization.get("average_seconds") or 0.0)) if vector_samples else 0.0
+        # A zero-second AdaFace estimate is not a real estimate. Until at least
+        # one vectorization batch has been measured, keep ETA explicitly partial.
+        if vector_samples <= 0:
+            eta_face_missing += 1
         seconds = detection_seconds + vector_seconds
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
+            active_estimate = None
             if active_face_kind in {"vectorization", "vision_review"}:
-                # YuNet has already finished for this file; only the remaining
-                # AdaFace batch work belongs in its current-file ETA.
-                seconds = max(0.0, vector_seconds - active_face_stage_elapsed) if vector_samples else 0.1
+                # YuNet has already finished. Only AdaFace's remaining batch
+                # duration belongs to the active file; an exceeded/missing mean
+                # must be shown as unknown, never as a false "0 sec".
+                if vector_samples and active_face_stage_elapsed < vector_seconds:
+                    active_estimate = vector_seconds - active_face_stage_elapsed
+                    seconds = active_estimate
+                else:
+                    if vector_samples and active_face_stage_elapsed >= vector_seconds:
+                        eta_face_overrun = True
+                    eta_face_missing += 1
+                    seconds = 0.0
             else:
-                # During YuNet, subtract elapsed scan time only from YuNet's
-                # measured average; keep the later AdaFace share intact.
+                # During YuNet, subtract elapsed time only from its own measured
+                # average. If it is already overrun, report only a measured
+                # later AdaFace share; otherwise an unknown later phase keeps
+                # the current-file ETA unavailable.
                 if active_face_stage_elapsed >= detection_seconds:
                     eta_face_overrun = True
-                seconds = max(0.0, detection_seconds - active_face_stage_elapsed) + vector_seconds
-            active_face_file_eta_seconds = round(seconds, 1)
+                    if vector_samples:
+                        active_estimate = vector_seconds
+                        seconds = vector_seconds
+                    else:
+                        eta_face_missing += 1
+                        seconds = 0.0
+                elif vector_samples:
+                    active_estimate = (detection_seconds - active_face_stage_elapsed) + vector_seconds
+                    seconds = active_estimate
+                else:
+                    active_estimate = None
+                    seconds = detection_seconds - active_face_stage_elapsed
+                    eta_face_missing += 1
+            active_face_file_eta_seconds = round(active_estimate, 1) if active_estimate is not None else None
         eta_face_seconds += max(0.0, seconds)
         prediction_samples = int(detection.get("sample_count") or 0) + vector_samples
         eta_face_samples += prediction_samples
