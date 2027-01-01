@@ -293,6 +293,52 @@ def _is_face_quality_review_candidate(region: FaceRegion, reviewed_ids: set[int]
         return False
 
 
+def _is_soft_singleton_probe(region: FaceRegion) -> bool:
+    """Allow a usable non-core singleton to become a VLM pair candidate, never an auto-merge."""
+    return bool(
+        not bool(region.is_verified)
+        and not _is_core_face(region)
+        and not _is_poor_quality_face(region)
+    )
+
+
+def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
+    """Build temporary probe vectors for usable singleton faces lacking a core centroid.
+
+    These vectors are only used to shortlist possible VLM comparisons. They are
+    never persisted as profile centroids and can never trigger an automatic merge.
+    """
+    rows = db.scalars(
+        select(FaceRegion)
+        .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
+        .where(
+            FaceProfile.manual_name.is_(False),
+            FaceProfile.is_single_passerby.is_(True),
+            FaceRegion.status == "clustered",
+            FaceRegion.feature.is_not(None),
+            FaceRegion.is_verified.is_(False),
+        )
+        .order_by(FaceRegion.id)
+    ).all()
+    best_by_profile: dict[int, tuple[tuple[float, int, float], np.ndarray]] = {}
+    for region in rows:
+        if not _is_soft_singleton_probe(region):
+            continue
+        vector = feature_from_blob(region.feature)
+        if vector is None:
+            continue
+        profile_id = int(region.profile_id or 0)
+        quality = (
+            float(region.score or 0.0),
+            min(int(region.width or 0), int(region.height or 0)),
+            float(region.sharpness or 0.0),
+        )
+        previous = best_by_profile.get(profile_id)
+        if previous is None or quality > previous[0]:
+            best_by_profile[profile_id] = (quality, vector)
+    return {profile_id: item[1] for profile_id, item in best_by_profile.items()}
+
+
 def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
     """Return only high-utility face embeddings; never use dates or weak crops as identity evidence."""
     if not profiles_by_id:
@@ -2547,32 +2593,38 @@ class FaceWorker:
         # Compare only the few closest automatic profile centroids near the AdaFace
         # decision boundary. Strong matches were already merged mathematically.
         with SessionLocal() as db:
-            # Soft-assigned samples must never pull automatic profiles together
-            # through a centroid that they themselves have already influenced.
+            # The persisted centroids remain core-only. A temporary soft probe
+            # pool allows small/low-score singletons to be compared, but only
+            # after an explicit VLM pair confirmation can they be merged.
             current_centroids = _profile_core_centroids(db)
+            soft_probe_centroids = _profile_soft_singleton_probes(db)
 
+        candidate_centroids = {**current_centroids, **soft_probe_centroids}
+        soft_profile_ids = set(soft_probe_centroids)
         candidate_pairs = []
         lower_bound = max(0.18, AUTOMATIC_PROFILE_THRESHOLD - 0.16)
         for profile_id in changed_profile_ids:
-            left = current_centroids.get(profile_id)
+            left = candidate_centroids.get(profile_id)
             if left is None:
                 continue
-            for other_id, right in current_centroids.items():
+            for other_id, right in candidate_centroids.items():
                 if other_id == profile_id:
                     continue
                 pair = tuple(sorted((profile_id, other_id)))
                 if pair in self._vision_reviewed_pairs:
                     continue
                 score = float(np.dot(left, right))
-                if lower_bound <= score < AUTOMATIC_PROFILE_THRESHOLD + 0.08:
-                    candidate_pairs.append((score, pair))
+                uses_soft_probe = profile_id in soft_profile_ids or other_id in soft_profile_ids
+                upper_bound = 0.82 if uses_soft_probe else AUTOMATIC_PROFILE_THRESHOLD + 0.08
+                if lower_bound <= score < upper_bound:
+                    candidate_pairs.append((score, pair, uses_soft_probe))
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
         reviewed_now = 0
         review_total = min(3, len(candidate_pairs))
         if not review_total:
             self._set_stage8_phase("vlm_arbitration", "Пограничных пар для Ollama VLM нет", 100)
-        for score, pair in candidate_pairs:
+        for score, pair, uses_soft_probe in candidate_pairs:
             if pair in self._vision_reviewed_pairs:
                 continue
             if reviewed_now >= 3:
@@ -2651,6 +2703,11 @@ class FaceWorker:
                 for index, valid in enumerate(valid_values[:len(encoded_pair)]):
                     if valid is False:
                         pair_invalid_ids.add(encoded_pair[index][0])
+            pair_valid = bool(
+                isinstance(valid_values, list)
+                and len(valid_values) >= len(encoded_pair)
+                and all(value is True for value in valid_values[:len(encoded_pair)])
+            )
 
             self._vision_reviewed_pairs.add(pair)
             self._set_stage8_phase(
@@ -2666,26 +2723,49 @@ class FaceWorker:
                     or left_profile.manual_name or right_profile.manual_name
                 ):
                     continue
+                affected_pair_profiles = set()
                 for region_id in pair_invalid_ids:
                     region = db.get(FaceRegion, region_id)
                     if region and not region.is_verified and region.status == "clustered":
                         if region.profile_id:
-                            affected_id = int(region.profile_id)
-                            affected = db.get(FaceProfile, affected_id)
-                            if affected and not affected.manual_name:
-                                recompute_profile_centroid(db, affected)
-                        db.add(IgnoredFace(
-                            file_id=region.file_id,
-                            frame_time=region.frame_time,
-                            x=region.x,
-                            y=region.y,
-                            width=region.width,
-                            height=region.height,
-                        ))
+                            affected_pair_profiles.add(int(region.profile_id))
+                        duplicate = db.scalar(select(IgnoredFace.id).where(
+                            IgnoredFace.file_id == region.file_id,
+                            IgnoredFace.frame_time == region.frame_time,
+                            IgnoredFace.x == region.x,
+                            IgnoredFace.y == region.y,
+                            IgnoredFace.width == region.width,
+                            IgnoredFace.height == region.height,
+                        ).limit(1))
+                        if duplicate is None:
+                            db.add(IgnoredFace(
+                                file_id=region.file_id,
+                                frame_time=region.frame_time,
+                                x=region.x,
+                                y=region.y,
+                                width=region.width,
+                                height=region.height,
+                            ))
                         region.profile_id = None
                         region.status = "ignored"
                         region.error = "Vision: исключено как ложное обнаружение."
-                if pair_result.get("same_person") is True and confidence >= 0.78:
+                for affected_id in affected_pair_profiles:
+                    affected = db.get(FaceProfile, affected_id)
+                    if affected and not affected.manual_name:
+                        recompute_profile_centroid(db, affected)
+                        remaining = db.scalar(select(FaceRegion.id).where(
+                            FaceRegion.profile_id == affected_id,
+                            FaceRegion.status == "clustered",
+                        ).limit(1))
+                        if remaining is None:
+                            db.delete(affected)
+                pair_confidence_threshold = 0.88 if uses_soft_probe else 0.78
+                if (
+                    pair_result.get("same_person") is True
+                    and confidence >= pair_confidence_threshold
+                    and pair_valid
+                    and not pair_invalid_ids
+                ):
                     # Preserve the larger centroid as the target; both profiles must
                     # be automatic so a user's manually named identity is immutable.
                     left_count = db.scalar(select(func.count(FaceRegion.id)).where(
