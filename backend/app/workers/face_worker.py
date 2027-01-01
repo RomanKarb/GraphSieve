@@ -1833,6 +1833,7 @@ class FaceWorker:
             first_file_id = int(rows[0].file_id)
             first_media = db.get(MediaFile, first_file_id)
             first_job_id = job_id_by_media.get(first_file_id)
+            batch_started_epoch = time.time()
             result = [{"id": row.id, "file_id": int(row.file_id)} for row in rows]
             result[0].update({
                 "name": first_media.name if first_media else "",
@@ -1841,8 +1842,8 @@ class FaceWorker:
                 "size_bytes": int(first_media.size or 0) if first_media else 0,
                 "duration": float(first_media.duration or 0) if first_media else 0,
                 # Display the active AdaFace batch duration, not source-file age.
-                "file_started_at": time.time(),
-                "stage_started_at": time.time(),
+                "file_started_at": batch_started_epoch,
+                "stage_started_at": batch_started_epoch,
             })
             db.commit()
             return result
