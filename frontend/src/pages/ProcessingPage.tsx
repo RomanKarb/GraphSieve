@@ -804,7 +804,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
         <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
          <span style={{display:'flex',alignItems:'center',gap:8,minWidth:0}}>
           <b>{stage.index}. {stage.label}</b>
-          {stage.state_label&&stage.state==='waiting_previous_stage'&&<small className="muted">{stage.state_label}</small>}
+          {stage.state_label&&stage.state_label!=='Доступен'&&stage.state_label!=='Выполняется'&&<small className="muted">{stage.state_label}</small>}
          </span>
          <span className="badge">{stage.state==='waiting_previous_stage'?'Ожидание':String(stage.progress)+'%'}</span>
         </div>
