@@ -255,11 +255,6 @@ class Processor(ProcessingPipelineMixin):
                         ))
                         if stage_record:
                             completed_at = datetime.utcnow()
-                            if stage_record.status == "processing" and stage_record.started_at:
-                                elapsed = max(0.0, (completed_at - stage_record.started_at).total_seconds())
-                                record_operation_in_session(
-                                    db, "stage_8", media.media_type, media.size, elapsed, media.duration
-                                )
                             stage_record.stage_key = "face_ai"
                             stage_record.status = "completed"
                             stage_record.completed_at = completed_at
@@ -694,6 +689,16 @@ class Processor(ProcessingPipelineMixin):
                                         ProcessingStageRecord.status.in_(("pending", "processing")),
                                     )
                                 )
+                            # Keep a stable catalog-stage clock across the wait loop.
+                            # The per-file Face Worker timer is supplied independently
+                            # by face_worker.current and must never inherit an old queue row.
+                            stage8_started_epoch = (
+                                float(self.current.get("stage_started_at"))
+                                if isinstance(self.current, dict)
+                                and self.current.get("stage") == "stage_8_wait"
+                                and self.current.get("stage_started_at")
+                                else time.time()
+                            )
                             stage8_pending = {
                                 "catalog_id": grouping_scope,
                                 "total": face_progress["total"],
@@ -702,7 +707,7 @@ class Processor(ProcessingPipelineMixin):
                                 "completed": face_progress["completed"],
                                 "detected": face_progress["detected"],
                                 "errors": face_progress["errors"],
-                                "stage_started_at": time.time(),
+                                "stage_started_at": stage8_started_epoch,
                             }
                             break
 
