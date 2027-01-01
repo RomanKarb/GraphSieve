@@ -1468,7 +1468,8 @@ class FaceWorker:
         with SessionLocal() as db:
             # AdaFace has its own queue, so it must obey the same catalog barrier
             # as YuNet. Otherwise stale detections could vectorize during stages 1–7.
-            active_catalog_id = processing_scope.get_active_catalog_id()
+            # Stage 8 is archive-global: vectorize every persisted detection
+            # after the global stages 1–7 barrier, regardless of selected catalog.
             latest_jobs = (
                 select(func.max(Job.id).label("job_id"))
                 .group_by(Job.file_id)
@@ -1484,9 +1485,6 @@ class FaceWorker:
                     MediaFile.is_hidden.is_(False),
                 )
             )
-            scope_filter = catalog_path_filter(db, active_catalog_id)
-            if scope_filter is not None:
-                active_jobs_query = active_jobs_query.where(scope_filter)
             if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
                 return []
 
@@ -1504,8 +1502,6 @@ class FaceWorker:
                 )
                 .order_by(FaceRegion.id)
             )
-            if scope_filter is not None:
-                regions_query = regions_query.where(scope_filter)
             rows = db.scalars(regions_query.limit(BATCH_SIZE)).all()
             if not rows:
                 return []
