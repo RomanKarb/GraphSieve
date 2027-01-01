@@ -48,7 +48,7 @@ POLICY_KEYS = {
     "auto_create_groups", "auto_fill_groups", "auto_classify_adult", "adult_classification_threshold",
     "adult_shield_enabled", "adult_password_required", "adult_visibility_mode", "adult_unlock_mode", "adult_unlock_minutes", "adult_settings_auth_mode", "discovery_throttle_ms",
     "monitor_debounce_seconds", "low_resource_mode", "full_scan_include_removable",
-    "block_analysis_on_stage_errors",
+    "block_analysis_on_stage_errors", "hidden_album_unlock_mode", "hidden_album_unlock_minutes",
 }
 MODEL_KEYS = {
     "vision_model", "vision_image_size", "text_model", "chat_model", "embedding_model", "whisper_model", "video_frame_interval",
@@ -85,6 +85,7 @@ def save_config(overrides: dict | None = None) -> None:
     # Secrets are stored only as hashes. Never expose them from config APIs.
     payload["adult_vault_password_hash"] = getattr(settings, "adult_vault_password_hash", "")
     payload["adult_pin_hash"] = getattr(settings, "adult_pin_hash", "")
+    payload["hidden_album_pin_hash"] = getattr(settings, "hidden_album_pin_hash", "")
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(path)
