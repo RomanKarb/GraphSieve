@@ -166,6 +166,7 @@ function TranscriptPanel({ cues, visible, host }: { cues: TranscriptCue[]; visib
           enterBrowseMode();
         }}
       >
+        <div className="gs-transcript-focus-frame" aria-hidden="true" />
         {countdown !== null && activeIndex < 0 && !browsing && (
           <div className="gs-transcript-countdown" key={countdown}>{countdown}</div>
         )}
