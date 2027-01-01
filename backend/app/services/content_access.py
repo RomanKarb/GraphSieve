@@ -130,7 +130,17 @@ def safe_media_payload(media, state: str) -> dict:
             "objects": [], "scene": "", "thumbnail": "",
             # Keep safe date metadata so locked placeholders retain their chronological position.
             "taken_at": media.taken_at.isoformat() if getattr(media, "taken_at", None) else None,
-            "timeline_at": media.taken_at.isoformat() if getattr(media, "taken_at", None) else None,
+            "timeline_at": (
+                media.taken_at.isoformat() if getattr(media, "taken_at", None)
+                else datetime.fromtimestamp(float(getattr(media, "mtime", 0) or 0)).isoformat()
+                if float(getattr(media, "mtime", 0) or 0) > 0
+                else media.created_at.isoformat() if getattr(media, "created_at", None) else None
+            ),
+            "timeline_date_source": (
+                getattr(media, "date_source", "") or "taken_at" if getattr(media, "taken_at", None)
+                else "file_mtime" if float(getattr(media, "mtime", 0) or 0) > 0
+                else "indexed_at"
+            ),
             "date_source": getattr(media, "date_source", "") or "",
             "duration": 0, "width": 0, "height": 0, "visual_width": 0, "visual_height": 0, "gps_lat": None, "gps_lon": None,
             "face_count": 0, "duplicate_of": None, "sha256": None, "error": "",
