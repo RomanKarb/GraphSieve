@@ -1203,16 +1203,6 @@ function Groups({notify,currentUser}:any){
   const [isAdult,setIsAdult]=useState(false);const [accessMode,setAccessMode]=useState('owner_admin');const [groupPassword,setGroupPassword]=useState('');const [adultUsers,setAdultUsers]=useState<any[]>([]);const [selectedUsers,setSelectedUsers]=useState<number[]>([]);
   const [opened,setOpened]=useState<any>(null);const [files,setFiles]=useState<any[]>([]);const [groupSelected,setGroupSelected]=useState<any>(null);const [edit,setEdit]=useState<any>(null);const [searchText,setSearchText]=useState('');const [candidates,setCandidates]=useState<any[]>([]);const [busy,setBusy]=useState(false);const [deletingAll,setDeletingAll]=useState(false);const [groupingBusy,setGroupingBusy]=useState(false);const [permissionGroup,setPermissionGroup]=useState<any>(null);const [permissionUsers,setPermissionUsers]=useState<number[]>([]);
   const isOwner=currentUser?.role==='owner';
-  useEffect(()=>{
-    if(settingsSubTab!=='privacy'||!isOwner)return;
-    let active=true;
-    api.hiddenAlbumStatus().then((value:any)=>{
-      if(!active)return;
-      setHiddenVault(value);
-      setHiddenSelectedUsers((value.users||[]).filter((item:any)=>item.allowed).map((item:any)=>Number(item.id)));
-    }).catch((error:any)=>{if(active)notify(error.message||'Не удалось загрузить доступ к скрытому альбому')});
-    return()=>{active=false};
-  },[settingsSubTab,isOwner]);
   const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';
   const load=()=>api.groups().then(setItems).catch((e:any)=>notify(e.message));
   useEffect(()=>{load();if(isOwner)api.users().then((users:any[])=>setAdultUsers(users.filter(u=>u.is_active&&u.can_view_adult&&u.role!=='owner'))).catch(()=>{})},[isOwner]);
@@ -1573,6 +1563,16 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
   const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);const [hiddenVault,setHiddenVault]=useState<any>(null);const [hiddenSelectedUsers,setHiddenSelectedUsers]=useState<number[]>([]);
   const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const networkSavedRef=useRef('');const networkSaveSerialRef=useRef(0);const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
   const isOwner=currentUser?.role==='owner';
+  useEffect(()=>{
+    if(settingsSubTab!=='privacy'||!isOwner)return;
+    let active=true;
+    api.hiddenAlbumStatus().then((value:any)=>{
+      if(!active)return;
+      setHiddenVault(value);
+      setHiddenSelectedUsers((value.users||[]).filter((item:any)=>item.allowed).map((item:any)=>Number(item.id)));
+    }).catch((error:any)=>{if(active)notify(error.message||'Не удалось загрузить доступ к скрытому альбому')});
+    return()=>{active=false};
+  },[settingsSubTab,isOwner]);
   const isUpdateVersionNewer=(candidate:any,current=updatePrefs.current_version)=>{
     const tuple=(value:any)=>String(value||'0').split(/[^0-9]+/).filter(Boolean).slice(0,3).map((part:string)=>Number(part)||0);
     const a=tuple(candidate?.version||candidate);const b=tuple(current);
