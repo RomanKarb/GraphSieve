@@ -1018,8 +1018,10 @@ def show_notification(
     version: str,
     attempt_id: str,
     log,
+    status: str = "completed",
+    message: str = "",
 ) -> None:
-    """Show the successful-update toast only through the global notification switch."""
+    """Show one terminal update-result toast through the global notification switch."""
     if os.name != "nt":
         return
 
@@ -1032,16 +1034,16 @@ def show_notification(
         from app.services.system_notifications import (
             get_notification_settings,
             notification_preferences_path,
-            notify_update_completed,
+            notify_update_result,
         )
         if not get_notification_settings().get("enabled", False):
             log_line(log, "Windows update notification skipped: global Windows notifications are disabled")
             return
 
         preferences_path = notification_preferences_path()
-        notification_status = notify_update_completed(version, attempt_id)
+        notification_status = notify_update_result(status, version, attempt_id, message)
         if notification_status == "shown":
-            log_line(log, f"Native Windows update notification submitted successfully for version {version}.")
+            log_line(log, f"Native Windows update notification submitted successfully: status={status}, version={version}.")
             return
         if notification_status in {"duplicate", "disabled"}:
             log_line(log, f"Windows update notification skipped: status={notification_status}")
@@ -1065,7 +1067,7 @@ def show_notification(
     try:
         result = subprocess.run(
             [powershell, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
-             "-File", str(script), "-Version", version, "-ProjectRoot", str(root),
+             "-File", str(script), "-Version", version, "-Status", status, "-Message", message, "-ProjectRoot", str(root),
              "-PreferencesPath", str(preferences_path),
              "-LogPath", str(service_dir / "notification.log"), "-NoBootstrap"],
             cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -1389,7 +1391,7 @@ def main() -> int:
                     shutil.rmtree(snapshot["backup_dir"], ignore_errors=True)
                     (service_dir / "update-transaction.json").unlink(missing_ok=True)
                     handoff_file.unlink(missing_ok=True)
-                    show_notification(root, service_dir, version, attempt_id, log)
+                    show_notification(root, service_dir, version, attempt_id, log, "completed", f"GraphSieve {version} успешно установлена и готова к работе.")
                     return 0
 
             report(
@@ -1455,6 +1457,7 @@ def main() -> int:
                 if not result_saved:
                     log_line(log, "WARNING: previous version is healthy but rollback result could not be saved; markers retained for next-start reconciliation")
                     return 4
+                show_notification(root, service_dir, version, attempt_id, log, "rolled_back", f"Установка {version} не прошла проверку. Рабочая версия {previous_version} восстановлена.")
                 report(
                     "rolled_back",
                     "Предыдущая версия восстановлена",
@@ -1491,6 +1494,7 @@ def main() -> int:
                 "message": "Предыдущую версию не удалось запустить после отката. Резервная копия сохранена для ручного восстановления.",
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }, log)
+            show_notification(root, service_dir, version, attempt_id, log, "failed", "Предыдущую рабочую версию не удалось запустить. Резервная копия сохранена для ручного восстановления.")
             log_line(log, "CRITICAL: previous supervisor did not become healthy; rollback snapshot retained for manual recovery")
             return 3
         except Exception as exc:
@@ -1559,6 +1563,7 @@ def main() -> int:
                             100,
                             status="rolled_back",
                         )
+                        show_notification(root, service_dir, version, attempt_id, log, "rolled_back", f"Ошибка передачи обновления. Рабочая версия {previous_version} восстановлена.")
                         log_line(log, "handoff exception recovered by restoring and relaunching the previous version")
                         rollback_attempted = True
                         return 2
@@ -1599,6 +1604,7 @@ def main() -> int:
                         status="failed",
                         detail=str(rollback_error)[:1000],
                     )
+                    show_notification(root, service_dir, version, attempt_id, log, "failed", f"Ошибка handoff: {exc!r}. Автоматический откат не завершён: {rollback_error!r}.")
                     write_json_atomic(service_dir / "state.json", {
                         "running": False,
                         "updating": False,
