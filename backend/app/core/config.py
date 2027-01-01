@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     adult_unlock_minutes: int = 20
     adult_pin_hash: str = ""
     adult_settings_auth_mode: str = "owner_password"  # pin | owner_password
+    hidden_album_pin_hash: str = ""
+    hidden_album_unlock_mode: str = "page"  # page | timed
+    hidden_album_unlock_minutes: int = 20
     discovery_throttle_ms: int = 20
     monitor_debounce_seconds: float = 2.0
     low_resource_mode: bool = True
