@@ -62,7 +62,7 @@ class AdultContentAccessTests(TestCase):
         self.settings.adult_visibility_mode = "hidden_only"
         owner = SimpleNamespace(role="owner")
         self.assertEqual(self.media_adult_state(_db_without_groups(), _media(is_hidden=False), owner, "session-1"), "forbidden")
-        self.assertEqual(self.media_adult_state(_db_without_groups(), _media(is_hidden=True), owner, "session-1"), "safe")
+        self.assertEqual(self.media_adult_state(_db_without_groups(), _media(is_hidden=True), owner, "session-1", surface="hidden"), "safe")
 
     def test_show_mode_keeps_adult_media_visible_when_shield_is_disabled(self):
         state = self.media_adult_state(_db_without_groups(), _media(), SimpleNamespace(role="owner"), "session-1")
