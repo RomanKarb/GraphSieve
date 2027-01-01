@@ -8,6 +8,9 @@ import numpy as np
 
 from app.services.face_engine import (
     MODEL_MANIFEST,
+    CONFIDENCE_THRESHOLD,
+    MIN_FACE_SIZE,
+    FACE_DETECTOR_VERSION,
     _iou,
     _same_frame,
     feature_from_blob,
@@ -19,6 +22,11 @@ from app.services.face_engine import (
 
 
 class FaceEngineUnitTests(unittest.TestCase):
+    def test_yunet_candidate_floor_keeps_small_and_low_confidence_faces_for_soft_stage(self):
+        self.assertEqual(CONFIDENCE_THRESHOLD, 0.50)
+        self.assertEqual(MIN_FACE_SIZE, 16)
+        self.assertEqual(FACE_DETECTOR_VERSION, "yunet-2023mar-softfaces-v2")
+
     def test_feature_is_normalized_and_512_values_are_round_tripped(self):
         raw = np.arange(1, 513, dtype=np.float32)
         normalized = normalized_feature(raw)
