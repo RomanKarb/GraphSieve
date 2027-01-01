@@ -7113,7 +7113,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
     string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
 
     # Validate against the user's desired state (runtime + already queued edits),
     # not only the currently active runtime settings.
@@ -7239,17 +7239,14 @@ def set_workload_preset(payload:dict):
 
 
 def _publish_adult_access_changed(actor: User, unlocked: bool) -> None:
-    """Broadcast session access changes so other tabs update their navbar toggle."""
+    """Broadcast session access changes so open tabs refresh their shared toggle."""
     try:
         from app.services.realtime import hub
-        async def publish():
-            await hub.publish({"type":"adult.access.changed","user_id":int(actor.id),"unlocked":bool(unlocked)})
-        try:
-            asyncio.run(publish())
-        except RuntimeError:
-            # A running event loop is not expected in sync FastAPI handlers; keep
-            # the security operation successful even if a notification is missed.
-            logger.debug("Could not broadcast adult access state change")
+        hub.publish_threadsafe({
+            "type": "adult.access.changed",
+            "user_id": int(actor.id),
+            "unlocked": bool(unlocked),
+        })
     except Exception:
         logger.debug("Could not broadcast adult access state change", exc_info=True)
 
