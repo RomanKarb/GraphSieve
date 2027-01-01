@@ -120,8 +120,8 @@
   scroll-padding-block: 50%;
   mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 78%, transparent 100%);
 }
-.gs-transcript-list::before,.gs-transcript-list::after { content: ''; display: block; flex: 0 0 50%; pointer-events: none; }
-.gs-transcript-focus-frame { position: absolute; z-index: 1; pointer-events: none; top: 50%; left: 12px; right: 12px; height: 92px; transform: translateY(-50%); border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: 0 10px 28px #0003, inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); opacity: 0; transition: opacity .25s ease; }
+.gs-transcript-list::before,.gs-transcript-list::after { content: ''; display: block; flex: 0 0 calc(50% - 46px); pointer-events: none; }
+ .gs-transcript-focus-frame { position: absolute; z-index: 0; pointer-events: none; top: 50%; left: 12px; right: 12px; height: 92px; transform: translateY(-50%); border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border)); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: 0 10px 28px #0003, inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent); opacity: 0; transition: opacity .25s ease; }
 .gs-transcript-panel.is-following .gs-transcript-focus-frame { opacity: 1; }
 .gs-transcript-panel.is-browsing .gs-transcript-focus-frame { opacity: 0; }
 .gs-transcript-list button {
