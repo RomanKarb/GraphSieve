@@ -318,6 +318,11 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                     ),
                     patch.object(routes, "estimate_operation_seconds", side_effect=estimate),
                     patch.object(
+                        routes,
+                        "estimate_image_ocr_stage_seconds",
+                        return_value={"average_seconds": 10.0, "sample_count": 1, "precision": "exact"},
+                    ),
+                    patch.object(
                         routes.face_worker,
                         "status",
                         return_value={"current": {}, "models": {}, "last_error": "", "running": False},
