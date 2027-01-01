@@ -44,11 +44,41 @@ function AppShell(){
   const [status,setStatus]=useState<any>({});
   const [refresh,setRefresh]=useState(0);
   const [user,setUser]=useState<any>(null);
+  const [adultAccess,setAdultAccess]=useState<any>(null);
+  const [adultToggleBusy,setAdultToggleBusy]=useState(false);
   const [authReady,setAuthReady]=useState(false);
   const [setupRequired,setSetupRequired]=useState(false);
   const [quickSetup,setQuickSetup]=useState(false);const [initNotice,setInitNotice]=useState<any>(null);
   const [tokenEpoch,setTokenEpoch]=useState(0);
   const notify=(s:string)=>{setToast(s);window.setTimeout(()=>setToast(''),3200)};
+  const toggleAdultAccess=async()=>{
+    if(adultToggleBusy)return;
+    setAdultToggleBusy(true);
+    try{
+      const current=await api.adultStatus();
+      if(!current.can_view_adult)throw new Error('Владелец не предоставил этому аккаунту доступ к 18+.');
+      if(current.unlocked){
+        await api.lockAdult();
+        setAdultAccess(await api.adultStatus());
+      }else{
+        const password=current.password_required?await askInput('Пароль хранилища 18+:'):'';
+        if(current.password_required&&password===null)return;
+        await api.unlockAdult(password||'');
+        setAdultAccess(await api.adultStatus());
+      }
+    }catch(error:any){notify(error.message||'Не удалось изменить доступ 18+')}
+    finally{setAdultToggleBusy(false)}
+  };
+  useEffect(()=>{
+    if(!user)return;
+    let active=true;
+    const refreshAdult=()=>api.adultStatus().then((value:any)=>{if(active)setAdultAccess(value)}).catch(()=>{});
+    refreshAdult();
+    const onChanged=()=>refreshAdult();
+    window.addEventListener('rosh:adult-access',onChanged);
+    return()=>{active=false;window.removeEventListener('rosh:adult-access',onChanged)};
+  },[user?.id]);
+
   useEffect(()=>{
     let alive=true;let sequence=0;
     const openMedia=(event:Event)=>{
@@ -430,6 +460,7 @@ function AppShell(){
           if(event.type==='discovery.progress')window.dispatchEvent(new CustomEvent('rosh:discovery-progress',{detail:event.data}));
           if(event.type==='catalog.progress')window.dispatchEvent(new CustomEvent('rosh:catalog-progress',{detail:event}));
           if(event.type==='settings.updated')window.dispatchEvent(new CustomEvent('rosh:settings-updated',{detail:event}));
+          if(event.type==='adult.access.changed')window.dispatchEvent(new CustomEvent('rosh:adult-access',{detail:event}));
           if(event.type?.startsWith('module.install.'))window.dispatchEvent(new CustomEvent('rosh:module-event',{detail:event}));
           if(event.type?.startsWith('model.pull.'))window.dispatchEvent(new CustomEvent('rosh:model-pull',{detail:event}));
           if(event.type?.startsWith('ollama.generation.'))window.dispatchEvent(new CustomEvent('rosh:ollama-generation',{detail:event}));
@@ -527,7 +558,7 @@ function AppShell(){
         <div className="profile"><div className="avatar">{(user.display_name||user.username||'R').slice(0,1).toUpperCase()}</div><div><b>{user.display_name||user.username}</b><small>{user.role==='owner'?'Владелец':user.role==='admin'?'Администратор':'Только просмотр'}</small></div><button className="icon-btn logout-btn" title="Выйти" onClick={logout}><LogOut size={15}/></button><span className="online-dot"/></div>
       </div>
     </aside>
-    <main className="main"><header className="topbar"><button className="icon-btn menu-btn" onClick={()=>setMobile(true)}><Menu/></button><div className="breadcrumbs">GraphSieve <ChevronRight size={14}/><b>{activeLabel}</b></div><div className="top-actions"><div className="system-pill"><i/>{status.running?(status.paused?'На паузе':'Обработка активна'):'Система готова'}</div><button className="icon-btn" title="Обновить" onClick={()=>setRefresh(x=>x+1)}><RefreshCw size={17}/></button>{user.role!=='viewer'&&<button className="top-add" onClick={()=>setPage('catalogs')}><Plus size={16}/> Добавить каталог</button>}</div></header>
+    <main className="main"><header className="topbar"><button className="icon-btn menu-btn" onClick={()=>setMobile(true)}><Menu/></button><div className="breadcrumbs">GraphSieve <ChevronRight size={14}/><b>{activeLabel}</b></div><div className="top-actions"><div className="system-pill"><i/>{status.running?(status.paused?'На паузе':'Обработка активна'):'Система готова'}</div>{adultAccess?.can_view_adult&&adultAccess?.visibility_mode!=='hidden_only'&&adultAccess?.visibility_mode!=='hide_everywhere'&&<button className={`subtle-btn adult-navbar-toggle ${adultAccess.unlocked?'adult-enabled':''}`} onClick={toggleAdultAccess} disabled={adultToggleBusy} title="Переключить доступ к контенту 18+">{adultAccess.unlocked?<Eye size={15}/>:<EyeOff size={15}/>} 18+ {adultAccess.unlocked?'Открыто':'Скрыто'}</button>}<button className="icon-btn" title="Обновить" onClick={()=>setRefresh(x=>x+1)}><RefreshCw size={17}/></button>{user.role!=='viewer'&&<button className="top-add" onClick={()=>setPage('catalogs')}><Plus size={16}/> Добавить каталог</button>}</div></header>
       <div className="page-wrap">
         <div className="page-heading"><div><div className="eyebrow">PERSONAL AI ARCHIVE <span>·</span> LOCAL FIRST</div><h1>{activeLabel}</h1><p>{pageSubtitle(page)}</p></div>{page==='overview'&&user.role!=='viewer'&&<button className="primary-btn" onClick={()=>setPage('catalogs')}><FolderPlus size={16}/> Подключить папку</button>}</div>
         <AnimatePresence mode="wait" initial={false}>
