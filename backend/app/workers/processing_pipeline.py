@@ -2230,8 +2230,18 @@ class ProcessingPipelineMixin:
                 if state is None:
                     state = ArchiveGroupingState(scope_key=scope_key, catalog_id=catalog_id)
                     state_db.add(state)
+                was_completed = str(state.status or "") in {"completed", "empty", "cached"}
+                attempt_started = state.last_attempt_at
+                media_count = int(state.last_media_count or 0)
                 for key, value in values.items():
                     setattr(state, key, value)
+                completed_now = str(values.get("status") or "") in {"completed", "empty"}
+                if completed_now and not was_completed and attempt_started is not None:
+                    elapsed = max(0.0, (datetime.utcnow() - attempt_started).total_seconds())
+                    if elapsed >= 0.1:
+                        # One aggregate sample per catalogue generation, not one
+                        # synthetic sample per file or per generated group.
+                        record_operation("stage_9", "catalog", max(1, media_count) * 1024, elapsed)
                 state_db.commit()
                 current = self.current or {}
                 if int(current.get("stage_index") or 0) == 9:
