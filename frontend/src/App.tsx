@@ -1387,15 +1387,6 @@ function DatabasePerformanceSettings({notify}:any){
     const preset=profile==='large'?{batch_size:64,sqlite_cache_mb:128,qdrant_int8:true}:profile==='standard'?{batch_size:32,sqlite_cache_mb:64,qdrant_int8:false}:{};
     setSnapshot((v:any)=>({...v,settings:{...v.settings,...preset,profile}}));
   };
-  const save=async()=>{
-    setBusy('save');setMessage('');
-    try{
-      const result=await api.saveDatabasePerformance(settings);
-      setSnapshot((v:any)=>({...v,settings:result.settings||settings,storage:result.storage||v.storage}));
-      const notice=result.warning||'Параметры баз данных и гибридного поиска сохранены.';
-      setMessage(notice);notify(notice);
-    }catch(e:any){setMessage(e.message||'Не удалось сохранить настройки')}finally{setBusy('')}
-  };
   const optimize=async()=>{
     setBusy('optimize');setMessage('');
     try{
@@ -1601,12 +1592,10 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
   },[cfg,isOwner]);
   useEffect(()=>{load();const onProgress=(event:Event)=>setDiscovery((event as CustomEvent).detail||{});const onModule=(event:Event)=>{const e=(event as CustomEvent).detail||{};if(['pytorch_cuda','rapidocr_cuda'].includes(e.module_id)&&e.type==='module.install.log')setGpuInstallLogs(v=>[...v.slice(-119),e.line]);if(['pytorch_cuda','rapidocr_cuda'].includes(e.module_id)&&e.type==='module.install.done')setGpuInstallState(e.ok?'Подготовка GPU backend завершена. Перезапусти приложение для полной активации.':'Подготовка GPU backend завершилась ошибкой; смотри лог.')};window.addEventListener('rosh:discovery-progress',onProgress);window.addEventListener('rosh:module-event',onModule);const timer=window.setInterval(()=>{api.service().then(setService).catch(()=>{});api.modelConfig().then((v:any)=>setAnalysisConfigGuard(v.analysis_config_guard||null)).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{})},4000);return()=>{window.clearInterval(timer);window.removeEventListener('rosh:discovery-progress',onProgress);window.removeEventListener('rosh:module-event',onModule)}},[]);
   const rebuildPreviewsAndOcr=async()=>{if(previewOcrRebuild.running)return;try{const result=await api.startPreviewOcrRebuild();setPreviewOcrRebuild(result);notify(result.message||'Пересоздание миниатюр и OCR запущено.')}catch(e:any){notify(e.message||'Не удалось запустить обслуживание изображений')}};
-  const save=async()=>{setBusy(true);try{const payload={...cfg};delete payload.presets;delete payload.adult_vault_password_set;if(!isOwner){delete payload.auto_classify_adult;delete payload.adult_classification_threshold;delete payload.adult_shield_enabled;delete payload.adult_password_required;delete payload.enable_nudenet;delete payload.nsfw_score_threshold;delete payload.enable_ollama_nsfw_review;delete payload.nsfw_ollama_full_check;delete payload.enable_reverse_geocoding}const updated=await api.saveModelConfig(payload);setCfg(updated);setAnalysisConfigGuard(updated.analysis_config_guard||null);setMessage('Настройки сохранены. Изменения фонового наблюдения применены сразу.')}catch(e:any){setMessage(e.message)}finally{setBusy(false)}};
   const installGpuBackends=async()=>{setGpuInstallLogs([]);setGpuInstallState('Проверяю NVIDIA и подготавливаю PyTorch CUDA…');await api.installModule('pytorch_cuda');setGpuInstallState('PyTorch проверен. Устанавливаю ONNX Runtime GPU для RapidOCR…');await api.installModule('rapidocr_cuda');setGpuInstallState('PyTorch CUDA и ONNX Runtime CUDA готовы. Перезапусти GraphSieve для загрузки CUDA provider.')};
   const prepareGpuBackends=async()=>{if(!await askConfirm('GraphSieve проверит NVIDIA, подготовит PyTorch CUDA и заменит старый CPU ONNX Runtime на onnxruntime-gpu 1.20.1. После установки потребуется перезапуск backend. Продолжить?'))return;try{await installGpuBackends()}catch(e:any){setGpuInstallState(`Ошибка подготовки GPU backend: ${e.message}`);notify(e.message)}};
   const changeComputeMode=async(mode:string)=>{if(mode!=='cpu'&&!await askConfirm('GraphSieve проверит NVIDIA, подготовит PyTorch CUDA и ONNX Runtime GPU для RapidOCR. При отсутствии совместимой CUDA OCR в режимах GPU/Balanced завершится явной ошибкой вместо тяжёлого CPU-прогона. После установки потребуется перезапуск backend. Продолжить?'))return;setCfg((v:any)=>({...v,compute_device_mode:mode}));try{const updated=await api.saveModelConfig({...cfg,compute_device_mode:mode});setCfg(updated);if(mode==='cpu'){setGpuInstallState('CPU-режим сохранён.')}else{await installGpuBackends()}}catch(e:any){setGpuInstallState(`Ошибка подготовки GPU backend: ${e.message}`);notify(e.message)}};
   const applyPreset=async(name:string)=>{setBusy(true);setMessage('');try{const updated=await api.setWorkloadPreset(name);setCfg(updated);setMessage(`Пресет «${updated.presets?.[name]?.label||name}» применён. Можешь изменить любой параметр вручную.`);api.discoveryStatus().then(setDiscovery)}catch(e:any){setMessage(e.message)}finally{setBusy(false)}};
-  const applyNetwork=async()=>{setNetworkBusy(true);setNetworkMessage('');try{const saved=await api.saveNetwork({client_port:Number(network.client_port),api_port:Number(network.api_port),lan_enabled:!!network.lan_enabled});if(saved.restart_required){await api.restartService();setNetworkMessage('Настройки сохранены. Сервер перезапускается; адрес в браузере обновится автоматически.');const target=`${window.location.protocol}//${window.location.hostname}:${saved.client_port}`;window.setTimeout(()=>window.location.assign(target),5000)}else setNetworkMessage('Настройки уже применены.')}catch(e:any){setNetworkMessage(e.message||'Не удалось сохранить сетевые настройки')}finally{setNetworkBusy(false)}};
   const firewallAction=async(action:'enable'|'disable')=>{setNetworkBusy(true);try{const result=await api.firewall(action);setNetworkMessage(result.message||'Правило брандмауэра обновлено')}catch(e:any){setNetworkMessage(e.message)}finally{setNetworkBusy(false)}};
   const contextAction=async(action:'install'|'remove')=>{setBusy(true);try{const result=action==='install'?await api.installContextMenu():await api.uninstallContextMenu();setMenu(result);setMessage(action==='install'?'Команды добавлены в контекстное меню Проводника':'Команды удалены из контекстного меню Проводника')}catch(e:any){setMessage(e.message)}finally{setBusy(false)}};
   const toggleSystemNotifications=async(enabled:boolean)=>{
@@ -1962,8 +1951,6 @@ function ModulesSettings({notify,currentUser}:any){
    notify(e.message||'Не удалось перепроверить SHA-256 моделей лиц.');
   }finally{setFaceModelsVerifyBusy(false)}
  };
- const saveOllama=()=>update('ollama',{url});
- const saveAudio=async()=>{setBusy('audio');try{await update('vosk',{audio_engine:engine});await api.saveModelConfig({...modelCfg,whisper_model:modelCfg.whisper_model});notify('Аудиодвижок и модель сохранены')}finally{setBusy('')}};
  const groups=['AI runtime','OCR','RAW / Фото','Аудио','Видео','Хранилища и поиск','Анализ медиа'];
  const audioModels=['tiny','base','small','medium','large-v3','large-v3-turbo','distil-large-v3'];
  return <div className="modules-page">
