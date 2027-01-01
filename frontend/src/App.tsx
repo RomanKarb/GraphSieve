@@ -937,11 +937,13 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
             animation:progressPercent==null?'update-progress-indeterminate 1.4s ease-in-out infinite':'none',
           }}/>
         </div>
-        <p style={{fontSize:12,margin:'9px 0 0',opacity:.88,textAlign:'center',width:'100%'}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
-        <div style={{display:'grid',gridTemplateColumns:'1fr minmax(0,2fr) 1fr',alignItems:'center',gap:10,marginTop:8,minWidth:0}}>
-          <small style={{opacity:.72,textAlign:'left',fontVariantNumeric:'tabular-nums'}}>{elapsedLabel}</small>
-          <small style={{opacity:.72,textAlign:'center',overflowWrap:'anywhere'}}>{progressDetail||'Выполняю текущую операцию обновления'}</small>
-          <small style={{color:socketConnected?'#22c55e':'#f59e0b',textAlign:'right',whiteSpace:'nowrap'}}>{socketConnected?'Канал обновлений подключён':'Канал переподключается…'}</small>
+        <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:6,width:'100%',minWidth:0,marginTop:9,textAlign:'center'}}>
+          <p style={{display:'block',boxSizing:'border-box',width:'100%',maxWidth:'100%',margin:0,padding:0,fontSize:12,lineHeight:1.5,opacity:.88,textAlign:'center',overflowWrap:'anywhere'}}>{progress?.message||flow.message||'Устанавливаю файлы и перезапускаю службы…'}</p>
+          <small style={{display:'block',boxSizing:'border-box',width:'100%',maxWidth:'100%',margin:0,opacity:.72,fontSize:11,lineHeight:1.45,textAlign:'center',overflowWrap:'anywhere'}}>{progressDetail||'Выполняю текущую операцию обновления'}</small>
+          <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',justifyContent:'center',gap:'4px 14px',width:'100%',minWidth:0,marginTop:2,textAlign:'center'}}>
+            <small style={{display:'block',flex:'0 1 auto',minWidth:0,opacity:.72,textAlign:'center',fontVariantNumeric:'tabular-nums'}}>{elapsedLabel}</small>
+            <small style={{display:'block',flex:'0 1 auto',minWidth:0,color:socketConnected?'#22c55e':'#f59e0b',textAlign:'center',overflowWrap:'anywhere'}}>{socketConnected?'Канал обновлений подключён':'Канал переподключается…'}</small>
+          </div>
         </div>
       </>}
       {failed&&<>
