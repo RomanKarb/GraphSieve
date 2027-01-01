@@ -373,17 +373,21 @@ class Processor(ProcessingPipelineMixin):
 
     def pause(self):
         self.paused = True
+        # Stage 8 is an inline executor; it must observe the same pause gate.
+        face_worker.paused = True
 
     def resume(self):
         self.stop_requested = False
         self.paused = False
+        face_worker.paused = False
         if not self.task or self.task.done():
             self.start()
 
     def stop(self):
-        """Cancel the in-flight async inference at its next await and keep its resume marker."""
+        """Cancel the unified pipeline at its next await and keep its durable resume marker."""
         self.stop_requested = True
         self.paused = False
+        face_worker.paused = False
         if self.task and not self.task.done():
             loop=self._event_loop
             if loop and loop.is_running():
@@ -410,7 +414,7 @@ class Processor(ProcessingPipelineMixin):
         return True
 
     def _apply_pending_runtime_config_if_safe(self) -> None:
-        """Publish staged settings only when no face-worker operation owns stage 8."""
+        """Publish staged settings only when the unified pipeline is at a safe stage boundary."""
         try:
             from app.workers.face_worker import face_worker
             face_status = face_worker.status()
@@ -763,7 +767,26 @@ class Processor(ProcessingPipelineMixin):
                             continue
                         with SessionLocal() as face_db:
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
-                        face_worker.wake()
+                        self.current = {
+                            "stage": "stage_8_run",
+                            "stage_index": 8,
+                            "stage_total": 9,
+                            "progress": 0,
+                            "stage_label": "Этап 8/9 · YuNet + AdaFace + Ollama VLM",
+                            "catalog_id": grouping_scope,
+                            "stage_started_at": (
+                                float(self.current.get("stage_started_at"))
+                                if isinstance(self.current, dict)
+                                and self.current.get("stage_index") == 8
+                                and self.current.get("stage_started_at")
+                                else time.time()
+                            ),
+                        }
+                        # Stage 8 is no longer a second background worker. Run
+                        # its durable scan/vectorization/VLM queue inside this
+                        # processor task, then proceed directly to the stage-9 barrier.
+                        face_worker.paused = self.paused
+                        await face_worker.run_until_idle()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
                         face_runtime_status = face_worker.status()
                         error_ids = [
