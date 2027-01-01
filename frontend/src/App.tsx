@@ -5,6 +5,7 @@ import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react
 import {AnimatePresence,motion} from 'framer-motion';
 import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, Music2, X, Trash2, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart, FileImage, UploadCloud} from 'lucide-react';
 import {api, getAccessToken} from './lib/api';
+import appVersion from '../../version.json';
 import {I18nProvider,useI18n} from './i18n';
 import {Page,PAGE_PATHS,LEGACY_PATHS,pageFromPath,nav,activePageTitle,pageSubtitle} from './navigation';
 import {clearPhotoImageCache,setPhotoImageCacheLimitMB,setMediaLoadingPaused,setMediaImageConcurrency,PhotoTiles,VirtualPhotoMonth,VirtualPhotoDay,PhotoViewer} from './components/PhotoArchive';
@@ -155,11 +156,12 @@ function AppShell(){
     const next={status:'complete',version:lastUpdate.version||'unknown',message:'Система GraphSieve успешно обновлена.',attemptId:lastUpdate.attempt_id||activeAttempt||''};
     setUpdateNotice(null);setUpdateFlow(next);updateFlowRef.current=next;
     if(updateReloadTimerRef.current!==undefined)window.clearTimeout(updateReloadTimerRef.current);
+    try{window.sessionStorage.setItem('graphsieve:update-refresh-attempts','0')}catch{}
     updateReloadTimerRef.current=window.setTimeout(()=>{
       const target=new URL(window.location.href);
       target.searchParams.set('gs-updated',String(Date.now()));
       window.location.replace(target.toString());
-    },2500);
+    },900);
   };
   const showUpdateFailure=(lastUpdate:any)=>{
     const activeAttempt=updateFlowRef.current.attemptId;
@@ -356,6 +358,49 @@ function AppShell(){
     }).catch(()=>{});
     return()=>{alive=false};
   },[user?.id,user?.role]);
+
+  useEffect(()=>{
+    if(!user||!new URLSearchParams(window.location.search).has('gs-updated'))return;
+    let disposed=false;
+    let timer:number|undefined;
+    const refreshKey='graphsieve:update-refresh-attempts';
+    const verifyClientVersion=async()=>{
+      let serverVersion='';
+      try{
+        const state=await api.updateProgress();
+        serverVersion=String(state?.current_version||'');
+      }catch{}
+      if(disposed)return;
+      const clientVersion=String(appVersion.version||'');
+      if(serverVersion&&clientVersion===serverVersion){
+        try{window.sessionStorage.removeItem(refreshKey)}catch{}
+        const cleanUrl=new URL(window.location.href);
+        cleanUrl.searchParams.delete('gs-updated');
+        window.history.replaceState(window.history.state,'',cleanUrl.toString());
+        return;
+      }
+      let attempts=0;
+      try{
+        attempts=Number(window.sessionStorage.getItem(refreshKey)||'0')+1;
+        window.sessionStorage.setItem(refreshKey,String(attempts));
+      }catch{attempts=1}
+      // The updater may report the new backend before the browser's static
+      // frontend mount is serving its new Vite bundle. Keep retrying with a
+      // unique document URL until the loaded bundle and API version agree.
+      const delay=attempts<=5?1400:5000;
+      timer=window.setTimeout(()=>{
+        if(disposed)return;
+        const target=new URL(window.location.href);
+        target.searchParams.set('gs-updated',String(Date.now()));
+        window.location.replace(target.toString());
+      },delay);
+    };
+    void verifyClientVersion();
+    return()=>{
+      disposed=true;
+      if(timer!==undefined)window.clearTimeout(timer);
+    };
+  },[user?.id]);
 
   const dismissRollbackOffer=async()=>{
     const offer=rollbackOffer;
@@ -870,7 +915,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
           <b style={{display:'block',fontSize:14}}>{complete?(flow.status==='recovered'?'Восстановление завершено':'Обновление успешно установлено'):failed?'Проблема при обновлении':'Установка обновления'}</b>
           <small style={{opacity:.72}}>{flow.version?'GraphSieve '+flow.version:'GraphSieve'}</small>
         </div>
-        {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление" style={{position:'absolute',right:0,top:0}}>×</button>}
+        {failed&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление" style={{position:'absolute',right:0,top:0}}>×</button>}
       </div>
       {flow.status==='installing'&&<>
         <div style={{display:'flex',justifyContent:'center',gap:18,alignItems:'center',marginTop:14}}>
@@ -911,7 +956,7 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
         <div style={{display:'flex',justifyContent:'space-between',gap:10,alignItems:'center'}}><b style={{fontSize:13}}>{flow.status==='recovered'?'Рабочая версия восстановлена':'Обновление успешно установлено'}</b><strong style={{fontVariantNumeric:'tabular-nums'}}>100%</strong></div>
         <div style={{height:7,marginTop:8,overflow:'hidden',borderRadius:99,background:'rgba(148,163,184,.18)'}}><i style={{display:'block',width:'100%',height:'100%',borderRadius:99,background:'#22c55e'}}/></div>
         <p style={{fontSize:12,margin:'10px 0 0',opacity:.88}}>{flow.message||'Система GraphSieve готова к работе.'}</p>
-        <small style={{display:'block',marginTop:7,opacity:.75}}>Страница обновится автоматически один раз.</small>
+        <small style={{display:'block',marginTop:7,opacity:.75}}>Перезапускаю интерфейс и проверяю, что загружена новая версия. Не закрывайте это окно.</small>
       </div>}
       <style>{'@keyframes update-progress-indeterminate{0%{transform:translateX(-130%)}100%{transform:translateX(470%)}}'}</style>
     </section>
