@@ -7353,8 +7353,13 @@ def adult_lock(request:Request,actor:User=Depends(require_user),db:Session=Depen
 
 
 @router.post('/adult/password', dependencies=[Depends(require_admin)])
-def set_adult_password(payload:dict,actor:User=Depends(require_admin)):
+def set_adult_password(payload:dict,request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if actor.role!='owner': raise HTTPException(403,'Установить главный пароль 18+ может только владелец.')
+    sid=_current_session(request)
+    verified=bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+        AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+        AdultSettingsUnlock.expires_at>datetime.utcnow())))
+    if not verified: raise HTTPException(428,'Сначала подтверди изменение настроек PIN-кодом или паролем владельца.')
     password=str(payload.get('password') or '')
     if len(password)<12 or len(password)>256: raise HTTPException(400,'Пароль должен содержать от 12 до 256 символов.')
     settings.adult_vault_password_hash=password_hasher.hash(password)
@@ -7413,8 +7418,13 @@ def set_adult_pin(payload:dict,actor:User=Depends(require_admin)):
 
 
 @router.delete('/adult/password', dependencies=[Depends(require_admin)])
-def clear_adult_password(actor:User=Depends(require_admin)):
+def clear_adult_password(request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if actor.role!='owner': raise HTTPException(403,'Снять главный пароль 18+ может только владелец.')
+    sid=_current_session(request)
+    verified=bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+        AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+        AdultSettingsUnlock.expires_at>datetime.utcnow())))
+    if not verified: raise HTTPException(428,'Сначала подтверди изменение настроек PIN-кодом или паролем владельца.')
     settings.adult_vault_password_hash=''
     settings.adult_password_required=False
     save_config()
