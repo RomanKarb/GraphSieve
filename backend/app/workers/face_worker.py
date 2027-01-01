@@ -2659,6 +2659,11 @@ class FaceWorker:
         """Reconcile every singleton against every known core person, not only this batch."""
         moved = 0
         with SessionLocal() as db:
+            # Re-evaluation is also the migration path for already-clustered
+            # observations: quarantine unusable legacy crops before matching.
+            quarantined = _quarantine_existing_poor_quality(db)
+            if quarantined:
+                logger.info("Stage 8 quality quarantine moved %s legacy face crops", quarantined)
             # profile_ids describes which profiles caused the reconciliation to run;
             # it must NOT restrict the candidate pool. A face from today's batch
             # can belong to a person whose last appearance was processed months ago.
