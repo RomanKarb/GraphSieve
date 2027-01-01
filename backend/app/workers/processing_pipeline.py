@@ -13,6 +13,7 @@ from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr
 from app.services.multimodal import parse_transcript_segments
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
+from app.services.content_access import _has_adult_marker
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.services.advanced_media import scene_frames
 from app.services.face_engine import persist_face_detections
@@ -907,10 +908,16 @@ class ProcessingPipelineMixin:
                     media.adult_reason = ensure_str(repaired.get("adult_reason"), max_length=1000)
                     media.adult_confidence = repaired["adult_confidence"]
                     # Never downgrade a previously reviewed/protected adult classification.
-                    if media.adult_source != "reviewed" and repaired["adult_content"] and settings.auto_classify_adult:
-                        media.is_adult = True
-                        media.adult_classification = "suspected"
-                        media.adult_source = "ai_suspected"
+                    repaired_threshold = ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
+                    if media.adult_source not in {"reviewed", "folder", "group"} and settings.auto_classify_adult:
+                        if repaired["adult_content"] and repaired["adult_confidence"] >= repaired_threshold:
+                            media.is_adult = True
+                            media.adult_classification = "confirmed"
+                            media.adult_source = "ai"
+                        elif media.adult_source in {"ai", "ai_suspected", "ai_below_threshold"}:
+                            media.is_adult = False
+                            media.adult_classification = "safe"
+                            media.adult_source = "ai_below_threshold"
                     media.analysis_quality = ensure_str(repaired.get("_quality"), "recovered", 24)
                     media.analysis_error = ""
                     media.ai_raw_response = ensure_str(repaired.get("_raw_response"), max_length=24000)
@@ -1293,10 +1300,9 @@ class ProcessingPipelineMixin:
             catalog_path=catalog.path if catalog else str(Path(path).parent)
             catalog_name=catalog.name if catalog else Path(catalog_path).name
             catalog_id=catalog.id if catalog else None
-            adult_markers = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
             linked_groups = db.scalars(select(Group).join(GroupFile, GroupFile.group_id == Group.id).where(GroupFile.file_id == media.id)).all()
-            protected_group = any(g.is_adult or any(marker in (g.name + ' ' + g.description + ' ' + g.rules + ' ' + g.auto_created_from).casefold() for marker in adult_markers) for g in linked_groups)
-            path_adult_hint = any(marker in path.casefold() for marker in adult_markers) and media.adult_source != 'reviewed'
+            protected_group = any(g.is_adult or _has_adult_marker(g.name, g.description, g.rules, g.auto_created_from) for g in linked_groups)
+            path_adult_hint = _has_adult_marker(path) and media.adult_source != 'reviewed'
             if (protected_group or path_adult_hint) and not media.is_adult:
                 media.is_adult=True; media.adult_classification='confirmed'; media.adult_source='folder' if path_adult_hint else 'group'
                 media.adult_confidence=1.0; media.adult_reason='Материал находится в защищённом каталоге или группе 18+.'
@@ -1760,14 +1766,15 @@ class ProcessingPipelineMixin:
                     media.audio_mood=ensure_str(result.get("mood") or media.audio_mood or "", max_length=255)
                 media.thumbnail=thumbnail
                 adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, minimum=0.0, maximum=1.0)
+                protected_source = media.adult_source in {"reviewed", "folder", "group"}
+                threshold = ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
+                path_hint = _has_adult_marker(path) and media.adult_source != 'reviewed'
                 adult_flag = bool(
-                    media.adult_source != "reviewed"
+                    not protected_source
                     and settings.auto_classify_adult
                     and ensure_bool(result.get("adult_content"), False)
-                    and adult_confidence >= ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
+                    and adult_confidence >= threshold
                 )
-                adult_path_tokens = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
-                path_hint = any(token in path.casefold() for token in adult_path_tokens) and media.adult_source != 'reviewed'
                 if path_hint:
                     adult_flag = True
                 if adult_flag:
@@ -1780,12 +1787,15 @@ class ProcessingPipelineMixin:
                         max_length=1000,
                     )
                     media.adult_source = 'folder' if path_hint else 'ai'
-                elif media.adult_source != 'reviewed' and settings.auto_classify_adult and result.get("adult_content"):
-                    media.is_adult = True
-                    media.adult_classification = "suspected"
+                elif not protected_source and media.adult_source != 'reviewed' and settings.auto_classify_adult:
+                    # Do not mark a file as adult merely because a model emitted
+                    # adult_content=true: the confidence threshold is authoritative.
+                    # This also clears stale low-confidence auto-flags on re-analysis.
+                    media.is_adult = False
+                    media.adult_classification = 'safe'
                     media.adult_confidence = adult_confidence
-                    media.adult_reason = ensure_str(result.get("adult_reason") or "Нужна ручная проверка.", max_length=1000)
-                    media.adult_source = "ai_suspected"
+                    media.adult_reason = ensure_str(result.get("adult_reason") or "Сигнал ниже порога классификации 18+.", max_length=1000)
+                    media.adult_source = "ai_below_threshold"
                 db.commit()
             self.ai.trace(
                 "-> Записано в БД",
