@@ -4579,7 +4579,7 @@ def _processing_stage_summary_impl(
             elif job and job.status == "queued":
                 queued_stage = str(job.stage or "")
                 resume_index = int(queued_stage.split(":", 1)[1]) if queued_stage.startswith("resume:") and queued_stage.split(":", 1)[1].isdigit() else 0
-                if resume_index and resume_index <= index:
+                if resume_index and index <= resume_index:
                     stage_reached = True
             elif job and job.status == "completed":
                 # Legacy completed jobs may not have a stage journal. Keep their
