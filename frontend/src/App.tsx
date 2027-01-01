@@ -525,9 +525,23 @@ function AppShell(){
   const activeLabel=t(`nav.${page}`)||active.label;
   const canManageSharedMedia=user?.role==='owner'||user?.role==='admin';
   const groups=useMemo(()=>{let a:string[]=[];visibleNav.forEach(n=>{if(!a.includes(n.section))a.push(n.section)});return a},[user?.role]);
-  if(!authReady)return <div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>;
-  if(setupRequired&&!user)return <AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>;
-  if(!user)return <AuthScreen mode="login" onAuthenticated={setUser}/>;
+  const resumeUpdateProgress=(progress:any)=>{
+    const current=updateFlowRef.current;
+    if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
+    const terminal=String(progress?.status||'');
+    const next={...current,status:terminal==='completed'?'complete':(['failed','rolled_back'].includes(terminal)?'failed':'installing'),progress,message:progress?.message||current.message,rollbackCompleted:terminal==='rolled_back'||progress?.rollback_completed===true};
+    setUpdateFlow(next);updateFlowRef.current=next;
+  };
+  const resumeUpdateReturn=()=>{
+    try{window.localStorage.removeItem('graphsieve:update-flow');window.sessionStorage.removeItem(updateAttemptStorageKey)}catch{}
+    const idle={status:'idle',version:'',message:'',attemptId:''};setUpdateFlow(idle);updateFlowRef.current=idle;
+  };
+  const resumeUpdateOverlay=updateFlow.status==='installing'||updateFlow.status==='complete'||updateFlow.status==='failed'||updateFlow.status==='recovered'
+    ?<UpdateFlowScreen flow={updateFlow} onProgress={resumeUpdateProgress} onReturn={resumeUpdateReturn}/>
+    :null;
+  if(!authReady)return <><div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>{resumeUpdateOverlay}</>;
+  if(setupRequired&&!user)return <><AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>{resumeUpdateOverlay}</>;
+  if(!user)return <><AuthScreen mode="login" onAuthenticated={setUser}/>{resumeUpdateOverlay}</>;
   const handleUpdateProgress=(progress:any)=>{
     const current=updateFlowRef.current;
     if(current.attemptId&&current.attemptId!=='pending'&&String(progress?.attempt_id||'')!==current.attemptId)return;
