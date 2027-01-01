@@ -17,6 +17,7 @@ from app.workers.face_worker import (
     _is_extreme_profile_pose,
     _is_poor_quality_face,
     _is_face_quality_review_candidate,
+    _is_soft_singleton_probe,
     _split_cluster_by_cosine,
 )
 
@@ -74,6 +75,20 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
         self.assertFalse(_is_face_quality_review_candidate(
             SimpleNamespace(**{**base, "aligned_path": "", "thumbnail_path": ""}), set()
         ))
+
+    def test_soft_singletons_are_probe_candidates_but_core_and_poor_faces_are_not(self):
+        soft = make_region(51, score=0.66, width=40, height=44, sharpness=16.0)
+        self.assertTrue(_is_soft_singleton_probe(soft))
+
+        core = make_region(52, score=0.94, width=72, height=76, sharpness=40.0)
+        self.assertFalse(_is_soft_singleton_probe(core))
+
+        tiny = make_region(53, score=0.95, width=14, height=14, sharpness=40.0)
+        self.assertFalse(_is_soft_singleton_probe(tiny))
+
+        verified = make_region(54, score=0.66, width=40, height=44, sharpness=16.0)
+        verified.is_verified = True
+        self.assertFalse(_is_soft_singleton_probe(verified))
 
     def test_only_large_high_confidence_frontal_faces_can_seed_core(self):
         self.assertTrue(_is_core_face(make_region(1)))
