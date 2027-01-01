@@ -585,7 +585,7 @@ function AppShell(){
       <div className="page-wrap">
         <div className="page-heading"><div><div className="eyebrow">PERSONAL AI ARCHIVE <span>·</span> LOCAL FIRST</div><h1>{activeLabel}</h1><p>{pageSubtitle(page)}</p></div>{page==='overview'&&user.role!=='viewer'&&<button className="primary-btn" onClick={()=>setPage('catalogs')}><FolderPlus size={16}/> Подключить папку</button>}</div>
         <AnimatePresence mode="wait" initial={false}>
-          <motion.div className="route-transition" key={location.pathname} initial={{opacity:0,y:9,filter:'blur(3px)'}} animate={{opacity:1,y:0,filter:'blur(0px)'}} exit={{opacity:0,y:-5,filter:'blur(2px)'}} transition={{duration:.2,ease:'easeOut'}}>
+          <motion.div className="route-transition" key={location.pathname} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} transition={{duration:.18,ease:'easeOut'}}>
             <Routes location={location}>
               <Route path="/" element={<Navigate to="/overview" replace/>}/>
               <Route path="/overview" element={<Overview data={data} status={status} setPage={setPage}/>}/>
