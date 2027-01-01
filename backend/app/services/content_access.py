@@ -9,7 +9,7 @@ ADULT_MARKERS = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'по
 def _has_adult_marker(*values) -> bool:
     text = ' '.join(str(value or '') for value in values).casefold()
     return any(marker in text for marker in ADULT_MARKERS)
-from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock
+from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock
 from app.security.auth import decode_access_token, token_from_request
 
 
@@ -103,7 +103,19 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
         else:
             return "forbidden"
 
-    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    unlock_mode = str(getattr(settings, "adult_unlock_mode", "session") or "session")
+    if unlock_mode == "per_media":
+        media_unlock = None
+        if session_id:
+            media_unlock = db.scalar(select(AdultMediaUnlock.id).where(
+                AdultMediaUnlock.media_id == media.id,
+                AdultMediaUnlock.user_id == user.id,
+                AdultMediaUnlock.session_id == session_id,
+                AdultMediaUnlock.expires_at > datetime.utcnow(),
+            ))
+        if not media_unlock:
+            return "locked"
+    elif bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
 
@@ -146,6 +158,6 @@ def group_adult_state(db, group, user, session_id: str | None) -> str:
             return "forbidden"
         if mode == "password" and not _group_unlocked(db, group.id, user.id, session_id):
             return "locked"
-    if bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
+    if str(getattr(settings, "adult_unlock_mode", "session") or "session") != "per_media" and bool(settings.adult_shield_enabled or settings.adult_password_required) and not _active_global_unlock(db, user, session_id):
         return "locked"
     return "safe"
