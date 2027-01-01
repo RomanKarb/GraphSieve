@@ -6371,7 +6371,7 @@ async def restart_catalog_from_stage(
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             current = processor.current or {}
-            if not current.get("job_id"):
+            if not current.get("job_id") or current.get("waiting_for_pause"):
                 break
             await asyncio.sleep(0.1)
         else:
