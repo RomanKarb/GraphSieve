@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, HiddenAlbumPermission, HiddenAlbumUnlock, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -63,6 +63,19 @@ from update_progress import (
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+def _publish_adult_access_changed(actor, unlocked: bool):
+    """Broadcast adult-access changes without making websocket availability part of API success."""
+    try:
+        hub.publish_threadsafe({
+            "type": "adult.access.changed",
+            "user_id": int(actor.id),
+            "unlocked": bool(unlocked),
+            "updated_at": time.time(),
+        })
+    except Exception:
+        logger.debug("Could not publish adult access change.", exc_info=True)
+
 
 def _publish_settings_updated(keys, source="settings"):
     try:
@@ -1857,7 +1870,8 @@ def get_thumbnail(filename: str, request: Request, actor: User = Depends(require
     media = db.get(MediaFile, media_id)
     if not media:
         raise HTTPException(404, 'Миниатюра не найдена.')
-    state = media_adult_state(db, media, actor, current_session_id(request))
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
+    state = media_adult_state(db, media, actor, current_session_id(request), surface="hidden" if media.is_hidden else "normal")
     if state != 'safe':
         raise HTTPException(404, 'Миниатюра недоступна.')
     path = folder / safe_name
@@ -3358,6 +3372,7 @@ def _timeline_datetime_sql():
 @router.get('/media')
 def media(page:int=1,limit:int=48,type:str='all',status:str='all',q:str='',group_id:int|None=None,year:int|None=None,date:str|None=None,date_from:str|None=None,date_to:str|None=None,hidden:bool=False,favorite:bool=False,
          request:Request=None,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if hidden: _require_hidden_album_access(db,actor,request)
     page=max(1,page); limit=max(1,min(limit,100)); stmt=select(MediaFile).where(MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(hidden))
     if favorite: stmt=stmt.where(MediaFile.is_favorite.is_(True))
     if type in ('image','video','audio'): stmt=stmt.where(MediaFile.media_type==type)
@@ -3426,8 +3441,129 @@ def set_media_favorite(file_id:int,payload:dict,actor:User=Depends(require_admin
     return {'ok':True,'is_favorite':media.is_favorite}
 
 
+def _require_hidden_album_access(db:Session,actor:User,request:Request):
+    """Enforce Hidden album account ACL and session unlock before any hidden bytes or metadata are returned."""
+    sid=_current_session(request)
+    if actor.role!="owner":
+        permission=db.scalar(select(HiddenAlbumPermission).where(
+            HiddenAlbumPermission.user_id==actor.id,
+            HiddenAlbumPermission.can_view.is_(True),
+        ))
+        if permission is None:
+            raise HTTPException(404,"Скрытый альбом недоступен для этого аккаунта.")
+    if not sid:
+        raise HTTPException(401,"Не удалось определить текущую сессию.")
+    unlock=db.scalar(select(HiddenAlbumUnlock).where(
+        HiddenAlbumUnlock.user_id==actor.id,
+        HiddenAlbumUnlock.session_id==sid,
+        HiddenAlbumUnlock.expires_at>datetime.utcnow(),
+    ))
+    if unlock is None:
+        raise HTTPException(423,"Скрытый альбом заблокирован. Подтверди PIN-код.")
+
+
+@router.get('/hidden/status')
+def hidden_album_status(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    sid=_current_session(request)
+    permission=actor.role=="owner" or db.scalar(select(HiddenAlbumPermission.id).where(
+        HiddenAlbumPermission.user_id==actor.id,HiddenAlbumPermission.can_view.is_(True))) is not None
+    unlock=db.scalar(select(HiddenAlbumUnlock).where(
+        HiddenAlbumUnlock.user_id==actor.id,HiddenAlbumUnlock.session_id==sid,
+        HiddenAlbumUnlock.expires_at>datetime.utcnow())) if sid else None
+    users=db.scalars(select(User).where(User.is_active.is_(True),User.role!="owner").order_by(User.username)).all() if actor.role=="owner" else []
+    allowed={item.user_id for item in db.scalars(select(HiddenAlbumPermission).where(HiddenAlbumPermission.can_view.is_(True))).all()} if actor.role=="owner" else set()
+    return {
+        "is_owner":actor.role=="owner","allowed":bool(permission),"pin_set":bool(getattr(settings,"hidden_album_pin_hash","")),
+        "unlocked":bool(unlock),"unlock_mode":str(getattr(settings,"hidden_album_unlock_mode","page") or "page"),
+        "unlock_minutes":max(1,min(1440,int(getattr(settings,"hidden_album_unlock_minutes",20) or 20))),
+        "users":[{"id":item.id,"username":item.username,"display_name":item.display_name,"allowed":item.id in allowed} for item in users],
+    }
+
+
+@router.post('/hidden/pin')
+def set_hidden_album_pin(payload:dict,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!="owner":
+        raise HTTPException(403,"Настраивать PIN скрытого альбома может только владелец.")
+    current=str(payload.get("owner_password") or "")
+    try:
+        password_hasher.verify(actor.password_hash,current)
+    except Exception:
+        raise HTTPException(401,"Неверный пароль аккаунта владельца.")
+    raw_pin=str(payload.get("pin") or "").strip()
+    try:
+        import unicodedata
+        pin="".join(str(unicodedata.decimal(char)) for char in raw_pin)
+    except (TypeError,ValueError):
+        pin=""
+    if not re.fullmatch(r"[0-9]{4,12}",pin):
+        raise HTTPException(400,"PIN скрытого альбома должен содержать от 4 до 12 цифр.")
+    settings.hidden_album_pin_hash=password_hasher.hash(pin)
+    db.query(HiddenAlbumUnlock).delete(synchronize_session=False)
+    db.commit()
+    save_config()
+    return {"ok":True,"pin_set":True}
+
+
+@router.post('/hidden/permissions')
+def set_hidden_album_permissions(payload:dict,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!="owner":
+        raise HTTPException(403,"Управлять доступом к скрытому альбому может только владелец.")
+    raw=payload.get("user_ids") or []
+    if not isinstance(raw,list) or len(raw)>500:
+        raise HTTPException(400,"Некорректный список аккаунтов.")
+    try:
+        user_ids={int(value) for value in raw}
+    except (TypeError,ValueError):
+        raise HTTPException(400,"Некорректный список аккаунтов.")
+    active={item.id for item in db.scalars(select(User).where(User.id.in_(user_ids),User.is_active.is_(True),User.role!="owner")).all()} if user_ids else set()
+    if active!=user_ids:
+        raise HTTPException(400,"В списке есть неактивный или недоступный аккаунт.")
+    db.query(HiddenAlbumPermission).delete(synchronize_session=False)
+    for user_id in sorted(user_ids):
+        db.add(HiddenAlbumPermission(user_id=user_id,can_view=True))
+    db.query(HiddenAlbumUnlock).delete(synchronize_session=False)
+    db.commit()
+    return {"ok":True,"user_ids":sorted(user_ids)}
+
+
+@router.post('/hidden/unlock')
+def unlock_hidden_album(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!="owner" and db.scalar(select(HiddenAlbumPermission.id).where(
+        HiddenAlbumPermission.user_id==actor.id,HiddenAlbumPermission.can_view.is_(True))) is None:
+        raise HTTPException(404,"Скрытый альбом недоступен для этого аккаунта.")
+    stored=str(getattr(settings,"hidden_album_pin_hash","") or "")
+    if not stored:
+        raise HTTPException(409,"Сначала владелец должен установить отдельный PIN скрытого альбома.")
+    _verify_unlock_password(db,f"hidden-album:{actor.id}",stored,str(payload.get("pin") or ""),"Неверный PIN скрытого альбома.")
+    sid=_current_session(request)
+    if not sid:
+        raise HTTPException(401,"Не удалось определить текущую сессию.")
+    from datetime import timedelta
+    mode=str(getattr(settings,"hidden_album_unlock_mode","page") or "page")
+    minutes=max(1,min(1440,int(getattr(settings,"hidden_album_unlock_minutes",20) or 20)))
+    # Page mode still has a server-side safety expiry; the UI explicitly locks on route exit.
+    expires=datetime.utcnow()+timedelta(minutes=minutes if mode=="timed" else 60)
+    item=db.scalar(select(HiddenAlbumUnlock).where(HiddenAlbumUnlock.session_id==sid))
+    if item:
+        item.user_id=actor.id;item.expires_at=expires
+    else:
+        db.add(HiddenAlbumUnlock(user_id=actor.id,session_id=sid,expires_at=expires))
+    db.commit()
+    return {"ok":True,"unlocked":True,"expires_at":expires.isoformat()}
+
+
+@router.post('/hidden/lock')
+def lock_hidden_album(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    sid=_current_session(request)
+    if sid:
+        db.query(HiddenAlbumUnlock).filter(HiddenAlbumUnlock.user_id==actor.id,HiddenAlbumUnlock.session_id==sid).delete(synchronize_session=False)
+        db.commit()
+    return {"ok":True,"locked":True}
+
+
 @router.get('/hidden/count')
 def hidden_count(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    _require_hidden_album_access(db,actor,request)
     rows=db.scalars(select(MediaFile).where(MediaFile.is_hidden.is_(True),MediaFile.is_missing.is_(False))).all()
     count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request),surface="hidden") in {'safe','locked'})
     return {'count':count}
@@ -3445,6 +3581,7 @@ def set_media_hidden(file_id:int,payload:dict,actor:User=Depends(require_admin),
 def get_media(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     f=db.get(MediaFile,file_id)
     if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
+    if f.is_hidden: _require_hidden_album_access(db,actor,request)
     state=media_adult_state(db,f,actor,_current_session(request),surface="hidden" if f.is_hidden else "normal")
     if state=='forbidden': raise HTTPException(404,'Файл не найден')
     payload=media_dict(f,state)
@@ -3461,6 +3598,7 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
     state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
     if state!='safe':
         raise HTTPException(404,'OCR недоступен или заблокирован.')
@@ -3479,6 +3617,7 @@ def rescan_media_ocr(file_id:int,request:Request,actor:User=Depends(require_admi
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
     if media.media_type!='image':
         raise HTTPException(415,'Повторное OCR поддерживается только для изображений.')
     if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
@@ -3536,6 +3675,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
     media=db.get(MediaFile,file_id)
     if not media or media.is_missing:
         raise HTTPException(404,'Файл не найден')
+    if media.is_hidden: _require_hidden_album_access(db,actor,request)
     if media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")!='safe':
         raise HTTPException(404,'Предпросмотр недоступен или заблокирован.')
     source=Path(media.path)
@@ -3632,6 +3772,7 @@ def media_preview(file_id:int,request:Request,actor:User=Depends(require_user),d
 def media_content(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     f=db.get(MediaFile,file_id)
     if not f or f.is_missing: raise HTTPException(404,'Файл не найден')
+    if f.is_hidden: _require_hidden_album_access(db,actor,request)
     if media_adult_state(db,f,actor,_current_session(request),surface="hidden" if f.is_hidden else "normal")!='safe':
         raise HTTPException(404,'Файл недоступен или заблокирован.')
     path=Path(f.path)
@@ -7141,10 +7282,10 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
         str(settings.compute_device_mode),
     )
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
-    int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100),"adult_unlock_minutes":(1,1440)}
+    int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100),"adult_unlock_minutes":(1,1440),"hidden_album_unlock_minutes":(1,1440)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode","adult_unlock_mode","adult_settings_auth_mode"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode","adult_unlock_mode","adult_settings_auth_mode","hidden_album_unlock_mode"}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode','hidden_album_unlock_mode','hidden_album_unlock_minutes','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
 
     # Validate against the user's desired state (runtime + already queued edits),
     # not only the currently active runtime settings.
@@ -7157,6 +7298,8 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
             raise HTTPException(403,'Настройки приватности 18+ доступны только владельцу.')
         if key=='adult_password_required' and bool(value) and not settings.adult_vault_password_hash:
             raise HTTPException(409,'Сначала установи пароль хранилища 18+ в разделе защиты.')
+        if key=='adult_unlock_mode' and str(value)=='per_media' and not getattr(settings,'adult_pin_hash',''):
+            raise HTTPException(409,'Сначала установи PIN-код 18+, затем включай режим «Для каждого медиа отдельно».')
         if key in bool_keys:
             normalized = bool(value)
         elif key in int_ranges:
@@ -7169,6 +7312,8 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
             normalized=value.strip()[:160]
             if key=='compute_device_mode' and normalized not in {'auto','cpu','gpu','balanced'}:
                 raise HTTPException(400,'Неизвестный режим вычислений.')
+            if key=='hidden_album_unlock_mode' and normalized not in {'page','timed'}:
+                raise HTTPException(400,'Неизвестный режим разблокировки скрытого альбома.')
             if key=='ocr_profile' and normalized not in {'auto','fast','balanced','maximum'}:
                 raise HTTPException(400,'Неизвестный профиль OCR.')
             if key=='ollama_keep_alive' and normalized not in {'0','10s','15s','30s','1m','2m','5m','15m'}:
@@ -7317,10 +7462,23 @@ def adult_unlock(payload:dict,request:Request,actor:User=Depends(require_user),d
         raise HTTPException(403,'Для этого аккаунта владелец не разрешил просмотр 18+ материалов.')
     if str(getattr(settings,"adult_unlock_mode","session") or "session") == "per_media":
         raise HTTPException(400,"В режиме «каждое медиа отдельно» открой конкретную плашку 18+.")
-    if settings.adult_password_required or getattr(settings,"adult_pin_hash",""):
-        stored = getattr(settings,"adult_pin_hash","") or settings.adult_vault_password_hash
-        supplied = str(payload.get('pin') or payload.get('password') or '')
-        _verify_unlock_password(db, f'adult:{actor.id}', stored, supplied, 'Неверный PIN или пароль хранилища 18+.')
+    pin_hash=str(getattr(settings,"adult_pin_hash","") or "")
+    vault_hash=str(getattr(settings,"adult_vault_password_hash","") or "")
+    if pin_hash:
+        supplied=str(payload.get("pin") or payload.get("password") or "")
+        _verify_unlock_password(db,f'adult:{actor.id}',pin_hash,supplied,'Неверный PIN-код 18+.')
+    elif settings.adult_password_required:
+        supplied=str(payload.get("password") or "")
+        _verify_unlock_password(db,f'adult:{actor.id}',vault_hash,supplied,'Неверный пароль хранилища 18+.')
+    else:
+        # Without a dedicated PIN, only the owner account password may change the global visibility toggle.
+        if actor.role!="owner":
+            raise HTTPException(403,"Без PIN-кода открыть 18+ может только владелец.")
+        supplied=str(payload.get("owner_password") or payload.get("password") or "")
+        try:
+            password_hasher.verify(actor.password_hash,supplied)
+        except Exception:
+            raise HTTPException(401,"Подтверди действие паролем аккаунта владельца.")
     sid=_current_session(request)
     if not sid: raise HTTPException(401,'Не удалось определить текущую сессию.')
     from datetime import timedelta
@@ -7344,9 +7502,21 @@ def adult_media_unlock(file_id:int,payload:dict,request:Request,actor:User=Depen
     sid=_current_session(request)
     if not sid:
         raise HTTPException(401,'Не удалось определить текущую сессию.')
-    stored=getattr(settings,"adult_pin_hash","") or settings.adult_vault_password_hash
-    supplied=str(payload.get("pin") or payload.get("password") or "")
-    _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',stored,supplied,'Неверный PIN или пароль владельца.')
+    pin_hash=str(getattr(settings,"adult_pin_hash","") or "")
+    vault_hash=str(getattr(settings,"adult_vault_password_hash","") or "")
+    if pin_hash:
+        supplied=str(payload.get("pin") or payload.get("password") or "")
+        _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',pin_hash,supplied,'Неверный PIN-код 18+.')
+    elif settings.adult_password_required:
+        supplied=str(payload.get("password") or "")
+        _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',vault_hash,supplied,'Неверный пароль хранилища 18+.')
+    else:
+        if actor.role!="owner":
+            raise HTTPException(403,"Без PIN-кода открыть это медиа может только владелец.")
+        try:
+            password_hasher.verify(actor.password_hash,str(payload.get("owner_password") or payload.get("password") or ""))
+        except Exception:
+            raise HTTPException(401,"Подтверди действие паролем аккаунта владельца.")
     from datetime import timedelta
     expires=datetime.utcnow()+timedelta(days=30)
     item=db.scalar(select(AdultMediaUnlock).where(AdultMediaUnlock.media_id==file_id,AdultMediaUnlock.session_id==sid))
@@ -7431,9 +7601,14 @@ def set_adult_pin(payload:dict,actor:User=Depends(require_admin),db:Session=Depe
         password_hasher.verify(actor.password_hash,current)
     except Exception:
         raise HTTPException(401,'Неверный пароль аккаунта владельца.')
-    pin=str(payload.get("pin") or "")
-    if not pin.isdigit() or not 4 <= len(pin) <= 12:
-        raise HTTPException(400,'PIN должен содержать от 4 до 12 цифр.')
+    raw_pin=str(payload.get("pin") or "").strip()
+    try:
+        import unicodedata
+        pin="".join(str(unicodedata.decimal(char)) for char in raw_pin)
+    except (TypeError, ValueError):
+        pin=""
+    if not re.fullmatch(r"[0-9]{4,12}", pin):
+        raise HTTPException(400,'PIN должен содержать от 4 до 12 цифр (только цифры, без пробелов).')
     settings.adult_pin_hash=password_hasher.hash(pin)
     db.query(AdultUnlock).delete(synchronize_session=False)
     db.query(AdultMediaUnlock).delete(synchronize_session=False)

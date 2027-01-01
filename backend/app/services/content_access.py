@@ -57,6 +57,10 @@ def _group_unlocked(db, group_id: int, user_id: int, session_id: str | None) -> 
 
 def media_adult_state(db, media, user, session_id: str | None, *, surface: str = "normal") -> str:
     """Return safe | locked | forbidden. Never infer authorization from a frontend toggle."""
+    # Hidden is a separate private collection, not an adult-content display mode.
+    # Any API surface other than the authenticated Hidden album must omit it.
+    if bool(getattr(media, "is_hidden", False)) and surface != "hidden":
+        return "forbidden"
     linked_groups = db.scalars(select(Group).join(GroupFile, GroupFile.group_id == Group.id).where(
         GroupFile.file_id == media.id
     )).all()
