@@ -92,13 +92,13 @@ def _transcript_timecode_seconds(value: str) -> float | None:
 
 def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
     """Parse timestamped Whisper text, including legacy inline and start-only formats."""
-    source = re.sub(r"^\\s*\\[language\\s*:\\s*[^\\]]+\\]\\s*", "", str(transcript or ""), count=1, flags=re.IGNORECASE)
+    source = re.sub(r"^\s*\[language\s*:\s*[^\]]+\]\s*", "", str(transcript or ""), count=1, flags=re.IGNORECASE)
     segments: list[dict] = []
 
     # Canonical faster-whisper / WhisperX format. Older records may contain
     # several timestamped chunks on one line, so parse globally, not line-by-line.
     interval_pattern = re.compile(
-        r"(?<![\\w.])(\\d+(?:\\.\\d+)?)-(\\d+(?:\\.\\d+)?):\\s*(?:\\[([^\\]]+)\\]\\s*)?"
+        r"(?<![\w.])(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?):\s*(?:\[([^\]]+)\]\s*)?"
     )
     interval_matches = list(interval_pattern.finditer(source))
     if interval_matches:
@@ -107,7 +107,7 @@ def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
             if end < start:
                 continue
             text_end = interval_matches[index + 1].start() if index + 1 < len(interval_matches) else len(source)
-            spoken = source[match.end():text_end].strip(" \\t\\r\\n")
+            spoken = source[match.end():text_end].strip(" \t\r\n")
             if not spoken:
                 continue
             segments.append({
@@ -120,7 +120,7 @@ def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
     # Legacy Whisper.cpp/VTT-like exports may concatenate cues as
     # "0:07Text...0:10Next text", without a hyphen or separator.
     start_pattern = re.compile(
-        r"(?<![\\d:])(\\d{1,2}:([0-5]\\d)(?:[.,]\\d{1,3})?)(?=\\s*[^\\d\\s])\\s*"
+        r"(?<![\d:])(\d{1,2}:([0-5]\d)(?:[.,]\d{1,3})?)(?=\s*[^\d\s])\s*"
     )
     starts = list(start_pattern.finditer(source))
     for index, match in enumerate(starts):
@@ -128,7 +128,7 @@ def parse_transcript_segments(media_id: int, transcript: str) -> list[dict]:
         if start is None:
             continue
         text_end = starts[index + 1].start() if index + 1 < len(starts) else len(source)
-        spoken = source[match.end():text_end].strip(" \\t\\r\\n")
+        spoken = source[match.end():text_end].strip(" \t\r\n")
         if not spoken:
             continue
         next_start = _transcript_timecode_seconds(starts[index + 1].group(1)) if index + 1 < len(starts) else start
