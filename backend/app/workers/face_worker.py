@@ -388,6 +388,57 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
     return merged
 
 
+def _quarantine_existing_poor_quality(db) -> int:
+    """Move legacy unusable automatic observations out of person profiles."""
+    profiles = db.scalars(select(FaceProfile)).all()
+    profiles_by_id = {int(profile.id): profile for profile in profiles}
+    verified_profile_ids = {
+        int(value) for value in db.scalars(
+            select(FaceRegion.profile_id).where(
+                FaceRegion.profile_id.is_not(None),
+                FaceRegion.is_verified.is_(True),
+            ).distinct()
+        ).all()
+    }
+    protected_ids = {
+        profile_id for profile_id, profile in profiles_by_id.items()
+        if profile.manual_name or profile_id in verified_profile_ids
+    }
+    rows = db.scalars(
+        select(FaceRegion).where(
+            FaceRegion.status == "clustered",
+            FaceRegion.profile_id.is_not(None),
+        )
+    ).all()
+    touched = set()
+    moved = 0
+    for row in rows:
+        profile_id = int(row.profile_id or 0)
+        if profile_id in protected_ids or row.is_verified or not _is_poor_quality_face(row):
+            continue
+        row.profile_id = None
+        row.status = "poor_quality"
+        row.is_single = False
+        row.is_single_passerby = False
+        row.error = "Недостаточно деталей для надёжного распознавания (размер/резкость/уверенность)."
+        touched.add(profile_id)
+        moved += 1
+    for profile_id in sorted(touched):
+        profile = profiles_by_id.get(profile_id)
+        if profile is None:
+            continue
+        recompute_profile_centroid(db, profile)
+        remaining = db.scalar(select(FaceRegion.id).where(
+            FaceRegion.profile_id == profile_id,
+            FaceRegion.status == "clustered",
+        ).limit(1))
+        if remaining is None and not profile.manual_name:
+            db.delete(profile)
+    if moved:
+        db.flush()
+    return moved
+
+
 def _reevaluation_centroid_candidates(
     profiles_by_id: dict[int, FaceProfile],
     core_centroids: dict[int, np.ndarray],
