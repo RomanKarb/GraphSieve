@@ -818,6 +818,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
          <span>В работе: <b>{stage.processing}</b></span>
          <span>Ошибки: <b>{stage.errors}</b></span>
          {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
+         {Number(stage.waiting_previous_stage_count)>0&&<span>Ожидает этап {stage.waiting_for_stage??(Number(stage.index)-1)}: <b>{stage.waiting_previous_stage_count}</b></span>}
          {Number(stage.unverified)>0&&<span>Не проверено (старые задачи): <b>{stage.unverified}</b></span>}
          {stage.state==='waiting_previous_stage'?<span>ETA: <b>После предыдущего этапа</b></span>:<span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>}
         </div>
