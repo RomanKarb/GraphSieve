@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -7112,8 +7112,8 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
     int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100),"adult_unlock_minutes":(1,1440)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode","adult_unlock_mode"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','adult_unlock_mode','adult_unlock_minutes','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode","adult_unlock_mode","adult_settings_auth_mode"}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
 
     # Validate against the user's desired state (runtime + already queued edits),
     # not only the currently active runtime settings.
@@ -7146,6 +7146,10 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
                 raise HTTPException(400,'Неизвестный режим отображения 18+.')
             if key=='adult_unlock_mode' and normalized not in {'session','per_media'}:
                 raise HTTPException(400,'Неизвестный режим разблокировки 18+.')
+            if key=='adult_settings_auth_mode' and normalized not in {'pin','owner_password'}:
+                raise HTTPException(400,'Неизвестный способ подтверждения настроек 18+.')
+            if key=='adult_settings_auth_mode' and normalized=='pin' and not getattr(settings,'adult_pin_hash',''):
+                raise HTTPException(409,'Сначала установи PIN 18+.')
             if key=='adult_unlock_mode' and normalized=='per_media' and not (getattr(settings,'adult_pin_hash','') or settings.adult_vault_password_hash):
                 raise HTTPException(409,'Для режима «каждое медиа отдельно» сначала установи PIN 18+ или пароль хранилища.')
         else:
@@ -7337,6 +7341,38 @@ def set_adult_password(payload:dict,actor:User=Depends(require_admin)):
     settings.adult_password_required=True
     save_config()
     return {"ok":True,"password_set":True,"password_required":True}
+
+
+@router.post('/adult/settings/verify')
+def verify_adult_settings(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!='owner':
+        raise HTTPException(403,'Настройки защиты 18+ доступны только владельцу.')
+    sid=_current_session(request)
+    if not sid:
+        raise HTTPException(401,'Не удалось определить текущую сессию.')
+    supplied=str(payload.get("credential") or "")
+    mode=str(getattr(settings,"adult_settings_auth_mode","owner_password") or "owner_password")
+    try:
+        if mode=="pin":
+            stored=getattr(settings,"adult_pin_hash","")
+            if not stored:
+                raise HTTPException(409,'PIN 18+ ещё не установлен.')
+            password_hasher.verify(stored,supplied)
+        else:
+            password_hasher.verify(actor.password_hash,supplied)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(401,'Неверный PIN или пароль владельца.')
+    from datetime import timedelta
+    item=db.scalar(select(AdultSettingsUnlock).where(AdultSettingsUnlock.session_id==sid))
+    expires=datetime.utcnow()+timedelta(minutes=10)
+    if item:
+        item.user_id=actor.id;item.expires_at=expires
+    else:
+        db.add(AdultSettingsUnlock(session_id=sid,user_id=actor.id,expires_at=expires))
+    db.commit()
+    return {"ok":True,"verified":True,"expires_at":expires.isoformat()}
 
 
 @router.post('/adult/pin', dependencies=[Depends(require_admin)])
