@@ -55,7 +55,7 @@ def _group_unlocked(db, group_id: int, user_id: int, session_id: str | None) -> 
     return item is not None
 
 
-def media_adult_state(db, media, user, session_id: str | None) -> str:
+def media_adult_state(db, media, user, session_id: str | None, *, surface: str = "normal") -> str:
     """Return safe | locked | forbidden. Never infer authorization from a frontend toggle."""
     linked_groups = db.scalars(select(Group).join(GroupFile, GroupFile.group_id == Group.id).where(
         GroupFile.file_id == media.id
@@ -77,7 +77,7 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
     visibility_mode = str(getattr(settings, "adult_visibility_mode", "show") or "show")
     if visibility_mode == "hide_everywhere":
         return "forbidden"
-    if visibility_mode == "hidden_only" and not bool(getattr(media, "is_hidden", False)):
+    if visibility_mode == "hidden_only" and (surface != "hidden" or not bool(getattr(media, "is_hidden", False))):
         return "forbidden"
 
     is_owner = user.role == "owner"
