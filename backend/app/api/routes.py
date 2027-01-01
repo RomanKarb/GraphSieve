@@ -8653,6 +8653,7 @@ def modules_scan():
 def modules_update(module_id: str, payload: dict):
     try:
         result=module_registry.update(module_id, payload)
+        _publish_settings_updated(payload.keys(), source=f"module:{module_id}")
         if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
         if module_id=='siglip' and payload.get('enabled') is False:
             from app.services.siglip import siglip_encoder
