@@ -169,6 +169,60 @@ def notify_update_completed(version: str, attempt_id: str) -> str:
         return "shown"
 
 
+
+def notify_update_result(status: str, version: str, attempt_id: str, message: str = "") -> str:
+    """Send one Windows toast for any terminal updater outcome."""
+    if os.name != "nt" or not get_notification_settings()["enabled"]:
+        return "disabled"
+    safe_status = str(status or "").strip().lower()[:32]
+    safe_version = str(version or "unknown").strip()[:64]
+    safe_attempt = str(attempt_id or "").strip()[:160]
+    if safe_status not in {"completed", "rolled_back", "failed", "restored"} or not safe_attempt:
+        return "invalid"
+    titles = {
+        "completed": "Обновление успешно установлено",
+        "rolled_back": "Обновление не удалось — версия восстановлена",
+        "failed": "Ошибка обновления GraphSieve",
+        "restored": "Рабочая версия GraphSieve восстановлена",
+    }
+    defaults = {
+        "completed": f"GraphSieve обновлена до версии {safe_version} и готова к работе.",
+        "rolled_back": f"Установка {safe_version} не прошла проверку. Предыдущая рабочая версия восстановлена.",
+        "failed": f"Не удалось установить GraphSieve {safe_version}. Требуется проверка журнала обновления.",
+        "restored": f"GraphSieve восстановлена до рабочей версии {safe_version}.",
+    }
+    safe_message = str(message or defaults[safe_status]).strip()[:500]
+    signature = f"{safe_status}:{safe_version}"
+    with _lock:
+        try:
+            state_path = _update_state_path()
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+            if not isinstance(state, dict):
+                state = {}
+            if state.get(safe_attempt) == signature:
+                return "duplicate"
+        except (OSError, ValueError, TypeError):
+            state = {}
+        try:
+            from winotify import Notification
+            Notification(app_id="GraphSieve", title=titles[safe_status], msg=safe_message).show()
+        except Exception:
+            logger.exception("Could not display the GraphSieve Windows update notification.")
+            return "failed"
+        state[safe_attempt] = signature
+        try:
+            state_path = _update_state_path()
+            temporary = state_path.with_name(state_path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(temporary, state_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not persist the GraphSieve update-notification marker.")
+        return "shown"
+
+
 def _update_state_path() -> Path:
     path = resolve_data_path(settings.data_dir) / "update_notification_state.json"
     path.parent.mkdir(parents=True, exist_ok=True)
