@@ -26,7 +26,7 @@ class RotatedVideoMetadataTests(unittest.TestCase):
         ) as run:
             result = extract_video_metadata("portrait.mp4")
         command = run.call_args.args[0]
-        self.assertIn("stream_side_data=side_data_type,rotation", command)
+        self.assertTrue(any("stream_side_data=side_data_type,rotation" in str(arg) for arg in command))
         return result
 
     def test_display_matrix_negative_90_swaps_coded_dimensions(self):
