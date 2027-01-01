@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -3429,7 +3429,7 @@ def set_media_favorite(file_id:int,payload:dict,actor:User=Depends(require_admin
 @router.get('/hidden/count')
 def hidden_count(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     rows=db.scalars(select(MediaFile).where(MediaFile.is_hidden.is_(True),MediaFile.is_missing.is_(False))).all()
-    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request))=='safe')
+    count=sum(1 for item in rows if media_adult_state(db,item,actor,_current_session(request)) in {'safe','locked'})
     return {'count':count}
 
 @router.post('/media/{file_id}/hidden')
@@ -3855,7 +3855,7 @@ def unlock_group(group_id:int,payload:dict,request:Request,actor:User=Depends(re
     sid=_current_session(request)
     if not sid: raise HTTPException(401,'Сессия не найдена.')
     from datetime import timedelta
-    expires=datetime.utcnow()+timedelta(minutes=20)
+    expires=datetime.utcnow()+timedelta(minutes=max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))))
     item=db.scalar(select(GroupUnlock).where(GroupUnlock.group_id==group.id,GroupUnlock.session_id==sid))
     if item: item.expires_at=expires; item.user_id=actor.id
     else: db.add(GroupUnlock(group_id=group.id,session_id=sid,user_id=actor.id,expires_at=expires))
@@ -3927,7 +3927,7 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
     if not group: raise HTTPException(404,'Группа не найдена')
     group_state=group_adult_state(db,group,actor,_current_session(request))
     if group_state=='forbidden': raise HTTPException(404,'Группа не найдена')
-    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
+    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(_timeline_datetime_sql().desc(), MediaFile.id.desc())
     rows=db.scalars(stmt.offset((max(1,page)-1)*48).limit(144)).all()
     items=[]
     for f in rows:
@@ -7131,7 +7131,7 @@ def _sync_generated_semantic_group_fill(enabled: bool) -> None:
 
 
 @router.post('/model-config')
-def set_model_config(payload:dict, actor:User=Depends(require_admin)):
+def set_model_config(payload:dict, request:Request, actor:User=Depends(require_admin), db:Session=Depends(get_db)):
     pending_before = pending_config_snapshot()
     previous_auto_fill = bool(pending_before.get('auto_fill_groups', settings.auto_fill_groups))
     previous_siglip_runtime = (
@@ -7141,10 +7141,10 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
         str(settings.compute_device_mode),
     )
     bool_keys={"enable_ocr","enable_face_detection","auto_grouping","monitor_folders","auto_discover_folders","auto_ai_analysis","auto_create_groups","auto_fill_groups","auto_classify_adult","adult_shield_enabled","adult_password_required","low_resource_mode","full_scan_include_removable","enable_scene_detection","enable_perceptual_hash","enable_nudenet","enable_siglip","pause_heavy_on_pressure","enable_ollama_nsfw_review","nsfw_ollama_full_check","enable_reverse_geocoding","vision_thinking","assistant_thinking","grouping_thinking","block_analysis_on_stage_errors"}
-    int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100)}
+    int_ranges={"vision_image_size":(256,2048),"video_frame_interval":(1,120),"video_max_frames":(1,120),"discovery_throttle_ms":(0,2000),"resource_cpu_limit":(40,99),"resource_memory_limit":(50,99),"resource_gpu_free_mb":(256,12000),"nsfw_score_threshold":(0,100),"adult_unlock_minutes":(1,1440)}
     float_ranges={"adult_classification_threshold":(0.5,0.999),"monitor_debounce_seconds":(0.5,30.0),"scene_detection_threshold":(5.0,80.0),"scene_min_seconds":(0.2,30.0),"nudenet_threshold":(0.5,0.99)}
-    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive"}
-    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
+    string_keys={"vision_model","text_model","chat_model","embedding_model","whisper_model","siglip_model","siglip_device","compute_device_mode","ocr_profile","ollama_keep_alive","adult_visibility_mode","adult_unlock_mode","adult_settings_auth_mode"}
+    owner_only={'auto_classify_adult','adult_classification_threshold','adult_shield_enabled','adult_password_required','adult_visibility_mode','adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode','enable_nudenet','nudenet_threshold','nsfw_score_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check','enable_reverse_geocoding'}
 
     # Validate against the user's desired state (runtime + already queued edits),
     # not only the currently active runtime settings.
@@ -7173,6 +7173,16 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
                 raise HTTPException(400,'Неизвестный профиль OCR.')
             if key=='ollama_keep_alive' and normalized not in {'0','10s','15s','30s','1m','2m','5m','15m'}:
                 raise HTTPException(400,'Неизвестный интервал удержания модели Ollama.')
+            if key=='adult_visibility_mode' and normalized not in {'show','hidden_only','hide_everywhere'}:
+                raise HTTPException(400,'Неизвестный режим отображения 18+.')
+            if key=='adult_unlock_mode' and normalized not in {'session','per_media'}:
+                raise HTTPException(400,'Неизвестный режим разблокировки 18+.')
+            if key=='adult_settings_auth_mode' and normalized not in {'pin','owner_password'}:
+                raise HTTPException(400,'Неизвестный способ подтверждения настроек 18+.')
+            if key=='adult_settings_auth_mode' and normalized=='pin' and not getattr(settings,'adult_pin_hash',''):
+                raise HTTPException(409,'Сначала установи PIN 18+.')
+            if key=='adult_unlock_mode' and normalized=='per_media' and not (getattr(settings,'adult_pin_hash','') or settings.adult_vault_password_hash):
+                raise HTTPException(409,'Для режима «каждое медиа отдельно» сначала установи PIN 18+ или пароль хранилища.')
         else:
             continue
         desired[key] = normalized
@@ -7183,6 +7193,22 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
         alias = bool(desired.get('auto_fill_groups', settings.auto_fill_groups))
         updates['auto_grouping'] = alias
         desired['auto_grouping'] = alias
+
+    adult_setting_keys = {
+        'adult_shield_enabled','adult_password_required','adult_visibility_mode',
+        'adult_unlock_mode','adult_unlock_minutes','adult_settings_auth_mode',
+        'auto_classify_adult','adult_classification_threshold','nsfw_score_threshold',
+        'enable_nudenet','nudenet_threshold','enable_ollama_nsfw_review','nsfw_ollama_full_check',
+    }
+    if actor.role == 'owner' and adult_setting_keys.intersection(updates):
+        sid = _current_session(request)
+        verified = bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+            AdultSettingsUnlock.session_id == sid,
+            AdultSettingsUnlock.user_id == actor.id,
+            AdultSettingsUnlock.expires_at > datetime.utcnow(),
+        )))
+        if not verified:
+            raise HTTPException(428, 'Подтверди PIN 18+ или пароль владельца перед изменением настроек защиты.')
 
     try:
         stage8_active = bool(face_worker.status().get('stage8_active'))
@@ -7273,7 +7299,15 @@ def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Dep
     unlocked=bool(sid and db.scalar(select(AdultUnlock.id).where(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid,AdultUnlock.expires_at>datetime.utcnow())))
     return {"can_view_adult":bool(actor.role=='owner' or actor.can_view_adult),"shield_enabled":bool(settings.adult_shield_enabled),
             "unlocked":unlocked or not (settings.adult_shield_enabled or settings.adult_password_required),"password_required":bool(settings.adult_password_required),
-            "password_set":bool(settings.adult_vault_password_hash),"classification_enabled":bool(settings.auto_classify_adult),
+            "password_set":bool(settings.adult_vault_password_hash),"pin_set":bool(getattr(settings,"adult_pin_hash","")),
+            "unlock_mode":str(getattr(settings,"adult_unlock_mode","session") or "session"),
+            "unlock_minutes":max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))),
+            "visibility_mode":str(getattr(settings,"adult_visibility_mode","show") or "show"),
+            "settings_auth_mode":str(getattr(settings,"adult_settings_auth_mode","owner_password") or "owner_password"),
+            "settings_verified":bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+                AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+                AdultSettingsUnlock.expires_at>datetime.utcnow()))),
+            "classification_enabled":bool(settings.auto_classify_adult),
             "classification_threshold":float(settings.adult_classification_threshold)}
 
 
@@ -7281,18 +7315,47 @@ def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Dep
 def adult_unlock(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
     if actor.role!='owner' and not actor.can_view_adult:
         raise HTTPException(403,'Для этого аккаунта владелец не разрешил просмотр 18+ материалов.')
-    if settings.adult_password_required:
-        _verify_unlock_password(db, f'adult:{actor.id}', settings.adult_vault_password_hash,
-                                str(payload.get('password') or ''), 'Неверный пароль хранилища 18+.')
+    if str(getattr(settings,"adult_unlock_mode","session") or "session") == "per_media":
+        raise HTTPException(400,"В режиме «каждое медиа отдельно» открой конкретную плашку 18+.")
+    if settings.adult_password_required or getattr(settings,"adult_pin_hash",""):
+        stored = getattr(settings,"adult_pin_hash","") or settings.adult_vault_password_hash
+        supplied = str(payload.get('pin') or payload.get('password') or '')
+        _verify_unlock_password(db, f'adult:{actor.id}', stored, supplied, 'Неверный PIN или пароль хранилища 18+.')
     sid=_current_session(request)
     if not sid: raise HTTPException(401,'Не удалось определить текущую сессию.')
     from datetime import timedelta
     item=db.scalar(select(AdultUnlock).where(AdultUnlock.session_id==sid))
-    expires=datetime.utcnow()+timedelta(minutes=20)
+    expires=datetime.utcnow()+timedelta(minutes=max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))))
     if item: item.user_id=actor.id; item.expires_at=expires
     else: db.add(AdultUnlock(user_id=actor.id,session_id=sid,expires_at=expires))
     db.commit()
-    return {"ok":True,"unlocked":True,"expires_at":expires.isoformat(),"message":"Защита 18+ временно снята для этой сессии на 20 минут."}
+    _publish_adult_access_changed(actor, True)
+    return {"ok":True,"unlocked":True,"expires_at":expires.isoformat(),"message":f"Защита 18+ временно снята для этой сессии на {max(1,min(1440,int(getattr(settings,'adult_unlock_minutes',20) or 20)))} мин."}
+
+
+@router.post('/adult/media/{file_id}/unlock')
+def adult_media_unlock(file_id:int,payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Unlock one adult item in per-media mode; original bytes remain server-protected."""
+    if actor.role!='owner' and not actor.can_view_adult:
+        raise HTTPException(403,'Для этого аккаунта нет разрешения на просмотр 18+.')
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Медиа не найдено.')
+    sid=_current_session(request)
+    if not sid:
+        raise HTTPException(401,'Не удалось определить текущую сессию.')
+    stored=getattr(settings,"adult_pin_hash","") or settings.adult_vault_password_hash
+    supplied=str(payload.get("pin") or payload.get("password") or "")
+    _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',stored,supplied,'Неверный PIN или пароль владельца.')
+    from datetime import timedelta
+    expires=datetime.utcnow()+timedelta(days=30)
+    item=db.scalar(select(AdultMediaUnlock).where(AdultMediaUnlock.media_id==file_id,AdultMediaUnlock.session_id==sid))
+    if item:
+        item.user_id=actor.id;item.expires_at=expires
+    else:
+        db.add(AdultMediaUnlock(media_id=file_id,user_id=actor.id,session_id=sid,expires_at=expires))
+    db.commit()
+    return {"ok":True,"media_id":file_id,"expires_at":expires.isoformat()}
 
 
 @router.post('/adult/lock')
@@ -7301,13 +7364,20 @@ def adult_lock(request:Request,actor:User=Depends(require_user),db:Session=Depen
     if sid:
         db.query(AdultUnlock).filter(AdultUnlock.user_id==actor.id,AdultUnlock.session_id==sid).delete(synchronize_session=False)
         db.query(GroupUnlock).filter(GroupUnlock.user_id==actor.id,GroupUnlock.session_id==sid).delete(synchronize_session=False)
+        db.query(AdultMediaUnlock).filter(AdultMediaUnlock.user_id==actor.id,AdultMediaUnlock.session_id==sid).delete(synchronize_session=False)
         db.commit()
+    _publish_adult_access_changed(actor, False)
     return {"ok":True,"locked":True}
 
 
 @router.post('/adult/password', dependencies=[Depends(require_admin)])
-def set_adult_password(payload:dict,actor:User=Depends(require_admin)):
+def set_adult_password(payload:dict,request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if actor.role!='owner': raise HTTPException(403,'Установить главный пароль 18+ может только владелец.')
+    sid=_current_session(request)
+    verified=bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+        AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+        AdultSettingsUnlock.expires_at>datetime.utcnow())))
+    if not verified: raise HTTPException(428,'Сначала подтверди изменение настроек PIN-кодом или паролем владельца.')
     password=str(payload.get('password') or '')
     if len(password)<12 or len(password)>256: raise HTTPException(400,'Пароль должен содержать от 12 до 256 символов.')
     settings.adult_vault_password_hash=password_hasher.hash(password)
@@ -7316,9 +7386,63 @@ def set_adult_password(payload:dict,actor:User=Depends(require_admin)):
     return {"ok":True,"password_set":True,"password_required":True}
 
 
+@router.post('/adult/settings/verify')
+def verify_adult_settings(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    if actor.role!='owner':
+        raise HTTPException(403,'Настройки защиты 18+ доступны только владельцу.')
+    sid=_current_session(request)
+    if not sid:
+        raise HTTPException(401,'Не удалось определить текущую сессию.')
+    supplied=str(payload.get("credential") or "")
+    mode=str(getattr(settings,"adult_settings_auth_mode","owner_password") or "owner_password")
+    try:
+        if mode=="pin":
+            stored=getattr(settings,"adult_pin_hash","")
+            if not stored:
+                raise HTTPException(409,'PIN 18+ ещё не установлен.')
+            password_hasher.verify(stored,supplied)
+        else:
+            password_hasher.verify(actor.password_hash,supplied)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(401,'Неверный PIN или пароль владельца.')
+    from datetime import timedelta
+    item=db.scalar(select(AdultSettingsUnlock).where(AdultSettingsUnlock.session_id==sid))
+    expires=datetime.utcnow()+timedelta(minutes=10)
+    if item:
+        item.user_id=actor.id;item.expires_at=expires
+    else:
+        db.add(AdultSettingsUnlock(session_id=sid,user_id=actor.id,expires_at=expires))
+    db.commit()
+    return {"ok":True,"verified":True,"expires_at":expires.isoformat()}
+
+
+@router.post('/adult/pin', dependencies=[Depends(require_admin)])
+def set_adult_pin(payload:dict,actor:User=Depends(require_admin)):
+    if actor.role!='owner':
+        raise HTTPException(403,'Настроить PIN 18+ может только владелец.')
+    current=str(payload.get("owner_password") or "")
+    try:
+        password_hasher.verify(actor.password_hash,current)
+    except Exception:
+        raise HTTPException(401,'Неверный пароль аккаунта владельца.')
+    pin=str(payload.get("pin") or "")
+    if not pin.isdigit() or not 4 <= len(pin) <= 12:
+        raise HTTPException(400,'PIN должен содержать от 4 до 12 цифр.')
+    settings.adult_pin_hash=password_hasher.hash(pin)
+    save_config()
+    return {"ok":True,"pin_set":True}
+
+
 @router.delete('/adult/password', dependencies=[Depends(require_admin)])
-def clear_adult_password(actor:User=Depends(require_admin)):
+def clear_adult_password(request:Request,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     if actor.role!='owner': raise HTTPException(403,'Снять главный пароль 18+ может только владелец.')
+    sid=_current_session(request)
+    verified=bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+        AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+        AdultSettingsUnlock.expires_at>datetime.utcnow())))
+    if not verified: raise HTTPException(428,'Сначала подтверди изменение настроек PIN-кодом или паролем владельца.')
     settings.adult_vault_password_hash=''
     settings.adult_password_required=False
     save_config()
@@ -8278,9 +8402,11 @@ def calendar(year:int,request:Request,actor:User=Depends(require_user),db:Sessio
             try: effective_date=datetime.fromtimestamp(float(f.mtime))
             except (TypeError, ValueError, OSError): effective_date=None
         if effective_date is None: effective_date=f.created_at
-        if effective_date and effective_date.year==year and not f.is_hidden and media_adult_state(db,f,actor,_current_session(request))=='safe':
+        state=media_adult_state(db,f,actor,_current_session(request))
+        # Locked adult items retain their calendar position but never provide thumbnails.
+        if effective_date and effective_date.year==year and not f.is_hidden and state in {'safe','locked'}:
             key=effective_date.strftime('%Y-%m-%d'); counts[key]=counts.get(key,0)+1
-            if key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
+            if state=='safe' and key not in samples and f.thumbnail: samples[key]=f'/api/thumbs/{Path(f.thumbnail).name}'
     return {"year":year,"days":counts,"samples":samples,"total":sum(counts.values())}
 
 @router.get('/events')
