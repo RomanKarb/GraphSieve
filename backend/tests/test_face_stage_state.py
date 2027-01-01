@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import unittest
+from unittest.mock import AsyncMock, patch
+
+from app.workers.face_worker import FaceWorker
 
 from app.services.face_stage import (
     is_face_media_type,
@@ -78,6 +81,21 @@ class FaceStageStatusTests(unittest.TestCase):
     def test_files_without_a_scan_or_faces_remain_pending(self):
         self.assertEqual(resolve_face_stage_status(None), "pending")
         self.assertEqual(resolve_face_stage_status("pending"), "pending")
+
+
+class UnifiedPipelineOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_face_stage_is_invoked_inline_and_drains_until_idle(self):
+        executor = FaceWorker()
+        with patch.object(executor, "_run", new=AsyncMock()) as run:
+            await executor.run_until_idle()
+        run.assert_awaited_once_with(stop_when_idle=True)
+        self.assertFalse(executor.running)
+
+    async def test_face_executor_rejects_a_second_concurrent_owner(self):
+        executor = FaceWorker()
+        executor.running = True
+        with self.assertRaisesRegex(RuntimeError, "уже выполняется"):
+            await executor.run_until_idle()
 
 
 if __name__ == "__main__":
