@@ -442,15 +442,18 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   if(!Number.isFinite(startedAtMs)||startedAtMs<=0||startedAtMs>clockNow+60_000)return null;
   return Math.max(0,(clockNow-startedAtMs)/1000);
  };
- const fileElapsed=elapsedSince(current.file_started_at);
- const stageElapsed=elapsedSince(current.stage_started_at);
+ const faceWorkerCurrent=isFaceStage?(liveStage?.current||{}):{};
+ const fileElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.file_started_at:current.file_started_at);
+ const stageElapsed=elapsedSince(isFaceStage?faceWorkerCurrent.stage_started_at:current.stage_started_at);
  const etaSummary=liveSummaryData?.eta;
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
   :null;
- const currentFileRemainingEstimate=etaSummary?.current_file_complete&&etaSummary?.current_file_seconds!=null
-  ?Number(etaSummary.current_file_seconds)
-  :null;
+ const currentFileRemainingEstimate=isFaceStage&&liveStage?.current_file_eta_seconds!=null
+  ?Number(liveStage.current_file_eta_seconds)
+  :(etaSummary?.current_file_complete&&etaSummary?.current_file_seconds!=null
+   ?Number(etaSummary.current_file_seconds)
+   :null);
  const stageEtaOverrun=Boolean(liveStage?.eta_overrun);
  const currentFileEtaOverrun=Boolean(etaSummary?.current_file_overrun);
  const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
@@ -465,12 +468,15 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   };
   return labels[value]||value;
  });
- const currentFileEtaDescription=current.stage==='archive_grouping_batch'
-  ?'Это общий этап каталога, а не обработка отдельного файла'
-  :'Остаток персональных этапов этого файла';
+ const currentFileEtaDescription=isFaceStage
+  ?'Оценка YuNet + доля пакетной AdaFace-векторизации для текущего файла'
+  :current.stage==='archive_grouping_batch'
+   ?'Это общий этап каталога, а не обработка отдельного файла'
+   :'Остаток персональных этапов этого файла';
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
  const currentFileLabel=String(
-  current.name||
+  (isFaceStage&&faceWorkerCurrent.name)||current.name||
+  (isFaceStage&&faceWorkerCurrent.path?String(faceWorkerCurrent.path).split(/[\\/]/).pop():'')||
   (current.path?String(current.path).split(/[\\/]/).pop():'')||
   activeCatalog?.current_file||
   (current.stage==='archive_grouping_batch'?'Генерация ИИ-альбомов каталога':'')||
