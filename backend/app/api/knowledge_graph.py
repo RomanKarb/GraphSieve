@@ -103,9 +103,9 @@ def graph_network(
     # Catalog paths can be persisted with different slash styles or casing
     # (especially on Windows). Normalize both sides in SQL so a successfully
     # analyzed catalog is not silently filtered out of the graph.
-    normalized_media_path = func.lower(func.replace(MediaFile.path, "\\\\", "/"))
+    normalized_media_path = func.lower(func.replace(MediaFile.path, "\\", "/"))
     for catalog_root in selected_paths:
-        root = os.path.normcase(os.path.abspath(catalog_root)).replace("\\\\", "/").casefold().rstrip("/")
+        root = os.path.normcase(os.path.abspath(catalog_root)).replace("\\", "/").casefold().rstrip("/")
         path_filters.extend((
             normalized_media_path == root,
             func.substr(normalized_media_path, 1, len(root) + 1) == root + "/",
@@ -240,7 +240,7 @@ def graph_network(
             if put_node(
                 node_id, kind="group", label=name or f"Группа {group_id}",
                 description=(description or "")[:500], group_kind=group_kind or "semantic",
-                color="#a78bfa", size_value=13,
+                color="#d58a48", size_value=13,
             ):
                 connect_media(int(file_id), node_id, "group", 1.0, "группа")
 
@@ -264,7 +264,7 @@ def graph_network(
                 if put_node(
                     node_id, kind="group", label=name or "AI-группа",
                     description=(summary or "")[:500],
-                    group_level=int(level or 0), color="#c084fc", size_value=14,
+                    group_level=int(level or 0), color="#d58a48", size_value=14,
                 ):
                     connect_media(int(file_id), node_id, "ai_group", 1.0, "AI-кластер")
         except Exception:
