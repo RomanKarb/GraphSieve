@@ -1,9 +1,9 @@
 {
-  "version": "0.17.65",
+  "version": "0.17.66",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T09:10:00Z",
-  "release_notes": "Fix automatic frontend refresh after successful updates and prevent dismissing the completed update screen before the new client is loaded.",
+  "published_at": "2027-01-01T10:00:00Z",
+  "release_notes": "Fix authenticated audio/video playback, add a full-width audio timeline, improve synchronized transcript presentation, and make media players fit the gallery viewer without stretching video.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
