@@ -6459,8 +6459,8 @@ async def restart_catalog_from_stage(
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
-    # Stages 1–7 invalidate stage 8 as a downstream product too. Hold Face
-    # Worker at a file boundary so it cannot race with the catalog rollback.
+    # Stages 1–7 invalidate stage 8 as a downstream product too. Pause the
+    # unified Processor at the stage-8 file boundary before catalog rollback.
     face_worker.pause()
     face_deadline = time.monotonic() + 90.0
     while face_worker.current and time.monotonic() < face_deadline:
@@ -6469,7 +6469,7 @@ async def restart_catalog_from_stage(
         face_worker.resume()
         raise HTTPException(
             504,
-            "Face Worker не достиг безопасной границы за 90 секунд. Его обработка возобновлена; повтори запуск позже.",
+            "Этап 8 не достиг безопасной границы за 90 секунд. Конвейер возобновлён; повтори запуск позже.",
         )
 
     active = processor.current or {}
@@ -6477,7 +6477,7 @@ async def restart_catalog_from_stage(
     active_catalog_matches = bool(active_job_id and int(active.get("catalog_id") or 0) == catalog_id)
     if active_catalog_matches:
         if stage_index > 7:
-            raise HTTPException(409, "Этапы 8–9 используют отдельные фоновые workers. Дождись завершения текущей операции этого worker и повтори запуск.")
+            raise HTTPException(409, "Этапы 8–9 выполняются общим Processing Worker. Дождись безопасной границы текущей операции и повтори запуск.")
         processor.pause()
         try:
             request = processor.request_restart_current_at_stage(
