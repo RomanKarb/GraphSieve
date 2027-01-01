@@ -14,6 +14,7 @@ from app.workers.face_worker import (
     _reevaluation_centroid_candidates,
     _is_core_face,
     _is_extreme_profile_pose,
+    _is_poor_quality_face,
     _split_cluster_by_cosine,
 )
 
@@ -49,6 +50,23 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
         self.assertFalse(_is_core_face(make_region(2, score=0.74)))
         self.assertFalse(_is_core_face(make_region(3, width=47)))
         self.assertFalse(_is_core_face(make_region(4, height=47)))
+
+    def test_poor_quality_gate_only_quarantines_unusable_identity_crops(self):
+        tiny = make_region(1, width=17, height=18, sharpness=80.0)
+        blurred = make_region(2, width=40, height=42, sharpness=3.0)
+        weak_small = make_region(3, score=0.52, width=28, height=29, sharpness=40.0)
+        usable_small = make_region(4, score=0.72, width=28, height=29, sharpness=40.0)
+        usable_profile = make_region(5, score=0.70, width=40, height=42, sharpness=20.0)
+        self.assertTrue(_is_poor_quality_face(tiny))
+        self.assertTrue(_is_poor_quality_face(blurred))
+        self.assertTrue(_is_poor_quality_face(weak_small))
+        self.assertFalse(_is_poor_quality_face(usable_small))
+        self.assertFalse(_is_poor_quality_face(usable_profile))
+
+    def test_user_verified_face_is_never_quarantined_for_quality(self):
+        verified = make_region(1, width=12, height=12, sharpness=0.0)
+        verified.is_verified = True
+        self.assertFalse(_is_poor_quality_face(verified))
 
     def test_extreme_profile_is_routed_to_soft_stage_even_when_large_and_confident(self):
         profile_landmarks = [
