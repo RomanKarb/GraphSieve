@@ -6267,6 +6267,22 @@ async def restart_catalog_from_stage(
         raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 9.")
 
     if stage_index == 9:
+        active = processor.current or {}
+        if (
+            processor.running
+            and int(active.get("stage_index") or 0) == 9
+            and int(active.get("catalog_id") or 0) == catalog_id
+        ):
+            # Album generation is catalog-wide and has no per-file pause
+            # checkpoint. Cancel only the active stage-9 task; its durable
+            # ArchiveGroupingState is reset to queued immediately below.
+            processor.stop()
+            deadline = time.monotonic() + 15.0
+            while processor.task and not processor.task.done() and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            if processor.task and not processor.task.done():
+                processor.resume()
+                raise HTTPException(504, "Этап 9 не остановился за 15 секунд. Повтори запуск позже.")
         grouping_scopes = archive_grouping_catalog_scopes(db, catalog_id)
         scope_keys = []
         for grouping_scope in grouping_scopes:
