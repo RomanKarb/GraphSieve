@@ -455,7 +455,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    ?Number(etaSummary.current_file_seconds)
    :null);
  const stageEtaOverrun=Boolean(liveStage?.eta_overrun);
- const currentFileEtaOverrun=Boolean(etaSummary?.current_file_overrun);
+ const currentFileEtaOverrun=isFaceStage?Boolean(liveStage?.eta_overrun):Boolean(etaSummary?.current_file_overrun);
  const catalogRemainingEstimate=etaSummary?.catalog_eta_complete&&etaSummary?.catalog_seconds!=null
   ?Number(etaSummary.catalog_seconds)
   :null;
