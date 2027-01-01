@@ -13,6 +13,7 @@ from app.workers.face_worker import (
     _core_centroids_from_rows,
     _reevaluation_centroid_candidates,
     _is_core_face,
+    _is_degraded_soft_face,
     _is_extreme_profile_pose,
     _is_poor_quality_face,
     _split_cluster_by_cosine,
@@ -62,6 +63,14 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
         self.assertFalse(_is_poor_quality_face(weak_small))
         self.assertFalse(_is_poor_quality_face(usable_small))
         self.assertFalse(_is_poor_quality_face(usable_profile))
+
+    def test_degraded_but_identifiable_faces_use_stricter_soft_assignment(self):
+        small = make_region(1, width=30, height=32, score=0.70, sharpness=30.0)
+        blurred = make_region(2, width=64, height=64, score=0.90, sharpness=8.0)
+        ordinary_profile = make_region(3, width=64, height=64, score=0.90, sharpness=30.0)
+        self.assertTrue(_is_degraded_soft_face(small))
+        self.assertTrue(_is_degraded_soft_face(blurred))
+        self.assertFalse(_is_degraded_soft_face(ordinary_profile))
 
     def test_user_verified_face_is_never_quarantined_for_quality(self):
         verified = make_region(1, width=12, height=12, sharpness=0.0)
