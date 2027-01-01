@@ -10,6 +10,11 @@ from app.services.modules import module_registry, normalize_ollama_base_url, oll
 
 logger = logging.getLogger(__name__)
 
+
+class _IncompleteOllamaStreamError(RuntimeError):
+    """An endpoint closed before Ollama sent its terminal frame."""
+
+
 _OLLAMA_INFERENCE_LOCK = threading.Lock()
 
 
@@ -865,7 +870,7 @@ class OllamaService:
                         )
                         break
             if not stream_state["done"] and not stream_state["json_closed_early"]:
-                raise RuntimeError(f"Ollama {url} закрыла stream без done=true.")
+                raise _IncompleteOllamaStreamError(f"Ollama {url} закрыла stream без done=true.")
             return _strip_thinking_blocks("".join(response_parts))
 
         async def consume_openai(client, url: str, request_payload: dict, *, stop_on_json: bool = False):
@@ -932,7 +937,7 @@ class OllamaService:
                         )
                         break
             if not stream_state["done"] and not stream_state["json_closed_early"]:
-                raise RuntimeError(f"Ollama {url} закрыла OpenAI stream без [DONE], finish_reason или полного JSON.")
+                raise _IncompleteOllamaStreamError(f"Ollama {url} закрыла OpenAI stream без [DONE], finish_reason или полного JSON.")
             return _strip_thinking_blocks("".join(response_parts))
 
         await publish("started", model=selected_model)
@@ -1021,6 +1026,11 @@ class OllamaService:
                     native_status = None
                     chat_status = None
                     empty_responses: list[str] = []
+                    endpoint_errors: list[str] = []
+                    # Each endpoint is an independent transport attempt. A model can
+                    # close one streaming route early for a particular image while
+                    # another Ollama route still completes the same inference.
+                    response_parts.clear()
                     try:
                         result = await consume_native(
                             client, f"{self.base}/api/generate", payload, "generate",
@@ -1043,12 +1053,23 @@ class OllamaService:
                                 f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
                                 f"Ответ: {body or 'HTTP 404'}"
                             ) from exc
-                        if not self._is_missing_endpoint(exc):
+                        if not self._is_missing_endpoint(exc) and exc.response.status_code < 500:
                             raise RuntimeError(
                                 f"Ollama API {self.base}/api/generate вернул HTTP "
                                 f"{exc.response.status_code}: {body or 'сервер не передал пояснение'}"
                             ) from exc
                         native_status = exc.response.status_code
+                        endpoint_errors.append(f"/api/generate HTTP {exc.response.status_code}: {body}")
+                    except (_IncompleteOllamaStreamError, httpx.TransportError) as exc:
+                        endpoint_errors.append(f"/api/generate: {type(exc).__name__}: {str(exc)[:500]}")
+                        logger.warning(
+                            "Ollama /api/generate stream failed; trying /api/chat: model=%s media=%s error=%s",
+                            selected_model, media_id or file_name, exc, exc_info=True,
+                        )
+                    finally:
+                        # Never mix a truncated prefix from one endpoint with the
+                        # response produced by the next endpoint.
+                        response_parts.clear()
 
                     chat_payload = {
                         "model": selected_model,
@@ -1062,6 +1083,7 @@ class OllamaService:
                     }
                     if response_format is not None:
                         chat_payload["format"] = response_format
+                    response_parts.clear()
                     try:
                         result = await consume_native(
                             client, f"{self.base}/api/chat", chat_payload, "chat",
@@ -1084,12 +1106,21 @@ class OllamaService:
                                 f"Модель Ollama '{selected_model}' не найдена на сервере {self.base}. "
                                 f"Ответ: {body or 'HTTP 404'}"
                             ) from exc
-                        if not self._is_missing_endpoint(exc):
+                        if not self._is_missing_endpoint(exc) and exc.response.status_code < 500:
                             raise RuntimeError(
                                 f"Ollama API {self.base}/api/chat вернул HTTP "
                                 f"{exc.response.status_code}: {body or 'сервер не передал пояснение'}"
                             ) from exc
                         chat_status = exc.response.status_code
+                        endpoint_errors.append(f"/api/chat HTTP {exc.response.status_code}: {body}")
+                    except (_IncompleteOllamaStreamError, httpx.TransportError) as exc:
+                        endpoint_errors.append(f"/api/chat: {type(exc).__name__}: {str(exc)[:500]}")
+                        logger.warning(
+                            "Ollama /api/chat stream failed; trying OpenAI-compatible endpoint: model=%s media=%s error=%s",
+                            selected_model, media_id or file_name, exc, exc_info=True,
+                        )
+                    finally:
+                        response_parts.clear()
 
                     image_content = [{"type": "text", "text": inference_prompt}]
                     for encoded in images or []:
@@ -1117,6 +1148,7 @@ class OllamaService:
                             "type": "json_schema",
                             "json_schema": {"name": "graphsieve_response", "schema": response_format},
                         }
+                    response_parts.clear()
                     try:
                         result = await consume_openai(
                             client,
@@ -1124,14 +1156,14 @@ class OllamaService:
                             openai_payload,
                             stop_on_json=response_format is not None,
                         )
-                    except httpx.HTTPStatusError as exc:
-                        body = (exc.response.text or "").strip()[:1200]
+                    except (httpx.HTTPStatusError, httpx.TransportError, _IncompleteOllamaStreamError) as exc:
+                        body = (exc.response.text or "").strip()[:1200] if isinstance(exc, httpx.HTTPStatusError) else str(exc)[:1200]
                         raise RuntimeError(
-                            f'Ollama не предоставляет рабочий endpoint генерации для модели "{selected_model}". '
-                            f"/api/generate вернул HTTP {native_status}; /api/chat вернул HTTP {chat_status}. "
-                            f"/v1/chat/completions вернул HTTP {exc.response.status_code}. "
+                            f'Ollama не смогла завершить генерацию модели "{selected_model}" ни через один endpoint. '
+                            f"/api/generate HTTP {native_status}; /api/chat HTTP {chat_status}. "
                             f"Пустые ответы: {'; '.join(empty_responses) or 'нет'}. "
-                            f"Последний ответ сервера: {body or 'без тела ответа'}."
+                            f"Ошибки потоков: {'; '.join(endpoint_errors) or 'нет'}. "
+                            f"/v1/chat/completions: {type(exc).__name__}: {body or 'без тела ответа'}."
                         ) from exc
                     if not result.strip():
                         empty_responses.append(f"{self.base}/v1/chat/completions: HTTP 200 без choices.message.content")
