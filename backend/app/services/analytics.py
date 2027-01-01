@@ -343,6 +343,60 @@ def merge_estimation_buckets(
     )
 
 
+def estimate_image_ocr_stage_seconds(
+    buckets: list[dict[str, Any]],
+    media_type: str,
+    size_bytes: int | float | None,
+    media_duration_seconds: int | float | None = None,
+    *,
+    face_detection_enabled: bool = True,
+) -> dict[str, Any]:
+    """Estimate image stage 3 from its real OCR and inline face-detection operations.
+
+    Historical stage_3 wall-clock samples are intentionally ignored for still images:
+    they combine OCR, face detection, persistence and pauses, and older samples can
+    dramatically overstate the OCR operation itself.
+    """
+    ocr = estimate_operation_seconds(
+        buckets, "ocr", media_type, size_bytes, media_duration_seconds
+    )
+    if ocr.get("average_seconds") is None:
+        ocr = fallback_operation_seconds(
+            "stage_3", media_type, size_bytes, media_duration_seconds
+        )
+
+    face = {"average_seconds": 0.0, "sample_count": 0, "precision": "disabled"}
+    if face_detection_enabled:
+        face = estimate_operation_seconds(
+            buckets, "inline_face_detection", media_type, size_bytes, media_duration_seconds
+        )
+        if face.get("average_seconds") is None:
+            face = fallback_operation_seconds(
+                "stage_8", media_type, size_bytes, media_duration_seconds
+            )
+
+    # Count the estimate as historically measured only if every enabled
+    # component has a real sample. A mixed measured/heuristic sum is not 100% data.
+    components_measured = int(ocr.get("sample_count") or 0) > 0 and (
+        not face_detection_enabled or int(face.get("sample_count") or 0) > 0
+    )
+    return {
+        "average_seconds": round(
+            max(0.0, float(ocr.get("average_seconds") or 0.0))
+            + max(0.0, float(face.get("average_seconds") or 0.0)),
+            3,
+        ),
+        "sample_count": min(
+            int(ocr.get("sample_count") or 0),
+            int(face.get("sample_count") or 0),
+        ) if face_detection_enabled and components_measured else (
+            int(ocr.get("sample_count") or 0) if components_measured else 0
+        ),
+        "component_sample_count": int(ocr.get("sample_count") or 0) + int(face.get("sample_count") or 0),
+        "precision": "measured_components" if components_measured else "mixed_or_heuristic",
+    }
+
+
 def fallback_operation_seconds(
     operation: str,
     media_type: str,
