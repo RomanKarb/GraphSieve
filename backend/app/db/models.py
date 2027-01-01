@@ -387,6 +387,28 @@ class AdultUnlock(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class AdultSettingsUnlock(Base):
+    """Short-lived server authorization to modify adult privacy settings."""
+    __tablename__ = "adult_settings_unlocks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id", ondelete="CASCADE"), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class AdultMediaUnlock(Base):
+    """Per-media authorization for the strict 18+ unlock mode."""
+    __tablename__ = "adult_media_unlocks"
+    __table_args__ = (UniqueConstraint("media_id", "session_id", name="uq_adult_media_unlock_session"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("auth_sessions.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class GroupUnlock(Base):
     __tablename__ = "group_unlocks"
     __table_args__ = (UniqueConstraint("group_id", "session_id", name="uq_group_unlock_session"),)
