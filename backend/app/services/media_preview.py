@@ -225,7 +225,7 @@ def create_video_thumbnail(path: str | Path, media_id: int, frame_time: float = 
         raise RuntimeError("FFmpeg не установлен: невозможно создать постер видео.")
     command = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-ss", str(max(0.0, frame_time)),
-        "-i", str(path), "-frames:v", "1", "-an",
+        "-autorotate", "-i", str(path), "-frames:v", "1", "-an",
         "-vf", "scale=640:640:force_original_aspect_ratio=decrease",
         "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
