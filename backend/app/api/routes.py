@@ -3927,7 +3927,7 @@ def group_files(group_id:int,page:int=1,request:Request=None,actor:User=Depends(
     if not group: raise HTTPException(404,'Группа не найдена')
     group_state=group_adult_state(db,group,actor,_current_session(request))
     if group_state=='forbidden': raise HTTPException(404,'Группа не найдена')
-    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)).order_by(MediaFile.taken_at.desc().nullslast())
+    stmt=select(MediaFile).join(GroupFile,GroupFile.file_id==MediaFile.id).where(GroupFile.group_id==group_id,MediaFile.is_missing.is_(False),MediaFile.is_hidden.is_(False)) .order_by(_timeline_datetime_sql().desc(), MediaFile.id.desc())
     rows=db.scalars(stmt.offset((max(1,page)-1)*48).limit(144)).all()
     items=[]
     for f in rows:
