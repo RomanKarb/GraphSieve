@@ -46,7 +46,7 @@ export function SmartVideoPlayer({ src, title, poster, cues = [], subtitleTracks
   return (
     <div className={`gs-smart-video ${className}`}>
       {mediaSource.url ? (
-        <MediaPlayer className="gs-video-media" style={playerStyle} title={title} src={mediaSource.url} viewType="video" streamType="on-demand" playsInline preload="metadata">
+        <MediaPlayer key={mediaSource.attempt} className="gs-video-media" style={playerStyle} title={title} src={mediaSource.url} viewType="video" streamType="on-demand" playsInline preload="metadata">
           <MediaProvider>
             {poster && <Poster src={poster} alt={title} />}
             {transcriptTrack && <Track content={transcriptTrack} type="json" kind="subtitles" label="Русский · GraphSieve" lang="ru" default={!hasExternalDefault} />}
