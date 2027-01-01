@@ -1201,7 +1201,7 @@ function Groups({notify,currentUser}:any){
       const status=await api.adultStatus();
       if(g.adult_locked||(status.unlock_mode!=='per_media'&&(status.shield_enabled||status.password_required))){
         if(!status.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
-        if(!status.unlocked&&(status.shield_enabled||status.password_required)){
+        if(status.unlock_mode!=='per_media'&&!status.unlocked&&(status.shield_enabled||status.password_required)){
           const pass=status.pin_set?await askInput('PIN-код 18+:'):status.password_required?await askInput('Пароль хранилища 18+:'):'';
           if((status.pin_set||status.password_required)&&pass===null)return;
           await api.unlockAdult(pass||'');
@@ -1217,7 +1217,7 @@ function Groups({notify,currentUser}:any){
       if(status.unlock_mode!=='per_media'&&(result.items||[]).some((item:any)=>item.adult_locked)){
         const fresh=await api.adultStatus();
         if(!fresh.can_view_adult)throw new Error('У этого аккаунта нет разрешения на просмотр 18+.');
-        if(!fresh.unlocked&&(fresh.shield_enabled||fresh.password_required)){
+        if(fresh.unlock_mode!=='per_media'&&!fresh.unlocked&&(fresh.shield_enabled||fresh.password_required)){
           const pass=fresh.pin_set?await askInput('PIN-код 18+:'):fresh.password_required?await askInput('Пароль хранилища 18+:'):'';
           if((fresh.pin_set||fresh.password_required)&&pass===null)return;
           await api.unlockAdult(pass||'');
