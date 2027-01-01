@@ -6270,6 +6270,22 @@ async def restart_catalog_from_stage(
     if stage_index < 1 or stage_index > 9:
         raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 9.")
 
+    active_before_restart = processor.current or {}
+    if (
+        processor.running
+        and int(active_before_restart.get("stage_index") or 0) == 9
+        and int(active_before_restart.get("catalog_id") or 0) == catalog_id
+    ):
+        # A request to restart an earlier stage must also invalidate an active
+        # catalog-wide album batch before any upstream results are rolled back.
+        processor.stop()
+        deadline = time.monotonic() + 15.0
+        while processor.task and not processor.task.done() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        if processor.task and not processor.task.done():
+            processor.resume()
+            raise HTTPException(504, "Активный этап 9 не остановился за 15 секунд. Повтори запуск позже.")
+
     if stage_index == 9:
         active = processor.current or {}
         if (
