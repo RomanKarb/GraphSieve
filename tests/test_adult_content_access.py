@@ -12,6 +12,7 @@ if str(BACKEND) not in sys.path:
 def _db_without_groups():
     db = MagicMock()
     db.scalars.return_value.all.return_value = []
+    db.scalar.return_value = None
     return db
 
 
@@ -100,7 +101,7 @@ class AdultContentAccessTests(TestCase):
             adult_source="folder", adult_confidence=1.0,
             path="C:/library/xxxtra-holiday/photo.jpg",
         )
-        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner", id=1), "session-1")
         self.assertEqual(state, "safe")
         self.assertFalse(media._adult_guard)
 
