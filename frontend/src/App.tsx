@@ -1482,7 +1482,7 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({enabled:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const cfgLastSavedRef=useRef('');const cfgHydratedRef=useRef(false);const cfgSaveSerialRef=useRef(0);const [analysisConfigGuard,setAnalysisConfigGuard]=useState<any>(null);const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
   const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);
-  const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
+  const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const networkSavedRef=useRef('');const networkSaveSerialRef=useRef(0);const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
   const isOwner=currentUser?.role==='owner';const canAdult=!!(adult?.can_view_adult||isOwner);
   const isUpdateVersionNewer=(candidate:any,current=updatePrefs.current_version)=>{
     const tuple=(value:any)=>String(value||'0').split(/[^0-9]+/).filter(Boolean).slice(0,3).map((part:string)=>Number(part)||0);
@@ -1497,7 +1497,7 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
       setUpdatePrefs({...v.settings,current_version:v.current_version,current_release_notes:v.current_release_notes||'',available_update:candidate});
       setUpdatePrefsReady(true);
     }).catch(()=>{});
-api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo).catch(()=>{});api.modelConfig().then((v:any)=>{setCfg(v);const payload={...v};delete payload.presets;delete payload.adult_vault_password_set;delete payload.analysis_config_guard;if(currentUser?.role!=='owner'){delete payload.auto_classify_adult;delete payload.adult_classification_threshold;delete payload.adult_shield_enabled;delete payload.adult_password_required;delete payload.enable_nudenet;delete payload.nsfw_score_threshold;delete payload.enable_ollama_nsfw_review;delete payload.nsfw_ollama_full_check;delete payload.enable_reverse_geocoding}cfgLastSavedRef.current=JSON.stringify(payload);cfgHydratedRef.current=true;setAnalysisConfigGuard(v.analysis_config_guard||null)}).catch(()=>{});api.service().then(setService).catch(()=>{});api.contextMenu().then(setMenu).catch(()=>{});api.systemNotifications().then(setDesktopNotifications).catch(()=>{});api.network().then(setNetwork).catch(()=>{});api.discoveryStatus().then(setDiscovery).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{});};
+api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo).catch(()=>{});api.modelConfig().then((v:any)=>{setCfg(v);const payload={...v};delete payload.presets;delete payload.adult_vault_password_set;delete payload.analysis_config_guard;if(currentUser?.role!=='owner'){delete payload.auto_classify_adult;delete payload.adult_classification_threshold;delete payload.adult_shield_enabled;delete payload.adult_password_required;delete payload.enable_nudenet;delete payload.nsfw_score_threshold;delete payload.enable_ollama_nsfw_review;delete payload.nsfw_ollama_full_check;delete payload.enable_reverse_geocoding}cfgLastSavedRef.current=JSON.stringify(payload);cfgHydratedRef.current=true;setAnalysisConfigGuard(v.analysis_config_guard||null)}).catch(()=>{});api.service().then(setService).catch(()=>{});api.contextMenu().then(setMenu).catch(()=>{});api.systemNotifications().then(setDesktopNotifications).catch(()=>{});api.network().then((v:any)=>{setNetwork(v);networkSavedRef.current=JSON.stringify({client_port:Number(v.client_port||5173),api_port:Number(v.api_port||8000),lan_enabled:!!v.lan_enabled})}).catch(()=>{});api.discoveryStatus().then(setDiscovery).catch(()=>{});api.adultStatus().then(setAdult).catch(()=>{});api.visualIndexStatus().then(setVisualIndex).catch(()=>{});api.nudenetStatus().then(setNudeIndex).catch(()=>{});api.previewOcrRebuildStatus().then(setPreviewOcrRebuild).catch(()=>{});};
   useEffect(()=>{
     if(!updatePrefsReady)return;
     // Settings hydration is read-only: don't POST unchanged preferences on navigation.
@@ -1514,6 +1514,37 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     },350);
     return()=>{active=false;window.clearTimeout(timer)};
   },[updatePrefs.enabled,updatePrefs.mode,updatePrefsReady]);
+  useEffect(()=>{
+    if(!networkSavedRef.current)return;
+    const config={client_port:Number(network.client_port),api_port:Number(network.api_port),lan_enabled:!!network.lan_enabled};
+    if(!Number.isInteger(config.client_port)||!Number.isInteger(config.api_port)||config.client_port<1024||config.client_port>65535||config.api_port<1024||config.api_port>65535||config.client_port===config.api_port)return;
+    const snapshot=JSON.stringify(config);
+    if(snapshot===networkSavedRef.current)return;
+    const serial=++networkSaveSerialRef.current;
+    const timer=window.setTimeout(async()=>{
+      setNetworkBusy(true);
+      try{
+        const saved=await api.saveNetwork(config);
+        if(serial!==networkSaveSerialRef.current)return;
+        networkSavedRef.current=snapshot;
+        setNetwork((v:any)=>({...v,...saved}));
+        if(saved.restart_required){
+          setNetworkMessage('Сетевые настройки сохранены. Для применения требуется перезапуск.');
+          if(await askConfirm('Сетевые настройки изменены. Перезапустить GraphSieve сейчас? Текущие фоновые задачи восстановятся после запуска.')){
+            await api.restartService();
+            setNetworkMessage('Перезапуск службы запрошен. Страница откроется по новому адресу после запуска.');
+            const target=`${window.location.protocol}//${window.location.hostname}:${saved.client_port}`;
+            window.setTimeout(()=>window.location.assign(target),5000);
+          }
+        }else{
+          setNetworkMessage('Сетевая настройка обновлена.');
+        }
+      }catch(error:any){
+        if(serial===networkSaveSerialRef.current)setNetworkMessage(error.message||'Не удалось обновить сетевые настройки.');
+      }finally{if(serial===networkSaveSerialRef.current)setNetworkBusy(false)}
+    },900);
+    return()=>window.clearTimeout(timer);
+  },[network.client_port,network.api_port,network.lan_enabled]);
   useEffect(()=>{
     const onSettingsUpdated=(event:Event)=>{
       const detail=(event as CustomEvent<any>).detail||{};
@@ -1764,7 +1795,7 @@ api.recoverySettings().then(setRecovery).catch(()=>{});api.system().then(setInfo
     <div className="panel network-settings-card"><div className="network-header"><div className="network-icon"><Globe2 size={19}/></div><div><b>Доступ по локальной сети</b><small>Без проброса портов в интернет. Доступ защищён аккаунтами GraphSieve.</small></div><label className="switch-control"><input type="checkbox" checked={!!network.lan_enabled} onChange={e=>setNetwork({...network,lan_enabled:e.target.checked})}/><span/></label></div>
       <div className="network-fields"><label>Порт веб-клиента<input type="number" min="1024" max="65535" value={network.client_port??5173} onChange={e=>setNetwork({...network,client_port:e.target.value})}/><small>Адрес браузера и телефона.</small></label><label>Внутренний API-порт<input type="number" min="1024" max="65535" value={network.api_port??8000} onChange={e=>setNetwork({...network,api_port:e.target.value})}/><small>Backend за локальным прокси.</small></label></div>
       <div className="network-addresses"><b><Monitor size={14}/> На этом компьютере</b><code>http://127.0.0.1:{network.client_port||5173}</code></div>{network.lan_enabled&&<div className="network-addresses"><b><Smartphone size={14}/> Адреса для телефона и других устройств</b>{(network.lan_urls||[]).length?(network.lan_urls||[]).map((url:string)=><code key={url}>{url}</code>):<small>IP-адреса пока не обнаружены.</small>}</div>}
-      <div className="network-warning"><LockKeyhole size={15}/><span>Не пробрасывай порты роутера в публичный интернет. Для доступа извне используй VPN и HTTPS.</span></div><div className="inline-actions network-actions"><button className="primary-btn" onClick={applyNetwork} disabled={networkBusy}>{networkBusy?'Применяю…':'Сохранить и перезапустить'}</button>{network.lan_enabled&&<button className="subtle-btn" onClick={()=>firewallAction('enable')} disabled={networkBusy}>Разрешить в Windows Firewall</button>}<button className="subtle-btn danger-btn" onClick={()=>firewallAction('disable')} disabled={networkBusy}>Закрыть правило Firewall</button></div>{networkMessage&&<div className="network-result">{networkMessage}</div>}
+      <div className="network-warning"><LockKeyhole size={15}/><span>Не пробрасывай порты роутера в публичный интернет. Для доступа извне используй VPN и HTTPS.</span></div><div className="inline-actions network-actions"><span className="muted">Порты и доступ по LAN сохраняются автоматически; перезапуск запрашивается отдельно.</span>{network.lan_enabled&&<button className="subtle-btn" onClick={()=>firewallAction('enable')} disabled={networkBusy}>Разрешить в Windows Firewall</button>}<button className="subtle-btn danger-btn" onClick={()=>firewallAction('disable')} disabled={networkBusy}>Закрыть правило Firewall</button></div>{networkMessage&&<div className="network-result">{networkMessage}</div>}
     </div>
     <div className="section-row"><div><h3>Контекстное меню Windows</h3><p>Добавляй папки и файлы из Проводника.</p></div></div>
     <div className="settings-card service-control"><div className="service-control-copy"><b>Интеграция с Проводником</b><p>{menu?.supported===false?'Доступно только в Windows.':menu?.installed?`Установлено команд: ${menu.items} из ${menu.total}.`:'Команды ещё не добавлены.'}</p><small>Папки и файлы: фото, RAW, видео, аудио; также текущая папка.</small></div><div className="inline-actions">{menu?.installed?<span className="badge completed">Установлено</span>:<span className="badge queued">Не установлено</span>}<button className="primary-btn" onClick={()=>contextAction('install')} disabled={busy||menu?.supported===false}><Command size={14}/> Добавить</button><button className="subtle-btn danger-btn" onClick={()=>contextAction('remove')} disabled={busy||!menu?.installed}><X size={14}/> Удалить</button></div></div>
