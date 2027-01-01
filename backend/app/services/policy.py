@@ -46,7 +46,7 @@ PRESETS = {
 POLICY_KEYS = {
     "workload_preset", "monitor_folders", "auto_discover_folders", "auto_ai_analysis",
     "auto_create_groups", "auto_fill_groups", "auto_classify_adult", "adult_classification_threshold",
-    "adult_shield_enabled", "adult_password_required", "adult_visibility_mode", "discovery_throttle_ms",
+    "adult_shield_enabled", "adult_password_required", "adult_visibility_mode", "adult_unlock_mode", "adult_unlock_minutes", "discovery_throttle_ms",
     "monitor_debounce_seconds", "low_resource_mode", "full_scan_include_removable",
     "block_analysis_on_stage_errors",
 }
@@ -84,6 +84,7 @@ def save_config(overrides: dict | None = None) -> None:
         payload.update({key: value for key, value in overrides.items() if key in MODEL_KEYS | POLICY_KEYS})
     # Secrets are stored only as hashes. Never expose them from config APIs.
     payload["adult_vault_password_hash"] = getattr(settings, "adult_vault_password_hash", "")
+    payload["adult_pin_hash"] = getattr(settings, "adult_pin_hash", "")
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(path)
