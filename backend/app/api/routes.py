@@ -5002,16 +5002,33 @@ def _processing_stage_summary_impl(
     eta_face_missing = 0
     eta_face_overrun = False
     for face_media in eta_face_media:
-        prediction = predict_stage_seconds(face_media, 8)
-        seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+        # Stage 8 has two separately measured workloads: YuNet scans a media
+        # file once; AdaFace vectorizes a batch of face crops. The batch duration
+        # is attributed to source files by their crop counts.
+        detection = estimate_operation_seconds(
+            eta_buckets, "face_detection", face_media.media_type,
+            face_media.size, face_media.duration,
+        )
+        if detection.get("average_seconds") is None:
+            detection = fallback_operation_seconds(
+                "stage_8", face_media.media_type, face_media.size, face_media.duration,
+            )
+        vectorization = estimate_operation_seconds(
+            eta_buckets, "face_vectorization", face_media.media_type,
+            face_media.size, face_media.duration,
+        )
+        seconds = max(0.1, float(detection.get("average_seconds") or 0.1))
+        vector_samples = int(vectorization.get("sample_count") or 0)
+        if vector_samples:
+            seconds += max(0.0, float(vectorization.get("average_seconds") or 0.0))
         if active_face_file_id is not None and int(face_media.id) == int(active_face_file_id):
             if active_face_stage_elapsed >= seconds:
                 eta_face_overrun = True
             seconds = max(0.0, seconds - active_face_stage_elapsed)
         eta_face_seconds += max(0.0, seconds)
-        prediction_samples = int(prediction.get("sample_count") or 0)
+        prediction_samples = int(detection.get("sample_count") or 0) + vector_samples
         eta_face_samples += prediction_samples
-        if prediction_samples > 0:
+        if int(detection.get("sample_count") or 0) > 0:
             eta_face_measured_files += 1
         eta_face_estimated += 1
     eta_required += len(eta_face_media)
