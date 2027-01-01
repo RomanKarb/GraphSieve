@@ -72,6 +72,14 @@ def media_adult_state(db, media, user, session_id: str | None) -> str:
     if not is_adult:
         return "safe"
 
+    # Visibility modes are enforced centrally before media enters any API,
+    # gallery, search, timeline, map, or AI context.
+    visibility_mode = str(getattr(settings, "adult_visibility_mode", "show") or "show")
+    if visibility_mode == "hide_everywhere":
+        return "forbidden"
+    if visibility_mode == "hidden_only" and not bool(getattr(media, "is_hidden", False)):
+        return "forbidden"
+
     is_owner = user.role == "owner"
     can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
     if not can_adult:
@@ -107,7 +115,11 @@ def safe_media_payload(media, state: str) -> dict:
             "id": media.id, "name": "Контент 18+", "path": "", "extension": media.extension,
             "media_type": media.media_type, "size": 0, "status": "locked", "stage": "locked",
             "progress": 0, "description": "", "transcript": "", "ocr_text": "", "tags": [],
-            "objects": [], "scene": "", "thumbnail": "", "taken_at": None, "date_source": "",
+            "objects": [], "scene": "", "thumbnail": "",
+            # Keep safe date metadata so locked placeholders retain their chronological position.
+            "taken_at": media.taken_at.isoformat() if getattr(media, "taken_at", None) else None,
+            "timeline_at": media.taken_at.isoformat() if getattr(media, "taken_at", None) else None,
+            "date_source": getattr(media, "date_source", "") or "",
             "duration": 0, "width": 0, "height": 0, "visual_width": 0, "visual_height": 0, "gps_lat": None, "gps_lon": None,
             "face_count": 0, "duplicate_of": None, "sha256": None, "error": "",
             "content_url": None, "thumbnail_url": None, "is_adult": True, "adult_locked": True,
@@ -120,6 +132,8 @@ def group_adult_state(db, group, user, session_id: str | None) -> str:
     is_adult_group = bool(group.is_adult or _has_adult_marker(group.name, group.description, group.rules, group.auto_created_from))
     if not is_adult_group:
         return "safe"
+    if str(getattr(settings, "adult_visibility_mode", "show") or "show") != "show":
+        return "forbidden"
     is_owner = user.role == "owner"
     can_adult = bool(getattr(user, "can_view_adult", False) or is_owner)
     if not can_adult:
