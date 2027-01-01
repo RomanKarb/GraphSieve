@@ -1,9 +1,9 @@
 {
-  "version": "0.17.80",
+  "version": "0.17.81",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-01T12:05:00Z",
-  "release_notes": "Read Display Matrix and legacy rotation metadata, persist displayed video dimensions, and autorotate generated thumbnails and AI frames.",
+  "published_at": "2027-01-01T12:18:00Z",
+  "release_notes": "Fix empty knowledge graph results caused by Windows catalog path normalization and replace purple graph colors with the application accent.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
