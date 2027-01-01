@@ -103,12 +103,15 @@ def graph_network(
     # Catalog paths can be persisted with different slash styles or casing
     # (especially on Windows). Normalize both sides in SQL so a successfully
     # analyzed catalog is not silently filtered out of the graph.
-    normalized_media_path = func.lower(func.replace(MediaFile.path, "\\", "/"))
+    normalized_media_path = func.replace(MediaFile.path, "\\", "/").collate("NOCASE")
     for catalog_root in selected_paths:
-        root = os.path.normcase(os.path.abspath(catalog_root)).replace("\\", "/").casefold().rstrip("/")
+        # Keep Unicode casing intact: SQLite's built-in lower() only folds ASCII.
+        # NOCASE handles ordinary Windows drive/path casing without corrupting
+        # non-ASCII catalog names.
+        root = os.path.abspath(catalog_root).replace("\\", "/").rstrip("/")
         path_filters.extend((
             normalized_media_path == root,
-            func.substr(normalized_media_path, 1, len(root) + 1) == root + "/",
+            func.substr(normalized_media_path, 1, len(root) + 1).collate("NOCASE") == root + "/",
         ))
     if not path_filters:
         return {
