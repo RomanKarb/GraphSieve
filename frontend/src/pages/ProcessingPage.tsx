@@ -541,7 +541,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    ? 'Повторно выполнить финальный этап 9 — макро-кластеризацию по Qdrant и генерацию ИИ-альбомов через Ollama? Этапы 1–8 не перезапускаются; переименованные и закреплённые альбомы сохраняются.'
    : selectedStage===8
     ? `Повторно выполнить этап 8 — глобальную кластеризацию лиц (YuNet + SFace + Vision) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
-    : `Начать обработку с этапа ${selectedStage}/9 — «${chosen?.label||'этап'}»? Новые файлы останутся на этапе 1; этапы 8 и 9 запустятся после завершения этапа 7.`;
+    : `Перезапустить каталог с этапа ${selectedStage}/9 — «${chosen?.label||'этап'}»? Текущая операция безопасно завершит текущий запрос и остановится на ближайшей границе. Для каждого файла будут удалены результаты выбранного и всех последующих этапов; результаты предыдущих этапов сохранятся. Этапы 8 и 9 будут выполнены только после готовности предыдущих этапов.`;
   if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
   try{
@@ -802,20 +802,25 @@ export function Processing({status,notify,askConfirm,Empty}:any){
        <button key={stage.index} type="button" onClick={()=>setSelectedStage(Number(stage.index))}
         style={{textAlign:'left',padding:13,borderRadius:12,border:selectedStage===Number(stage.index)?'1px solid var(--accent, #e87932)':'1px solid var(--line, rgba(148,163,184,.18))',background:selectedStage===Number(stage.index)?'rgba(232,121,50,.09)':'rgba(15,23,42,.35)',color:'inherit',cursor:'pointer'}}>
         <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
-         <b>{stage.index}. {stage.label}</b>
-         <span className="badge">{stage.progress}%</span>
+         <span style={{display:'flex',alignItems:'center',gap:8,minWidth:0}}>
+          <b>{stage.index}. {stage.label}</b>
+          {stage.state_label&&stage.state_label!=='Доступен'&&stage.state_label!=='Выполняется'&&<small className="muted">{stage.state_label}</small>}
+         </span>
+         <span className="badge">{stage.state==='waiting_previous_stage'?'Ожидание':String(stage.progress)+'%'}</span>
         </div>
         <div className="progress-track" style={{marginTop:9}}><i style={{width:`${stage.progress}%`}}/></div>
         <div style={{display:'flex',flexWrap:'wrap',gap:12,marginTop:8,fontSize:12,color:'var(--muted, #94a3b8)'}}>
-         <span>Обработано подтверждённо: <b>{stage.processed}</b></span>
+         {stage.state!=='waiting_previous_stage'&&<span>Обработано подтверждённо: <b>{stage.processed}</b></span>}
+         {stage.state==='waiting_previous_stage'&&<span>Запуск после этапа <b>{stage.waiting_for_stage??(Number(stage.index)-1)}</b></span>}
          {Number(stage.inferred)>0&&<span>По текущему/старому статусу: <b>{stage.inferred}</b></span>}
          <span>Осталось: <b>{stage.remaining}</b></span>
          <span>В очереди: <b>{stage.queued}</b></span>
          <span>В работе: <b>{stage.processing}</b></span>
          <span>Ошибки: <b>{stage.errors}</b></span>
          {Number(stage.skipped)>0&&<span>Пропущено: <b>{stage.skipped}</b></span>}
+         {Number(stage.waiting_previous_stage_count)>0&&<span>Ожидает этап {stage.waiting_for_stage??(Number(stage.index)-1)}: <b>{stage.waiting_previous_stage_count}</b></span>}
          {Number(stage.unverified)>0&&<span>Не проверено (старые задачи): <b>{stage.unverified}</b></span>}
-         <span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>
+         {stage.state==='waiting_previous_stage'?<span>ETA: <b>После предыдущего этапа</b></span>:<span>ETA: <b>{stage.eta_complete&&stage.eta_seconds!=null?formatEta(Number(stage.eta_seconds)):(Number(stage.eta_coverage_percent||0)+'% данных')}</b></span>}
         </div>
         {!!stage.error_samples?.length&&<div style={{marginTop:9,padding:9,borderRadius:8,background:'rgba(239,68,68,.08)',fontSize:11,color:'var(--muted, #94a3b8)'}}>
          {stage.error_samples.map((item:any,index:number)=><div key={index}><b>{item.file}:</b> {item.message}</div>)}
@@ -825,8 +830,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      </div>}
      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap',marginTop:16}}>
       <small className="muted">Порядок: 6 — векторизация/Qdrant → 7 — граф связей KùzuDB → 8 — глобальная кластеризация лиц → 9 — макро-кластеризация и ИИ-альбомы.</small>
-      <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId}>
-       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':`Начать с этапа ${selectedStage}`}
+      <button className="primary-btn" onClick={restartFromSelectedStage} disabled={!stageSummary||stageRestartBusy||!stageCatalogId||stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage)?.state==='waiting_previous_stage'}>
+       <RefreshCw size={14}/> {stageRestartBusy?'Постановка в очередь…':stageSummary?.stages?.find((item:any)=>Number(item.index)===selectedStage)?.state==='waiting_previous_stage'?`Ожидает этап ${selectedStage-1}`:`Начать с этапа ${selectedStage}`}
       </button>
      </div>
     </div>

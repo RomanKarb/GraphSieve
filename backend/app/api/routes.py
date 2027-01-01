@@ -28,6 +28,8 @@ from app.services.runtime_config_guard import (
     ANALYSIS_RUNTIME_KEYS, pending_config_snapshot, runtime_guard_status,
     stage_runtime_config_changes,
 )
+from app.services.realtime import hub
+
 from app.services.discovery import discovery
 from app.services.modules import module_registry
 from app.services.backups import backup_service
@@ -61,6 +63,18 @@ from update_progress import (
 logger=logging.getLogger(__name__)
 _frontend_log_lock = threading.Lock()
 router=APIRouter(prefix='/api', dependencies=[Depends(require_user)])
+
+def _publish_settings_updated(keys, source="settings"):
+    try:
+        hub.publish_threadsafe({
+            "type": "settings.updated",
+            "source": str(source),
+            "keys": sorted(str(key) for key in (keys or [])),
+            "updated_at": time.time(),
+        })
+    except Exception:
+        logger.debug("Could not publish settings.updated websocket event.", exc_info=True)
+
 _UPDATE_APPLY_LOCK = asyncio.Lock()
 
 
@@ -659,6 +673,7 @@ def get_database_performance_settings(actor:User=Depends(require_admin)):
 def update_database_performance_settings(payload:dict, actor:User=Depends(require_admin)):
     try:
         updated = save_database_settings(payload)
+        _publish_settings_updated(updated.keys() if isinstance(updated, dict) else payload.keys(), source="database_performance")
         # Apply a changed cache_size to new SQLite connections immediately.
         from app.db.database import engine
         engine.dispose()
@@ -734,7 +749,9 @@ async def save_system_analytics_settings(request: Request):
     payload = await request.json()
     if not isinstance(payload, dict):
         raise HTTPException(400, "Ожидается объект настроек аналитики.")
-    return save_analytics_settings(payload)
+    saved = save_analytics_settings(payload)
+    _publish_settings_updated(saved.keys() if isinstance(saved, dict) else payload.keys(), source="analytics")
+    return saved
 
 
 @router.get('/system/analytics/summary', dependencies=[Depends(require_admin)])
@@ -855,7 +872,9 @@ def get_system_notification_settings():
 @router.post('/system/notifications', dependencies=[Depends(require_admin)])
 def update_system_notification_settings(payload: dict):
     try:
-        return {"saved": True, **save_notification_settings(payload or {})}
+        saved = save_notification_settings(payload or {})
+        _publish_settings_updated(saved.keys() if isinstance(saved, dict) else ("enabled",), source="system_notifications")
+        return {"saved": True, **saved}
     except Exception as exc:
         logger.exception("Could not save Windows notification preferences.")
         raise HTTPException(500, "Не удалось сохранить настройки уведомлений Windows.") from exc
@@ -873,6 +892,7 @@ def save_recovery_settings(payload: dict):
     }
     path = _recovery_preferences_path()
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    _publish_settings_updated(value.keys(), source="recovery")
     return {"saved": True, **value}
 
 
@@ -1551,6 +1571,7 @@ def save_update_settings(payload: dict):
         raise HTTPException(400, "Неизвестный режим обновлений.")
     value = {"enabled": bool(payload.get("enabled", True)), "mode": mode}
     _update_preferences_path().write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    _publish_settings_updated(value.keys(), source="update_preferences")
     return {"settings": value, "saved": True}
 
 
@@ -1775,6 +1796,7 @@ def save_network_settings(payload: dict):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(path)
+    _publish_settings_updated(config.keys(), source="network")
     return {**config, "restart_required": config != current,
             "message": "Настройки сохранены. Для применения потребуется перезапуск GraphSieve."}
 
@@ -4543,6 +4565,8 @@ def _processing_stage_summary_impl(
         inferred_completed = 0
         error_samples = []
         eta_media: list[tuple[MediaFile, Job | None, ProcessingStageRecord | None, str]] = []
+        stage_reached = (index == 1)
+        waiting_previous_stage_count = 0
         for media, job in rows:
             status = "pending"
             inferred_legacy_status = False
@@ -4554,6 +4578,22 @@ def _processing_stage_summary_impl(
                 and prior_record.status in {"failed", "unverified"}
                 for prior_index in range(1, index)
             )
+            active_index_for_file = (
+                _STAGE_INDEX_BY_KEY.get(str(job.stage or "")) or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
+            ) if job else 0
+            if record and record.status in {"processing", "completed", "skipped", "failed"}:
+                stage_reached = True
+            elif job and job.status == "processing" and active_index_for_file >= index:
+                stage_reached = True
+            elif job and job.status == "queued":
+                queued_stage = str(job.stage or "")
+                resume_index = int(queued_stage.split(":", 1)[1]) if queued_stage.startswith("resume:") and queued_stage.split(":", 1)[1].isdigit() else 0
+                if resume_index and index <= resume_index:
+                    stage_reached = True
+            elif job and job.status == "completed":
+                # Legacy completed jobs may not have a stage journal. Keep their
+                # state visible as unverified rather than inventing future progress.
+                stage_reached = True
             if prior_stage_failed:
                 # A file cannot enter a downstream stage until its failed or
                 # explicitly unverified predecessor has been repaired/retried.
@@ -4602,6 +4642,14 @@ def _processing_stage_summary_impl(
                     "file": media.name,
                     "message": (record.message if record else "")[:500],
                 })
+        # A pending journal row is often pre-created for every stage. It is not
+        # evidence that the worker has reached that stage. Hide future queues and
+        # stale/inferred completion until a real stage operation has started.
+        if not stage_reached:
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+            waiting_previous_stage_count = total
+            inferred_completed = 0
+            error_samples = []
         stage_eta_seconds = 0.0
         stage_eta_samples = 0
         stage_eta_estimated = 0
@@ -4661,7 +4709,7 @@ def _processing_stage_summary_impl(
         eta_core_seconds += stage_eta_seconds
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
+        remaining = waiting_previous_stage_count + counts["pending"] + counts["processing"] + counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         coverage_denominator = len(eta_media) + stage_blocked_files
         stage_eta_coverage = (
             round(stage_eta_measured_files * 100 / coverage_denominator)
@@ -4682,10 +4730,14 @@ def _processing_stage_summary_impl(
         }
         stage_output.append({
             "index": index, "key": f"stage_{index}", "label": label,
+            "state": "active" if stage_reached else "waiting_previous_stage",
+            "state_label": "Выполняется" if counts["processing"] else ("Доступен" if stage_reached else "Ожидает предыдущий этап"),
+            "waiting_for_stage": None if stage_reached else max(1, index - 1),
             "total": total, "completed": counts["completed"], "skipped": counts["skipped"],
             "processed": processed, "estimated_processed": estimated_processed,
             "inferred": inferred_completed, "verified": processed, "unverified": counts["unverified"],
-            "remaining": remaining, "queued": counts["pending"], "processing": counts["processing"],
+            "remaining": remaining, "waiting_previous_stage_count": waiting_previous_stage_count,
+            "queued": counts["pending"], "processing": counts["processing"],
             "errors": counts["failed"], "error_samples": error_samples,
             "progress": round(estimated_processed * 100 / total) if total else 100,
             "eta_seconds": (
@@ -4989,7 +5041,9 @@ def _processing_stage_summary_impl(
         face_processed = face_done + face_skipped
         face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
         face_remaining = face_pending + face_errors
-        face_queued = face_pending
+        # Only files whose stage 7 is complete are actually queued for Face
+        # Worker. The rest remain in the stage-7 prerequisite backlog.
+        face_queued = max(0, face_total - face_done - face_processing - face_errors)
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
@@ -5409,9 +5463,22 @@ def _processing_stage_summary_impl(
         elif journal_sample_count:
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
+    stage8_waiting = bool(
+        not face_disabled and eligible_media_total > 0 and face_total == 0
+        and not face_processing and not face_done and not face_errors
+    )
+    if stage8_waiting:
+        stage8_state = "waiting_previous_stage"
     stage_output.append({
         "index": 8, "key": "stage_8", "label": "Полный ИИ-анализ лиц · YuNet + AdaFace + HDBSCAN + Ollama VLM",
         "state": stage8_state,
+        "state_label": (
+            "Ожидает завершения этапа 7" if stage8_waiting
+            else "Пропущен" if face_disabled or eligible_media_total == 0
+            else "Часть файлов ещё ожидает этап 7" if face_total < eligible_media_total
+            else "Выполняется" if face_processing else "Доступен"
+        ),
+        "waiting_for_stage": 7 if face_total < eligible_media_total and not face_disabled else None,
         "description": (
             "Этап отключён настройкой — обработка файлов корректно пропущена."
             if face_disabled else
@@ -5426,8 +5493,13 @@ def _processing_stage_summary_impl(
         "estimated_processed": face_processed + non_visual_skipped,
         "verified": face_done, "unverified": 0,
         "remaining": face_remaining,
+        "waiting_previous_stage_count": max(0, eligible_media_total - face_total),
         "queued": face_queued, "processing": face_processing, "errors": face_errors,
-        "progress": 100 if face_disabled or not total else round((face_processed + non_visual_skipped) * 100 / total),
+        "progress": (
+            0 if stage8_waiting else
+            100 if face_disabled or not total else
+            round((face_processed + non_visual_skipped) * 100 / total)
+        ),
         "eta_seconds": round(eta_face_seconds, 1) if eta_face_estimated else (0.0 if not eta_face_media else None),
         "eta_sample_count": eta_face_samples,
         "eta_estimated_files": eta_face_estimated,
@@ -5445,7 +5517,37 @@ def _processing_stage_summary_impl(
         "worker_error": str(face_status.get("last_error") or "")[:1600],
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
+    # Stage 9 is a downstream global operation. Cached album states from an
+    # earlier run must not make it look complete before stage 8 has finished.
+    stage8_complete = bool(
+        face_disabled
+        or (
+            not stage8_waiting
+            and face_total >= eligible_media_total
+            and face_remaining == 0
+            and face_processing == 0
+            and face_errors == 0
+            and face_pending == 0
+        )
+    )
     album_stage_row = _archive_album_stage_projection(db, catalog_id, total, actor)
+    if not stage8_complete:
+        album_stage_row.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
     album_stage_row.update({
         "eta_seconds": eta_album_value,
         "eta_sample_count": album_eta_samples,
@@ -5457,6 +5559,23 @@ def _processing_stage_summary_impl(
         "eta_overrun": album_eta_overrun,
         "eta_scope_details": album_eta_scopes[:20],
     })
+    if not stage8_complete:
+        album_stage_row.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
     stage_output.append(album_stage_row)
     current = processor.current or {}
     return {
@@ -5565,6 +5684,8 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             continue
         counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
         inferred_completed = 0
+        stage_reached = index == 1
+        waiting_previous_stage_count = 0
         for media, job in rows:
             status = "pending"
             inferred = False
@@ -5572,15 +5693,20 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 stage_key = str(job.stage or "")
                 resume_text = stage_key.split(":", 1)[1] if stage_key.startswith("resume:") else ""
                 resume_index = int(resume_text) if resume_text.isdigit() else 0
-                if resume_index and index < resume_index:
-                    status = "unverified"
-                    inferred = True
+                if resume_index:
+                    if index <= resume_index:
+                        stage_reached = True
+                    if index < resume_index:
+                        status = "unverified"
+                        inferred = True
             elif job is not None and job.status == "processing":
                 active_index = (
                     _STAGE_INDEX_BY_KEY.get(str(job.stage or ""))
                     or _STAGE_INDEX_BY_KEY.get(str(media.stage or ""))
                 )
                 if active_index:
+                    if active_index >= index:
+                        stage_reached = True
                     if index < active_index:
                         status = "unverified"
                         inferred = True
@@ -5589,6 +5715,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
                 else:
                     status = "unverified"
             elif job is not None and job.status == "completed":
+                stage_reached = True
                 status = "unverified"
                 inferred = True
             elif job is not None and job.status in {"error", "failed"}:
@@ -5597,15 +5724,22 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             if inferred:
                 inferred_completed += 1
 
+        if not stage_reached:
+            counts = {"completed": 0, "skipped": 0, "processing": 0, "pending": 0, "failed": 0, "unverified": 0}
+            waiting_previous_stage_count = total
+            inferred_completed = 0
         processed = counts["completed"] + counts["skipped"]
         estimated_processed = min(total, processed + inferred_completed)
-        remaining = counts["pending"] + counts["processing"] + counts["failed"] + max(
+        remaining = waiting_previous_stage_count + counts["pending"] + counts["processing"] + counts["failed"] + max(
             0, counts["unverified"] - inferred_completed
         )
         stage_output.append({
             "index": index,
             "key": f"stage_{index}",
             "label": label,
+            "state": "active" if stage_reached else "waiting_previous_stage",
+            "state_label": "Выполняется" if counts["processing"] else ("Доступен" if stage_reached else "Ожидает предыдущий этап"),
+            "waiting_for_stage": None if stage_reached else max(1, index - 1),
             "total": total,
             "completed": counts["completed"],
             "skipped": counts["skipped"],
@@ -5615,6 +5749,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             "verified": processed,
             "unverified": counts["unverified"],
             "remaining": remaining,
+            "waiting_previous_stage_count": waiting_previous_stage_count,
             "queued": counts["pending"],
             "processing": counts["processing"],
             "errors": counts["failed"],
@@ -5650,10 +5785,28 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         active_face_ids.add(int(active_one))
     face_processing = len(eligible_ids & active_face_ids) if not face_disabled else 0
     face_total = len(eligible_ids)
+    stage7_ready_ids = {
+        int(value) for value in db.scalars(
+            select(ProcessingStageRecord.file_id)
+            .join(Job, ProcessingStageRecord.job_id == Job.id)
+            .where(
+                ProcessingStageRecord.stage_index == 7,
+                ProcessingStageRecord.status.in_(("completed", "skipped")),
+                Job.status == "completed",
+            )
+        ).all() if value is not None
+    }
+    stage7_ready_ids.update(
+        int(media.id) for media, job in rows
+        if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
+    )
+    stage7_ready_total = len(eligible_ids & stage7_ready_ids)
     face_skipped = face_total if face_disabled else 0
     face_pending = max(0, face_total - face_processing - face_skipped)
+    stage8_waiting = bool(not face_disabled and face_total > 0 and stage7_ready_total == 0)
     stage8_state = (
         "skipped" if face_disabled or face_total == 0 else
+        "waiting_previous_stage" if stage8_waiting else
         "processing" if face_processing else "pending"
     )
     non_visual_skipped = max(0, total - face_total)
@@ -5665,7 +5818,7 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
         "eligible_total": face_total,
-        "stage7_ready_total": face_total,
+        "stage7_ready_total": stage7_ready_total,
         "completed": 0,
         "skipped": face_skipped + non_visual_skipped,
         "processed": face_skipped + non_visual_skipped,
@@ -5673,10 +5826,12 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "verified": 0,
         "unverified": 0,
         "remaining": face_pending,
-        "queued": face_pending,
+        "waiting_previous_stage_count": max(0, face_total - stage7_ready_total),
+        "waiting_for_stage": 7 if stage7_ready_total < face_total and not face_disabled else None,
+        "queued": max(0, stage7_ready_total - face_processing),
         "processing": face_processing,
         "errors": 0,
-        "progress": 100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total),
+        "progress": 0 if stage8_waiting else (100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total)),
         "eta_seconds": None if face_pending else 0.0,
         "eta_sample_count": 0,
         "eta_estimated_files": 0,
@@ -5693,7 +5848,25 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "current": face_current,
         "error_samples": [],
     })
-    stage_output.append(_archive_album_stage_projection(db, catalog_id, total, actor))
+    album_stage = _archive_album_stage_projection(db, catalog_id, total, actor)
+    if not face_disabled and face_total > 0:
+        album_stage.update({
+            "state": "waiting_previous_stage",
+            "state_label": "Ожидает завершения этапа 8",
+            "waiting_for_stage": 8,
+            "progress": 0,
+            "completed": 0,
+            "processed": 0,
+            "estimated_processed": 0,
+            "remaining": total,
+            "queued": 0,
+            "processing": 0,
+            "errors": 0,
+            "eta_seconds": None,
+            "eta_coverage_percent": 0,
+            "eta_complete": False,
+        })
+    stage_output.append(album_stage)
 
     return {
         "catalog_name": catalog.name if catalog is not None else "Все доступные каталоги",
@@ -6142,7 +6315,7 @@ def _reset_face_stage_for_media(db: Session, media: MediaFile, job_id: int) -> N
 
 
 @router.post('/processing/catalogs/{catalog_id}/restart-from-stage')
-def restart_catalog_from_stage(
+async def restart_catalog_from_stage(
     catalog_id: int,
     payload: dict,
     actor: User = Depends(require_admin),
@@ -6158,7 +6331,39 @@ def restart_catalog_from_stage(
     if stage_index < 1 or stage_index > 9:
         raise HTTPException(400, "Этап должен быть в диапазоне от 1 до 9.")
 
+    active_before_restart = processor.current or {}
+    if (
+        processor.running
+        and int(active_before_restart.get("stage_index") or 0) == 9
+        and int(active_before_restart.get("catalog_id") or 0) == catalog_id
+    ):
+        # A request to restart an earlier stage must also invalidate an active
+        # catalog-wide album batch before any upstream results are rolled back.
+        processor.stop()
+        deadline = time.monotonic() + 15.0
+        while processor.task and not processor.task.done() and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        if processor.task and not processor.task.done():
+            processor.resume()
+            raise HTTPException(504, "Активный этап 9 не остановился за 15 секунд. Повтори запуск позже.")
+
     if stage_index == 9:
+        active = processor.current or {}
+        if (
+            processor.running
+            and int(active.get("stage_index") or 0) == 9
+            and int(active.get("catalog_id") or 0) == catalog_id
+        ):
+            # Album generation is catalog-wide and has no per-file pause
+            # checkpoint. Cancel only the active stage-9 task; its durable
+            # ArchiveGroupingState is reset to queued immediately below.
+            processor.stop()
+            deadline = time.monotonic() + 15.0
+            while processor.task and not processor.task.done() and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+            if processor.task and not processor.task.done():
+                processor.resume()
+                raise HTTPException(504, "Этап 9 не остановился за 15 секунд. Повтори запуск позже.")
         grouping_scopes = archive_grouping_catalog_scopes(db, catalog_id)
         scope_keys = []
         for grouping_scope in grouping_scopes:
@@ -6187,6 +6392,16 @@ def restart_catalog_from_stage(
         }
 
     if stage_index == 8:
+        face_worker.pause()
+        face_deadline = time.monotonic() + 90.0
+        while face_worker.current and time.monotonic() < face_deadline:
+            await asyncio.sleep(0.1)
+        if face_worker.current:
+            face_worker.resume()
+            raise HTTPException(
+                504,
+                "Face Worker не достиг безопасной границы за 90 секунд. Его обработка возобновлена; повтори запуск этапа позже.",
+            )
         scope_filter = catalog_path_filter(db, catalog_id)
         latest_restart_jobs = (
             select(
@@ -6227,14 +6442,79 @@ def restart_catalog_from_stage(
             if latest_job_id:
                 _reset_face_stage_for_media(db, media, int(latest_job_id))
             queued += 1
+        for grouping_scope in archive_grouping_catalog_scopes(db, catalog_id):
+            scope_key = archive_grouping_scope_key(grouping_scope)
+            album_state = db.get(ArchiveGroupingState, scope_key)
+            if album_state is None:
+                album_state = ArchiveGroupingState(scope_key=scope_key, catalog_id=grouping_scope)
+                db.add(album_state)
+            album_state.force_requested = True
+            album_state.status = "queued"
+            album_state.progress = 0
+            album_state.error = "Этап 8 перезапущен; ИИ-альбомы будут пересчитаны после его завершения."
         db.commit()
-        face_worker.wake()
+        face_worker.resume()
+        processor._last_archive_grouping_gate = None
+        processor.start()
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
+    # Stages 1–7 invalidate stage 8 as a downstream product too. Pause the
+    # unified Processor at the stage-8 file boundary before catalog rollback.
+    face_worker.pause()
+    face_deadline = time.monotonic() + 90.0
+    while face_worker.current and time.monotonic() < face_deadline:
+        await asyncio.sleep(0.1)
+    if face_worker.current:
+        face_worker.resume()
+        raise HTTPException(
+            504,
+            "Этап 8 не достиг безопасной границы за 90 секунд. Конвейер возобновлён; повтори запуск позже.",
+        )
+
     active = processor.current or {}
-    if active.get("job_id") and int(active.get("catalog_id") or 0) == catalog_id:
-        raise HTTPException(409, "Сначала дождись завершения текущего AI-файла или поставь каталог на паузу.")
+    active_job_id = int(active.get("job_id") or 0)
+    active_catalog_matches = bool(active_job_id and int(active.get("catalog_id") or 0) == catalog_id)
+    if active_catalog_matches:
+        if stage_index > 7:
+            raise HTTPException(409, "Этапы 8–9 выполняются общим Processing Worker. Дождись безопасной границы текущей операции и повтори запуск.")
+        processor.pause()
+        try:
+            request = processor.request_restart_current_at_stage(
+                stage_index,
+                expected_job_id=active_job_id,
+            )
+        except RuntimeError as exc:
+            face_worker.resume()
+            processor.resume()
+            raise HTTPException(409, str(exc)) from exc
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            if processor.reset_target_job_id is None and not (
+                int((processor.current or {}).get("job_id") or 0) == active_job_id
+            ):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            face_worker.resume()
+            processor.resume()
+            raise HTTPException(
+                504,
+                "Текущая операция не достигла безопасной границы за 90 секунд. Анализ возобновлён; повтори запуск этапа позже.",
+            )
+    elif processor.running:
+        processor.pause()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            current = processor.current or {}
+            if not current.get("job_id") or current.get("waiting_for_pause"):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            face_worker.resume()
+            processor.resume()
+            raise HTTPException(504, "Не удалось безопасно приостановить очередь перед перезапуском этапа.")
+
     scope_filter = catalog_path_filter(db, catalog_id)
     media_rows = db.scalars(select(MediaFile).where(
         scope_filter, MediaFile.is_missing.is_(False)
@@ -6291,6 +6571,84 @@ def restart_catalog_from_stage(
         media.progress = progress_by_stage[resume_stage]
         media.error = ""
 
+        # Roll back durable products of this stage and every descendant, while
+        # retaining outputs from earlier completed stages.
+        if resume_stage <= 1:
+            media.source_metadata = "{}"
+            media.taken_at = None
+            media.date_source = "unknown"
+            media.width = 0
+            media.height = 0
+            media.gps_lat = None
+            media.gps_lon = None
+            media.location_country = ""
+            media.location_region = ""
+            media.location_city = ""
+            media.location_label = ""
+            media.audio_title = ""
+            media.audio_artist = ""
+            media.audio_album = ""
+            media.audio_genre = ""
+            media.audio_year = ""
+            media.audio_type = ""
+            media.audio_metadata = "{}"
+        if resume_stage <= 2:
+            media.thumbnail = ""
+        if resume_stage <= 3:
+            media.transcript = ""
+            media.ocr_text = ""
+            media.audio_features = "{}"
+            media.audio_bpm = None
+            media.audio_key = ""
+            media.audio_scale = ""
+            media.audio_mood = ""
+            media.audio_energy = 0.0
+            media.audio_rms = 0.0
+            media.audio_spectral_centroid = 0.0
+            media.audio_sample_rate = 0
+            media.audio_bitrate = 0
+            media.audio_has_vocals = False
+            db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id == media.id).delete(synchronize_session=False)
+            db.query(TranscriptSegment).filter(TranscriptSegment.media_id == media.id).delete(synchronize_session=False)
+        if resume_stage <= 4:
+            media.description = ""
+            media.tags = "[]"
+            media.objects = "[]"
+            media.scene = ""
+            media.semantic_note = ""
+            media.ai_media_type = ""
+            media.is_nsfw = False
+            media.nsfw_category = "unknown"
+            media.nsfw_nudenet_score = 0.0
+            media.nsfw_llm_score = 0.0
+            media.nsfw_final_score = 0.0
+            media.analysis_quality = "complete"
+            media.analysis_error = ""
+            media.ai_raw_response = ""
+            media.analysis_fingerprint = ""
+            media.analyzed_at = None
+        if resume_stage <= 6:
+            media.visual_embedding_status = "pending"
+        if resume_stage <= 5:
+            db.query(MediaEvent).filter(
+                MediaEvent.file_id == media.id,
+                MediaEvent.event_id.in_(select(Event.id).where(Event.source != "manual")),
+            ).delete(synchronize_session=False)
+            db.query(GroupFile).filter(
+                GroupFile.file_id == media.id,
+                GroupFile.source != "manual",
+            ).delete(synchronize_session=False)
+        if resume_stage <= 6:
+            try:
+                processor.vectors.delete(int(media.id))
+            except Exception:
+                logger.warning("Could not clear stale vectors for file %s during stage restart.", media.id, exc_info=True)
+        if resume_stage <= 7:
+            try:
+                processor.graph.delete_media(int(media.id))
+            except Exception:
+                logger.warning("Could not clear stale graph links for file %s during stage restart.", media.id, exc_info=True)
+
         # Keep records before the selected stage; delete records from the selected
         # stage onward so they are freshly written by the resumed worker.
         existing_indexes = set()
@@ -6314,17 +6672,18 @@ def restart_catalog_from_stage(
             _reset_face_stage_for_media(db, media, int(job.id))
         queued += 1
 
-    if stage_index <= 6:
+    if stage_index <= 7:
         grouping_state = db.get(ArchiveGroupingState, archive_grouping_scope_key(catalog_id))
         if grouping_state:
             grouping_state.force_requested = True
 
     db.commit()
-    if stage_index <= 6:
+    if stage_index <= 7:
         processor._last_archive_grouping_gate = None
     processing_scope.set_active_catalog_id(catalog_id)
     hash_worker.resume()
     hash_worker.wake()
+    face_worker.resume()
     processor.resume()
     if queued:
         processor.start()
@@ -6823,6 +7182,7 @@ def set_model_config(payload:dict, actor:User=Depends(require_admin)):
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
+    _publish_settings_updated(updates.keys(), source='model_config')
     result = public_config(overrides=pending)
     result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
     return result
@@ -6870,6 +7230,7 @@ def set_workload_preset(payload:dict):
     watcher.refresh()
     if settings.auto_ai_analysis:
         processor.start()
+    _publish_settings_updated(updates.keys(), source='workload_preset')
     result = public_config(overrides=pending)
     result['analysis_config_guard'] = runtime_guard_status((processor.current or {}).get('stage'))
     return result
@@ -8470,7 +8831,9 @@ def get_backup_status():
 @router.post('/backups/config', dependencies=[Depends(require_admin)])
 def save_backup_config(payload: dict):
     try:
-        return backup_service.save(payload)
+        result = backup_service.save(payload)
+        _publish_settings_updated(("backup.enabled", "backup.destination", "backup.interval_hours", "backup.encrypt", "backup.retention_count"), source="backups")
+        return result
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc))
 
@@ -8508,6 +8871,7 @@ def modules_scan():
 def modules_update(module_id: str, payload: dict):
     try:
         result=module_registry.update(module_id, payload)
+        _publish_settings_updated(payload.keys(), source=f"module:{module_id}")
         if module_id=='ollama':processor.ai.base=str(module_registry.state.get('ollama_url') or settings.ollama_url).rstrip('/')
         if module_id=='siglip' and payload.get('enabled') is False:
             from app.services.siglip import siglip_encoder

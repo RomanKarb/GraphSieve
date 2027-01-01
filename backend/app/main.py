@@ -727,7 +727,7 @@ async def startup():
             .limit(1)
         )
         db.commit()
-    await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю очереди хеширования, визуального анализа и классификации.", 48)
+    await _publish_initialization("workers", "Запуск обработчиков", "Поднимаю главный конвейер обработки и вспомогательные индексы.", 48)
     hash_worker.start(asyncio.get_running_loop())
     _app_logger.info("[SYSTEM_EVENT] Hash worker start requested.")
     if settings.enable_siglip and module_registry.is_enabled('siglip'):
@@ -745,12 +745,10 @@ async def startup():
             )
     visual_worker.start()
     nude_worker.start()
-    face_worker.start(asyncio.get_running_loop())
     _app_logger.info(
-        "[SYSTEM_EVENT] Auxiliary workers started: visual=%s nude=%s face=%s face_enabled=%s.",
+        "[SYSTEM_EVENT] Auxiliary enrichment workers started: visual=%s nude=%s; stage 8 is owned by the unified Processing Worker (enabled=%s).",
         bool(settings.enable_siglip and module_registry.is_enabled("siglip")),
         bool(settings.enable_nudenet),
-        True,
         bool(settings.enable_face_detection),
     )
     if has_jobs or has_completed_stage7:
@@ -784,7 +782,6 @@ async def shutdown():
     hash_worker.stop()
     visual_worker.stop()
     nude_worker.stop()
-    face_worker.stop()
     watcher.stop()
     if processor.running:
         processor.stop()
@@ -813,12 +810,17 @@ async def status_socket(ws: WebSocket):
     try:
         while True:
             from app.workers.hash_worker import hash_worker
+            # The only numbered-pipeline owner is Processor. Stage-8 details
+            # are projected into its live state rather than a second worker socket.
+            face_current = face_worker.current if face_worker.running else None
+            live_current = face_current or processor.current
             await ws.send_json({'running': processor.running or hash_worker.current is not None or (processor.paused and hash_worker.paused),
                                 'paused': processor.paused and hash_worker.paused,
                                 'ai_paused': processor.paused, 'hash_paused': hash_worker.paused,
                                 'hash_running': bool(hash_worker._thread and hash_worker._thread.is_alive()),
                                 'hash_current': hash_worker.current,
-                                'stop_requested': processor.stop_requested, 'current': processor.current})
+                                'pipeline_worker': 'processor',
+                                'stop_requested': processor.stop_requested, 'current': live_current})
             await asyncio.sleep(1)
     except WebSocketDisconnect:
         pass

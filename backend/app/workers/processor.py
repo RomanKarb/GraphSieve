@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_, and_, func, case
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, ProcessingStageRecord, ArchiveGroupingState
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord, ArchiveGroupingState
 from app.services.ai import OllamaService, VisionAnalysisError
 from app.services.stores import VectorStore, GraphStore
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT
@@ -39,6 +39,7 @@ class Processor(ProcessingPipelineMixin):
         self.running = False
         self.current = None
         self.reset_target_job_id = None
+        self.reset_target_stage = 1
         self.task = None
         self.ai = OllamaService()
         # Stage 8 uses the same configured Ollama Vision client as the main pipeline.
@@ -372,17 +373,21 @@ class Processor(ProcessingPipelineMixin):
 
     def pause(self):
         self.paused = True
+        # Stage 8 is an inline executor; it must observe the same pause gate.
+        face_worker.paused = True
 
     def resume(self):
         self.stop_requested = False
         self.paused = False
+        face_worker.paused = False
         if not self.task or self.task.done():
             self.start()
 
     def stop(self):
-        """Cancel the in-flight async inference at its next await and keep its resume marker."""
+        """Cancel the unified pipeline at its next await and keep its durable resume marker."""
         self.stop_requested = True
         self.paused = False
+        face_worker.paused = False
         if self.task and not self.task.done():
             loop=self._event_loop
             if loop and loop.is_running():
@@ -409,7 +414,7 @@ class Processor(ProcessingPipelineMixin):
         return True
 
     def _apply_pending_runtime_config_if_safe(self) -> None:
-        """Publish staged settings only when no face-worker operation owns stage 8."""
+        """Publish staged settings only when the unified pipeline is at a safe stage boundary."""
         try:
             from app.workers.face_worker import face_worker
             face_status = face_worker.status()
@@ -473,14 +478,16 @@ class Processor(ProcessingPipelineMixin):
                     stage=self.current.get("stage"),
                 )
 
-    def reset_current_file(self, job_id: int, file_id: int) -> None:
-        """Clear partial AI products and put this exact file back at queue start."""
+    def reset_current_file(self, job_id: int, file_id: int, start_stage: int = 1) -> None:
+        """Invalidate the selected stage and its descendants, preserving earlier outputs."""
+        start_stage = max(1, min(7, int(start_stage or 1)))
+        resume_marker = f"resume:{start_stage}" if start_stage > 1 else "queued"
         with SessionLocal() as db:
             job = db.get(Job, job_id)
             media = db.get(MediaFile, file_id)
             if job:
                 job.status = "queued"
-                job.stage = "queued"
+                job.stage = resume_marker
                 job.error = ""
                 job.attempts = max(0, int(job.attempts or 0) - 1)
                 job.retry_after = None
@@ -489,32 +496,109 @@ class Processor(ProcessingPipelineMixin):
                 job.heartbeat_at = datetime.utcnow()
             if media:
                 media.status = "queued"
-                media.stage = "queued"
-                media.progress = 0
+                media.stage = resume_marker
+                media.progress = max(0, (start_stage - 1) * 12)
                 media.error = ""
-                media.description = ""
-                media.transcript = ""
-                media.ocr_text = ""
-                media.analysis_quality = "complete"
-                media.analysis_error = ""
-                media.ai_raw_response = ""
-                media.source_metadata = "{}"
-                media.tags = "[]"
-                media.objects = "[]"
-                media.scene = ""
-                media.face_count = 0
-                media.analysis_fingerprint = ""
-                media.analyzed_at = None
-                db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
+                if start_stage <= 1:
+                    media.source_metadata = "{}"
+                    media.taken_at = None
+                    media.date_source = "unknown"
+                    media.width = 0
+                    media.height = 0
+                    media.gps_lat = None
+                    media.gps_lon = None
+                    media.location_country = ""
+                    media.location_region = ""
+                    media.location_city = ""
+                    media.location_label = ""
+                    media.audio_title = ""
+                    media.audio_artist = ""
+                    media.audio_album = ""
+                    media.audio_genre = ""
+                    media.audio_year = ""
+                    media.audio_type = ""
+                    media.audio_metadata = "{}"
+                if start_stage <= 2:
+                    media.thumbnail = ""
+                if start_stage <= 3:
+                    media.transcript = ""
+                    media.ocr_text = ""
+                    media.audio_features = "{}"
+                    media.audio_bpm = None
+                    media.audio_key = ""
+                    media.audio_scale = ""
+                    media.audio_mood = ""
+                    media.audio_energy = 0.0
+                    media.audio_rms = 0.0
+                    media.audio_spectral_centroid = 0.0
+                    media.audio_sample_rate = 0
+                    media.audio_bitrate = 0
+                    media.audio_has_vocals = False
+                    db.query(MediaOCRBlock).filter(MediaOCRBlock.media_id == file_id).delete(synchronize_session=False)
+                    db.query(TranscriptSegment).filter(TranscriptSegment.media_id == file_id).delete(synchronize_session=False)
+                if start_stage <= 4:
+                    media.description = ""
+                    media.tags = "[]"
+                    media.objects = "[]"
+                    media.scene = ""
+                    media.semantic_note = ""
+                    media.ai_media_type = ""
+                    media.is_nsfw = False
+                    media.nsfw_category = "unknown"
+                    media.nsfw_nudenet_score = 0.0
+                    media.nsfw_llm_score = 0.0
+                    media.nsfw_final_score = 0.0
+                    media.analysis_quality = "complete"
+                    media.analysis_error = ""
+                    media.ai_raw_response = ""
+                    media.analysis_fingerprint = ""
+                    media.analyzed_at = None
+                if start_stage <= 5:
+                    db.query(MediaEvent).filter(MediaEvent.file_id == file_id, MediaEvent.event_id.in_(select(Event.id).where(Event.source != "manual"))).delete(synchronize_session=False)
+                    db.query(GroupFile).filter(GroupFile.file_id == file_id, GroupFile.source != "manual").delete(synchronize_session=False)
+                if start_stage <= 6:
+                    media.visual_embedding_status = "pending"
+                if start_stage <= 8:
+                    media.face_count = 0
+                    if start_stage == 1:
+                        db.query(FaceRegion).filter(FaceRegion.file_id == file_id).delete()
             if job:
-                db.query(ProcessingStageRecord).filter(ProcessingStageRecord.job_id == job_id).delete()
+                db.query(ProcessingStageRecord).filter(
+                    ProcessingStageRecord.job_id == job_id,
+                    ProcessingStageRecord.stage_index >= start_stage,
+                ).delete(synchronize_session=False)
             db.commit()
-        try:
-            self.vectors.delete(file_id)
-        except Exception as exc:
-            logger.warning("Не удалось удалить старые векторы файла %s перед повторным анализом: %s", file_id, exc)
+        if start_stage <= 6:
+            try:
+                self.vectors.delete(file_id)
+            except Exception as exc:
+                logger.warning("Не удалось удалить старые векторы файла %s перед повторным анализом: %s", file_id, exc)
+        if start_stage <= 7:
+            try:
+                self.graph.delete_media(file_id)
+            except Exception as exc:
+                logger.warning("Не удалось удалить старые связи графа файла %s перед повторным анализом: %s", file_id, exc)
         if self.reset_target_job_id == job_id:
             self.reset_target_job_id = None
+            self.reset_target_stage = 1
+
+    def request_restart_current_at_stage(self, stage_index: int, expected_job_id: int | None = None) -> dict:
+        stage_index = max(1, min(7, int(stage_index or 1)))
+        current = self.current or {}
+        job_id = current.get("job_id")
+        file_id = current.get("file_id")
+        if not job_id or not file_id:
+            raise RuntimeError("Сейчас нет активного AI-файла, который можно безопасно перезапустить.")
+        if expected_job_id is not None and int(job_id) != int(expected_job_id):
+            raise RuntimeError("Активный файл уже сменился. Обнови страницу и повтори запрос.")
+        if self.reset_target_job_id is not None:
+            raise RuntimeError("Перезапуск текущего файла уже запрошен.")
+        self.reset_target_stage = stage_index
+        self.reset_target_job_id = int(job_id)
+        return {
+            "job_id": int(job_id), "file_id": int(file_id), "stage_index": stage_index,
+            "name": current.get("name") or Path(current.get("path") or "").name,
+        }
 
     def request_reset_current(self, expected_job_id: int | None = None) -> dict:
         current = self.current or {}
@@ -683,7 +767,26 @@ class Processor(ProcessingPipelineMixin):
                             continue
                         with SessionLocal() as face_db:
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
-                        face_worker.wake()
+                        self.current = {
+                            "stage": "stage_8_run",
+                            "stage_index": 8,
+                            "stage_total": 9,
+                            "progress": 0,
+                            "stage_label": "Этап 8/9 · YuNet + AdaFace + Ollama VLM",
+                            "catalog_id": grouping_scope,
+                            "stage_started_at": (
+                                float(self.current.get("stage_started_at"))
+                                if isinstance(self.current, dict)
+                                and self.current.get("stage_index") == 8
+                                and self.current.get("stage_started_at")
+                                else time.time()
+                            ),
+                        }
+                        # Stage 8 is no longer a second background worker. Run
+                        # its durable scan/vectorization/VLM queue inside this
+                        # processor task, then proceed directly to the stage-9 barrier.
+                        face_worker.paused = self.paused
+                        await face_worker.run_until_idle()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
                         face_runtime_status = face_worker.status()
                         error_ids = [
@@ -1220,8 +1323,9 @@ class Processor(ProcessingPipelineMixin):
                         break
                     continue
                 except ProcessingReset:
-                    self.reset_current_file(job_id, file_id)
-                    logger.info("AI-анализ файла %s сброшен и возвращён в начало очереди по запросу оператора", file_id)
+                    requested_stage = max(1, min(7, int(self.reset_target_stage or 1)))
+                    self.reset_current_file(job_id, file_id, start_stage=requested_stage)
+                    logger.info("AI-анализ файла %s возвращён на этап %s по запросу оператора", file_id, requested_stage)
                 except ProcessingYield:
                     # Put the partially processed file back without counting an error.
                     with SessionLocal() as db:

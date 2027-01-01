@@ -99,7 +99,6 @@ export function AnalyticsSettings({ notify, currentUser, askConfirm }: any) {
       setPrefs({ ...DEFAULT_PREFS, ...saved, upload_enabled: false, upload_available: false });
       const aggregates = await api.analyticsSummary();
       setSummary(aggregates || summary);
-      notify('Настройки аналитики сохранены.');
     } catch (e: any) {
       setPrefs(previous);
       setError(e.message || 'Не удалось сохранить настройки аналитики.');
