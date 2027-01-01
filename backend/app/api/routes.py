@@ -6398,6 +6398,19 @@ async def restart_catalog_from_stage(
         return {"ok": True, "catalog_id": catalog_id, "stage_index": 8, "queued": queued,
                 "message": f"Этап 8 (YuNet + AdaFace): в очередь повторного распознавания поставлено {queued} файлов. Профили и ручные подтверждения сохранены."}
 
+    # Stages 1–7 invalidate stage 8 as a downstream product too. Hold Face
+    # Worker at a file boundary so it cannot race with the catalog rollback.
+    face_worker.pause()
+    face_deadline = time.monotonic() + 90.0
+    while face_worker.current and time.monotonic() < face_deadline:
+        await asyncio.sleep(0.1)
+    if face_worker.current:
+        face_worker.resume()
+        raise HTTPException(
+            504,
+            "Face Worker не достиг безопасной границы за 90 секунд. Его обработка возобновлена; повтори запуск позже.",
+        )
+
     active = processor.current or {}
     active_job_id = int(active.get("job_id") or 0)
     active_catalog_matches = bool(active_job_id and int(active.get("catalog_id") or 0) == catalog_id)
@@ -6565,6 +6578,7 @@ async def restart_catalog_from_stage(
     processing_scope.set_active_catalog_id(catalog_id)
     hash_worker.resume()
     hash_worker.wake()
+    face_worker.resume()
     processor.resume()
     if queued:
         processor.start()
