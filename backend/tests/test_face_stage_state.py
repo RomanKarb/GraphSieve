@@ -96,6 +96,13 @@ class UnifiedPipelineOwnershipTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "уже выполняется"):
             await executor.run_until_idle()
 
+    def test_legacy_start_delegates_to_processor_without_creating_a_second_task(self):
+        executor = FaceWorker()
+        with patch("app.workers.processor.processor.start") as start:
+            executor.start()
+        start.assert_called_once_with()
+        self.assertIsNone(executor.task)
+
 
 if __name__ == "__main__":
     unittest.main()
