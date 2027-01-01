@@ -90,7 +90,7 @@ class AdultContentAccessTests(TestCase):
             is_adult=True, adult_classification="suspected",
             adult_source="ai_suspected", adult_confidence=0.94,
         )
-        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner"), "session-1")
+        state = self.media_adult_state(_db_without_groups(), media, SimpleNamespace(role="owner", id=1), "session-1")
         self.assertEqual(state, "locked")
 
     def test_xxx_inside_an_unrelated_filename_is_not_an_adult_marker(self):
