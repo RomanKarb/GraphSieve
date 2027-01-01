@@ -362,9 +362,6 @@ class FaceWorker:
                     MediaFile.is_hidden.is_(False),
                 )
             )
-            stage7_scope_filter = catalog_path_filter(db, active_catalog_id)
-            if stage7_scope_filter is not None:
-                stage7_barrier_query = stage7_barrier_query.where(stage7_scope_filter)
             stage7_barrier_pending = bool(
                 int(db.scalar(select(func.count()).select_from(stage7_barrier_query.subquery())) or 0)
             )
@@ -444,7 +441,6 @@ class FaceWorker:
                 .join(MediaFile, MediaFile.id == FaceRegion.file_id)
                 .where(
                     FaceRegion.status == "detected",
-                    MediaFile.stage == "face_detection",
                     MediaFile.media_type.in_(("image", "video")),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
