@@ -1124,7 +1124,32 @@ def serve() -> int:
                                 update_attempt_id = ""
                             progress_state = read_update_progress(SERVICE_DIR) or {}
                             if progress_state.get("attempt_id") == update_attempt_id:
-                                _start_update_status_server(progress_state, manager_log)
+                                status_bridge = _start_update_status_server(progress_state, manager_log)
+                                if status_bridge is None:
+                                    # Never take the application offline if the independent
+                                    # browser progress channel failed to start. The user can
+                                    # retry while the current version remains fully available.
+                                    message = "Не удалось запустить независимый WebSocket-канал обновления. Старые службы оставлены работать; повтори обновление позже."
+                                    now = utc_now()
+                                    write_json(SERVICE_DIR / "update-result.json", {
+                                        "status": "failed",
+                                        "version": progress_state.get("version", "unknown"),
+                                        "attempt_id": update_attempt_id,
+                                        "message": message,
+                                        "completed_at": time.time(),
+                                    })
+                                    write_update_progress(SERVICE_DIR, {
+                                        "attempt_id": update_attempt_id,
+                                        "status": "failed",
+                                        "phase": "status_channel_failed",
+                                        "phase_label": "Не удалось запустить канал обновления",
+                                        "message": message,
+                                        "detail": "Backend и frontend не останавливались.",
+                                    })
+                                    update_file.unlink(missing_ok=True)
+                                    manager_log.write(f"[{now}] [ERROR] update aborted before service shutdown because updater WebSocket is unavailable\n")
+                                    manager_log.flush()
+                                    continue
                                 _write_update_phase(
                                     update_attempt_id,
                                     "stop_services",
