@@ -7285,6 +7285,10 @@ def adult_status(request:Request,actor:User=Depends(require_user),db:Session=Dep
             "unlock_mode":str(getattr(settings,"adult_unlock_mode","session") or "session"),
             "unlock_minutes":max(1,min(1440,int(getattr(settings,"adult_unlock_minutes",20) or 20))),
             "visibility_mode":str(getattr(settings,"adult_visibility_mode","show") or "show"),
+            "settings_auth_mode":str(getattr(settings,"adult_settings_auth_mode","owner_password") or "owner_password"),
+            "settings_verified":bool(sid and db.scalar(select(AdultSettingsUnlock.id).where(
+                AdultSettingsUnlock.session_id==sid,AdultSettingsUnlock.user_id==actor.id,
+                AdultSettingsUnlock.expires_at>datetime.utcnow()))),
             "classification_enabled":bool(settings.auto_classify_adult),
             "classification_threshold":float(settings.adult_classification_threshold)}
 
