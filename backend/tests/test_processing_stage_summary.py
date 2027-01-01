@@ -297,8 +297,13 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                 db.commit()
 
                 def estimate(_buckets, operation, _media_type, _size, _duration=None):
+                    average = (
+                        120.0 if operation == "stage_9" else
+                        5.0 if operation in {"face_detection", "face_vectorization"} else
+                        10.0
+                    )
                     return {
-                        "average_seconds": 120.0 if operation == "stage_9" else 10.0,
+                        "average_seconds": average,
                         "sample_count": 1,
                         "precision": "exact",
                     }
