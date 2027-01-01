@@ -1789,6 +1789,7 @@ def save_network_settings(payload: dict):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
     temp.replace(path)
+    _publish_settings_updated(config.keys(), source="network")
     return {**config, "restart_required": config != current,
             "message": "Настройки сохранены. Для применения потребуется перезапуск GraphSieve."}
 
