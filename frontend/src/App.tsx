@@ -1203,6 +1203,16 @@ function Groups({notify,currentUser}:any){
   const [isAdult,setIsAdult]=useState(false);const [accessMode,setAccessMode]=useState('owner_admin');const [groupPassword,setGroupPassword]=useState('');const [adultUsers,setAdultUsers]=useState<any[]>([]);const [selectedUsers,setSelectedUsers]=useState<number[]>([]);
   const [opened,setOpened]=useState<any>(null);const [files,setFiles]=useState<any[]>([]);const [groupSelected,setGroupSelected]=useState<any>(null);const [edit,setEdit]=useState<any>(null);const [searchText,setSearchText]=useState('');const [candidates,setCandidates]=useState<any[]>([]);const [busy,setBusy]=useState(false);const [deletingAll,setDeletingAll]=useState(false);const [groupingBusy,setGroupingBusy]=useState(false);const [permissionGroup,setPermissionGroup]=useState<any>(null);const [permissionUsers,setPermissionUsers]=useState<number[]>([]);
   const isOwner=currentUser?.role==='owner';
+  useEffect(()=>{
+    if(settingsSubTab!=='privacy'||!isOwner)return;
+    let active=true;
+    api.hiddenAlbumStatus().then((value:any)=>{
+      if(!active)return;
+      setHiddenVault(value);
+      setHiddenSelectedUsers((value.users||[]).filter((item:any)=>item.allowed).map((item:any)=>Number(item.id)));
+    }).catch((error:any)=>{if(active)notify(error.message||'Не удалось загрузить доступ к скрытому альбому')});
+    return()=>{active=false};
+  },[settingsSubTab,isOwner]);
   const canManage=currentUser?.role==='owner'||currentUser?.role==='admin';
   const load=()=>api.groups().then(setItems).catch((e:any)=>notify(e.message));
   useEffect(()=>{load();if(isOwner)api.users().then((users:any[])=>setAdultUsers(users.filter(u=>u.is_active&&u.can_view_adult&&u.role!=='owner'))).catch(()=>{})},[isOwner]);
@@ -1560,7 +1570,7 @@ function SettingsPage({notify,currentUser,startUpdate}:any){
   const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'',current_release_notes:'',available_update:null});const [updatePrefsReady,setUpdatePrefsReady]=useState(false);const updatePrefsHydratedRef=useRef(false);const [updateSaveState,setUpdateSaveState]=useState<'idle'|'saving'|'saved'|'error'>('idle');const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const recoverySavedRef=useRef('');const recoverySaveSerialRef=useRef(0);const [updateCheck,setUpdateCheck]=useState<any>(null);
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({enabled:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const cfgLastSavedRef=useRef('');const cfgHydratedRef=useRef(false);const cfgSaveSerialRef=useRef(0);const [analysisConfigGuard,setAnalysisConfigGuard]=useState<any>(null);const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,adult_visibility_mode:'show',adult_unlock_mode:'session',adult_unlock_minutes:20,adult_settings_auth_mode:'owner_password',low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
-  const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);
+  const [discovery,setDiscovery]=useState<any>({running:false,paused:false,roots:[],files_checked:0,added:0,skipped:0,errors:0});const [adult,setAdult]=useState<any>(null);const [hiddenVault,setHiddenVault]=useState<any>(null);const [hiddenSelectedUsers,setHiddenSelectedUsers]=useState<number[]>([]);
   const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [network,setNetwork]=useState<any>({client_port:5173,api_port:8000,lan_enabled:false,lan_urls:[]});const [networkBusy,setNetworkBusy]=useState(false);const [networkMessage,setNetworkMessage]=useState('');const networkSavedRef=useRef('');const networkSaveSerialRef=useRef(0);const [serviceStopping,setServiceStopping]=useState(false);const [serviceStopError,setServiceStopError]=useState('');const [gpuInstallLogs,setGpuInstallLogs]=useState<string[]>([]);const [gpuInstallState,setGpuInstallState]=useState('');
   const isOwner=currentUser?.role==='owner';
   const isUpdateVersionNewer=(candidate:any,current=updatePrefs.current_version)=>{
@@ -1719,13 +1729,31 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
     if(ownerPassword===null)return;
     const first=await askInput('Новый PIN 18+ (4–12 цифр):');
     if(first===null)return;
-    if(!/^\\d{4,12}$/.test(first)){notify('PIN должен содержать от 4 до 12 цифр.');return}
+    if(!/^[0-9]{4,12}$/.test(first.trim())){notify('PIN должен содержать от 4 до 12 цифр.');return}
     const second=await askInput('Повтори PIN 18+:');
-    if(first!==second){notify('PIN-коды не совпадают.');return}
-    try{await api.setAdultPin(first,ownerPassword);setAdult(await api.adultStatus());notify('PIN 18+ сохранён на сервере.')}
+    if(first.trim()!==second.trim()){notify('PIN-коды не совпадают.');return}
+    try{await api.setAdultPin(first.trim(),ownerPassword);setAdult(await api.adultStatus());notify('PIN 18+ сохранён на сервере.')}
     catch(error:any){notify(error.message||'Не удалось сохранить PIN')}
   };
 
+  const setHiddenVaultPin=async()=>{
+    if(!isOwner)return;
+    const ownerPassword=await askInput('Подтверди пароль аккаунта владельца:');
+    if(ownerPassword===null)return;
+    const first=await askInput('Новый PIN скрытого альбома (4–12 цифр):');
+    if(first===null)return;
+    if(!/^[0-9]{4,12}$/.test(first.trim())){notify('PIN должен содержать от 4 до 12 цифр.');return}
+    const second=await askInput('Повтори PIN скрытого альбома:');
+    if(second===null)return;
+    if(first.trim()!==second.trim()){notify('PIN-коды не совпадают.');return}
+    try{await api.setHiddenAlbumPin(first.trim(),ownerPassword);setHiddenVault(await api.hiddenAlbumStatus());notify('PIN скрытого альбома сохранён на сервере.')}
+    catch(error:any){notify(error.message||'Не удалось установить PIN скрытого альбома')}
+  };
+  const saveHiddenAlbumPermissions=async()=>{
+    if(!isOwner)return;
+    try{await api.setHiddenAlbumPermissions(hiddenSelectedUsers);setHiddenVault(await api.hiddenAlbumStatus());notify('Доступ к скрытому альбому обновлён. Активные разблокировки отозваны.')}
+    catch(error:any){notify(error.message||'Не удалось сохранить доступы')}
+  };
   const roots=discovery.roots||[];const rootProgress=roots.length?Math.max(0,Math.min(100,((Number(discovery.root_index||0)-1)/roots.length)*100)):0;
   const authorizeAdultSettings=async()=>{
     if(!isOwner)return false;
@@ -1835,6 +1863,14 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
       <div className="adult-vault-row"><div><b>{adult?.password_set?'Пароль хранилища установлен':'Пароль хранилища не установлен'}</b><small>{adult?.password_required?'Для открытия общего хранилища нужен пароль.':'Можно включить пароль отдельно от разрешений аккаунта.'}</small></div><div className="inline-actions">{adult?.password_set&&isOwner?<button className="subtle-btn danger-btn" onClick={clearVaultPassword}>Удалить пароль</button>:null}{isOwner&&<button className="subtle-btn" onClick={setVaultPassword}>{adult?.password_set?'Изменить пароль':'Установить пароль'}</button>}</div></div>
       <div className="adult-security-note"><LockKeyhole size={15}/> Одного разрешения «может смотреть 18+» недостаточно для доступа к защищённой группе. У группы также действует собственное правило: владелец/админы, выбранные аккаунты или пароль. При отзыве разрешения сессии разблокировки удаляются.</div>
       <div className="settings-actions"><span className="muted">Настройки приватности сохраняются автоматически.</span></div>
+    </div>
+    <div className="adult-security-panel hidden-album-settings">
+      <div className="adult-security-head"><div className="adult-icon"><EyeOff size={20}/></div><div><b>Скрытый альбом</b><small>Отдельное хранилище для любых материалов — независимо от классификации 18+.</small></div><span className={`badge ${hiddenVault?.pin_set?'completed':'queued'}`}>{hiddenVault?.pin_set?'PIN установлен':'PIN не установлен'}</span></div>
+      {isOwner&&<div className="adult-vault-row"><div><b>{hiddenVault?.pin_set?'Изменить PIN скрытого альбома':'Установить PIN скрытого альбома'}</b><small>PIN хешируется Argon2 на сервере. Для установки или замены требуется пароль владельца.</small></div><button className="subtle-btn" onClick={setHiddenVaultPin}>{hiddenVault?.pin_set?'Изменить PIN':'Установить PIN'}</button></div>}
+      {isOwner&&<label className="model-config adult-threshold"><span>Когда автоматически блокировать скрытый альбом</span><select value={cfg.hidden_album_unlock_mode||'page'} onChange={async e=>{if(!await authorizeAdultSettings())return;setCfg((v:any)=>({...v,hidden_album_unlock_mode:e.target.value}))}}><option value="page">При выходе со страницы «Скрытый альбом»</option><option value="timed">Через заданное время</option></select><small>В режиме страницы переход в другой раздел блокирует хранилище. На сервере также действует предельный срок безопасности.</small></label>}
+      {isOwner&&(cfg.hidden_album_unlock_mode||'page')==='timed'&&<label className="model-config adult-threshold"><span>Время доступа: {Number(cfg.hidden_album_unlock_minutes||20)} мин.</span><input className="range-control" type="range" min="1" max="240" step="1" value={cfg.hidden_album_unlock_minutes||20} style={{'--range-progress':`${((Number(cfg.hidden_album_unlock_minutes||20)-1)/239)*100}%`} as any} onChange={async e=>{if(!await authorizeAdultSettings())return;setCfg((v:any)=>({...v,hidden_album_unlock_minutes:Number(e.target.value)}))}}/></label>}
+      {isOwner&&<div className="hidden-account-access"><div><b>Доступ других аккаунтов</b><small>Разрешённые аккаунты смогут открыть хранилище только после ввода PIN.</small></div>{(hiddenVault?.users||[]).length?(hiddenVault.users.map((item:any)=><label className="policy-toggle" key={item.id}><span><b>{item.display_name||item.username}</b><small>@{item.username}</small></span><input type="checkbox" checked={hiddenSelectedUsers.includes(Number(item.id))} onChange={e=>setHiddenSelectedUsers(v=>e.target.checked?[...v,Number(item.id)]:v.filter(id=>id!==Number(item.id)))}/><i/></label>)):<p className="muted">Нет других активных аккаунтов.</p>}<button className="subtle-btn" onClick={saveHiddenAlbumPermissions}>Сохранить доступы</button></div>}
+      <div className="adult-security-note"><LockKeyhole size={15}/> Скрытый альбом защищён отдельно от 18+. Снятие защиты 18+ не открывает скрытое хранилище, а PIN скрытого альбома не даёт доступ к 18+ в обычных разделах.</div>
     </div>
 
     </>}
