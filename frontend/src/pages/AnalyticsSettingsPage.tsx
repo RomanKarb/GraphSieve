@@ -178,7 +178,7 @@ export function AnalyticsSettings({ notify, currentUser, askConfirm }: any) {
             <div className="analytics-toggle-icon"><BarChart3 size={18} /></div>
             <div className="analytics-toggle-copy">
               <b>Собирать скорость обработки</b>
-              <small>Среднее, минимальное и максимальное время OCR, Whisper, Ollama Vision, сводок и этапов конвейера. Данные агрегируются по размеру файла, типу медиа и длительности аудио/видео. Отдельные записи о файлах не сохраняются.</small>
+              <small>Среднее, минимальное и максимальное время OCR, Whisper, Ollama Vision, YuNet, пакетной векторизации AdaFace, генерации групп и этапов конвейера. Данные агрегируются по размеру файла, типу медиа и длительности; генерация альбомов измеряется один раз на каталог. Отдельные записи о файлах не сохраняются.</small>
             </div>
             <label className="switch-control" aria-label="Собирать скорость обработки">
               <input type="checkbox" checked={prefs.collect_performance} disabled={!prefs.enabled || saving || loading} onChange={e => void persist({ collect_performance: e.target.checked })} />
