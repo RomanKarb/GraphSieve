@@ -66,7 +66,7 @@ class RotatedVideoMetadataTests(unittest.TestCase):
     def test_video_thumbnail_explicitly_enables_ffmpeg_autorotate(self):
         jpeg = b"fake-jpeg"
         with patch("app.services.modules.module_registry.binary_path", return_value="ffmpeg"), patch(
-            "app.services.media_preview.subprocess.run",
+            "subprocess.run",
             return_value=SimpleNamespace(returncode=0, stdout=jpeg, stderr=b""),
         ) as run, patch("app.services.media_preview.create_media_thumbnail_from_bytes", return_value="1.webp"):
             self.assertEqual(create_video_thumbnail("portrait.mp4", 1), "1.webp")
@@ -84,7 +84,7 @@ class RotatedVideoMetadataTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
 
             with patch("app.services.modules.module_registry.binary_path", return_value="ffmpeg"), patch(
-                "app.services.advanced_media.subprocess.run", side_effect=fake_run
+                "subprocess.run", side_effect=fake_run
             ):
                 frames = scene_frames("portrait.mp4", tmp, interval_seconds=3, max_frames=2, use_scenes=False)
 
