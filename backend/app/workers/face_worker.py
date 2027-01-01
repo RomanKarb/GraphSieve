@@ -302,6 +302,30 @@ def _is_soft_singleton_probe(region: FaceRegion) -> bool:
     )
 
 
+def _vision_invalid_region_ids(
+    valid_values,
+    confidence_values,
+    sample_ids: list[int],
+    threshold: float = 0.85,
+) -> set[int]:
+    """Quarantine a VLM-rejected crop only when it has its own explicit high confidence."""
+    if not isinstance(valid_values, list) or not isinstance(confidence_values, list):
+        return set()
+    invalid_ids = set()
+    for index, region_id in enumerate(sample_ids):
+        if index >= len(valid_values) or index >= len(confidence_values):
+            continue
+        if valid_values[index] is not False:
+            continue
+        try:
+            confidence = float(confidence_values[index])
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(confidence) and threshold <= confidence <= 1.0:
+            invalid_ids.add(int(region_id))
+    return invalid_ids
+
+
 def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
     """Build temporary probe vectors for usable soft-only profiles lacking a core centroid.
 
@@ -2545,7 +2569,12 @@ class FaceWorker:
                     confidence = float(item.get("confidence") or 0.0)
                 except (TypeError, ValueError):
                     continue
-                if not 0 <= index < len(batch) or not isinstance(item.get("valid_human_face"), bool):
+                if (
+                    not np.isfinite(confidence)
+                    or not 0.0 <= confidence <= 1.0
+                    or not 0 <= index < len(batch)
+                    or not isinstance(item.get("valid_human_face"), bool)
+                ):
                     continue
                 sample_id = int(batch[index][0]["id"])
                 self._vision_reviewed_regions.add(sample_id)
@@ -2692,8 +2721,10 @@ class FaceWorker:
                 "в очках, при другом освещении, повороте головы или с разницей в ракурсе. "
                 "Объединяй только при уверенном визуальном совпадении. Не считай одинаковые "
                 "плакаты, статуи или рисунки одним человеком. Верни только JSON: "
-                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true]}. '
-                "valid_human_face содержит один boolean для каждого переданного изображения."
+                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true],'
+                '"valid_human_face_confidence":[0.98,0.97,0.96,0.98]}. '
+                "valid_human_face содержит один boolean для каждого изображения, а "
+                "valid_human_face_confidence — отдельную уверенность 0..1 для каждого boolean."
             )
             pair_raw = await self.ai.generate(
                 pair_prompt,
@@ -2722,12 +2753,14 @@ class FaceWorker:
                 confidence = float(pair_result.get("confidence") or 0.0)
             except (TypeError, ValueError):
                 confidence = 0.0
+            if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                confidence = 0.0
             valid_values = pair_result.get("valid_human_face")
-            pair_invalid_ids = set()
-            if isinstance(valid_values, list):
-                for index, valid in enumerate(valid_values[:len(encoded_pair)]):
-                    if valid is False:
-                        pair_invalid_ids.add(encoded_pair[index][0])
+            pair_invalid_ids = _vision_invalid_region_ids(
+                valid_values,
+                pair_result.get("valid_human_face_confidence"),
+                [int(item[0]) for item in encoded_pair],
+            )
             pair_valid = bool(
                 isinstance(valid_values, list)
                 and len(valid_values) >= len(encoded_pair)
