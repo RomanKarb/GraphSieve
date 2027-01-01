@@ -5,7 +5,7 @@ import types
 import unittest
 from unittest import mock
 
-from app.services.audio_analysis import AUDIO_EXT, _decode_sample, _vad_detect
+from app.services.audio_analysis import AUDIO_EXT, _decode_sample, _vad_detect, whisper_vad_filter_for_path
 from app.services.media_preview import RAW_EXT
 
 
@@ -15,6 +15,14 @@ class MediaProviderExtensionTests(unittest.TestCase):
             ".cr2", ".cr3", ".nef", ".arw", ".dng",
             ".orf", ".rw2", ".raf", ".pef", ".srw",
         }.issubset(RAW_EXT))
+
+    def test_music_files_bypass_vad_gate(self):
+        for path in ("song.mp3", "song.flac", "voice.wav", "song.m4a"):
+            with self.subTest(path=path):
+                self.assertFalse(whisper_vad_filter_for_path(path))
+
+    def test_video_files_keep_vad(self):
+        self.assertTrue(whisper_vad_filter_for_path("concert.mp4"))
 
     def test_audio_extensions_are_registered(self):
         self.assertTrue({
