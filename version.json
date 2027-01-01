@@ -1,9 +1,9 @@
 {
-  "version": "0.16.59",
+  "version": "0.17.59",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
   "published_at": "2027-01-01T05:35:00Z",
-  "release_notes": "Объединено управление этапами 1–9: единый Processing Worker теперь владеет очередью, переходами, барьерами и жизненным циклом всего конвейера. Этап 8 (YuNet, AdaFace, глобальная кластеризация и Ollama VLM) выполняется внутри того же worker, а не отдельной фоновой задачей; его состояние передаётся через общий WebSocket. Пауза, остановка, безопасное применение настроек и переход к этапу 9 синхронизированы в одном управляющем цикле. Вспомогательные индексы SigLIP/NudeNet и предварительное хеширование остаются отдельными фоновыми сервисами и не управляют переходами этапов 1–9.",
+  "release_notes": "ETC and 18+",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
