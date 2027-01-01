@@ -7498,9 +7498,21 @@ def adult_media_unlock(file_id:int,payload:dict,request:Request,actor:User=Depen
     sid=_current_session(request)
     if not sid:
         raise HTTPException(401,'Не удалось определить текущую сессию.')
-    stored=getattr(settings,"adult_pin_hash","") or settings.adult_vault_password_hash
-    supplied=str(payload.get("pin") or payload.get("password") or "")
-    _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',stored,supplied,'Неверный PIN или пароль владельца.')
+    pin_hash=str(getattr(settings,"adult_pin_hash","") or "")
+    vault_hash=str(getattr(settings,"adult_vault_password_hash","") or "")
+    if pin_hash:
+        supplied=str(payload.get("pin") or payload.get("password") or "")
+        _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',pin_hash,supplied,'Неверный PIN-код 18+.')
+    elif settings.adult_password_required:
+        supplied=str(payload.get("password") or "")
+        _verify_unlock_password(db,f'adult-media:{actor.id}:{file_id}',vault_hash,supplied,'Неверный пароль хранилища 18+.')
+    else:
+        if actor.role!="owner":
+            raise HTTPException(403,"Без PIN-кода открыть это медиа может только владелец.")
+        try:
+            password_hasher.verify(actor.password_hash,str(payload.get("owner_password") or payload.get("password") or ""))
+        except Exception:
+            raise HTTPException(401,"Подтверди действие паролем аккаунта владельца.")
     from datetime import timedelta
     expires=datetime.utcnow()+timedelta(days=30)
     item=db.scalar(select(AdultMediaUnlock).where(AdultMediaUnlock.media_id==file_id,AdultMediaUnlock.session_id==sid))
