@@ -265,6 +265,69 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
             engine.dispose()
 
 
+    def test_face_and_album_stages_wait_for_their_predecessors(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+            future=True,
+        )
+        Base.metadata.create_all(engine)
+        try:
+            with Session(engine, expire_on_commit=False) as db:
+                catalog = Catalog(path="C:/WAITING", name="WAITING", enabled=True)
+                db.add(catalog)
+                db.flush()
+                for index in range(2):
+                    media = MediaFile(
+                        path=f"C:/WAITING/{index}.jpg",
+                        name=f"{index}.jpg",
+                        extension=".jpg",
+                        media_type="image",
+                        size=1024 * 1024,
+                        duration=0,
+                        status="queued",
+                        stage="queued",
+                        is_missing=False,
+                        is_hidden=False,
+                    )
+                    db.add(media)
+                    db.flush()
+                    db.add(Job(file_id=media.id, status="queued", stage="queued", error=""))
+                db.commit()
+
+                with (
+                    patch.object(routes.settings, "enable_face_detection", True),
+                    patch.object(routes.settings, "auto_create_groups", True),
+                    patch.object(routes, "analytics_summary", return_value={"enabled": False, "buckets": []}),
+                    patch.object(routes, "estimate_operation_seconds", return_value={"average_seconds": 10.0, "sample_count": 1}),
+                    patch.object(routes, "estimate_image_ocr_stage_seconds", return_value={"average_seconds": 10.0, "sample_count": 1}),
+                    patch.object(
+                        routes.face_worker,
+                        "status",
+                        return_value={"current": {}, "models": {}, "last_error": "", "running": False},
+                    ),
+                    patch.object(routes.processor, "current", {}),
+                ):
+                    result = routes.processing_stage_summary(
+                        catalog_id=catalog.id,
+                        actor=SimpleNamespace(role="owner"),
+                        db=db,
+                    )
+
+            stage8 = next(item for item in result["stages"] if item["index"] == 8)
+            stage9 = next(item for item in result["stages"] if item["index"] == 9)
+            self.assertEqual(stage8["state"], "waiting_previous_stage")
+            self.assertEqual(stage8["progress"], 0)
+            self.assertEqual(stage8["waiting_previous_stage_count"], 2)
+            self.assertEqual(stage8["remaining"], 2)
+            self.assertEqual(stage9["state"], "waiting_previous_stage")
+            self.assertEqual(stage9["progress"], 0)
+            self.assertEqual(stage9["waiting_for_stage"], 8)
+        finally:
+            Base.metadata.drop_all(engine)
+            engine.dispose()
+
     def test_catalog_eta_sums_sequential_stages_one_to_seven_face_worker_and_album_builder(self):
         engine = create_engine(
             "sqlite://",
