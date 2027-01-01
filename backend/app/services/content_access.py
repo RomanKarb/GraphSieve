@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Server-side access checks for sensitive adult media and collections."""
 from datetime import datetime
+import re
 from sqlalchemy import select
 from app.core.config import settings
 
 ADULT_MARKERS = ('18+', '18 plus', 'nsfw', 'adult', 'xxx', 'эротик', 'порно', 'для взрослых')
 
 def _has_adult_marker(*values) -> bool:
+    """Match explicit marker words/phrases, never arbitrary substrings (e.g. 'xxx' inside a filename)."""
     text = ' '.join(str(value or '') for value in values).casefold()
-    return any(marker in text for marker in ADULT_MARKERS)
+    return any(re.search(rf'(?<![\\w]){re.escape(marker)}(?![\\w])', text) for marker in ADULT_MARKERS)
 from app.db.models import Group, GroupFile, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock
 from app.security.auth import decode_access_token, token_from_request
 
@@ -68,8 +70,20 @@ def media_adult_state(db, media, user, session_id: str | None, *, surface: str =
         group.name, group.description, group.rules, group.auto_created_from
     )]
     path_hint = _has_adult_marker(getattr(media, 'path', '')) and getattr(media, 'adult_source', '') != 'reviewed'
-    is_adult = bool(getattr(media, "is_adult", False) or adult_groups or path_hint or
-                    getattr(media, "adult_classification", "") == "suspected")
+    # AI's low-confidence "suspected" label must not bypass the configured
+    # confidence threshold. Older pipeline code set is_adult=True for every
+    # positive model boolean, even when confidence was below that threshold;
+    # that made ordinary files turn into locked placeholders after a session lock.
+    source = str(getattr(media, "adult_source", "") or "")
+    confidence = float(getattr(media, "adult_confidence", 0.0) or 0.0)
+    threshold = max(0.0, min(1.0, float(getattr(settings, "adult_classification_threshold", 0.86) or 0.86)))
+    low_confidence_ai_suspect = source == "ai_suspected" and confidence < threshold
+    # Folder/group flags are derived from live path/group metadata. Do not keep
+    # stale flags created by the old substring matcher after that source no longer
+    # contains an explicit marker or the media has left its protected group.
+    derived_flag_is_stale = (source == "folder" and not path_hint) or (source == "group" and not adult_groups)
+    stored_adult_flag = bool(getattr(media, "is_adult", False)) and not low_confidence_ai_suspect and not derived_flag_is_stale
+    is_adult = bool(stored_adult_flag or adult_groups or path_hint)
     # Used only while serializing this already-authorized response; no DB state is
     # mutated. This also protects media indexed by an older RoSH release.
     setattr(media, '_adult_guard', is_adult)
