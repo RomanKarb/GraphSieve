@@ -6424,6 +6424,7 @@ async def restart_catalog_from_stage(
                 expected_job_id=active_job_id,
             )
         except RuntimeError as exc:
+            face_worker.resume()
             processor.resume()
             raise HTTPException(409, str(exc)) from exc
         deadline = time.monotonic() + 90.0
@@ -6434,6 +6435,7 @@ async def restart_catalog_from_stage(
                 break
             await asyncio.sleep(0.1)
         else:
+            face_worker.resume()
             processor.resume()
             raise HTTPException(
                 504,
@@ -6448,6 +6450,7 @@ async def restart_catalog_from_stage(
                 break
             await asyncio.sleep(0.1)
         else:
+            face_worker.resume()
             processor.resume()
             raise HTTPException(504, "Не удалось безопасно приостановить очередь перед перезапуском этапа.")
 
