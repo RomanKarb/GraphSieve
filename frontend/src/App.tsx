@@ -862,15 +862,15 @@ function UpdateFlowScreen({flow,onReturn,onProgress}:any){
         backdropFilter:'blur(18px)',
       }}
     >
-      <div style={{display:'flex',alignItems:'center',justifyContent:'center',gap:10,minWidth:0}}>
-        <span style={{display:'grid',placeItems:'center',width:34,height:34,borderRadius:11,flex:'0 0 auto',background:'rgba(148,163,184,.14)'}}>
+      <div style={{position:'relative',display:'flex',alignItems:'center',justifyContent:'center',minWidth:0,minHeight:36,padding:'0 42px'}}>
+        <span style={{position:'absolute',left:0,top:0,display:'grid',placeItems:'center',width:34,height:34,borderRadius:11,flex:'0 0 auto',background:'rgba(148,163,184,.14)'}}>
           {complete?<CheckCircle2 size={19}/>:failed?<AlertCircle size={19}/>:<RefreshCw size={18} className="update-fullscreen-spinner"/>}
         </span>
-        <div style={{minWidth:0,flex:'0 1 auto',textAlign:'center'}}>
+        <div style={{width:'100%',minWidth:0,textAlign:'center'}}>
           <b style={{display:'block',fontSize:14}}>{complete?(flow.status==='recovered'?'Восстановление завершено':'Обновление успешно установлено'):failed?'Проблема при обновлении':'Установка обновления'}</b>
           <small style={{opacity:.72}}>{flow.version?'GraphSieve '+flow.version:'GraphSieve'}</small>
         </div>
-        {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление">×</button>}
+        {(failed||complete)&&<button type="button" className="icon-btn" onClick={onReturn} aria-label="Закрыть уведомление" style={{position:'absolute',right:0,top:0}}>×</button>}
       </div>
       {flow.status==='installing'&&<>
         <div style={{display:'flex',justifyContent:'center',gap:18,alignItems:'center',marginTop:14}}>
