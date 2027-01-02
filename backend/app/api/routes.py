@@ -5186,6 +5186,12 @@ def _processing_stage_summary_impl(
     face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
     face_allowed_types = face_stage_media_types(face_video_enabled)
     eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
+    face_video_skipped = 0 if face_disabled or face_video_enabled else sum(
+        1 for media_row, _job_row in rows
+        if media_row.media_type == "video" and not media_row.is_missing and not media_row.is_hidden
+    )
+    face_video_skipped_ready = 0
+    face_required_total = max(0, eligible_media_total - face_video_skipped)
     face_total = eligible_media_total
     face_done_file_ids = set()
     face_error_file_ids = set()
@@ -5490,13 +5496,14 @@ def _processing_stage_summary_impl(
             face_done = face_errors = face_processing = 0
             face_skipped = eligible_media_total
         else:
-            face_skipped = 0
+            face_skipped = face_video_skipped
         face_processed = face_done + face_skipped
-        face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
-        face_remaining = face_pending + face_errors
-        # Only files whose stage 7 is complete are actually queued for Face
-        # Worker. The rest remain in the stage-7 prerequisite backlog.
-        face_queued = max(0, face_total - face_done - face_processing - face_errors)
+        face_pending = max(0, face_required_total - face_done - face_processing - face_errors)
+        face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
+        # Only supported image/video work enters the YuNet/AdaFace queue.
+        face_queued = 0 if face_disabled else max(
+            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+        )
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
@@ -5953,7 +5960,7 @@ def _processing_stage_summary_impl(
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
     stage8_waiting = bool(
-        not face_disabled and eligible_media_total > 0 and face_total == 0
+        not face_disabled and face_required_total > 0 and face_total == 0
         and not face_processing and not face_done and not face_errors
     )
     if stage8_waiting:
@@ -14042,6 +14049,12 @@ def _processing_stage_summary_impl(
     face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
     face_allowed_types = face_stage_media_types(face_video_enabled)
     eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
+    face_video_skipped = 0 if face_disabled or face_video_enabled else sum(
+        1 for media_row, _job_row in rows
+        if media_row.media_type == "video" and not media_row.is_missing and not media_row.is_hidden
+    )
+    face_video_skipped_ready = 0
+    face_required_total = max(0, eligible_media_total - face_video_skipped)
     face_total = eligible_media_total
     face_done_file_ids = set()
     face_error_file_ids = set()
@@ -14346,13 +14359,14 @@ def _processing_stage_summary_impl(
             face_done = face_errors = face_processing = 0
             face_skipped = eligible_media_total
         else:
-            face_skipped = 0
+            face_skipped = face_video_skipped
         face_processed = face_done + face_skipped
-        face_pending = max(0, eligible_media_total - face_done - face_processing - face_errors - face_skipped)
-        face_remaining = face_pending + face_errors
-        # Only files whose stage 7 is complete are actually queued for Face
-        # Worker. The rest remain in the stage-7 prerequisite backlog.
-        face_queued = max(0, face_total - face_done - face_processing - face_errors)
+        face_pending = max(0, face_required_total - face_done - face_processing - face_errors)
+        face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
+        # Only supported image/video work enters the YuNet/AdaFace queue.
+        face_queued = 0 if face_disabled else max(
+            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+        )
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
@@ -14809,7 +14823,7 @@ def _processing_stage_summary_impl(
             eta_source_label = "Фактические длительности этапов; для остальных — математическая оценка"
 
     stage8_waiting = bool(
-        not face_disabled and eligible_media_total > 0 and face_total == 0
+        not face_disabled and face_required_total > 0 and face_total == 0
         and not face_processing and not face_done and not face_errors
     )
     if stage8_waiting:
