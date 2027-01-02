@@ -8907,6 +8907,9 @@ async def faces_models_download(actor:User=Depends(require_admin)):
 
 @router.get('/faces')
 def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    from app.services.face_recognition_settings import get_face_recognition_settings
+    recognition = get_face_recognition_settings()
+    minimum_appearances = int(recognition["min_appearances"])
     profiles=db.scalars(select(FaceProfile).order_by(FaceProfile.id)).all()
     grouped={}
     session_id=_current_session(request)
@@ -8974,7 +8977,10 @@ def faces(request:Request,actor:User=Depends(require_user),db:Session=Depends(ge
                 if counts["avatar"] else counts["avatar_url"]
             ),
         }
-        (singles if card["is_single"] else people).append(card)
+        if card["is_single"]:
+            singles.append(card)
+        elif card["media_count"] >= minimum_appearances:
+            people.append(card)
 
     sort_key=lambda item:(item["name"].casefold(),item["id"])
     people.sort(key=sort_key)
@@ -9290,6 +9296,52 @@ def retry_face_errors(actor:User=Depends(require_admin),db:Session=Depends(get_d
 @router.get('/faces/worker/status')
 def face_worker_status(actor:User=Depends(require_user)):
     return face_worker.status()
+
+@router.get('/faces/settings')
+def get_face_recognition_settings_api(actor:User=Depends(require_user)):
+    from app.services.face_recognition_settings import get_face_recognition_settings
+    return get_face_recognition_settings(refresh=True)
+
+
+@router.put('/faces/settings')
+def update_face_recognition_settings_api(payload:dict, actor:User=Depends(require_admin)):
+    from app.services.face_recognition_settings import save_face_recognition_settings
+    from app.services.policy import save_config
+    try:
+        updated = save_face_recognition_settings(payload)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    # Keep the existing stage-8 master switch compatible with older clients.
+    settings.enable_face_detection = bool(updated["enabled"])
+    save_config(overrides={"enable_face_detection": bool(updated["enabled"])})
+    _publish_settings_updated(updated.keys(), source="face_recognition")
+    return updated
+
+
+@router.post('/faces/settings/reset')
+def reset_face_recognition_settings_api(actor:User=Depends(require_admin)):
+    from app.services.face_recognition_settings import reset_face_recognition_settings
+    from app.services.policy import save_config
+    updated = reset_face_recognition_settings()
+    settings.enable_face_detection = bool(updated["enabled"])
+    save_config(overrides={"enable_face_detection": bool(updated["enabled"])})
+    _publish_settings_updated(updated.keys(), source="face_recognition_reset")
+    return updated
+
+
+@router.post('/faces/recluster')
+@_face_mutation_guard
+def start_face_recluster(background_tasks:BackgroundTasks, actor:User=Depends(require_admin)):
+    state = face_worker.status().get("recluster") or {}
+    if state.get("running"):
+        return {"started": False, "message": "Пересборка кластеров уже выполняется.", "status": state}
+    background_tasks.add_task(face_worker.recluster_existing)
+    return {
+        "started": True,
+        "message": "Пересборка кластеров запущена на сохранённых эмбеддингах — без повторной детекции и AdaFace.",
+    }
+
 
 @router.post('/chat')
 async def memory_chat(payload:dict,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):

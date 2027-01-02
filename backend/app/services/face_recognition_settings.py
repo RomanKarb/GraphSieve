@@ -102,8 +102,6 @@ def get_face_recognition_settings(*, refresh: bool = False) -> dict[str, Any]:
     with _LOCK:
         if _CACHE is None or refresh:
             _CACHE = _read_from_database()
-        # The legacy main switch may be changed by an older /model-config client.
-        _CACHE["enabled"] = bool(settings.enable_face_detection)
         return dict(_CACHE)
 
 
