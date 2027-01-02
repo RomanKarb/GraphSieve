@@ -766,22 +766,6 @@ class Processor(ProcessingPipelineMixin):
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
                 # YuNet/SFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
-                # Stage 8 must sit between Ollama stages 4 and 9 without a model lease.
-                # Otherwise the stage-9 lease would keep stage-4's VLM resident in VRAM
-                # throughout face detection and AdaFace vectorization.
-                stage8_without_ollama = stage_barrier is None and settings.enable_face_detection
-                model_lease_stage = 8 if stage8_without_ollama else stage_target
-                next_model_stage_key = (active_catalog_id, model_lease_stage)
-                if (
-                    self._active_model_stage_key is not None
-                    and self._active_model_stage_key != next_model_stage_key
-                ):
-                    await self._release_active_model_stage(reason="catalog_stage_transition")
-                self._active_model_stage_key = next_model_stage_key
-                if self.ai is not None and not stage8_without_ollama:
-                    begin_stage = getattr(self.ai, "begin_stage", None)
-                    if callable(begin_stage):
-                        begin_stage(f"processor:{active_catalog_id}:{stage_target}")
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -800,6 +784,27 @@ class Processor(ProcessingPipelineMixin):
                     if active_catalog_id is None else
                     archive_grouping_scope_key(active_catalog_id)
                 )
+
+                # Keep the transition explicit: Stage 8 owns no Ollama lease.
+                # Release Stage 4 before face work, then acquire Stage 9's lease
+                # only after the face queue has drained (immediately before grouping).
+                stage8_without_ollama = (
+                    stage_barrier is None
+                    and settings.enable_face_detection
+                    and self._last_archive_grouping_gate != gate_key
+                )
+                model_lease_stage = 8 if stage8_without_ollama else stage_target
+                next_model_stage_key = (active_catalog_id, model_lease_stage)
+                if (
+                    self._active_model_stage_key is not None
+                    and self._active_model_stage_key != next_model_stage_key
+                ):
+                    await self._release_active_model_stage(reason="catalog_stage_transition")
+                self._active_model_stage_key = next_model_stage_key
+                if self.ai is not None and not stage8_without_ollama:
+                    begin_stage = getattr(self.ai, "begin_stage", None)
+                    if callable(begin_stage):
+                        begin_stage(f"processor:{active_catalog_id}:{stage_target}")
 
                 # Stage 8 starts only after the stage-1..7 catalog barrier has
                 # fully drained. Queue only files with a persisted successful graph record.
@@ -896,6 +901,16 @@ class Processor(ProcessingPipelineMixin):
                         }
                         await asyncio.sleep(1.0)
                         continue
+
+                if stage8_without_ollama and stage_barrier is None:
+                    stage9_key = (active_catalog_id, 9)
+                    if self._active_model_stage_key != stage9_key:
+                        await self._release_active_model_stage(reason="stage8_to_stage9")
+                        self._active_model_stage_key = stage9_key
+                        if self.ai is not None:
+                            begin_stage = getattr(self.ai, "begin_stage", None)
+                            if callable(begin_stage):
+                                begin_stage(f"processor:{active_catalog_id}:9")
 
                 # Stage 9 is a catalog-wide barrier: stages 1-7, Qdrant, Kùzu,
                 # and the independent stage-8 face worker must all be drained first.
