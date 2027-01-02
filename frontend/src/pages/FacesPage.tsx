@@ -73,7 +73,6 @@ function timeLabel(value?: number | null) {
 const STAGE8_PHASES = [
   { key: 'vectorization', label: 'PyTorch-векторы' },
   { key: 'clustering', label: 'Глобальная кластеризация' },
-  { key: 'vlm_arbitration', label: 'VLM-арбитраж' },
   { key: 'profile_assembly', label: 'Профили людей' },
 ];
 
