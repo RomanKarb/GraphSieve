@@ -5484,7 +5484,12 @@ def _processing_stage_summary_impl(
             if job_row is None or media_row.media_type not in {'image', 'video'}:
                 continue
             record = record_map.get((int(job_row.id), 8))
-            if record and record.status in {'completed', 'skipped'}:
+            if record and record.status == 'completed':
+                face_done_file_ids.add(int(media_row.id))
+            elif (
+                record and record.status == 'skipped'
+                and not (media_row.media_type == "video" and not face_video_enabled and not face_disabled)
+            ):
                 face_done_file_ids.add(int(media_row.id))
             elif record and record.status == 'failed':
                 face_error_file_ids.add(int(media_row.id))
@@ -5499,6 +5504,21 @@ def _processing_stage_summary_impl(
         face_done = len(face_done_file_ids)
         face_errors = len(face_error_file_ids)
         face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        if not face_disabled and not face_video_enabled:
+            face_video_skipped = sum(
+                1 for media_row, job_row in rows
+                if media_row.media_type == "video"
+                and not media_row.is_missing and not media_row.is_hidden
+                and job_row is not None and job_row.status == "completed"
+                and (
+                    (record_map.get((int(job_row.id), 7)) is not None
+                     and record_map[(int(job_row.id), 7)].status in {"completed", "skipped"})
+                    or (
+                        record_map.get((int(job_row.id), 7)) is None
+                        and bool(media_row.analysis_fingerprint)
+                    )
+                )
+            )
         face_processing = len(face_processing_file_ids)
         if face_disabled:
             face_done = face_errors = face_processing = 0
@@ -5512,7 +5532,7 @@ def _processing_stage_summary_impl(
         face_queued = 0 if face_disabled else max(
             0, face_total - face_done - face_processing - face_errors
         )
-        stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
+        stage8_state = ('skipped' if face_disabled or face_required_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done >= face_required_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
     # outstanding work from every eligible image/video, including files that
@@ -14374,7 +14394,12 @@ def _processing_stage_summary_impl(
             if job_row is None or media_row.media_type not in {'image', 'video'}:
                 continue
             record = record_map.get((int(job_row.id), 8))
-            if record and record.status in {'completed', 'skipped'}:
+            if record and record.status == 'completed':
+                face_done_file_ids.add(int(media_row.id))
+            elif (
+                record and record.status == 'skipped'
+                and not (media_row.media_type == "video" and not face_video_enabled and not face_disabled)
+            ):
                 face_done_file_ids.add(int(media_row.id))
             elif record and record.status == 'failed':
                 face_error_file_ids.add(int(media_row.id))
@@ -14389,6 +14414,21 @@ def _processing_stage_summary_impl(
         face_done = len(face_done_file_ids)
         face_errors = len(face_error_file_ids)
         face_processing_file_ids.difference_update(face_done_file_ids | face_error_file_ids)
+        if not face_disabled and not face_video_enabled:
+            face_video_skipped = sum(
+                1 for media_row, job_row in rows
+                if media_row.media_type == "video"
+                and not media_row.is_missing and not media_row.is_hidden
+                and job_row is not None and job_row.status == "completed"
+                and (
+                    (record_map.get((int(job_row.id), 7)) is not None
+                     and record_map[(int(job_row.id), 7)].status in {"completed", "skipped"})
+                    or (
+                        record_map.get((int(job_row.id), 7)) is None
+                        and bool(media_row.analysis_fingerprint)
+                    )
+                )
+            )
         face_processing = len(face_processing_file_ids)
         if face_disabled:
             face_done = face_errors = face_processing = 0
@@ -14402,7 +14442,7 @@ def _processing_stage_summary_impl(
         face_queued = 0 if face_disabled else max(
             0, face_total - face_done - face_processing - face_errors
         )
-        stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
+        stage8_state = ('skipped' if face_disabled or face_required_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done >= face_required_total else 'pending')
         face_error_samples = []
     # Face Worker runs independently from the main processor. Estimate its
     # outstanding work from every eligible image/video, including files that
