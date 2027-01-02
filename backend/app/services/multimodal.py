@@ -111,17 +111,62 @@ def should_review_nsfw_score(
     return bool(enabled and (full_check or clamp_score(nudenet_score) >= 20.0))
 
 
-def load_adult_ai_vote(source_metadata: Any) -> dict | None:
-    """Read the independent Stage-4 adult vote persisted inside source metadata."""
+def load_adult_ai_vote(source_metadata: Any, raw_response: Any = "") -> dict | None:
+    """Read Stage-4 evidence from metadata, then recover legacy raw Ollama JSON if needed."""
+    vote = None
     try:
         metadata = json.loads(source_metadata or "{}") if isinstance(source_metadata, str) else source_metadata
     except (TypeError, ValueError):
+        metadata = {}
+    if isinstance(metadata, dict):
+        candidate = metadata.get("adult_ai_vote")
+        if isinstance(candidate, dict) and "adult_content" in candidate:
+            vote = candidate
+
+    if vote is None:
+        raw = str(raw_response or "")[:24000].strip()
+        if raw:
+            candidates = [raw]
+            first, last = raw.find("{"), raw.rfind("}")
+            if first >= 0 and last >= first:
+                candidates.append(raw[first:last + 1])
+            for candidate in candidates:
+                try:
+                    parsed = json.loads(candidate)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(parsed, dict) and "adult_content" in parsed:
+                    vote = {
+                        "adult_content": parsed.get("adult_content"),
+                        "confidence": parsed.get("adult_confidence", parsed.get("confidence", 0.0)),
+                        "reason": parsed.get("adult_reason", parsed.get("reason", "")),
+                    }
+                    break
+            if vote is None:
+                flag_match = re.search(
+                    r'["\']adult_content["\']\s*:\s*(true|false|1|0)',
+                    raw,
+                    flags=re.IGNORECASE,
+                )
+                if flag_match:
+                    confidence_match = re.search(
+                        r'["\'](?:adult_confidence|confidence)["\']\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+                        raw,
+                        flags=re.IGNORECASE,
+                    )
+                    reason_match = re.search(
+                        r'["\'](?:adult_reason|reason)["\']\s*:\s*["\']([^"\']{0,500})',
+                        raw,
+                        flags=re.IGNORECASE,
+                    )
+                    vote = {
+                        "adult_content": flag_match.group(1).casefold() in {"true", "1"},
+                        "confidence": confidence_match.group(1) if confidence_match else 0.0,
+                        "reason": reason_match.group(1) if reason_match else "",
+                    }
+    if vote is None:
         return None
-    if not isinstance(metadata, dict):
-        return None
-    vote = metadata.get("adult_ai_vote")
-    if not isinstance(vote, dict) or "adult_content" not in vote:
-        return None
+
     raw_flag = vote.get("adult_content")
     if isinstance(raw_flag, bool):
         flag = raw_flag

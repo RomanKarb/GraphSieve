@@ -223,7 +223,7 @@ class NudeDetectionWorker:
                         protected_source=media.adult_source in {'reviewed','manual','folder','group'}
                         if not protected_source:
                             media.is_nsfw=final_score>=threshold
-                            ai_vote=load_adult_ai_vote(media.source_metadata)
+                            ai_vote=load_adult_ai_vote(media.source_metadata, media.ai_raw_response)
                             if ai_vote is None and media.adult_source=='ai' and media.is_adult:
                                 ai_vote={
                                     'adult_content': True,

@@ -78,7 +78,7 @@ Ollama manages its own GPU offload and model retention. The catalog barrier ensu
 
 ### NSFW / 18+ evidence fusion
 
-NudeNet and Stage-4 Ollama Vision are independent voters. Stage 4 persists its raw `adult_content` flag, confidence and reason in `source_metadata.adult_ai_vote`; a low-confidence positive by itself remains below the 18+ threshold, so ordinary photos are not promoted on one weak model guess. A high-confidence Stage-4 positive can classify a file on its own. A meaningful NudeNet result can classify it on its own, and a medium NudeNet result (score ≥20) corroborated by a positive Stage-4 vote with confidence ≥0.60 is retained as `suspected`.
+NudeNet and Stage-4 Ollama Vision are independent voters. Stage 4 persists its raw `adult_content` flag, confidence and reason in `source_metadata.adult_ai_vote`; a low-confidence positive by itself remains below the 18+ threshold, so ordinary photos are not promoted on one weak model guess. A high-confidence Stage-4 positive can classify a file on its own. A meaningful NudeNet result can classify it on its own, and a medium NudeNet result (score ≥20) corroborated by a positive Stage-4 vote with confidence ≥0.60 is retained as `suspected`. During migration, older Stage-4 votes are recovered from the saved raw Ollama response when the structured evidence field is absent.
 
 The final writer combines these signals instead of allowing the last worker to overwrite the previous worker's decision. Stage 4 cannot clear a positive NudeNet result, and the NudeNet worker cannot clear a high-confidence Stage-4 positive. Manual review and folder/group protection take priority over automatic classification.
 

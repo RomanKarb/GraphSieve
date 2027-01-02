@@ -38,6 +38,17 @@ class MultimodalScoringTests(unittest.TestCase):
     def test_borderline_scores_are_weighted(self):
         self.assertEqual(combine_nsfw_scores(40, 80, 0.7, "unknown"), 62.0)
 
+    def test_legacy_stage4_raw_response_restores_adult_vote(self):
+        vote = load_adult_ai_vote(
+            "{}",
+            '{"description":"explicit scene","adult_content":true,'
+            '"adult_confidence":0.74,"adult_reason":"Vision detected explicit content"}',
+        )
+        self.assertIsNotNone(vote)
+        self.assertTrue(vote["adult_content"])
+        self.assertAlmostEqual(vote["confidence"], 0.74)
+        self.assertEqual(vote["reason"], "Vision detected explicit content")
+
     def test_hash_and_nudenet_workers_share_one_revision_fingerprint(self):
         args = {
             "nudenet_threshold": 0.78,

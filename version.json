@@ -1,9 +1,9 @@
 {
-  "version": "0.17.97",
+  "version": "0.17.98",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T06:36:15.129Z",
-  "release_notes": "Fix hybrid 18+ evidence fusion, high-score Ollama review, and synchronize NudeNet queue fingerprints",
+  "published_at": "2027-01-02T06:37:13.500Z",
+  "release_notes": "Recover legacy Stage-4 adult votes from saved Ollama responses and keep NudeNet queue fingerprints in sync",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
