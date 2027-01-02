@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select, func, or_, and_, case, cast, Integer, text as sql_text
 from sqlalchemy.exc import IntegrityError
 from app.db.database import get_db, SessionLocal
-from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, HiddenAlbumPermission, HiddenAlbumUnlock, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
+from app.db.models import Catalog, MediaFile, Group, GroupFile, Job, HashJob, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, MediaObjectBox, TranscriptSegment, IgnoredFace, FaceScanJob, ProcessingStageRecord, VisualEmbeddingJob, NudeDetectionJob, User, GroupPermission, GroupUnlock, AdultUnlock, AdultMediaUnlock, AdultSettingsUnlock, UnlockAttempt, HiddenAlbumPermission, HiddenAlbumUnlock, ArchiveGroupingState, AnalyticsSettings, ProcessingAnalyticsBucket
 from app.workers.processor import processor, IMAGE, VIDEO, AUDIO
 from app.services.archive_grouping import archive_grouping_scope_key, archive_grouping_catalog_scopes
 from app.services.search_utils import fts_has_results as _fts_has_results
@@ -12320,6 +12320,34 @@ def media_ocr_blocks(file_id:int,request:Request,actor:User=Depends(require_user
     return {'media_id':file_id,'width':media.width,'height':media.height,'blocks':[
         {'id':b.id,'text':b.text,'x':b.x,'y':b.y,'width':b.width,'height':b.height,'confidence':b.confidence}
         for b in blocks
+    ]}
+
+
+
+@router.get('/media/{file_id}/object-boxes')
+def media_object_boxes(file_id:int,request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
+    """Return saved Vision object rectangles in normalized image coordinates."""
+    media=db.get(MediaFile,file_id)
+    if not media or media.is_missing:
+        raise HTTPException(404,'Файл не найден')
+    if media.is_hidden:
+        _require_hidden_album_access(db,actor,request)
+    state=media_adult_state(db,media,actor,_current_session(request),surface="hidden" if media.is_hidden else "normal")
+    if state!='safe':
+        raise HTTPException(404,'Рамки объектов недоступны или заблокированы.')
+    if media.media_type!='image':
+        raise HTTPException(415,'Рамки объектов доступны только для изображений.')
+    rows=db.scalars(
+        select(MediaObjectBox).where(MediaObjectBox.media_id==file_id)
+        .order_by(MediaObjectBox.id).limit(1000)
+    ).all()
+    return {'media_id':file_id,'width':media.width,'height':media.height,'objects':[
+        {
+            'id':row.id,'label':row.label,'description':row.description,
+            'x':row.x,'y':row.y,'width':row.width,'height':row.height,
+            'confidence':row.confidence,
+        }
+        for row in rows
     ]}
 
 
