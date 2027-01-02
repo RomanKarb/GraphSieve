@@ -776,6 +776,29 @@ class Processor(ProcessingPipelineMixin):
                 catalog_stage_started_at = self._activate_catalog_stage_clock(
                     active_catalog_id, stage_target
                 )
+                retry_wait_ids = stage_barrier.get("retry_wait_ids", []) if stage_barrier else []
+                retry_after_epoch = stage_barrier.get("retry_after") if stage_barrier else None
+                if retry_wait_ids and not stage_barrier.get("queued_ids") and not stage_barrier.get("processing_ids"):
+                    retry_delay = max(0.25, min(2.5, float(retry_after_epoch or time.time()) - time.time()))
+                    previous_retry_clock = (
+                        (self.current or {}).get("stage_started_at")
+                        if (self.current or {}).get("stage") == "stage_retry_wait"
+                        and int((self.current or {}).get("stage_index") or 0) == stage_target
+                        else None
+                    )
+                    self.current = {
+                        "stage": "stage_retry_wait",
+                        "stage_index": stage_target,
+                        "stage_total": 9,
+                        "stage_label": f"Этап {stage_target}/9 · ожидание отложенного повтора",
+                        "catalog_id": active_catalog_id,
+                        "retry_wait_count": len(retry_wait_ids),
+                        "retry_after": retry_after_epoch,
+                        "stage_started_at": float(previous_retry_clock or time.time()),
+                        "catalog_stage_started_at": catalog_stage_started_at,
+                    }
+                    await asyncio.sleep(retry_delay)
+                    continue
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -827,6 +850,13 @@ class Processor(ProcessingPipelineMixin):
                             continue
                         with SessionLocal() as face_db:
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
+                        stage8_started_epoch = (
+                            float(self.current.get("stage_started_at"))
+                            if isinstance(self.current, dict)
+                            and self.current.get("stage_index") == 8
+                            and self.current.get("stage_started_at")
+                            else time.time()
+                        )
                         self.current = {
                             "stage": "stage_8_run",
                             "stage_index": 8,
@@ -834,13 +864,7 @@ class Processor(ProcessingPipelineMixin):
                             "progress": 0,
                             "stage_label": "Этап 8/9 · YuNet + AdaFace + HDBSCAN",
                             "catalog_id": grouping_scope,
-                            "stage_started_at": (
-                                float(self.current.get("stage_started_at"))
-                                if isinstance(self.current, dict)
-                                and self.current.get("stage_index") == 8
-                                and self.current.get("stage_started_at")
-                                else time.time()
-                            ),
+                            "stage_started_at": stage8_started_epoch,
                         }
                         # Stage 8 is no longer a second background worker. Run
                         # its durable YuNet scan, AdaFace vectorization and local
@@ -871,7 +895,7 @@ class Processor(ProcessingPipelineMixin):
                             stage8_started_epoch = (
                                 float(self.current.get("stage_started_at"))
                                 if isinstance(self.current, dict)
-                                and self.current.get("stage") == "stage_8_wait"
+                                and self.current.get("stage_index") == 8
                                 and self.current.get("stage_started_at")
                                 else time.time()
                             )
