@@ -282,7 +282,7 @@ class Processor(ProcessingPipelineMixin):
                         ProcessingStageRecord.job_id == latest_job_id,
                         ProcessingStageRecord.stage_index == 8,
                     ))
-                    if record is not None and record.status in {"completed", "failed"}:
+                    if record is not None and record.status in {"completed", "failed", "skipped"}:
                         continue
                     if record is None:
                         record = ProcessingStageRecord(
