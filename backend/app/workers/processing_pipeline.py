@@ -732,7 +732,11 @@ class ProcessingPipelineMixin:
         ]
         processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
         retry_after_epoch = min(
-            (job.retry_after.timestamp() for job in retry_waiting),
+            (
+                (job.retry_after.replace(tzinfo=timezone.utc)
+                 if job.retry_after.tzinfo is None else job.retry_after).timestamp()
+                for job in retry_waiting
+            ),
             default=None,
         )
         return {
