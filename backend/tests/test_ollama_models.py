@@ -18,6 +18,7 @@ from app.services.ai import (
     ensure_bool,
     ensure_float,
     normalize_llm_payload,
+    normalize_vision_object_boxes,
     _ollama_inference_slot,
     _OLLAMA_INFERENCE_LOCK,
 )
@@ -347,6 +348,52 @@ class LLMResponseSanitizerTests(unittest.TestCase):
         self.assertEqual(result["visible_text"], "РЖД")
         self.assertFalse(result["adult_content"])
         self.assertAlmostEqual(result["adult_confidence"], 0.12)
+
+    def test_bbox_2d_rows_are_normalized_and_keep_object_description(self):
+        boxes = normalize_vision_object_boxes([
+            {
+                "label": "Красный автомобиль",
+                "description": "Легковой автомобиль, припаркованный у здания.",
+                "bbox_2d": [100, 200, 700, 850],
+                "confidence": 0.92,
+            },
+            {"name": "Человек", "bbox_2d": [0.2, 0.1, 0.35, 0.8]},
+            {"name": "Повреждённая рамка", "bbox_2d": [900, 800, 200, 100]},
+            {"name": "Нет координат"},
+            {"name": "Слишком большая рамка", "bbox_2d": [0, 0, 1400, 900]},
+        ])
+        self.assertEqual(len(boxes), 3)
+        self.assertEqual(boxes[0]["label"], "Красный автомобиль")
+        self.assertEqual(boxes[0]["description"], "Легковой автомобиль, припаркованный у здания.")
+        self.assertAlmostEqual(boxes[0]["x"], 0.1)
+        self.assertAlmostEqual(boxes[0]["y"], 0.2)
+        self.assertAlmostEqual(boxes[0]["width"], 0.6)
+        self.assertAlmostEqual(boxes[0]["height"], 0.65)
+        self.assertAlmostEqual(boxes[0]["confidence"], 0.92)
+        self.assertEqual(boxes[1]["x"], 0.2)
+        self.assertEqual(boxes[1]["width"], 0.15)
+        self.assertAlmostEqual(boxes[2]["x"], 0.2)
+        self.assertAlmostEqual(boxes[2]["y"], 0.1)
+        self.assertAlmostEqual(boxes[2]["width"], 0.7)
+        self.assertAlmostEqual(boxes[2]["height"], 0.7)
+
+    def test_bbox_normalization_is_idempotent_for_pipeline_round_trip(self):
+        initial = normalize_vision_object_boxes([
+            {"name": "Велосипед", "description": "Городской велосипед", "bbox_2d": [120, 80, 650, 930]},
+        ])
+        self.assertEqual(initial, normalize_vision_object_boxes(initial))
+
+    def test_normalize_payload_preserves_object_boxes_from_structured_objects(self):
+        result = normalize_llm_payload({
+            "description": "На фото припаркован автомобиль.",
+            "objects": [
+                {"name": "Автомобиль", "description": "Красный легковой автомобиль.", "bbox_2d": [100, 100, 800, 900]},
+            ],
+        })
+        self.assertEqual(result["objects"], ["Автомобиль"])
+        self.assertEqual(len(result["object_boxes"]), 1)
+        self.assertEqual(result["object_boxes"][0]["label"], "Автомобиль")
+        self.assertAlmostEqual(result["object_boxes"][0]["x"], 0.1)
 
     def test_json_parser_handles_think_markdown_and_surrounding_prose(self):
         raw = (
