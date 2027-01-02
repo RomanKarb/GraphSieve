@@ -312,7 +312,7 @@ class Processor(ProcessingPipelineMixin):
         return skipped
 
     @staticmethod
-    def _mark_face_stage_completed    def _completed_stage7_media_ids(self, catalog_id=None) -> list[int]:
+    def _mark_face_stage_completed(file_ids) -> int:
         """Get only visible images/videos with durable successful stage-7 records."""
         with SessionLocal() as db:
             latest_jobs = (
