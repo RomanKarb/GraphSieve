@@ -1,8 +1,8 @@
 {
-  "version": "0.17.82",
+  "version": "0.17.83",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T00:37:25Z",
+  "published_at": "2027-01-02T05:04:20Z",
   "release_notes": "Fix face validation and release background AI models after stage queues drain",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
