@@ -123,7 +123,8 @@ class ProcessingStageBarrierTests(unittest.TestCase):
     def test_last_stage_seven_file_enters_stage_eight_or_nine_without_false_completion(self):
         source = textwrap.dedent(inspect.getsource(Processor._loop_once))
         self.assertIn('"stage": "stage_phase_transition"', source)
-        self.assertIn('"stage_index": 8 if settings.enable_face_detection else 9', source)
+        self.assertIn('"stage_index": next_phase', source)
+        self.assertIn('next_phase = 8 if settings.enable_face_detection else 9', source)
         self.assertNotIn('"stage_label": "AI-конвейер каталога завершён"', source)
 
     @staticmethod

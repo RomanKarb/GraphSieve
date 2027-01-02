@@ -9,6 +9,7 @@ from app.services.face_stage import (
     face_stage_media_types,
     face_stage_skip_reason,
     face_stage_executor_required,
+    face_stage_finalize_ids,
     resolve_face_stage_status,
     should_requeue_face_scan,
 )
@@ -57,6 +58,12 @@ class FaceStageMediaScopeTests(unittest.TestCase):
         self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "completed": 8}))
         self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "errors": 2}))
         self.assertFalse(face_stage_executor_required(None))
+
+    def test_completed_stage_journal_does_not_get_finalized_repeatedly(self):
+        statuses = {1: "completed", 2: "processing", 3: "failed"}
+        self.assertEqual(face_stage_finalize_ids([1, 2, 3, 4], statuses), [2, 4])
+        self.assertEqual(face_stage_finalize_ids([1, 3], statuses), [])
+        self.assertEqual(face_stage_finalize_ids([2, 2, 4], statuses), [2, 4])
 
 
 
