@@ -1061,6 +1061,7 @@ function Catalogs({notify,refresh}:any){
   const [watch,setWatch]=useState(true);
   const [removeTarget,setRemoveTarget]=useState<any>(null);
   const [removeBusy,setRemoveBusy]=useState(false);
+  const [removeProgress,setRemoveProgress]=useState<any>(null);
   const load=()=>api.catalogs().then(setItems).catch((e:any)=>notify(e.message));
   useEffect(()=>{
     load();
@@ -1096,18 +1097,52 @@ function Catalogs({notify,refresh}:any){
     catch(e:any){notify(e.message)}
   };
   const remove=async(mode:'hide'|'delete')=>{
-    if(!removeTarget||removeBusy)return;
+    const target=removeTarget;
+    if(!target||removeBusy)return;
     setRemoveBusy(true);
+    setRemoveProgress({
+      active:true,completed:false,error:false,mode,percent:0,processed:0,total:0,
+      stage:'preparing',
+      message:mode==='delete'?'Подготавливаем удаление данных анализа…':'Останавливаем каталог…'
+    });
+    let pollInFlight=false;
+    const poll=async()=>{
+      if(pollInFlight)return;
+      pollInFlight=true;
+      try{
+        const state=await api.catalogRemovalProgress(target.id);
+        if(state&&state.mode===mode)setRemoveProgress(state);
+      }catch{
+        // A transient status read must not stop the destructive request.
+      }finally{pollInFlight=false}
+    };
+    let pollTimer:number|undefined;
     try{
-      const result=await api.removeCatalog(removeTarget.id,mode);
+      const operation=api.removeCatalog(target.id,mode);
+      pollTimer=window.setInterval(poll,300);
+      window.setTimeout(poll,100);
+      const result=await operation;
+      if(pollTimer!==undefined)window.clearInterval(pollTimer);
+      setRemoveProgress({
+        active:false,completed:true,error:false,mode,percent:100,
+        processed:0,total:0,stage:'completed',message:'Операция завершена.'
+      });
       setRemoveTarget(null);
       await load();
       refresh();
       notify(result.message||(mode==='hide'?'Каталог скрыт и выключен':'Данные анализа каталога удалены'));
     }catch(e:any){
+      if(pollTimer!==undefined)window.clearInterval(pollTimer);
+      setRemoveProgress({
+        active:false,completed:false,error:true,mode,
+        stage:'error',message:e.message||'Не удалось выполнить операцию с каталогом'
+      });
       notify(e.message||'Не удалось выполнить операцию с каталогом');
       await load();
-    }finally{setRemoveBusy(false)}
+    }finally{
+      if(pollTimer!==undefined)window.clearInterval(pollTimer);
+      setRemoveBusy(false);
+    }
   };
   const enable=async(id:number)=>{
     try{
@@ -1157,42 +1192,97 @@ function Catalogs({notify,refresh}:any){
           ?<button className="subtle-btn" disabled={c.scan_status==='scanning'||!c.exists} onClick={()=>scan(c.id)}>{c.scan_status==='scanning'?<><RefreshCw size={14}/> Сканирует…</>:<><Play size={14}/> Сканировать</>}</button>
           :<button className="subtle-btn" onClick={()=>enable(c.id)}><Play size={14}/> Включить</button>}
         <button className="subtle-btn" disabled={!c.enabled} onClick={async()=>{try{await api.updateCatalog(c.id,{watch:!c.watch});load();notify(c.watch?'Наблюдение выключено':'Наблюдение включено')}catch(e:any){notify(e.message)}}}>{c.watch?'Наблюдение: вкл.':'Наблюдение: выкл.'}</button>
-        <button className="icon-btn danger-hover" title="Настройки удаления каталога" onClick={()=>setRemoveTarget(c)}><X size={16}/></button>
+        <button className="icon-btn danger-hover" title="Настройки удаления каталога" onClick={()=>{setRemoveProgress(null);setRemoveTarget(c)}}><X size={16}/></button>
       </div>)}</div>}
     <div className="hint-box"><AlertCircle size={17}/><span>Можно указывать любые локальные диски, например E:\Фото. Сканирование идёт в фоне, поэтому большие папки не блокируют админку. Система не копирует и не перемещает оригиналы.</span></div>
 
     {removeTarget&&createPortal(
-      <div className="modal-backdrop" onClick={()=>!removeBusy&&setRemoveTarget(null)}>
-        <section className="detail-modal processing-error-modal" role="dialog" aria-modal="true" aria-labelledby="catalog-remove-title" onClick={(e:any)=>e.stopPropagation()} style={{width:'min(620px, calc(100vw - 32px))',padding:22}}>
-          <div className="panel-title" style={{marginBottom:14}}>
-            <div>
+      <div className="modal-backdrop catalog-remove-backdrop" onClick={()=>!removeBusy&&setRemoveTarget(null)}>
+        <section
+          className="catalog-remove-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="catalog-remove-title"
+          aria-describedby="catalog-remove-description"
+          onClick={(e:any)=>e.stopPropagation()}
+        >
+          <header className="catalog-remove-header">
+            <div className="catalog-remove-heading">
               <div className="eyebrow">CATALOG REMOVAL</div>
               <h2 id="catalog-remove-title">Что сделать с каталогом?</h2>
-              <p>{removeTarget.name} · {removeTarget.path}</p>
+              <p id="catalog-remove-description">Выбран источник: <b>{removeTarget.name}</b></p>
+              <small title={removeTarget.path}>{removeTarget.path}</small>
             </div>
             <button className="icon-btn" disabled={removeBusy} onClick={()=>setRemoveTarget(null)} aria-label="Закрыть"><X size={18}/></button>
-          </div>
-          <div className="hint-box" style={{marginBottom:14,alignItems:'flex-start'}}>
-            <AlertCircle size={18}/>
+          </header>
+          <div className="catalog-remove-notice">
+            <AlertCircle size={17}/>
             <span>В обоих вариантах оригинальные фото и видео на диске останутся нетронутыми. Изменения касаются только GraphSieve.</span>
           </div>
-          <div style={{display:'grid',gap:10}}>
-            <div style={{padding:14,border:'1px solid var(--line, rgba(148,163,184,.2))',borderRadius:12}}>
-              <b>Скрыть каталог и остановить анализ</b>
-              <p style={{margin:'6px 0 12px',color:'var(--muted, #94a3b8)'}}>Каталог останется в списке, но станет выключенным. Его медиа скроются из галереи, карт, хронологии и поиска. Очереди AI и хеширования для файлов только этого каталога остановятся. Анализы и хеши сохранятся; каталог можно будет включить позже. Файлы, которые одновременно входят в другой включённый каталог, останутся доступны через него.</p>
+          <div className="catalog-remove-options">
+            <article className="catalog-remove-option">
+              <div className="catalog-remove-option-icon"><EyeOff size={17}/></div>
+              <div className="catalog-remove-option-copy">
+                <h3>Скрыть каталог и остановить анализ</h3>
+                <p>
+                  Каталог останется в списке, но станет выключенным. Его медиа скроются из галереи, карт,
+                  хронологии и поиска. Очереди AI и хеширования для файлов только этого каталога остановятся.
+                  Анализы и хеши сохранятся; каталог можно будет включить позже. Файлы, которые одновременно
+                  входят в другой включённый каталог, останутся доступны через него.
+                </p>
+              </div>
               <button className="subtle-btn" disabled={removeBusy} onClick={()=>remove('hide')}><EyeOff size={15}/> Скрыть и остановить</button>
-            </div>
-            <div style={{padding:14,border:'1px solid rgba(220,80,80,.35)',borderRadius:12}}>
-              <b>Удалить все данные анализа</b>
-              <p style={{margin:'6px 0 12px',color:'var(--muted, #94a3b8)'}}>Удалятся описания AI, OCR, транскрипты, теги, хеши, ошибки и история задач, данные этапов, связи, векторы и миниатюры этого каталога. Записи, которые одновременно используются другим каталогом, сохранятся.</p>
-              <p style={{margin:'0 0 12px',fontWeight:600}}>Оригинальные фото и видео на диске не удаляются.</p>
-              <button className="primary-btn" style={{background:'#a33c36',borderColor:'#a33c36'}} disabled={removeBusy} onClick={()=>remove('delete')}><X size={15}/> Удалить все данные анализа</button>
-            </div>
+            </article>
+            <article className="catalog-remove-option catalog-remove-option-danger">
+              <div className="catalog-remove-option-icon"><Database size={17}/></div>
+              <div className="catalog-remove-option-copy">
+                <h3>Удалить все данные анализа</h3>
+                <p>
+                  Удалятся описания AI, OCR, транскрипты, теги, хеши, ошибки и история задач, данные этапов,
+                  связи, векторы и миниатюры этого каталога. Записи, которые одновременно используются
+                  другим каталогом, сохранятся.
+                </p>
+              </div>
+              <div className="catalog-remove-original-warning">Оригинальные фото и видео на диске не удаляются.</div>
+              <button className="primary-btn catalog-remove-delete-button" disabled={removeBusy} onClick={()=>remove('delete')}>
+                <X size={15}/> Удалить все данные анализа
+              </button>
+            </article>
           </div>
-          <div style={{display:'flex',justifyContent:'flex-end',marginTop:16}}>
-            <button className="subtle-btn" disabled={removeBusy} onClick={()=>setRemoveTarget(null)}>Отмена</button>
-          </div>
-          {removeBusy&&<p className="muted" style={{marginTop:12}}>Останавливаю текущие операции и обновляю индекс…</p>}
+          {removeBusy&&(
+            <section className="catalog-remove-progress" aria-live="polite">
+              <div className="catalog-remove-progress-heading">
+                <div>
+                  <b>{removeProgress?.mode==='hide'?'Отключение каталога':'Удаление данных анализа'}</b>
+                  <span>{removeProgress?.message||'Выполняем очистку…'}</span>
+                </div>
+                <strong>{Math.max(0,Math.min(100,Number(removeProgress?.percent||0)))}%</strong>
+              </div>
+              <div className="catalog-remove-progress-track" role="progressbar"
+                aria-label="Прогресс удаления данных каталога" aria-valuemin={0} aria-valuemax={100}
+                aria-valuenow={Math.max(0,Math.min(100,Number(removeProgress?.percent||0)))}>
+                <i style={{width:`${Math.max(0,Math.min(100,Number(removeProgress?.percent||0)))}%`}}/>
+              </div>
+              <div className="catalog-remove-progress-meta">
+                <small>{removeProgress?.stage||'Подготовка'}</small>
+                {Number(removeProgress?.total||0)>0&&(
+                  <small>{Number(removeProgress?.processed||0).toLocaleString('ru-RU')} / {Number(removeProgress?.total||0).toLocaleString('ru-RU')} файлов</small>
+                )}
+              </div>
+            </section>
+          )}
+          {removeProgress?.error&&!removeBusy&&(
+            <div className="catalog-remove-error" role="alert">
+              <AlertCircle size={17}/>
+              <span>{removeProgress.message||'Операция не завершилась. Каталог мог быть уже отключён; проверь его состояние и повтори удаление.'}</span>
+            </div>
+          )}
+          <footer className="catalog-remove-footer">
+            <span>{removeBusy?'Не закрывай окно, пока операция не завершится.':'Выбери действие. Оригинальные файлы останутся на диске.'}</span>
+            <button className="subtle-btn" disabled={removeBusy} onClick={()=>setRemoveTarget(null)}>
+              {removeProgress?.error?'Закрыть':'Отмена'}
+            </button>
+          </footer>
         </section>
       </div>,document.body
     )}
