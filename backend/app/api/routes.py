@@ -953,6 +953,8 @@ def get_system_logs(
         "event": ("[SYSTEM_EVENT]", "SYSTEM_EVENT", "SYSTEM EVENT:"),
         "debug": ("DEBUG",),
     }
+    from app.services.system_logs import split_system_log_line
+
     for name, path in selected.items():
         # Include rotated generations as well as the active file; older generations come first.
         generations = [path.with_name(path.name + f".{index}") for index in range(4, 0, -1)] + [path]
@@ -962,9 +964,10 @@ def get_system_logs(
             except FileNotFoundError:
                 continue
             except Exception as exc:
-                rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
+                rows.append({"source": name, "level": "error", "timestamp": None, "message": f"Не удалось прочитать лог: {exc}"})
                 continue
             for line in lines:
+                timestamp, display_message = split_system_log_line(line)
                 upper = line.upper()
                 detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
                 include = (
@@ -973,7 +976,12 @@ def get_system_logs(
                     or (level == "problems" and detected in {"critical", "crash", "error", "warning", "event"})
                 )
                 if include:
-                    rows.append({"source": name, "level": detected, "message": line})
+                    rows.append({
+                        "source": name,
+                        "level": detected,
+                        "timestamp": timestamp,
+                        "message": display_message,
+                    })
     # The API returns newest entries first so the client can request older pages by offset.
     rows.reverse()
     total = len(rows)
@@ -9980,6 +9988,8 @@ def get_system_logs(
         "event": ("[SYSTEM_EVENT]", "SYSTEM_EVENT", "SYSTEM EVENT:"),
         "debug": ("DEBUG",),
     }
+    from app.services.system_logs import split_system_log_line
+
     for name, path in selected.items():
         # Include rotated generations as well as the active file; older generations come first.
         generations = [path.with_name(path.name + f".{index}") for index in range(4, 0, -1)] + [path]
@@ -9989,9 +9999,10 @@ def get_system_logs(
             except FileNotFoundError:
                 continue
             except Exception as exc:
-                rows.append({"source": name, "level": "error", "message": f"Не удалось прочитать лог: {exc}"})
+                rows.append({"source": name, "level": "error", "timestamp": None, "message": f"Не удалось прочитать лог: {exc}"})
                 continue
             for line in lines:
+                timestamp, display_message = split_system_log_line(line)
                 upper = line.upper()
                 detected = next((key for key, tokens in markers.items() if any(token in upper for token in tokens)), "info")
                 include = (
@@ -10000,7 +10011,12 @@ def get_system_logs(
                     or (level == "problems" and detected in {"critical", "crash", "error", "warning", "event"})
                 )
                 if include:
-                    rows.append({"source": name, "level": detected, "message": line})
+                    rows.append({
+                        "source": name,
+                        "level": detected,
+                        "timestamp": timestamp,
+                        "message": display_message,
+                    })
     # The API returns newest entries first so the client can request older pages by offset.
     rows.reverse()
     total = len(rows)
