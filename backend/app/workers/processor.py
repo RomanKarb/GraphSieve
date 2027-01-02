@@ -259,7 +259,7 @@ class Processor(ProcessingPipelineMixin):
                             stage_record.stage_key = "face_ai"
                             stage_record.status = "completed"
                             stage_record.completed_at = completed_at
-                            stage_record.message = "Полный ИИ-анализ лиц завершён: YuNet + SFace + Vision."
+                            stage_record.message = "Распознавание и сопоставление лиц завершены: YuNet + AdaFace 512D + HDBSCAN."
             db.commit()
         return changed
 
@@ -764,7 +764,7 @@ class Processor(ProcessingPipelineMixin):
                 except Exception:
                     logger.exception("Не удалось проверить очередь хеширования перед AI-анализом")
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
-                # YuNet/SFace queue and must drain before catalog-level AI grouping.
+                # YuNet/AdaFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
