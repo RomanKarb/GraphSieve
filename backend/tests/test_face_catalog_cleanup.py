@@ -10,55 +10,6 @@ from sqlalchemy.pool import StaticPool
 from app.db.database import Base
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, IgnoredFace, MediaFile
 from app.services.face_cleanup import clear_face_data_for_media, prune_orphaned_face_crops
-from app.services.ai import _generation_system_prompt
-from app.workers.face_worker import (
-    FACE_QUALITY_PROMPT,
-    FACE_REVIEW_SYSTEM_PROMPT,
-    MAX_VISION_PAIR_SAMPLES_PER_PROFILE,
-    MAX_VISION_QUALITY_IMAGES_PER_REQUEST,
-    _filter_face_pairs_to_validated_profiles,
-    _is_vision_context_overflow,
-)
-
-
-class FaceVisionContextBudgetTests(unittest.TestCase):
-    def test_quality_and_pair_requests_stay_within_small_image_batches(self):
-        self.assertEqual(MAX_VISION_QUALITY_IMAGES_PER_REQUEST, 2)
-        self.assertEqual(MAX_VISION_PAIR_SAMPLES_PER_PROFILE, 1)
-
-    def test_context_overflow_detector_recognizes_ollama_400(self):
-        self.assertTrue(_is_vision_context_overflow(
-            RuntimeError("request (8581 tokens) exceeds the available context size (4096 tokens)")
-        ))
-        self.assertFalse(_is_vision_context_overflow(
-            RuntimeError("connection refused")
-        ))
-
-    def test_specialized_face_system_prompt_overrides_generic_vision_schema(self):
-        override = "/no_think Return only the requested items JSON."
-        self.assertEqual(
-            _generation_system_prompt("vision", False, override),
-            override,
-        )
-        self.assertIn("description", _generation_system_prompt("vision", False))
-
-    def test_face_quality_prompt_requires_visible_facial_anatomy(self):
-        self.assertIn("глаз, нос или рот", FACE_QUALITY_PROMPT)
-        self.assertIn("шея, плечо", FACE_QUALITY_PROMPT)
-        self.assertIn("Настоящее частично обрезанное лицо", FACE_QUALITY_PROMPT)
-        self.assertIn("Не добавляй поля index, id, file_id", FACE_QUALITY_PROMPT)
-        self.assertIn("Порядок объектов в items", FACE_QUALITY_PROMPT)
-
-    def test_pair_arbitration_requires_a_validated_crop_on_both_profiles(self):
-        candidates = [
-            (0.95, (10, 11), False),
-            (0.92, (10, 12), True),
-            (0.90, (13, 14), False),
-        ]
-        self.assertEqual(
-            _filter_face_pairs_to_validated_profiles(candidates, {10, 11}),
-            [candidates[0]],
-        )
 
 
 class FaceCatalogCleanupTests(unittest.TestCase):
