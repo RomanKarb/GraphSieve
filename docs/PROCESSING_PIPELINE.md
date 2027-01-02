@@ -11,7 +11,7 @@ The AI queue is a catalog-wide staged pipeline. It does not finish all nine stag
 5. **Events and local relationships** — date-derived events and configured folder membership. This stage does not create thematic AI groups or smart albums.
 6. **Semantic index** — Ollama embeddings and Qdrant upsert.
 7. **Knowledge graph** — Kùzu media, event, location, person, folder and other extracted-evidence relationships.
-8. **Global face clustering** — the separate YuNet/SFace face worker resolves person profiles and refreshes Kùzu person edges and Qdrant person payloads.
+8. **Global face clustering** — the separate YuNet/AdaFace face worker builds 512D embeddings, performs local HDBSCAN/cosine matching, resolves person profiles and refreshes Kùzu person edges and Qdrant person payloads. Stage 8 has no Ollama/VLM inference.
 9. **Smart albums** — archive-wide vector macro-clustering, compact evidence dossiers, Ollama naming/semantic merging, and batched SQLite + Kùzu album membership writes.
 
 The hash queue remains a separate prerequisite and is drained before the AI stage queue starts. Discovery and hashing do not count as successful AI stages.
@@ -57,15 +57,15 @@ The existing stage-summary and restart controls use the durable per-file stage j
 
 ## Face recognition stage 8
 
-Face detection is recorded during stage 3. SFace embedding extraction and global people grouping run in a separate durable supplemental queue (stage 8), consuming only face rows with status detected. The queue also has a file-level backfill journal for existing media and video key frames. It does not replace or reorder the catalog-wide hard barrier across stages 1–7.
+Face detection is recorded during stage 3. AdaFace IR-101 embedding extraction (512D) and global people grouping run in a separate durable supplemental queue (stage 8), consuming only face rows with status detected. This stage uses local PyTorch inference, HDBSCAN and deterministic cosine/centroid matching; it makes no Ollama or VLM requests. The queue also has a file-level backfill journal for existing media and video key frames. It does not replace or reorder the catalog-wide hard barrier across stages 1–7.
 
-The stage-8 worker writes a 128-dimensional normalized feature, compares it with profile centroids, and commits a clustered status only after a profile assignment. Its errors remain isolated from already completed stage-3 OCR/face evidence. Details, thresholds, feedback semantics and model checksums are documented in FACES.md.
+The stage-8 worker writes a 512-dimensional normalized AdaFace feature, compares it with profile centroids, and commits a clustered status only after a profile assignment. Its errors remain isolated from already completed stage-3 OCR/face evidence. Details, thresholds, quality rules and model checksums are documented in FACES.md.
 
 ## Resource policy
 
-Hashing is streaming and uses bounded chunks; it does not load complete files into memory. The first three local stages can continue when GPU VRAM is low; GPU pressure must not prevent metadata, thumbnail, or CPU OCR work. Model-backed stages (Vision, embeddings and the final stage-9 Ollama naming/merge pass) consult the resource governor before starting another heavy inference. GPU inference remains serialized by the shared inference lock where used.
+Hashing is streaming and uses bounded chunks; it does not load complete files into memory. The first three local stages can continue when GPU VRAM is low; GPU pressure must not prevent metadata, thumbnail, or CPU OCR work. Ollama-backed stages (stage-4 Vision and the final stage-9 naming/merge pass) consult the resource governor before starting another heavy inference. Stage 8 uses its own local PyTorch AdaFace runtime and never acquires an Ollama model lease. GPU inference remains serialized by the relevant runtime locks.
 
-Ollama manages its own GPU offload and model retention. The catalog barrier ensures Vision cannot start until every file has reached a verified stage-3 result. Model availability is checked only when the catalog reaches a model-backed stage, so a missing Ollama model cannot prevent local preprocessing from finishing.
+Ollama manages its own GPU offload and model retention. The catalog barrier ensures Vision cannot start until every file has reached a verified stage-3 result. The stage-4 Ollama lease is released before stage 8 begins; stage 9 acquires its lease only after the face queue is drained. A missing Ollama model therefore cannot block local face detection and matching.
 
 ## Discovery, hashing and optional workers
 
