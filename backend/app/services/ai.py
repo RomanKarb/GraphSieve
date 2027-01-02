@@ -2192,5 +2192,3 @@ class OllamaService:
             logger.info("Released %s Ollama model(s) at %s: %s", len(unloaded), reason, ", ".join(unloaded))
         return unloaded
 
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -605,5 +605,3 @@ def feature_from_blob(blob: bytes | None) -> np.ndarray | None:
     if vector.size != 512 or not np.isfinite(vector).all():
         return None
     return normalized_feature(vector)
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

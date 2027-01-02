@@ -8,6 +8,14 @@
 - Ollama model release is synchronized with the shared inference slot and all active catalog/background stage leases, including the parallel FaceWorker and NudeNet queues.
 - Whisper, RapidOCR, YuNet, AdaFace, SigLIP and NudeNet are released at the end of their respective queue/stage rather than between files.
 
+
+- Hiding a catalog now clears its face regions, ignored detections, orphaned person profiles and unreferenced face crops while retaining original media and other analysis.
+- Hidden catalogs no longer leave face cards or person names in face search; Stage 8 face scans are queued for a later restore.
+- Deleting a catalog removes face records and crop files in addition to the existing media/vector/graph cleanup. Shared media and profiles used by other catalogs remain intact.
+- Increased bounded VLM pair arbitration from 3 to 12 comparisons per batch and use original context crops for pair validation.
+- Switched the default local vision model to qwen2.5vl:3b, avoiding silent VLM review failures when llava:7b is not installed.
+- Added regression tests for shared profiles, restore queues, empty-profile cleanup and orphaned face crop pruning.
+
 ## 0.17.89 — Catalog-stage model lifecycle and idle resource cleanup
 
 - Ollama Vision, grouping, chat and embedding models are tracked and unloaded at catalog-stage boundaries instead of being pinned indefinitely.
@@ -50,15 +58,6 @@
 - Compare exactly one best context crop from each profile during pair arbitration, avoiding requests that accidentally contain multiple samples from only one side.
 - Retry oversized pair comparisons with smaller 256 px crops; failed comparisons leave profiles separate instead of guessing.
 - Added regression checks for the 4K context-overflow detector and the VLM image/sample budgets.
-
-## 0.17.83 ? Catalog face cleanup and stronger face review
-
-- Hiding a catalog now clears its face regions, ignored detections, orphaned person profiles and unreferenced face crops while retaining original media and other analysis.
-- Hidden catalogs no longer leave face cards or person names in face search; Stage 8 face scans are queued for a later restore.
-- Deleting a catalog removes face records and crop files in addition to the existing media/vector/graph cleanup. Shared media and profiles used by other catalogs remain intact.
-- Increased bounded VLM pair arbitration from 3 to 12 comparisons per batch and use original context crops for pair validation.
-- Switched the default local vision model to qwen2.5vl:3b, avoiding silent VLM review failures when llava:7b is not installed.
-- Added regression tests for shared profiles, restore queues, empty-profile cleanup and orphaned face crop pruning.
 
 ## 0.16.53 — Global face reconciliation and reliable updater handoff
 
@@ -271,5 +270,3 @@ Notable changes are documented here. This project is pre-release; the changelog 
 - Added opt-in multilingual SigLIP image/text encoder, separate Qdrant visual collection, visual text-to-image search, and a durable backfill queue.
 - Added retry backoff for AI jobs and controls to retry failed hash jobs.
 - Added processing capability/resource telemetry and advanced processing controls in the admin UI.
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

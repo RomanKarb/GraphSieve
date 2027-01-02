@@ -17886,5 +17886,3 @@ def modules_uninstall(module_id: str):
     try: return module_registry.uninstall(module_id)
     except ValueError as exc: raise HTTPException(400, str(exc))
     except Exception as exc: raise HTTPException(500, f'Не удалось удалить модуль из окружения проекта: {exc}')
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

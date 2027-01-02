@@ -510,5 +510,3 @@ def extract_embeddings(
 
 def extract_embedding(crop: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
     return extract_embeddings([crop])[0]
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

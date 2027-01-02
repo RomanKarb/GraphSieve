@@ -221,5 +221,3 @@ def prune_orphaned_face_profiles(db) -> int:
         if profile is not None:
             db.delete(profile)
     return len(empty_profile_ids)
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

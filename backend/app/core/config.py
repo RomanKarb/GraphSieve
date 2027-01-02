@@ -95,5 +95,3 @@ def resolve_data_path(value: str) -> Path:
         return path
     # Relative runtime paths are anchored to backend/, never to the user's shell cwd.
     return (Path(__file__).resolve().parents[2] / path).resolve()
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -232,5 +232,3 @@ class NudeDetectionWorker:
             self._release_stage_models("nudenet_worker_stopped")
 
 nude_worker=NudeDetectionWorker()
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -237,5 +237,3 @@ class VisualEmbeddingWorker:
             time.sleep(.2 if settings.low_resource_mode else .03)
 
 visual_worker=VisualEmbeddingWorker()
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

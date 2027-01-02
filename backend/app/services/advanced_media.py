@@ -136,5 +136,3 @@ def scene_frames(video_path: str, output_dir: str, *, interval_seconds: int = 12
         if target.is_file() and target.stat().st_size:
             results.append((str(target), float(seconds)))
     return results
-
-[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]
