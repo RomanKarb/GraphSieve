@@ -249,3 +249,5 @@
 .viewer-object-list>button>span{font-size:9px;color:#6ee7b7}
 .photos-viewer-actions button.object-toggle{min-width:94px}
 .viewer-object-details>small{display:block;margin-top:7px;color:var(--muted);font-size:9px;line-height:1.45}
+
+/* Semantic Vision object bounding boxes are independent from OCR text overlays. */
