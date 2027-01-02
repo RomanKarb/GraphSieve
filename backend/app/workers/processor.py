@@ -17,7 +17,9 @@ from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
 from app.services.analytics import record_operation, record_operation_in_session
 from app.services.runtime_config_guard import apply_pending_runtime_config
-from app.services.face_stage import face_stage_media_types, face_stage_skip_reason
+from app.services.face_stage import (
+    face_stage_media_types, face_stage_skip_reason, face_stage_executor_required,
+)
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -935,28 +937,40 @@ class Processor(ProcessingPipelineMixin):
                             continue
                         with SessionLocal() as face_db:
                             face_worker.enqueue_file_ids(face_db, face_file_ids)
-                        stage8_started_epoch = (
-                            float(self.current.get("stage_started_at"))
-                            if isinstance(self.current, dict)
-                            and self.current.get("stage_index") == 8
-                            and self.current.get("stage_started_at")
-                            else time.time()
-                        )
-                        self.current = {
-                            "stage": "stage_8_run",
-                            "stage_index": 8,
-                            "stage_total": 9,
-                            "progress": 0,
-                            "stage_label": "Этап 8/9 · YuNet + AdaFace + HDBSCAN",
-                            "catalog_id": grouping_scope,
-                            "stage_started_at": stage8_started_epoch,
-                        }
-                        # Stage 8 is no longer a second background worker. Run
-                        # its durable YuNet scan, AdaFace vectorization and local
-                        # clustering queue here, then proceed to the stage-9 barrier.
-                        face_worker.paused = self.paused
-                        await face_worker.run_until_idle()
+                        # Enqueue is idempotent. Inspect the durable per-file projection
+                        # before entering the executor: an idle catalog must not repeatedly
+                        # reload YuNet/AdaFace or bounce the UI from stage 9 back to 8.
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        if face_stage_executor_required(face_progress):
+                            stage8_started_epoch = (
+                                float(self.current.get("stage_started_at"))
+                                if isinstance(self.current, dict)
+                                and self.current.get("stage_index") == 8
+                                and self.current.get("stage_started_at")
+                                else time.time()
+                            )
+                            self.current = {
+                                "stage": "stage_8_run",
+                                "stage_index": 8,
+                                "stage_total": 9,
+                                "progress": 0,
+                                "stage_label": "Этап 8/9 · YuNet + AdaFace + HDBSCAN",
+                                "catalog_id": grouping_scope,
+                                "stage_started_at": stage8_started_epoch,
+                            }
+                            # One executor pass drains only real pending/processing work.
+                            face_worker.paused = self.paused
+                            await face_worker.run_until_idle()
+                            face_progress = face_worker.progress_for_file_ids(face_file_ids)
+                        else:
+                            logger.debug(
+                                "[SYSTEM_EVENT] Stage 8 executor skipped: no pending face work "
+                                "for catalog_id=%s (total=%s completed=%s errors=%s).",
+                                grouping_scope,
+                                face_progress.get("total", 0),
+                                face_progress.get("completed", 0),
+                                face_progress.get("errors", 0),
+                            )
                         face_runtime_status = face_worker.status()
                         face_settings = get_face_recognition_settings()
                         progress_signature = (
@@ -1031,9 +1045,16 @@ class Processor(ProcessingPipelineMixin):
                             }
                             break
 
-                        successful_ids = sorted(set(face_file_ids) - set(error_ids))
-                        self._mark_face_stage_completed(successful_ids)
-                        self._sync_face_stage_graph(successful_ids)
+                        # Finalize only files whose face output is successful but whose
+                        # stage-8 journal is not yet committed. Rewriting all completed
+                        # files on every idle poll caused repeated graph/vector sync work.
+                        successful_ids = sorted({
+                            int(value) for value in face_progress.get("finalize_file_ids", [])
+                            if str(value).isdigit()
+                        } - set(error_ids))
+                        if successful_ids:
+                            self._mark_face_stage_completed(successful_ids)
+                            self._sync_face_stage_graph(successful_ids)
 
                     if stage8_pending:
                         self._notification_run_had_work = True
@@ -1502,14 +1523,25 @@ class Processor(ProcessingPipelineMixin):
                             "catalog_id": queued_catalog_id,
                         }
                     elif next_barrier is None:
+                        next_phase = 8 if settings.enable_face_detection else 9
                         self.current = {
-                            "stage": "catalog_completed",
-                            "stage_index": 7,
+                            "stage": "stage_phase_transition",
+                            "stage_index": next_phase,
                             "stage_total": 9,
-                            "progress": 100,
-                            "stage_label": "AI-конвейер каталога завершён",
+                            "progress": 0,
+                            "stage_label": (
+                                "Этап 8/9 · подготовка очереди распознавания лиц"
+                                if next_phase == 8 else
+                                "Этап 9/9 · подготовка генерации ИИ-альбомов"
+                            ),
                             "catalog_id": queued_catalog_id,
+                            "stage_started_at": time.time(),
                         }
+                        logger.info(
+                            "[SYSTEM_EVENT] Catalog phase transition after stage 7: next_stage=%s catalog_id=%s.",
+                            next_phase,
+                            queued_catalog_id,
+                        )
                 except asyncio.CancelledError:
                     # Stop requests cancel long HTTP/FFmpeg awaits rather than waiting
                     # for the entire media file. Preserve the current stage for resume.
