@@ -770,6 +770,12 @@ class Processor(ProcessingPipelineMixin):
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
                 # YuNet/AdaFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
+                # A catalog stage begins when the barrier opens, not when each
+                # successive file starts. Keep this timestamp stable for all
+                # files processed while the same catalog/stage remains active.
+                catalog_stage_started_at = self._activate_catalog_stage_clock(
+                    active_catalog_id, stage_target
+                )
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -1227,6 +1233,7 @@ class Processor(ProcessingPipelineMixin):
                             "resources": resource_state,
                             "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/9",
                             "catalog_id": active_catalog_id,
+                            "catalog_stage_started_at": catalog_stage_started_at,
                         }
                         await asyncio.sleep(wait_seconds)
                         continue
@@ -1288,7 +1295,7 @@ class Processor(ProcessingPipelineMixin):
                     # Start elapsed timers when this worker actually dequeues the file.
                     "file_started_at": time.time(),
                     "stage_started_at": None,
-                    "catalog_stage_started_at": self._catalog_stage_started_at,
+                    "catalog_stage_started_at": catalog_stage_started_at,
                 }
                 self.ai.trace(
                     "-> Следующий файл выбран из очереди",
