@@ -91,8 +91,10 @@ def _read_from_database() -> dict[str, Any]:
                 value = validate_face_recognition_settings(stored)
             except (TypeError, ValueError, json.JSONDecodeError):
                 value = dict(DEFAULT_FACE_RECOGNITION_SETTINGS)
-    # Keep compatibility with model_config.json and older GraphSieve clients.
-    value["enabled"] = bool(settings.enable_face_detection)
+    # Migrate the legacy master switch only when this database has no
+    # dedicated settings row. Once created, this structured row is authoritative.
+    if row is None:
+        value["enabled"] = bool(settings.enable_face_detection)
     return value
 
 
