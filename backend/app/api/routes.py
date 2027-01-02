@@ -5977,6 +5977,9 @@ def _processing_stage_summary_impl(
         "model_download": face_status.get("download", {}),
         "worker_running": bool(face_status.get("running")),
         "worker_error": str(face_status.get("last_error") or "")[:1600],
+        "worker_blocked_reason": str(face_status.get("blocked_reason") or "")[:1600],
+        "stage7_barrier_pending": bool(face_status.get("stage7_barrier_pending")),
+        "stage7_barrier_counts": face_status.get("stage7_barrier_counts") or {},
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
     # Stage 9 is a downstream global operation. Cached album states from an
@@ -6506,7 +6509,6 @@ def processing_stage_jobs(
         media_filters = (
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
-            MediaFile.media_type.in_(("image", "video")),
             scope_filter,
         )
         detected_files = (
@@ -6564,6 +6566,10 @@ def processing_stage_jobs(
             if not settings.enable_face_detection else
             case(
                 (
+                    MediaFile.media_type.notin_(("image", "video")),
+                    "skipped",
+                ),
+                (
                     or_(
                         FaceScanJob.status == "error",
                         error_files.c.file_id.is_not(None),
@@ -6617,7 +6623,9 @@ def processing_stage_jobs(
                 continue
             active_face = int(media.id) in active_face_ids
             stage_label = (
-                "Vision · проверка качества и групп"
+                "Не требуется · не фото/видео"
+                if str(media.media_type or "").lower() not in {"image", "video"}
+                else "Vision · проверка качества и групп"
                 if active_face and str((face_worker.current or {}).get("kind") or "") == "vision_review"
                 else "AdaFace · векторизация и группировка"
                 if active_face or has_detected_faces is not None
@@ -14788,6 +14796,9 @@ def _processing_stage_summary_impl(
         "model_download": face_status.get("download", {}),
         "worker_running": bool(face_status.get("running")),
         "worker_error": str(face_status.get("last_error") or "")[:1600],
+        "worker_blocked_reason": str(face_status.get("blocked_reason") or "")[:1600],
+        "stage7_barrier_pending": bool(face_status.get("stage7_barrier_pending")),
+        "stage7_barrier_counts": face_status.get("stage7_barrier_counts") or {},
         "current": face_status.get("current"), "error_samples": face_error_samples,
     })
     # Stage 9 is a downstream global operation. Cached album states from an
@@ -15317,7 +15328,6 @@ def processing_stage_jobs(
         media_filters = (
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
-            MediaFile.media_type.in_(("image", "video")),
             scope_filter,
         )
         detected_files = (
@@ -15375,6 +15385,10 @@ def processing_stage_jobs(
             if not settings.enable_face_detection else
             case(
                 (
+                    MediaFile.media_type.notin_(("image", "video")),
+                    "skipped",
+                ),
+                (
                     or_(
                         FaceScanJob.status == "error",
                         error_files.c.file_id.is_not(None),
@@ -15428,7 +15442,9 @@ def processing_stage_jobs(
                 continue
             active_face = int(media.id) in active_face_ids
             stage_label = (
-                "Vision · проверка качества и групп"
+                "Не требуется · не фото/видео"
+                if str(media.media_type or "").lower() not in {"image", "video"}
+                else "Vision · проверка качества и групп"
                 if active_face and str((face_worker.current or {}).get("kind") or "") == "vision_review"
                 else "AdaFace · векторизация и группировка"
                 if active_face or has_detected_faces is not None
