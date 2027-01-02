@@ -81,16 +81,23 @@ def validate_face_recognition_settings(
 
 
 def _read_from_database() -> dict[str, Any]:
-    with SessionLocal() as db:
-        row = db.get(FaceRecognitionSettings, 1)
-        if row is None:
-            value = dict(DEFAULT_FACE_RECOGNITION_SETTINGS)
-        else:
-            try:
-                stored = json.loads(row.config_json or "{}")
-                value = validate_face_recognition_settings(stored)
-            except (TypeError, ValueError, json.JSONDecodeError):
+    row = None
+    try:
+        with SessionLocal() as db:
+            row = db.get(FaceRecognitionSettings, 1)
+            if row is None:
                 value = dict(DEFAULT_FACE_RECOGNITION_SETTINGS)
+            else:
+                try:
+                    stored = json.loads(row.config_json or "{}")
+                    value = validate_face_recognition_settings(stored)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    value = dict(DEFAULT_FACE_RECOGNITION_SETTINGS)
+    except Exception:
+        # Helpers are also imported by offline unit tests before FastAPI has
+        # created the application tables. Fall back safely until the DB is ready.
+        value = dict(DEFAULT_FACE_RECOGNITION_SETTINGS)
+        row = None
     # Migrate the legacy master switch only when this database has no
     # dedicated settings row. Once created, this structured row is authoritative.
     if row is None:

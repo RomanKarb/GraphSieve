@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 
 from app import mcp_server
 from app.services.mcp_core import KNOWN_TOOLS
+from app.services.mcp_endpoint import build_backend_mcp_origin
 
 
 class MCPServerRuntimeTests(unittest.TestCase):
@@ -22,6 +23,19 @@ class MCPServerRuntimeTests(unittest.TestCase):
     def test_http_transport_factories_return_asgi_applications(self):
         self.assertTrue(callable(mcp_server.sse_app()))
         self.assertTrue(callable(mcp_server.streamable_http_app()))
+
+    def test_mcp_origin_uses_backend_api_port_instead_of_frontend_port(self):
+        self.assertEqual(
+            build_backend_mcp_origin("http", "127.0.0.1", 8000),
+            "http://127.0.0.1:8000",
+        )
+        self.assertNotIn(":7261", build_backend_mcp_origin("http", "127.0.0.1", 8000))
+
+    def test_mcp_origin_brackets_ipv6_hosts(self):
+        self.assertEqual(
+            build_backend_mcp_origin("http", "::1", 8000),
+            "http://[::1]:8000",
+        )
 
 
 if __name__ == "__main__":

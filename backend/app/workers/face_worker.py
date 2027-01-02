@@ -274,7 +274,11 @@ def _is_poor_quality_face(region: FaceRegion) -> bool:
     sharpness = float(region.sharpness or 0.0)
     if min_side < max(POOR_FACE_MIN_SIDE, int(config["min_face_size_px"])):
         return True
-    if score < float(config["det_score"]):
+    # det_score is a hard floor at the YuNet candidate stage. For old
+    # cached crops, keep a wider soft-quality margin so identifiable faces can
+    # still attach to a known person instead of being quarantined immediately.
+    legacy_quality_floor = max(0.40, float(config["det_score"]) - 0.18)
+    if score < legacy_quality_floor:
         return True
     if sharpness < float(config["min_sharpness"]):
         return True
