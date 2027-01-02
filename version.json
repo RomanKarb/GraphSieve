@@ -1,9 +1,9 @@
 {
-  "version": "0.17.102",
+  "version": "0.17.103",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T08:37:31.660Z",
-  "release_notes": "Fix knowledge graph blank-canvas regression, use canvas-matrix viewport culling, and restore reliable camera and pointer interactions.",
+  "published_at": "2027-01-02T08:44:19.405Z",
+  "release_notes": "Redesign catalog removal dialog and add live backend progress for safe catalog cleanup.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

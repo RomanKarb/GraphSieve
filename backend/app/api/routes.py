@@ -1956,6 +1956,19 @@ def update_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_admin)
     return {"ok":True,"enabled":bool(c.enabled),"disabled":disabled_summary,"restored":restored}
 
 _active_catalog_scans: dict[int, asyncio.Task] = {}
+
+_catalog_removal_progress: dict[int, dict[str, Any]] = {}
+
+
+def _set_catalog_removal_progress(catalog_id: int, **updates) -> dict[str, Any]:
+    state = dict(_catalog_removal_progress.get(int(catalog_id)) or {})
+    state.update(updates)
+    state["catalog_id"] = int(catalog_id)
+    state["updated_at"] = datetime.utcnow().isoformat()
+    _catalog_removal_progress[int(catalog_id)] = state
+    return dict(state)
+
+
 _vector_reindex_task: asyncio.Task | None = None
 _vector_reindex_state = {"running": False, "processed": 0, "total": 0, "errors": 0, "last_error": "", "error": "", "model": ""}
 
@@ -2356,6 +2369,18 @@ def delete_catalog(catalog_id:int,actor:User=Depends(require_admin),db:Session=D
     )
 
 
+@router.get('/catalogs/{catalog_id}/remove/progress')
+def catalog_removal_progress(catalog_id:int,actor:User=Depends(require_admin)):
+    state = _catalog_removal_progress.get(int(catalog_id))
+    if state is None:
+        return {
+            "catalog_id": int(catalog_id), "active": False, "completed": False,
+            "error": False, "percent": 0, "processed": 0, "total": 0,
+            "stage": "idle", "message": "",
+        }
+    return dict(state)
+
+
 @router.post('/catalogs/{catalog_id}/remove')
 async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_admin),db:Session=Depends(get_db)):
     catalog=db.get(Catalog,catalog_id)
@@ -2364,24 +2389,48 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     if mode not in {'hide','delete'}:
         raise HTTPException(400,"Выбери режим удаления: hide или delete.")
 
+    _set_catalog_removal_progress(
+        catalog_id, mode=mode, active=True, completed=False, error=False,
+        percent=2, stage="preparing", message="Подготовка каталога к безопасной очистке…",
+        processed=0, total=0,
+    )
     root=catalog.path
     # Cancel an in-progress scan before changing the catalog's visibility.
     scan_task=_active_catalog_scans.get(catalog_id)
     if scan_task and not scan_task.done():
         scan_task.cancel()
-
+    _set_catalog_removal_progress(
+        catalog_id, percent=7, stage="stopping_scan",
+        message="Останавливаем сканирование каталога…",
+    )
     disable_info=_disable_catalog_and_queues(db,catalog)
     db.commit()
     watcher.refresh()
+    _set_catalog_removal_progress(
+        catalog_id, percent=13, stage="stopping_workers",
+        message="Каталог отключён. Останавливаем связанные фоновые задачи…",
+    )
     # The graph builder owns Kuzu while processing a batch. Ask it to stop
     # before catalog deletion so it cannot recreate groups after cleanup.
     from app.services.graph_intelligence import graph_intelligence
     if graph_intelligence.status().get("active"):
+        _set_catalog_removal_progress(
+            catalog_id, percent=16, stage="stopping_graph",
+            message="Останавливаем построение графа знаний…",
+        )
         graph_intelligence.stop()
         graph_deadline=time.monotonic()+6.0
         while graph_intelligence.status().get("active") and time.monotonic()<graph_deadline:
+            _set_catalog_removal_progress(
+                catalog_id, percent=18, stage="stopping_graph",
+                message="Граф знаний завершает текущий пакет…",
+            )
             await asyncio.sleep(0.05)
         if graph_intelligence.status().get("active"):
+            _set_catalog_removal_progress(
+                catalog_id, active=False, error=True, stage="error",
+                message="Не удалось безопасно остановить построение графа. Каталог уже отключён; повтори операцию после остановки AI.",
+            )
             raise HTTPException(
                 409,
                 "AI-построитель графа ещё завершает текущий пакет. Каталог уже выключен; повтори удаление после остановки построения."
@@ -2392,7 +2441,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     hash_worker.cancel_catalog(catalog_id,keep_file_ids=keep)
     if processing_scope.get_active_catalog_id()==catalog_id:
         processing_scope.set_active_catalog_id(None)
-
+    _set_catalog_removal_progress(
+        catalog_id, percent=23, stage="canceling_queues",
+        message="Очереди AI, хеширования и распознавания лиц остановлены для файлов этого каталога…",
+    )
     exclusive_catalog_ids = set(disable_info.get('exclusive_file_ids') or []) - keep
 
     def is_active_exclusive(current):
@@ -2424,14 +2476,28 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         face_active=is_face_active_exclusive()
         if not ai_active and not hash_active and not face_active:
             break
+        elapsed = 6.0 - max(0.0, deadline - time.monotonic())
+        wait_percent = 25 + min(9, int(elapsed / 6.0 * 9))
+        _set_catalog_removal_progress(
+            catalog_id, percent=wait_percent, stage="waiting_for_workers",
+            message="Ждём завершения текущего файла, чтобы не повредить базу анализа…",
+        )
         await asyncio.sleep(0.05)
     ai_active=is_active_exclusive(processor.current)
     hash_active=is_active_exclusive(hash_worker.current)
     face_active=is_face_active_exclusive()
+    _set_catalog_removal_progress(
+        catalog_id, percent=37, stage="workers_stopped",
+        message="Фоновые операции завершены. Подготавливаем данные каталога…",
+    )
 
     if mode=='hide':
         if ai_active or hash_active or face_active:
             db.commit()
+            _set_catalog_removal_progress(
+                catalog_id, active=False, error=True, stage="error",
+                message="Каталог выключен, но один из текущих процессов ещё работает. Повтори операцию после его завершения.",
+            )
             raise HTTPException(
                 409,
                 'Каталог уже выключен, но текущая операция ещё работает. Повтори скрытие после завершения операции: очистка лиц должна выполняться без гонки с анализатором.'
@@ -2439,6 +2505,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
 
         # A hidden catalog must not leave face cards, face crops or searchable
         # person profiles behind. Original media and non-face analysis are kept.
+        _set_catalog_removal_progress(
+            catalog_id, percent=56, stage="clearing_faces",
+            message="Очищаем лица и персональные миниатюры скрытого каталога…",
+        )
         with face_worker._mutation_lock:
             face_cleanup = clear_face_data_for_media(
                 db,
@@ -2446,8 +2516,18 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
                 rescan_on_restore=True,
             )
         db.commit()
+        _set_catalog_removal_progress(
+            catalog_id, percent=84, stage="pruning_previews",
+            message="Удаляем неиспользуемые миниатюры лиц…",
+            processed=int(face_cleanup.get('regions') or 0),
+            total=int(face_cleanup.get('regions') or 0),
+        )
         crop_cleanup = prune_orphaned_face_crops(db)
         watcher.refresh()
+        _set_catalog_removal_progress(
+            catalog_id, active=False, completed=True, error=False, percent=100,
+            stage="completed", message="Каталог скрыт, анализ остановлен, данные лиц очищены.",
+        )
         hub.publish_threadsafe({
             'type':'library.changed',
             'reason':'catalog-hidden-face-data-cleared',
@@ -2468,6 +2548,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
 
     if ai_active or hash_active or face_active:
         db.commit()
+        _set_catalog_removal_progress(
+            catalog_id, active=False, error=True, stage="error",
+            message="Текущая задача ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление после выхода файла из очереди.",
+        )
         raise HTTPException(409,'Текущая операция ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление данных после исчезновения текущего файла из очереди.')
 
     # Delete derived records only for media exclusively owned by this catalog.
@@ -2488,14 +2572,38 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         else:
             delete_ids.append(int(media.id))
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=42, stage="counting_media",
+        message=f"Найдено файлов для очистки: {len(delete_ids)}. Общие файлы другого каталога будут сохранены.",
+        processed=0, total=len(delete_ids),
+    )
+    _set_catalog_removal_progress(
+        catalog_id, percent=46, stage="clearing_faces",
+        message="Удаляем кластеры лиц и связанные персональные данные…",
+    )
     face_cleanup = clear_face_data_for_media(db, delete_ids, rescan_on_restore=False)
+    _set_catalog_removal_progress(
+        catalog_id, percent=50, stage="cleaning_previews_and_vectors",
+        message="Очищаем векторы, хеши, миниатюры и кадры файлов…",
+        processed=0, total=len(delete_ids),
+    )
     event_ids=[]
     removed_bytes=0
     thumbnails_dir=resolve_data_path(settings.data_dir)/'thumbnails'
     frames_dir=resolve_data_path(settings.data_dir)/'frames'
-    for media_id in delete_ids:
+    progress_interval = max(1, len(delete_ids) // 80)
+    for index, media_id in enumerate(delete_ids, start=1):
         media=db.get(MediaFile,media_id)
-        if not media: continue
+        if not media:
+            if index % progress_interval == 0 or index == len(delete_ids):
+                _set_catalog_removal_progress(
+                    catalog_id, percent=50 + int(index / max(1, len(delete_ids)) * 20),
+                    processed=index, total=len(delete_ids),
+                    stage="cleaning_previews_and_vectors",
+                    message=f"Очищены индексы и превью: {index} из {len(delete_ids)} файлов…",
+                )
+                await asyncio.sleep(0)
+            continue
         removed_bytes+=int(media.size or 0)
         event_ids.extend(db.scalars(select(MediaEvent.event_id).where(MediaEvent.file_id==media_id)).all())
         try: processor.vectors.delete(media_id)
@@ -2506,14 +2614,28 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             shutil.rmtree(frames_dir/str(media_id),ignore_errors=True)
         except OSError:
             pass
+        if index % progress_interval == 0 or index == len(delete_ids):
+            _set_catalog_removal_progress(
+                catalog_id, percent=50 + int(index / max(1, len(delete_ids)) * 20),
+                processed=index, total=len(delete_ids),
+                stage="cleaning_previews_and_vectors",
+                message=f"Очищены индексы и превью: {index} из {len(delete_ids)} файлов…",
+            )
+            await asyncio.sleep(0)
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=72, stage="cleaning_graph",
+        message="Удаляем связи файлов в графе знаний…",
+    )
     if delete_ids:
         try:
             processor.graph.delete_media_batch(delete_ids)
         except Exception as exc:
             logger.warning("Batch graph cleanup for catalog %s failed: %s", catalog_id, exc)
-        for start in range(0,len(delete_ids),500):
-            batch=delete_ids[start:start+500]
+        batch_size = 500
+        batch_total = (len(delete_ids) + batch_size - 1) // batch_size
+        for batch_index, start in enumerate(range(0,len(delete_ids),batch_size), start=1):
+            batch=delete_ids[start:start+batch_size]
             db.query(ProcessingStageRecord).filter(ProcessingStageRecord.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(Job).filter(Job.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(HashJob).filter(HashJob.file_id.in_(batch)).delete(synchronize_session=False)
@@ -2523,15 +2645,37 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             db.query(GroupFile).filter(GroupFile.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(MediaEvent).filter(MediaEvent.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(MediaFile).filter(MediaFile.id.in_(batch)).delete(synchronize_session=False)
+            _set_catalog_removal_progress(
+                catalog_id,
+                percent=74 + int(batch_index / max(1, batch_total) * 17),
+                processed=min(batch_index * batch_size, len(delete_ids)),
+                total=len(delete_ids),
+                stage="deleting_database_rows",
+                message=f"Удаление записей анализа: {min(batch_index * batch_size, len(delete_ids))} из {len(delete_ids)} файлов…",
+            )
+            await asyncio.sleep(0)
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=93, stage="deleting_events",
+        message="Удаляем пустые события и запись каталога…",
+        processed=len(delete_ids), total=len(delete_ids),
+    )
     for event_id in set(map(int,event_ids)):
         if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event_id).limit(1)):
             event=db.get(Event,event_id)
             if event: db.delete(event)
     db.delete(catalog)
     db.commit()
+    _set_catalog_removal_progress(
+        catalog_id, percent=96, stage="pruning_previews",
+        message="Удаляем оставшиеся неиспользуемые миниатюры…",
+    )
     crop_cleanup = prune_orphaned_face_crops(db)
     try:
+        _set_catalog_removal_progress(
+            catalog_id, percent=98, stage="pruning_graph",
+            message="Завершаем очистку AI-графа и осиротевших связей…",
+        )
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
         processor.graph.clear_ai_clusters_for_catalog_paths([root])
@@ -2546,6 +2690,11 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         logger.warning("AI graph cleanup for catalog %s failed: %s", catalog_id, exc)
     watcher.refresh()
     from app.services.realtime import hub
+    _set_catalog_removal_progress(
+        catalog_id, active=False, completed=True, error=False, percent=100,
+        processed=len(delete_ids), total=len(delete_ids),
+        stage="completed", message=f"Удаление завершено. Очищено файлов: {len(delete_ids)}.",
+    )
     hub.publish_threadsafe({'type':'library.changed','reason':'catalog-data-deleted','catalogs':[],'files':[]})
     return {
         'ok':True,'mode':'delete','catalog_id':catalog_id,
@@ -11173,24 +11322,48 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     if mode not in {'hide','delete'}:
         raise HTTPException(400,"Выбери режим удаления: hide или delete.")
 
+    _set_catalog_removal_progress(
+        catalog_id, mode=mode, active=True, completed=False, error=False,
+        percent=2, stage="preparing", message="Подготовка каталога к безопасной очистке…",
+        processed=0, total=0,
+    )
     root=catalog.path
     # Cancel an in-progress scan before changing the catalog's visibility.
     scan_task=_active_catalog_scans.get(catalog_id)
     if scan_task and not scan_task.done():
         scan_task.cancel()
-
+    _set_catalog_removal_progress(
+        catalog_id, percent=7, stage="stopping_scan",
+        message="Останавливаем сканирование каталога…",
+    )
     disable_info=_disable_catalog_and_queues(db,catalog)
     db.commit()
     watcher.refresh()
+    _set_catalog_removal_progress(
+        catalog_id, percent=13, stage="stopping_workers",
+        message="Каталог отключён. Останавливаем связанные фоновые задачи…",
+    )
     # The graph builder owns Kuzu while processing a batch. Ask it to stop
     # before catalog deletion so it cannot recreate groups after cleanup.
     from app.services.graph_intelligence import graph_intelligence
     if graph_intelligence.status().get("active"):
+        _set_catalog_removal_progress(
+            catalog_id, percent=16, stage="stopping_graph",
+            message="Останавливаем построение графа знаний…",
+        )
         graph_intelligence.stop()
         graph_deadline=time.monotonic()+6.0
         while graph_intelligence.status().get("active") and time.monotonic()<graph_deadline:
+            _set_catalog_removal_progress(
+                catalog_id, percent=18, stage="stopping_graph",
+                message="Граф знаний завершает текущий пакет…",
+            )
             await asyncio.sleep(0.05)
         if graph_intelligence.status().get("active"):
+            _set_catalog_removal_progress(
+                catalog_id, active=False, error=True, stage="error",
+                message="Не удалось безопасно остановить построение графа. Каталог уже отключён; повтори операцию после остановки AI.",
+            )
             raise HTTPException(
                 409,
                 "AI-построитель графа ещё завершает текущий пакет. Каталог уже выключен; повтори удаление после остановки построения."
@@ -11201,7 +11374,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     hash_worker.cancel_catalog(catalog_id,keep_file_ids=keep)
     if processing_scope.get_active_catalog_id()==catalog_id:
         processing_scope.set_active_catalog_id(None)
-
+    _set_catalog_removal_progress(
+        catalog_id, percent=23, stage="canceling_queues",
+        message="Очереди AI, хеширования и распознавания лиц остановлены для файлов этого каталога…",
+    )
     exclusive_catalog_ids = set(disable_info.get('exclusive_file_ids') or []) - keep
 
     def is_active_exclusive(current):
@@ -11233,14 +11409,28 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         face_active=is_face_active_exclusive()
         if not ai_active and not hash_active and not face_active:
             break
+        elapsed = 6.0 - max(0.0, deadline - time.monotonic())
+        wait_percent = 25 + min(9, int(elapsed / 6.0 * 9))
+        _set_catalog_removal_progress(
+            catalog_id, percent=wait_percent, stage="waiting_for_workers",
+            message="Ждём завершения текущего файла, чтобы не повредить базу анализа…",
+        )
         await asyncio.sleep(0.05)
     ai_active=is_active_exclusive(processor.current)
     hash_active=is_active_exclusive(hash_worker.current)
     face_active=is_face_active_exclusive()
+    _set_catalog_removal_progress(
+        catalog_id, percent=37, stage="workers_stopped",
+        message="Фоновые операции завершены. Подготавливаем данные каталога…",
+    )
 
     if mode=='hide':
         if ai_active or hash_active or face_active:
             db.commit()
+            _set_catalog_removal_progress(
+                catalog_id, active=False, error=True, stage="error",
+                message="Каталог выключен, но один из текущих процессов ещё работает. Повтори операцию после его завершения.",
+            )
             raise HTTPException(
                 409,
                 'Каталог уже выключен, но текущая операция ещё работает. Повтори скрытие после завершения операции: очистка лиц должна выполняться без гонки с анализатором.'
@@ -11248,6 +11438,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
 
         # A hidden catalog must not leave face cards, face crops or searchable
         # person profiles behind. Original media and non-face analysis are kept.
+        _set_catalog_removal_progress(
+            catalog_id, percent=56, stage="clearing_faces",
+            message="Очищаем лица и персональные миниатюры скрытого каталога…",
+        )
         with face_worker._mutation_lock:
             face_cleanup = clear_face_data_for_media(
                 db,
@@ -11255,8 +11449,18 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
                 rescan_on_restore=True,
             )
         db.commit()
+        _set_catalog_removal_progress(
+            catalog_id, percent=84, stage="pruning_previews",
+            message="Удаляем неиспользуемые миниатюры лиц…",
+            processed=int(face_cleanup.get('regions') or 0),
+            total=int(face_cleanup.get('regions') or 0),
+        )
         crop_cleanup = prune_orphaned_face_crops(db)
         watcher.refresh()
+        _set_catalog_removal_progress(
+            catalog_id, active=False, completed=True, error=False, percent=100,
+            stage="completed", message="Каталог скрыт, анализ остановлен, данные лиц очищены.",
+        )
         hub.publish_threadsafe({
             'type':'library.changed',
             'reason':'catalog-hidden-face-data-cleared',
@@ -11277,6 +11481,10 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
 
     if ai_active or hash_active or face_active:
         db.commit()
+        _set_catalog_removal_progress(
+            catalog_id, active=False, error=True, stage="error",
+            message="Текущая задача ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление после выхода файла из очереди.",
+        )
         raise HTTPException(409,'Текущая операция ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление данных после исчезновения текущего файла из очереди.')
 
     # Delete derived records only for media exclusively owned by this catalog.
@@ -11297,14 +11505,38 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         else:
             delete_ids.append(int(media.id))
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=42, stage="counting_media",
+        message=f"Найдено файлов для очистки: {len(delete_ids)}. Общие файлы другого каталога будут сохранены.",
+        processed=0, total=len(delete_ids),
+    )
+    _set_catalog_removal_progress(
+        catalog_id, percent=46, stage="clearing_faces",
+        message="Удаляем кластеры лиц и связанные персональные данные…",
+    )
     face_cleanup = clear_face_data_for_media(db, delete_ids, rescan_on_restore=False)
+    _set_catalog_removal_progress(
+        catalog_id, percent=50, stage="cleaning_previews_and_vectors",
+        message="Очищаем векторы, хеши, миниатюры и кадры файлов…",
+        processed=0, total=len(delete_ids),
+    )
     event_ids=[]
     removed_bytes=0
     thumbnails_dir=resolve_data_path(settings.data_dir)/'thumbnails'
     frames_dir=resolve_data_path(settings.data_dir)/'frames'
-    for media_id in delete_ids:
+    progress_interval = max(1, len(delete_ids) // 80)
+    for index, media_id in enumerate(delete_ids, start=1):
         media=db.get(MediaFile,media_id)
-        if not media: continue
+        if not media:
+            if index % progress_interval == 0 or index == len(delete_ids):
+                _set_catalog_removal_progress(
+                    catalog_id, percent=50 + int(index / max(1, len(delete_ids)) * 20),
+                    processed=index, total=len(delete_ids),
+                    stage="cleaning_previews_and_vectors",
+                    message=f"Очищены индексы и превью: {index} из {len(delete_ids)} файлов…",
+                )
+                await asyncio.sleep(0)
+            continue
         removed_bytes+=int(media.size or 0)
         event_ids.extend(db.scalars(select(MediaEvent.event_id).where(MediaEvent.file_id==media_id)).all())
         try: processor.vectors.delete(media_id)
@@ -11315,14 +11547,28 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             shutil.rmtree(frames_dir/str(media_id),ignore_errors=True)
         except OSError:
             pass
+        if index % progress_interval == 0 or index == len(delete_ids):
+            _set_catalog_removal_progress(
+                catalog_id, percent=50 + int(index / max(1, len(delete_ids)) * 20),
+                processed=index, total=len(delete_ids),
+                stage="cleaning_previews_and_vectors",
+                message=f"Очищены индексы и превью: {index} из {len(delete_ids)} файлов…",
+            )
+            await asyncio.sleep(0)
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=72, stage="cleaning_graph",
+        message="Удаляем связи файлов в графе знаний…",
+    )
     if delete_ids:
         try:
             processor.graph.delete_media_batch(delete_ids)
         except Exception as exc:
             logger.warning("Batch graph cleanup for catalog %s failed: %s", catalog_id, exc)
-        for start in range(0,len(delete_ids),500):
-            batch=delete_ids[start:start+500]
+        batch_size = 500
+        batch_total = (len(delete_ids) + batch_size - 1) // batch_size
+        for batch_index, start in enumerate(range(0,len(delete_ids),batch_size), start=1):
+            batch=delete_ids[start:start+batch_size]
             db.query(ProcessingStageRecord).filter(ProcessingStageRecord.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(Job).filter(Job.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(HashJob).filter(HashJob.file_id.in_(batch)).delete(synchronize_session=False)
@@ -11332,15 +11578,37 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             db.query(GroupFile).filter(GroupFile.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(MediaEvent).filter(MediaEvent.file_id.in_(batch)).delete(synchronize_session=False)
             db.query(MediaFile).filter(MediaFile.id.in_(batch)).delete(synchronize_session=False)
+            _set_catalog_removal_progress(
+                catalog_id,
+                percent=74 + int(batch_index / max(1, batch_total) * 17),
+                processed=min(batch_index * batch_size, len(delete_ids)),
+                total=len(delete_ids),
+                stage="deleting_database_rows",
+                message=f"Удаление записей анализа: {min(batch_index * batch_size, len(delete_ids))} из {len(delete_ids)} файлов…",
+            )
+            await asyncio.sleep(0)
 
+    _set_catalog_removal_progress(
+        catalog_id, percent=93, stage="deleting_events",
+        message="Удаляем пустые события и запись каталога…",
+        processed=len(delete_ids), total=len(delete_ids),
+    )
     for event_id in set(map(int,event_ids)):
         if not db.scalar(select(MediaEvent.id).where(MediaEvent.event_id==event_id).limit(1)):
             event=db.get(Event,event_id)
             if event: db.delete(event)
     db.delete(catalog)
     db.commit()
+    _set_catalog_removal_progress(
+        catalog_id, percent=96, stage="pruning_previews",
+        message="Удаляем оставшиеся неиспользуемые миниатюры…",
+    )
     crop_cleanup = prune_orphaned_face_crops(db)
     try:
+        _set_catalog_removal_progress(
+            catalog_id, percent=98, stage="pruning_graph",
+            message="Завершаем очистку AI-графа и осиротевших связей…",
+        )
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
         processor.graph.clear_ai_clusters_for_catalog_paths([root])
@@ -11355,6 +11623,11 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         logger.warning("AI graph cleanup for catalog %s failed: %s", catalog_id, exc)
     watcher.refresh()
     from app.services.realtime import hub
+    _set_catalog_removal_progress(
+        catalog_id, active=False, completed=True, error=False, percent=100,
+        processed=len(delete_ids), total=len(delete_ids),
+        stage="completed", message=f"Удаление завершено. Очищено файлов: {len(delete_ids)}.",
+    )
     hub.publish_threadsafe({'type':'library.changed','reason':'catalog-data-deleted','catalogs':[],'files':[]})
     return {
         'ok':True,'mode':'delete','catalog_id':catalog_id,
