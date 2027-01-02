@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from sqlalchemy import select, or_, func, and_
 from app.db.database import SessionLocal
-from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, TranscriptSegment, ProcessingStageRecord, ArchiveGroupingState
+from app.db.models import MediaFile, Job, Catalog, Group, GroupFile, Event, MediaEvent, FaceRegion, FaceProfile, MediaOCRBlock, MediaObjectBox, TranscriptSegment, ProcessingStageRecord, ArchiveGroupingState
 from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_EXT, RAW_EXT
 from app.services.audio_analysis import analyze_audio, whisper_vad_filter_for_path
 from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
@@ -1739,6 +1739,8 @@ class ProcessingPipelineMixin:
             ]))
         semantic_note = ensure_str(result.get("semantic_note"), max_length=500)
         objects = ensure_list_of_str(result.get("objects"), max_items=12, max_length=120)
+        object_boxes = result.get("object_boxes") if ext in IMAGE else []
+        object_boxes = object_boxes if isinstance(object_boxes, list) else []
         tags = ensure_list_of_str(result.get("tags"), max_items=24, max_length=100)
         all_text='\n'.join(x for x in [description, semantic_note, ocr, transcript, audio_context_text, context, ' '.join(tags)] if x)
         self._check_stop_boundary()
@@ -1754,6 +1756,21 @@ class ProcessingPipelineMixin:
                 media.ocr_text=ocr
                 media.tags=json.dumps(tags,ensure_ascii=False)
                 media.objects=json.dumps(objects,ensure_ascii=False)
+                if ext in IMAGE:
+                    db.query(MediaObjectBox).filter(
+                        MediaObjectBox.media_id == file_id
+                    ).delete(synchronize_session=False)
+                    for object_box in object_boxes[:32]:
+                        db.add(MediaObjectBox(
+                            media_id=file_id,
+                            label=ensure_str(object_box.get("label"), max_length=255),
+                            description=ensure_str(object_box.get("description"), max_length=1000),
+                            x=ensure_float(object_box.get("x"), 0.0, minimum=0.0, maximum=1.0),
+                            y=ensure_float(object_box.get("y"), 0.0, minimum=0.0, maximum=1.0),
+                            width=ensure_float(object_box.get("width"), 0.0, minimum=0.0, maximum=1.0),
+                            height=ensure_float(object_box.get("height"), 0.0, minimum=0.0, maximum=1.0),
+                            confidence=ensure_float(object_box.get("confidence"), 0.0, minimum=0.0, maximum=1.0),
+                        ))
                 media.scene=ensure_str(result.get("scene"), max_length=255)
                 media.semantic_note=semantic_note
                 media.analysis_quality=ensure_str(result.get("_quality"), "complete", 24)
