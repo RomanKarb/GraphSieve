@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import asyncio, base64, gc, json, logging, re, time, threading
+import asyncio, base64, gc, json, logging, math, re, time, threading
 from contextlib import asynccontextmanager
 from collections import deque
 from io import BytesIO
@@ -58,8 +58,10 @@ def _generation_system_prompt(
             "кроме исходного текста вывесок и экранов в поле visible_text. "
             "Поле description — только плоская строка из 3–4 естественных "
             "предложений на русском языке, не объект и не массив. Поля tags "
-            "и objects — только плоские массивы русских строк. visible_text "
-            "сохраняй дословно на языке оригинала. Верни один валидный JSON-объект."
+            "и objects — только плоские массивы русских строк. object_boxes — "
+            "отдельный массив объектов с label, description и bbox_2d "
+            "[x1,y1,x2,y2] в диапазоне 0..1000. visible_text сохраняй дословно "
+            "на языке оригинала. Верни один валидный JSON-объект."
         )
     if thinking_role == "grouping":
         return (
@@ -254,6 +256,100 @@ def fallback_media_tags(file_name="", folder_name="") -> list[str]:
     return ensure_list_of_str([item for item in candidates if len(ensure_str(item)) >= 3], max_items=8, max_length=60)
 
 
+def normalize_vision_object_boxes(value, *, max_items=32) -> list[dict]:
+    """Normalize Qwen-style bbox_2d rows to fractional x/y/width/height coordinates."""
+    if isinstance(value, dict):
+        nested = next((value.get(key) for key in ("object_boxes", "boxes", "items", "objects") if isinstance(value.get(key), (list, tuple))), None)
+        rows = list(nested) if nested is not None else ([value] if any(key in value for key in ("bbox_2d", "bbox", "box", "coordinates")) else [])
+    elif isinstance(value, (list, tuple)):
+        rows = list(value)
+    else:
+        rows = []
+
+    normalized = []
+    seen = set()
+    for item in rows[:max(1, int(max_items))]:
+        if not isinstance(item, dict):
+            continue
+        raw_box = next(
+            (item.get(key) for key in ("bbox_2d", "bbox", "box", "coordinates") if item.get(key) is not None),
+            None,
+        )
+        # The processing pipeline normalizes the Vision payload a second time.
+        # Accept our own normalized coordinates on that pass.
+        if raw_box is None and all(item.get(key) is not None for key in ("x", "y", "width", "height")):
+            try:
+                raw_box = [
+                    float(item.get("x")),
+                    float(item.get("y")),
+                    float(item.get("x")) + float(item.get("width")),
+                    float(item.get("y")) + float(item.get("height")),
+                ]
+            except (TypeError, ValueError, OverflowError):
+                raw_box = None
+        if isinstance(raw_box, dict):
+            raw_box = [
+                raw_box.get("x1", raw_box.get("left")),
+                raw_box.get("y1", raw_box.get("top")),
+                raw_box.get("x2", raw_box.get("right")),
+                raw_box.get("y2", raw_box.get("bottom")),
+            ]
+        if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+            continue
+        try:
+            coords = [float(part) for part in raw_box]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not all(math.isfinite(part) for part in coords):
+            continue
+
+        # Vision models typically emit bbox_2d on a 0..1000 grid. Also accept
+        # normalized 0..1 coordinates; reject pixel-space boxes rather than
+        # silently drawing them at incorrect positions.
+        max_coord = max(abs(part) for part in coords)
+        if max_coord <= 1.000001:
+            scale = 1.0
+        elif max_coord <= 1000.000001:
+            scale = 1000.0
+        else:
+            continue
+        x1, y1, x2, y2 = (max(0.0, min(1.0, part / scale)) for part in coords)
+        left, right = sorted((x1, x2))
+        top, bottom = sorted((y1, y2))
+        box_width = right - left
+        box_height = bottom - top
+        if box_width < 0.002 or box_height < 0.002:
+            continue
+
+        label = ensure_str(
+            next((item.get(key) for key in ("label", "name", "object", "title", "class", "text", "value") if item.get(key) is not None), ""),
+            max_length=255,
+        )
+        description = ensure_str(
+            next((item.get(key) for key in ("description", "details", "caption", "what", "context") if item.get(key) is not None), ""),
+            max_length=1000,
+        )
+        if not label and description:
+            label = description[:255]
+        if not label:
+            continue
+        confidence = ensure_float(item.get("confidence", item.get("score")), 0.0, minimum=0.0, maximum=1.0)
+        dedupe_key = (label.casefold(), round(left, 3), round(top, 3), round(box_width, 3), round(box_height, 3))
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        normalized.append({
+            "label": label,
+            "description": description,
+            "x": round(left, 6),
+            "y": round(top, 6),
+            "width": round(box_width, 6),
+            "height": round(box_height, 6),
+            "confidence": confidence,
+        })
+    return normalized
+
+
 def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text="", default_media_type="") -> dict:
     """Canonicalize all fields consumed by media, video, audio, grouping, and graph stages."""
     source = payload if isinstance(payload, dict) else {"description": payload}
@@ -269,6 +365,9 @@ def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text=""
     result.update({
         "description": description,
         "objects": ensure_list_of_str(source.get("objects"), max_items=12, max_length=120),
+        "object_boxes": normalize_vision_object_boxes(
+            source.get("object_boxes") or source.get("objects")
+        ),
         "tags": ensure_list_of_str(source.get("tags"), max_items=24, max_length=100),
         "scene": ensure_str(source.get("scene"), max_length=255),
         "semantic_note": ensure_str(source.get("semantic_note"), max_length=500),
@@ -1333,9 +1432,14 @@ class OllamaService:
                 "Проанализируй изображение для личного архива. Отвечай СТРОГО на русском языке одним JSON-объектом. "
                 "Использование английских слов запрещено, кроме дословного оригинального текста вывесок и экранов в visible_text. "
                 "description — строго плоская строка из 3–4 живых предложений на русском языке, НЕ объект и НЕ массив. "
-                "objects — плоский массив русских строк (3–8 коротких названий объектов, без координат, bbox_2d, position "
-                "и числовых массивов). tags — плоский массив русских строк (6–12 точных поисковых тегов). "
-                "Не вкладывай словари или массивы в description, tags или objects. scene — краткая тема сцены, "
+                "objects — плоский массив русских строк (3–12 коротких названий объектов без координат). "
+                "object_boxes — отдельный массив до 12 конкретных видимых объектов: для каждого верни label "
+                "(короткое название на русском), description (что именно находится внутри рамки) и bbox_2d "
+                "в формате [x_min,y_min,x_max,y_max] на шкале 0..1000 относительно всего изображения; "
+                "координаты должны охватывать сам объект, а не приблизительную область сцены. Не выдумывай рамки "
+                "для невидимых или неоднозначных объектов. Если объект нельзя уверенно обвести, не добавляй его. "
+                "tags — плоский массив русских строк (6–12 точных поисковых тегов). Не вкладывай словари "
+                "в description, tags или objects. scene — краткая тема сцены, "
                 "mood — короткое описание настроения, атмосферы и визуального вайба (например, спокойный, праздничный, "
                 "напряжённый, ностальгический); указывай его только если настроение подтверждается визуальными признаками. "
                 "semantic_note (одна короткая фраза о месте, событии или теме для смысловой группировки архива), "
@@ -1357,9 +1461,9 @@ class OllamaService:
             )
             compact_retry_instruction = (
                 "Предыдущая генерация оборвалась или вернула невалидный JSON. Сожми ответ без потери главного: "
-                "ровно 2 коротких предложения в description, не более 4 объектов (только русские названия, никаких координат "
-                "или position/bbox), 3–5 русских тегов, короткие mood и semantic_note. description оставь плоской строкой, "
-                "objects/tags — плоскими массивами русских строк. Видимый текст оставь только если он "
+                "ровно 2 коротких предложения в description, не более 4 объектов и 4 object_boxes. "
+                "Для object_boxes сохрани label, краткое описание и bbox_2d [x_min,y_min,x_max,y_max] в шкале 0..1000; "
+                "objects/tags оставь плоскими массивами русских строк. Видимый текст оставь только если он "
                 "действительно читается. Сохрани поля vision_face_present, vision_face_count и vision_face_confidence. "
                 "Не дублируй объекты. Верни только полный валидный JSON с закрывающей скобкой.\\n\\n"
             )
@@ -1472,11 +1576,19 @@ class OllamaService:
                         break
                     continue
 
+                raw_object_boxes = result.get("object_boxes") or result.get("objects")
                 result = normalize_llm_payload(
                     result,
                     file_name=file_label,
                     folder_name=Path(path).parent.name,
                 )
+                result["object_boxes"] = normalize_vision_object_boxes(raw_object_boxes)
+                if result["object_boxes"] and not result.get("objects"):
+                    result["objects"] = ensure_list_of_str(
+                        [row["label"] for row in result["object_boxes"]],
+                        max_items=12,
+                        max_length=120,
+                    )
                 result["_raw_response"] = ensure_str(last_raw, max_length=24000)
                 objects = ensure_list_of_str(result.get("objects"))
                 tags = ensure_list_of_str(result.get("tags"))
@@ -1484,6 +1596,7 @@ class OllamaService:
                     ensure_str(result.get("description")),
                     ensure_str(result.get("scene")),
                     bool(objects),
+                    bool(result.get("object_boxes")),
                     bool(tags),
                     ensure_str(result.get("visible_text")),
                 ))
