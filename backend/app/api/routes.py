@@ -5397,11 +5397,11 @@ def _processing_stage_summary_impl(
             face_done = face_processing = face_errors = 0
         # Videos intentionally excluded by the current setting are terminal skips,
         # not YuNet backlog. The worker queue contains only enabled media types.
-        face_pending = max(0, face_required_total - face_done - face_processing - face_errors)
+        face_pending = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
         face_attempted = face_done + face_errors + face_skipped
         face_processed = face_done + face_skipped
         non_visual_skipped = max(0, total - eligible_media_total)
-        face_remaining = max(0, face_required_total - face_done - face_errors - face_processing)
+        face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_errors - face_processing)
         face_queued = 0 if face_disabled else max(
             0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
         )
@@ -14268,11 +14268,11 @@ def _processing_stage_summary_impl(
             face_done = face_processing = face_errors = 0
         # Videos intentionally excluded by the current setting are terminal skips,
         # not YuNet backlog. The worker queue contains only enabled media types.
-        face_pending = max(0, face_required_total - face_done - face_processing - face_errors)
+        face_pending = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
         face_attempted = face_done + face_errors + face_skipped
         face_processed = face_done + face_skipped
         non_visual_skipped = max(0, total - eligible_media_total)
-        face_remaining = max(0, face_required_total - face_done - face_errors - face_processing)
+        face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_errors - face_processing)
         face_queued = 0 if face_disabled else max(
             0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
         )
