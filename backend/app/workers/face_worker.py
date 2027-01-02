@@ -24,6 +24,7 @@ from app.services.face_stage import face_observation_key, is_face_media_type, re
 from app.services.face_video_keyfaces import select_video_keyfaces
 from app.services.face_recognition_settings import get_face_recognition_settings
 from app.services.processing_scope import processing_scope, catalog_path_filter
+from app.services.processing_status import PROCESSING_ACTIVE_JOB_STATUSES
 from app.services.analytics import record_operation
 from app.services.face_engine import (
     AUTOMATIC_PROFILE_THRESHOLD,
@@ -721,12 +722,14 @@ class FaceWorker:
             if recognition["video_enabled"] else MediaFile.media_type == "image"
         )
         with SessionLocal() as db:
+            active_catalog_id = processing_scope.get_active_catalog_id()
+            scope_filter = catalog_path_filter(db, active_catalog_id)
             face_media_filter = (
                 face_media_type_filter,
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
+                *([scope_filter] if scope_filter is not None else []),
             )
-            active_catalog_id = processing_scope.get_active_catalog_id()
             latest_jobs_for_barrier = (
                 select(func.max(Job.id).label("job_id"))
                 .group_by(Job.file_id)
@@ -737,14 +740,29 @@ class FaceWorker:
                 .join(latest_jobs_for_barrier, Job.id == latest_jobs_for_barrier.c.job_id)
                 .join(MediaFile, MediaFile.id == Job.file_id)
                 .where(
-                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    Job.status.in_(PROCESSING_ACTIVE_JOB_STATUSES),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
             )
-            stage7_barrier_pending = bool(
-                int(db.scalar(select(func.count()).select_from(stage7_barrier_query.subquery())) or 0)
-            )
+            if scope_filter is not None:
+                stage7_barrier_query = stage7_barrier_query.where(scope_filter)
+            stage7_barrier_counts = {
+                str(state): int(count)
+                for state, count in db.execute(
+                    select(Job.status, func.count(Job.id))
+                    .join(latest_jobs_for_barrier, Job.id == latest_jobs_for_barrier.c.job_id)
+                    .join(MediaFile, MediaFile.id == Job.file_id)
+                    .where(
+                        Job.status.in_(PROCESSING_ACTIVE_JOB_STATUSES),
+                        MediaFile.is_missing.is_(False),
+                        MediaFile.is_hidden.is_(False),
+                        *([scope_filter] if scope_filter is not None else []),
+                    )
+                    .group_by(Job.status)
+                ).all()
+            }
+            stage7_barrier_pending = any(stage7_barrier_counts.values())
             scan_counts = {
                 str(state): int(count)
                 for state, count in db.execute(
@@ -807,9 +825,7 @@ class FaceWorker:
                 .where(
                     FaceRegion.status == "error",
                     MediaFile.stage == "face_detection",
-                    MediaFile.media_type.in_(("image", "video")),
-                    MediaFile.is_missing.is_(False),
-                    MediaFile.is_hidden.is_(False),
+                    *face_media_filter,
                 )
             ) or 0)
         models = face_models_status()
@@ -821,18 +837,14 @@ class FaceWorker:
                 .join(MediaFile, MediaFile.id == FaceRegion.file_id)
                 .where(
                     FaceRegion.status == "detected",
-                    face_media_type_filter,
-                    MediaFile.is_missing.is_(False),
-                    MediaFile.is_hidden.is_(False),
+                    *face_media_filter,
                 )
             ) or 0)
             stage8_unqueued = int(db.scalar(
                 select(func.count(MediaFile.id))
                 .where(
                     MediaFile.stage == "face_detection",
-                    face_media_type_filter,
-                    MediaFile.is_missing.is_(False),
-                    MediaFile.is_hidden.is_(False),
+                    *face_media_filter,
                     ~MediaFile.id.in_(select(FaceScanJob.file_id)),
                 )
             ) or 0)
@@ -842,10 +854,33 @@ class FaceWorker:
         stage8_active = bool(
             self.current
             or (
-                not stage7_barrier_pending
+                self.running and not self.paused
+                and not stage7_barrier_pending
                 and (stage8_pending_scan or stage8_vector_pending)
             )
         )
+        blocked_reason = ""
+        if self.paused and (stage8_pending_scan or stage8_vector_pending):
+            blocked_reason = "Face Worker на паузе; очередь этапа 8 не обрабатывается."
+        elif stage7_barrier_pending:
+            blocked_reason = (
+                "Этап 8 ожидает завершения этапов 1–7: "
+                f"в очереди {stage7_barrier_counts.get('queued', 0)}, "
+                f"в работе {stage7_barrier_counts.get('processing', 0)}, "
+                f"ожидают повтора {stage7_barrier_counts.get('retry_wait', 0)}."
+            )
+        elif not self.running and stage8_pending_scan:
+            blocked_reason = (
+                f"В очереди YuNet осталось {stage8_pending_scan} файлов, "
+                "но Face Worker сейчас не выполняет задачу."
+            )
+        elif not self.running and stage8_vector_pending:
+            blocked_reason = (
+                f"AdaFace ожидает {stage8_vector_pending} обнаруженных лиц, "
+                "но Face Worker сейчас не выполняет задачу."
+            )
+        elif self.last_error:
+            blocked_reason = str(self.last_error)[:1000]
         stage8_failed = bool(stage8_scan_counts.get("error", 0) or stage8_region_errors)
         stage8_complete = bool(
             stage8_scan_counts.get("completed", 0)
@@ -873,6 +908,8 @@ class FaceWorker:
             "stage8_unqueued": stage8_unqueued,
             "stage8_vector_pending": stage8_vector_pending,
             "stage7_barrier_pending": stage7_barrier_pending,
+            "stage7_barrier_counts": stage7_barrier_counts,
+            "blocked_reason": blocked_reason,
             "scan": scan_counts,
             "regions": region_counts,
             "pending_scan": pending_scan,
@@ -1329,7 +1366,7 @@ class FaceWorker:
         failed = 0
         now = datetime.utcnow()
         with SessionLocal() as db:
-            jobs = db.scalars(
+            query = (
                 select(FaceScanJob)
                 .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
                 .where(
@@ -1338,7 +1375,11 @@ class FaceWorker:
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
-            ).all()
+            )
+            scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
+            if scope_filter is not None:
+                query = query.where(scope_filter)
+            jobs = db.scalars(query).all()
             for job in jobs:
                 if int(job.attempts or 0) >= 3:
                     job.status = "error"
@@ -1670,7 +1711,7 @@ class FaceWorker:
                 .join(latest_jobs, Job.id == latest_jobs.c.job_id)
                 .join(MediaFile, MediaFile.id == Job.file_id)
                 .where(
-                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    Job.status.in_(PROCESSING_ACTIVE_JOB_STATUSES),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
@@ -1855,11 +1896,14 @@ class FaceWorker:
                 .join(latest_jobs, Job.id == latest_jobs.c.job_id)
                 .join(MediaFile, MediaFile.id == Job.file_id)
                 .where(
-                    Job.status.in_(("queued", "processing", "retry_wait", "error", "failed")),
+                    Job.status.in_(PROCESSING_ACTIVE_JOB_STATUSES),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
             )
+            scope_filter = catalog_path_filter(db, processing_scope.get_active_catalog_id())
+            if scope_filter is not None:
+                active_jobs_query = active_jobs_query.where(scope_filter)
             if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
                 return []
 
@@ -1878,6 +1922,7 @@ class FaceWorker:
                     vector_media_type_filter,
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
+                    *([scope_filter] if scope_filter is not None else []),
                 )
                 .order_by(FaceRegion.id)
             )
