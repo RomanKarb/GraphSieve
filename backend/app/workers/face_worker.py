@@ -128,12 +128,12 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
 # Stage 8.1: only these observations may create or shape a person's identity core.
 CORE_FACE_SCORE_THRESHOLD = 0.75
 CORE_FACE_MIN_SIZE = 48
-CORE_CLUSTER_COSINE_THRESHOLD = 0.56
+CORE_CLUSTER_COSINE_THRESHOLD = 0.52
 
 # Stage 8.2: weak/small/profile observations may attach only with clear identity evidence.
-SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.50
-SOFT_ASSIGNMENT_MIN_MARGIN = 0.08
-VIDEO_KEYFACE_COSINE_THRESHOLD = 0.58
+SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.48
+SOFT_ASSIGNMENT_MIN_MARGIN = 0.06
+VIDEO_KEYFACE_COSINE_THRESHOLD = 0.55
 VIDEO_KEYFACE_MIN_MARGIN = 0.04
 VIDEO_KEYFACES_PER_PERSON = 3
 VIDEO_KEYFACE_MIN_TIME_GAP = 0.75
@@ -250,6 +250,15 @@ POOR_FACE_LOW_SCORE = 0.60
 POOR_FACE_LOW_SCORE_SIDE = 32
 
 
+def _is_mergeable_identity_face(region: FaceRegion) -> bool:
+    """Allow good medium-size/profile crops to reconcile duplicate identities."""
+    return bool(
+        min(int(region.width or 0), int(region.height or 0)) >= 36
+        and float(region.score or 0.0) >= 0.68
+        and float(region.sharpness or 0.0) >= 8.0
+    )
+
+
 def _is_poor_quality_face(region: FaceRegion) -> bool:
     """Reject only crops with almost no recoverable identity information."""
     if bool(region.is_verified):
@@ -281,7 +290,7 @@ def _is_degraded_soft_face(region: FaceRegion) -> bool:
 
 
 def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
-    """Return only high-utility face embeddings; never use dates or weak crops as identity evidence."""
+    """Return high-utility identity exemplars; never use dates or unusable crops."""
     if not profiles_by_id:
         return {}
     rows = db.scalars(
@@ -295,7 +304,7 @@ def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
     for row in rows:
         profile_id = int(row.profile_id or 0)
         profile = profiles_by_id.get(profile_id)
-        if profile is None or profile.manual_name or row.is_verified or not _is_core_face(row):
+        if profile is None or profile.manual_name or row.is_verified or not (_is_core_face(row) or _is_mergeable_identity_face(row)):
             continue
         vector = feature_from_blob(row.feature)
         if vector is None:
@@ -316,11 +325,11 @@ def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
 
 
 def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -> int:
-    """Apple-Photos-inspired conservative second pass over core-only profile exemplars.
+    """Conservative second pass over core and high-quality medium-size exemplars.
 
-    Uses median cross-cluster cosine linkage and reciprocal nearest-neighbour
-    agreement. This consolidates repeated high-quality singleton identities
-    without ever allowing soft/poor crops or capture dates to drive a merge.
+    Uses median cross-profile cosine linkage and reciprocal nearest-neighbour
+    agreement. Good medium-size crops can reconcile duplicates, while tiny,
+    blurred observations and capture dates never drive a merge.
     """
     merged = 0
     while True:
@@ -342,7 +351,7 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
                 score = float(np.median(similarities))
                 # A profile with several exemplars needs broad agreement, not
                 # one accidental high-scoring pair.
-                if similarities.size >= 4 and float(np.percentile(similarities, 25)) < 0.48:
+                if similarities.size >= 4 and float(np.percentile(similarities, 25)) < 0.45:
                     continue
                 pair_scores[(left_id, right_id)] = score
                 best_by_profile[left_id].append((score, right_id))
@@ -364,11 +373,11 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
             # Single-exemplar identities require a higher bar than robust clusters.
             left_n = len(vectors_by_profile[left_id])
             right_n = len(vectors_by_profile[right_id])
-            threshold = 0.60 if left_n == 1 and right_n == 1 else 0.57
+            threshold = 0.55 if left_n == 1 and right_n == 1 else 0.53
             if (
                 score >= threshold
-                and left_best is not None and left_best[0] == right_id and left_best[2] >= 0.035
-                and right_best is not None and right_best[0] == left_id and right_best[2] >= 0.035
+                and left_best is not None and left_best[0] == right_id and left_best[2] >= 0.025
+                and right_best is not None and right_best[0] == left_id and right_best[2] >= 0.025
             ):
                 mutual_pairs.append((score, left_id, right_id))
         if not mutual_pairs:
@@ -514,7 +523,7 @@ def _video_face_quality(region: FaceRegion) -> float:
     score = max(0.0, min(1.0, float(region.score or 0.0)))
     side = min(int(region.width or 0), int(region.height or 0))
     resolution = max(0.0, min(1.0, side / 112.0))
-    sharpness = max(0.0, min(1.0, float(np.log1p(max(0.0, float(region.sharpness or 0.0))) / np.log1p(120.0)))
+    sharpness = max(0.0, min(1.0, float(np.log1p(max(0.0, float(region.sharpness or 0.0))) / np.log1p(120.0))))
     frontal = 0.0 if _is_extreme_profile_pose(region) else 1.0
     return score * 0.25 + resolution * 0.20 + sharpness * 0.35 + frontal * 0.20
 
@@ -593,6 +602,20 @@ def _collapse_video_observations(db, file_ids: list[int], feature_version: str) 
             max_keyfaces=VIDEO_KEYFACES_PER_PERSON,
             min_time_gap=VIDEO_KEYFACE_MIN_TIME_GAP,
         )
+        rows_by_id = {int(row.id): row for row in candidates}
+        for group in groups:
+            member_ids = set(group["keyface_ids"]) | set(group["duplicate_to_keyface"])
+            # Medium-size/non-core groups keep only their single strongest frame.
+            # Three keyfaces are useful only when the group contains a strong core face.
+            if not any(_is_core_face(rows_by_id[region_id]) for region_id in member_ids if region_id in rows_by_id):
+                existing_keyfaces = list(group["keyface_ids"])
+                if existing_keyfaces:
+                    best_keyface = existing_keyfaces[0]
+                    duplicates = dict(group["duplicate_to_keyface"])
+                    for extra_keyface in existing_keyfaces[1:]:
+                        duplicates[int(extra_keyface)] = int(best_keyface)
+                    group["keyface_ids"] = [best_keyface]
+                    group["duplicate_to_keyface"] = duplicates
         for group in groups:
             keyface_ids = set(group["keyface_ids"])
             duplicates = group["duplicate_to_keyface"]
@@ -2295,8 +2318,8 @@ class FaceWorker:
                 match = _best_centroid_match(
                     vector,
                     core_centroids,
-                    0.54 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
-                    0.10 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
+                    0.52 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
+                    0.08 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
                 )
                 if match is None:
                     # No match means a standalone passerby observation. Do not
