@@ -1093,9 +1093,24 @@ class FaceWorker:
                         media.status = "processing"
                     continue
                 stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
-                stage8_not_completed = (
-                    stage_record is None or stage_record.status != "completed"
+                stage8_record_completed = bool(
+                    stage_record is not None and stage_record.status == "completed"
                 )
+                if stage8_record_completed and media_id not in unvectorized_ids:
+                    # A durable completed journal wins over a stale scan row.
+                    # Repair the auxiliary queue state without re-running YuNet,
+                    # AdaFace or graph synchronization for already-finalized media.
+                    if job is not None and job.status != "completed":
+                        job.status = "completed"
+                        job.error = ""
+                        job.updated_at = datetime.utcnow()
+                    media.status = "completed"
+                    media.stage = "completed"
+                    media.progress = 100
+                    media.error = ""
+                    media.analysis_error = ""
+                    continue
+                stage8_not_completed = not stage8_record_completed
 
                 terminal_failure = bool(
                     (job is not None and job.status == "error")
