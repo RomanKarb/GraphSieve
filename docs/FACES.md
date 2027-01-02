@@ -1,6 +1,6 @@
 # Local face detection, embeddings and clustering
 
-GraphSieve processes face images locally. Original media, aligned crops and biometric embeddings are not sent to a remote recognition API. Optional ambiguity arbitration uses the configured local Ollama/VLM service and sends only selected face crops to that local endpoint.
+GraphSieve processes face images locally. Original media, aligned crops and biometric embeddings are not sent to a remote recognition API. Stage 8 uses YuNet, PyTorch AdaFace and deterministic local clustering only: it does not call Ollama, a vision-language model or any remote recognition service. Ollama Vision's face audit belongs to stage 4, while Ollama naming/semantic merging belongs to stage 9.
 
 ## Early detection — YuNet only
 
@@ -70,7 +70,7 @@ For each resulting person, GraphSieve creates a frozen 512D centroid from the ar
 
 **Identity-quality quarantine.** Embeddings from unusable crops are not promoted to people and cannot influence clustering. Crops are placed in the separate «Плохого качества» review section only when the face is extremely small (`<18px`), very small and strongly blurred (`<28px` with sharpness `<5`), simultaneously tiny/low-confidence, or severely blurred (`<64px` with sharpness `<2.5`). A small or borderline face that still has identity information is not discarded: degraded soft candidates must pass a stricter core match (`>=0.50` with a `0.08` second-place margin), while ordinary soft candidates retain the `0.44 / 0.06` rule. User-verified observations are never automatically quarantined. Poor-quality observations remain stored and can be inspected; they are not silently deleted.
 
-Neither core-profile consolidation nor soft assignment uses capture date as an identity cutoff. A face from 2016 remains eligible to match a face from 2026. Capture time is used only as media metadata and to distinguish separate video-frame observations; temporary clothing/body context is not treated as a decade-spanning identity signal. Later singleton reconciliation and VLM pair arbitration use core-only centroids, preventing soft observations from indirectly pulling two people together.
+Neither core-profile consolidation nor soft assignment uses capture date as an identity cutoff. A face from 2016 remains eligible to match a face from 2026. Capture time is used only as media metadata and to distinguish separate video-frame observations; temporary clothing/body context is not treated as a decade-spanning identity signal. Later singleton reconciliation also uses core-only centroids, preventing soft observations from indirectly pulling two people together.
 
 Because earlier detector versions discarded sub-48px / sub-0.78 detections before saving them, newly discoverable distant faces require a face rescan after this update (`POST /api/faces/rescan`); they cannot be reconstructed from old aligned crops.
 
@@ -80,13 +80,13 @@ Every region stores the 512D vector, `feature_dim=512` and the model version `ad
 
 The worker globally re-clusters every valid vector for the current model version, not just the current worker batch. It uses HDBSCAN (`min_cluster_size=2`, `min_samples=1`) when installed, otherwise average-linkage agglomerative clustering with cosine distance. If neither clustering package is present, a conservative deterministic cosine fallback is used. HDBSCAN noise is retained as individual observations rather than discarded. Automatic profile IDs are reused by maximum membership overlap so a rerun does not arbitrarily churn profile IDs.
 
-## User-confirmed anchors and VLM
+## User-confirmed anchors and deterministic matching
 
 Renaming a profile sets `manual_name=true`; confirming a face sets `is_verified=true`. These profiles/regions are immutable clustering anchors: a global rebuild does not move or rename them. New observations can join an anchor only above the conservative similarity threshold with a clear best-match margin. Persisted identity centroids are the L2-normalized arithmetic mean of core-quality embeddings (plus explicitly user-verified anchors); soft-assigned observations never reshape the identity reference. Moving or merging faces remains an explicit user action.
 
-For ambiguous candidates, the local Ollama/VLM review runs after vectorization and clustering when a local Vision model is configured. The face-validity pass reviews every new unverified detection in batches of up to eight, including soft-only/singleton profiles without a core centroid. It receives the unwarped context crop first so it can distinguish a real face from a body fragment that may look misleading after alignment. Only a confident negative result (confidence >= 0.85) is quarantined; missing, malformed or timed-out VLM responses leave the deterministic detection unchanged.
+Stage 8 has no Ollama or VLM arbitration. It does not send face crops to an LLM and does not issue inference requests. Candidate quality is evaluated locally using YuNet confidence, source-box size, sharpness, landmarks and fixed thresholds. Only objectively unusable crops are quarantined; small, blurred or profile-view observations that may still contain identity information remain eligible for conservative matching.
 
-The pair-arbitration pass also shortlists usable soft-only profiles with temporary AdaFace probe vectors. These vectors never modify a saved identity centroid and never trigger a merge by cosine similarity alone. The local VLM must confirm that every compared crop is a real human face and that both profiles depict the same person with confidence >= 0.88 when a soft probe is involved. Core-only comparisons retain their existing threshold. A crop is quarantined from pair feedback only when its separate `valid_human_face_confidence` is >= 0.85; absent, malformed or low-confidence per-crop feedback blocks a merge but does not remove the region. A merge also requires a confident positive face check (>= 0.85) for every compared crop. User-confirmed profiles and manually named profiles are excluded from automatic VLM pair candidates.
+Automatic profile consolidation uses AdaFace 512D embeddings, core-only centroids, cosine thresholds and margins, the complete-link guard, and reciprocal nearest-neighbour checks. Soft observations are compared independently against frozen core centroids; they never merge with one another or alter the identity reference. Manually named profiles and user-confirmed regions remain immutable anchors. Stage 4's optional Vision audit is separate and cannot change face profiles; stage 9 uses Ollama for album naming and semantic merging.
 
 ## «Одиночные лица (прохожие)»
 
@@ -98,7 +98,7 @@ The persisted `is_single_passerby` flag is maintained on profiles and regions; t
 
 Stage 8 stores each feature on its face region and skips it only when both the 512D shape and the exact model-version tag match. Stale vectors are re-embedded from the cached aligned crop. Crop/feature writes, profile assignments and centroid refreshes are committed in bounded transactions. Per-file failures do not abort the rest of the archive.
 
-The UI exposes four worker phases: PyTorch vectorization, global clustering, local VLM arbitration and profile assembly. A stage-8 failure does not rewrite a successful YuNet detection checkpoint. The worker continues to respect the stage-7 readiness barrier.
+The UI exposes three worker phases: PyTorch vectorization, global clustering and profile assembly. A stage-8 failure does not rewrite a successful YuNet detection checkpoint. The worker continues to respect the stage-7 readiness barrier.
 
 ## Model lifecycle and offline CI
 
