@@ -125,6 +125,20 @@ class MediaOCRBlock(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
 
 
+class MediaObjectBox(Base):
+    """Semantic object rectangles from Vision. Coordinates are fractions of the original image size."""
+    __tablename__ = "media_object_boxes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_files.id", ondelete="CASCADE"), index=True)
+    label: Mapped[str] = mapped_column(String(255), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    x: Mapped[float] = mapped_column(Float, default=0.0)
+    y: Mapped[float] = mapped_column(Float, default=0.0)
+    width: Mapped[float] = mapped_column(Float, default=0.0)
+    height: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+
+
 class TranscriptSegment(Base):
     """Timestamped Whisper segment for accurate phrase search and video seeking."""
     __tablename__ = "transcript_segments"
