@@ -112,6 +112,21 @@ class ProcessingBarrierLegacyStatusTests(unittest.TestCase):
 
 
 class ProcessingStageBarrierTests(unittest.TestCase):
+    def test_face_stage_is_gated_by_real_work_not_by_an_empty_catalog_poll(self):
+        source = textwrap.dedent(inspect.getsource(Processor._loop_once))
+        self.assertIn("face_stage_executor_required(face_progress)", source)
+        self.assertLess(
+            source.index("face_worker.progress_for_file_ids(face_file_ids)"),
+            source.index("await face_worker.run_until_idle()"),
+        )
+
+    def test_last_stage_seven_file_enters_stage_eight_or_nine_without_false_completion(self):
+        source = textwrap.dedent(inspect.getsource(Processor._loop_once))
+        self.assertIn('"stage": "stage_phase_transition"', source)
+        self.assertIn('"stage_index": next_phase', source)
+        self.assertIn('next_phase = 8 if settings.enable_face_detection else 9', source)
+        self.assertNotIn('"stage_label": "AI-конвейер каталога завершён"', source)
+
     @staticmethod
     def _record(status):
         return SimpleNamespace(status=status)

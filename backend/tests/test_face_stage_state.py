@@ -8,6 +8,8 @@ from app.services.face_stage import (
     is_face_media_type,
     face_stage_media_types,
     face_stage_skip_reason,
+    face_stage_executor_required,
+    face_stage_finalize_ids,
     resolve_face_stage_status,
     should_requeue_face_scan,
 )
@@ -49,6 +51,20 @@ class FaceStageMediaScopeTests(unittest.TestCase):
         self.assertIn("поиск лиц в видео выключен", face_stage_skip_reason("video", video_enabled=False).lower())
         self.assertEqual(face_stage_skip_reason("video", video_enabled=True), "")
         self.assertIn("только фото и видео", face_stage_skip_reason("audio", video_enabled=False).lower())
+
+    def test_face_executor_runs_only_when_real_pending_or_processing_work_exists(self):
+        self.assertTrue(face_stage_executor_required({"pending": 1, "processing": 0}))
+        self.assertTrue(face_stage_executor_required({"pending": 0, "processing": 2}))
+        self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "completed": 8}))
+        self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "errors": 2}))
+        self.assertFalse(face_stage_executor_required(None))
+
+    def test_completed_stage_journal_does_not_get_finalized_repeatedly(self):
+        statuses = {1: "completed", 2: "processing", 3: "failed"}
+        self.assertEqual(face_stage_finalize_ids([1, 2, 3, 4], statuses), [2, 4])
+        self.assertEqual(face_stage_finalize_ids([1, 3], statuses), [])
+        self.assertEqual(face_stage_finalize_ids([2, 2, 4], statuses), [2, 4])
+
 
 
 

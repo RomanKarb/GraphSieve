@@ -20,7 +20,10 @@ from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
-from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
+from app.services.face_stage import (
+    face_observation_key, is_face_media_type, resolve_face_stage_status,
+    should_requeue_face_scan, face_stage_finalize_ids,
+)
 from app.services.face_video_keyfaces import select_video_keyfaces
 from app.services.face_recognition_settings import get_face_recognition_settings
 from app.services.processing_scope import processing_scope, catalog_path_filter
@@ -1090,9 +1093,24 @@ class FaceWorker:
                         media.status = "processing"
                     continue
                 stage_record = stage_records_by_job.get(latest_job_id) if latest_job_id else None
-                stage8_not_completed = (
-                    stage_record is None or stage_record.status != "completed"
+                stage8_record_completed = bool(
+                    stage_record is not None and stage_record.status == "completed"
                 )
+                if stage8_record_completed and media_id not in unvectorized_ids:
+                    # A durable completed journal wins over a stale scan row.
+                    # Repair the auxiliary queue state without re-running YuNet,
+                    # AdaFace or graph synchronization for already-finalized media.
+                    if job is not None and job.status != "completed":
+                        job.status = "completed"
+                        job.error = ""
+                        job.updated_at = datetime.utcnow()
+                    media.status = "completed"
+                    media.stage = "completed"
+                    media.progress = 100
+                    media.error = ""
+                    media.analysis_error = ""
+                    continue
+                stage8_not_completed = not stage8_record_completed
 
                 terminal_failure = bool(
                     (job is not None and job.status == "error")
@@ -1203,13 +1221,18 @@ class FaceWorker:
         """Return stage-8 readiness, including the AdaFace vectorization backlog."""
         ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
         if not ids:
-            return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
+            return {
+                "total": 0, "completed": 0, "pending": 0, "processing": 0,
+                "errors": 0, "detected": 0, "completed_file_ids": [],
+                "pending_file_ids": [], "processing_file_ids": [], "finalize_file_ids": [],
+            }
         scan_states = {}
         scan_errors = {}
         detected_file_ids = set()
         error_file_ids = set()
         error_details = {}
         detected_regions = 0
+        stage8_record_status_by_file = {}
         with SessionLocal() as db:
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
@@ -1241,6 +1264,31 @@ class FaceWorker:
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
                     )
                 ) or 0)
+                latest_face_jobs = (
+                    select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+                    .where(Job.file_id.in_(batch))
+                    .group_by(Job.file_id)
+                    .subquery()
+                )
+                for stage_file_id, stage_status in db.execute(
+                    select(Job.file_id, ProcessingStageRecord.status)
+                    .join(
+                        latest_face_jobs,
+                        and_(
+                            latest_face_jobs.c.job_id == Job.id,
+                            latest_face_jobs.c.file_id == Job.file_id,
+                        ),
+                    )
+                    .join(
+                        ProcessingStageRecord,
+                        and_(
+                            ProcessingStageRecord.job_id == Job.id,
+                            ProcessingStageRecord.file_id == Job.file_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ),
+                    )
+                ).all():
+                    stage8_record_status_by_file[int(stage_file_id)] = str(stage_status or "")
 
         # A detected face is not automatically an active file: only IDs in the
         # current AdaFace/Vision batch are "processing". The rest stay queued.
@@ -1263,6 +1311,16 @@ class FaceWorker:
             )
             for file_id in ids
         }
+        # The durable Stage-8 journal wins over stale auxiliary YuNet queue rows.
+        for file_id, journal_status in stage8_record_status_by_file.items():
+            if journal_status == "failed":
+                statuses[file_id] = "failed"
+            elif (
+                journal_status == "completed"
+                and file_id not in detected_file_ids
+                and file_id not in error_file_ids
+            ):
+                statuses[file_id] = "completed"
         errors_ids = {file_id for file_id, state in statuses.items() if state == "failed"}
         processing_ids = {file_id for file_id, state in statuses.items() if state == "processing"}
         pending_ids = {file_id for file_id, state in statuses.items() if state == "pending"}
@@ -1276,6 +1334,16 @@ class FaceWorker:
             "processing": len(processing_ids),
             "errors": len(errors_ids),
             "detected": detected_regions,
+            "completed_file_ids": sorted(completed_ids),
+            "pending_file_ids": sorted(pending_ids),
+            "processing_file_ids": sorted(processing_ids),
+            # FaceScanJob can finish just before the catalog worker commits the
+            # stage-8 journal. Finalize only those rows, once, and never rewrite
+            # the graph/vectors for files already durably completed.
+            "finalize_file_ids": face_stage_finalize_ids(
+                completed_ids,
+                stage8_record_status_by_file,
+            ),
             "error_file_ids": sorted(errors_ids),
             "error_details": error_details,
         }

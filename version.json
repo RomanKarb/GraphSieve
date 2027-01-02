@@ -1,9 +1,9 @@
 {
-  "version": "0.17.107",
+  "version": "0.17.108",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T13:00:00.000Z",
-  "release_notes": "Fix the Stage-8 face queue when video recognition is disabled, expose worker idle/per-file timing diagnostics, and add timestamps to system logs.",
+  "published_at": "2027-01-02T19:58:00.000Z",
+  "release_notes": "Stop idle Stage-8 executor re-entry, finalize only uncommitted face-stage files, and preserve a monotonic 7→8→9 catalog transition.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
