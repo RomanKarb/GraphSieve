@@ -6326,8 +6326,8 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     }
     face_disabled = not bool(settings.enable_face_detection)
     face_total = len(eligible_all_ids)
-    face_video_skipped = len(eligible_video_ids) if (not face_disabled and not face_video_enabled) else 0
-    face_required_total = max(0, face_total - face_video_skipped)
+    face_video_skipped = 0
+    face_required_total = len(eligible_ids) if not face_disabled else 0
     face_current = {}
     face_state = {}
     try:
@@ -6359,6 +6359,14 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
     )
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
+    if not face_disabled and not face_video_enabled:
+        terminal_video_ids = {
+            int(media.id) for media, job in rows
+            if media.media_type == "video" and job is not None
+            and (record_map.get((int(job.id), 8)) is not None)
+            and record_map[(int(job.id), 8)].status in {"completed", "failed"}
+        }
+        face_video_skipped = len((eligible_video_ids & stage7_ready_ids) - terminal_video_ids)
     face_skipped = face_total if face_disabled else face_video_skipped
     face_pending = 0 if face_disabled else max(0, face_required_total - face_processing)
     stage8_waiting = bool(not face_disabled and face_required_total > 0 and stage7_ready_total == 0)
@@ -15246,8 +15254,8 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     }
     face_disabled = not bool(settings.enable_face_detection)
     face_total = len(eligible_all_ids)
-    face_video_skipped = len(eligible_video_ids) if (not face_disabled and not face_video_enabled) else 0
-    face_required_total = max(0, face_total - face_video_skipped)
+    face_video_skipped = 0
+    face_required_total = len(eligible_ids) if not face_disabled else 0
     face_current = {}
     face_state = {}
     try:
@@ -15279,6 +15287,14 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
     )
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
+    if not face_disabled and not face_video_enabled:
+        terminal_video_ids = {
+            int(media.id) for media, job in rows
+            if media.media_type == "video" and job is not None
+            and (record_map.get((int(job.id), 8)) is not None)
+            and record_map[(int(job.id), 8)].status in {"completed", "failed"}
+        }
+        face_video_skipped = len((eligible_video_ids & stage7_ready_ids) - terminal_video_ids)
     face_skipped = face_total if face_disabled else face_video_skipped
     face_pending = 0 if face_disabled else max(0, face_required_total - face_processing)
     stage8_waiting = bool(not face_disabled and face_required_total > 0 and stage7_ready_total == 0)
