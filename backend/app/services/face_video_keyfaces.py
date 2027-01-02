@@ -59,7 +59,10 @@ def select_video_keyfaces(
         if ranked:
             best_score, best_index = ranked[0]
             second_score = ranked[1][0] if len(ranked) > 1 else -1.0
-            if best_score >= similarity_threshold and best_score - second_score >= min_margin:
+            # With only one candidate identity there is no competing centroid
+            # to establish a safe margin, so require a stronger same-person score.
+            required_score = max(similarity_threshold, 0.60) if len(ranked) == 1 else similarity_threshold
+            if best_score >= required_score and best_score - second_score >= min_margin:
                 groups[best_index]["members"].append((quality, frame_time, region_id, vector))
                 groups[best_index]["vectors"].append(vector)
                 continue

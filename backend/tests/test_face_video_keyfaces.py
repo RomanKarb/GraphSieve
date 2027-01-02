@@ -62,6 +62,19 @@ class VideoKeyfaceSelectionTests(unittest.TestCase):
 
         self.assertEqual(len(groups), 3)
 
+    def test_single_candidate_identity_requires_stronger_similarity(self):
+        slightly_different = np.zeros(512, dtype=np.float32)
+        slightly_different[0] = 0.57
+        slightly_different[1] = float(np.sqrt(1.0 - 0.57 ** 2))
+        regions = [
+            SimpleNamespace(id=1, frame_time=0.0),
+            SimpleNamespace(id=2, frame_time=1.0),
+        ]
+        groups = select_video_keyfaces(
+            regions, {1: vector(0), 2: slightly_different}, {1: 1.0, 2: 0.9}
+        )
+        self.assertEqual(len(groups), 2)
+
     def test_bad_or_missing_embedding_is_not_collapsed(self):
         regions = [
             SimpleNamespace(id=1, frame_time=0.0),

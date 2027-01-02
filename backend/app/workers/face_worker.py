@@ -243,8 +243,8 @@ def _best_centroid_match(
 # cannot create people or influence any identity centroid. The detector still
 # keeps its low candidate floor so a small-but-informative face can be rescued
 # by a strong match against an established person.
-POOR_FACE_MIN_SIDE = 22
-POOR_FACE_BLUR_SIDE = 36
+POOR_FACE_MIN_SIDE = 28
+POOR_FACE_BLUR_SIDE = 40
 POOR_FACE_MIN_SHARPNESS = 7.0
 POOR_FACE_LOW_SCORE = 0.60
 POOR_FACE_LOW_SCORE_SIDE = 32
@@ -2042,8 +2042,8 @@ class FaceWorker:
             collapsed = _collapse_video_observations(
                 db, affected_video_ids, ADA_MODEL["feature_version"]
             )
-            if collapsed:
-                db.commit()
+            # The pass may also promote a former duplicate back to a keyface.
+            db.commit()
 
         self._set_stage8_phase("clustering", "Глобальная кластеризация HDBSCAN", 0)
 
