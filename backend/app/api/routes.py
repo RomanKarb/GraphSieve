@@ -5605,8 +5605,6 @@ def _processing_stage_summary_impl(
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
     current_file_elapsed_seconds = None
     current_stage_elapsed_seconds = None
-    current_file_eta_uncertain = False
-    current_file_stage_breakdown = []
     # The worker dequeues the same file again at every catalog-wide stage
     # barrier, so its live file_started_at is reset on every stage. The first
     # durable stage record is the stable start of this file's current run.
@@ -14208,8 +14206,6 @@ def _processing_stage_summary_impl(
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
     current_file_elapsed_seconds = None
     current_stage_elapsed_seconds = None
-    current_file_eta_uncertain = False
-    current_file_stage_breakdown = []
     # The worker dequeues the same file again at every catalog-wide stage
     # barrier, so its live file_started_at is reset on every stage. The first
     # durable stage record is the stable start of this file's current run.
