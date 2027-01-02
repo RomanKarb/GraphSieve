@@ -5194,12 +5194,13 @@ def _processing_stage_summary_impl(
     face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
     face_allowed_types = face_stage_media_types(face_video_enabled)
     eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
-    face_video_skipped = 0 if face_disabled or face_video_enabled else sum(
-        1 for media_row, _job_row in rows
-        if media_row.media_type == "video" and not media_row.is_missing and not media_row.is_hidden
-    )
+    face_video_skipped = 0
     face_video_skipped_ready = 0
-    face_required_total = max(0, eligible_media_total - face_video_skipped)
+    face_required_total = sum(
+        1 for media_row, _job_row in rows
+        if media_row.media_type in face_allowed_types
+        and not media_row.is_missing and not media_row.is_hidden
+    )
     face_total = eligible_media_total
     face_done_file_ids = set()
     face_error_file_ids = set()
@@ -5254,7 +5255,10 @@ def _processing_stage_summary_impl(
             MediaFile.media_type.in_(("image", "video")),
             MediaFile.id.in_(completed_stage7_file_ids),
         )
-        face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
+        face_worker_media_filters = face_media_filters + (
+            MediaFile.media_type.in_(face_allowed_types),
+        )
+        face_media_query = select(func.count(MediaFile.id)).where(*face_worker_media_filters)
         if scope_filter is not None:
             face_media_query = face_media_query.where(scope_filter)
         face_total = int(db.scalar(face_media_query) or 0)
@@ -5273,19 +5277,15 @@ def _processing_stage_summary_impl(
         if scope_filter is not None:
             eligible_media_query = eligible_media_query.where(scope_filter)
         eligible_media_total = int(db.scalar(eligible_media_query) or 0)
-        eligible_video_query = select(func.count(MediaFile.id)).where(
-            MediaFile.is_missing.is_(False),
-            MediaFile.is_hidden.is_(False),
-            MediaFile.media_type == "video",
-        )
-        if scope_filter is not None:
-            eligible_video_query = eligible_video_query.where(scope_filter)
-        eligible_video_total = int(db.scalar(eligible_video_query) or 0)
-        face_video_skipped = eligible_video_total if (not face_disabled and not face_video_enabled) else 0
-        face_required_total = max(0, eligible_media_total - face_video_skipped)
-        face_worker_media_filters = face_media_filters + (
-            MediaFile.media_type.in_(face_allowed_types),
-        )
+        face_required_total = int(db.scalar(
+            select(func.count(MediaFile.id)).where(
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                MediaFile.media_type.in_(face_allowed_types),
+                *([scope_filter] if scope_filter is not None else []),
+            )
+        ) or 0) if not face_disabled else 0
+        face_video_skipped = face_video_skipped_ready if not face_disabled else 0
     
         face_query = (
             select(FaceScanJob.status, func.count(FaceScanJob.id))
@@ -5403,7 +5403,7 @@ def _processing_stage_summary_impl(
         non_visual_skipped = max(0, total - eligible_media_total)
         face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_errors - face_processing)
         face_queued = 0 if face_disabled else max(
-            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+            0, face_total - face_done - face_processing - face_errors
         )
         stage8_state = (
             "skipped" if face_disabled or eligible_media_total == 0 else
@@ -5510,7 +5510,7 @@ def _processing_stage_summary_impl(
         face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
         # Only supported image/video work enters the YuNet/AdaFace queue.
         face_queued = 0 if face_disabled else max(
-            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+            0, face_total - face_done - face_processing - face_errors
         )
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
@@ -5978,7 +5978,7 @@ def _processing_stage_summary_impl(
         "state": stage8_state,
         "state_label": (
             "Ожидает завершения этапа 7" if stage8_waiting
-            else "Пропущен" if face_disabled or eligible_media_total == 0
+            else "Пропущен" if face_disabled or face_required_total == 0
             else "Часть файлов ещё ожидает этап 7" if face_total < face_required_total
             else "Выполняется" if face_processing else "Доступен"
         ),
@@ -14084,12 +14084,13 @@ def _processing_stage_summary_impl(
     face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
     face_allowed_types = face_stage_media_types(face_video_enabled)
     eligible_media_total = sum(1 for media_row, _job_row in rows if media_row.media_type in {'image', 'video'} and not media_row.is_missing and not media_row.is_hidden)
-    face_video_skipped = 0 if face_disabled or face_video_enabled else sum(
-        1 for media_row, _job_row in rows
-        if media_row.media_type == "video" and not media_row.is_missing and not media_row.is_hidden
-    )
+    face_video_skipped = 0
     face_video_skipped_ready = 0
-    face_required_total = max(0, eligible_media_total - face_video_skipped)
+    face_required_total = sum(
+        1 for media_row, _job_row in rows
+        if media_row.media_type in face_allowed_types
+        and not media_row.is_missing and not media_row.is_hidden
+    )
     face_total = eligible_media_total
     face_done_file_ids = set()
     face_error_file_ids = set()
@@ -14144,7 +14145,10 @@ def _processing_stage_summary_impl(
             MediaFile.media_type.in_(("image", "video")),
             MediaFile.id.in_(completed_stage7_file_ids),
         )
-        face_media_query = select(func.count(MediaFile.id)).where(*face_media_filters)
+        face_worker_media_filters = face_media_filters + (
+            MediaFile.media_type.in_(face_allowed_types),
+        )
+        face_media_query = select(func.count(MediaFile.id)).where(*face_worker_media_filters)
         if scope_filter is not None:
             face_media_query = face_media_query.where(scope_filter)
         face_total = int(db.scalar(face_media_query) or 0)
@@ -14163,19 +14167,15 @@ def _processing_stage_summary_impl(
         if scope_filter is not None:
             eligible_media_query = eligible_media_query.where(scope_filter)
         eligible_media_total = int(db.scalar(eligible_media_query) or 0)
-        eligible_video_query = select(func.count(MediaFile.id)).where(
-            MediaFile.is_missing.is_(False),
-            MediaFile.is_hidden.is_(False),
-            MediaFile.media_type == "video",
-        )
-        if scope_filter is not None:
-            eligible_video_query = eligible_video_query.where(scope_filter)
-        eligible_video_total = int(db.scalar(eligible_video_query) or 0)
-        face_video_skipped = eligible_video_total if (not face_disabled and not face_video_enabled) else 0
-        face_required_total = max(0, eligible_media_total - face_video_skipped)
-        face_worker_media_filters = face_media_filters + (
-            MediaFile.media_type.in_(face_allowed_types),
-        )
+        face_required_total = int(db.scalar(
+            select(func.count(MediaFile.id)).where(
+                MediaFile.is_missing.is_(False),
+                MediaFile.is_hidden.is_(False),
+                MediaFile.media_type.in_(face_allowed_types),
+                *([scope_filter] if scope_filter is not None else []),
+            )
+        ) or 0) if not face_disabled else 0
+        face_video_skipped = face_video_skipped_ready if not face_disabled else 0
     
         face_query = (
             select(FaceScanJob.status, func.count(FaceScanJob.id))
@@ -14293,7 +14293,7 @@ def _processing_stage_summary_impl(
         non_visual_skipped = max(0, total - eligible_media_total)
         face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_errors - face_processing)
         face_queued = 0 if face_disabled else max(
-            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+            0, face_total - face_done - face_processing - face_errors
         )
         stage8_state = (
             "skipped" if face_disabled or eligible_media_total == 0 else
@@ -14400,7 +14400,7 @@ def _processing_stage_summary_impl(
         face_remaining = 0 if face_disabled else max(0, face_required_total - face_done - face_processing - face_errors)
         # Only supported image/video work enters the YuNet/AdaFace queue.
         face_queued = 0 if face_disabled else max(
-            0, face_total - face_video_skipped_ready - face_done - face_processing - face_errors
+            0, face_total - face_done - face_processing - face_errors
         )
         stage8_state = ('skipped' if face_disabled or eligible_media_total == 0 else 'processing' if face_processing else 'failed' if face_errors else 'completed' if face_done + face_skipped >= eligible_media_total else 'pending')
         face_error_samples = []
@@ -14868,7 +14868,7 @@ def _processing_stage_summary_impl(
         "state": stage8_state,
         "state_label": (
             "Ожидает завершения этапа 7" if stage8_waiting
-            else "Пропущен" if face_disabled or eligible_media_total == 0
+            else "Пропущен" if face_disabled or face_required_total == 0
             else "Часть файлов ещё ожидает этап 7" if face_total < face_required_total
             else "Выполняется" if face_processing else "Доступен"
         ),
