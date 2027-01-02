@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.17.83 — Face recognition safeguards and idle model lifecycle
+## 0.17.91 — Face recognition safeguards and idle model lifecycle
 
 - SigLIP no longer imports PyTorch/Transformers while its queue is empty. It loads the framework only when a pending visual-embedding job exists, then unloads the model when the queue drains.
 - NudeNet checks for queued work before importing its inference runtime, reuses one detector/client across the queue, and releases both when the queue drains.
