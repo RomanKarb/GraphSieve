@@ -47,9 +47,17 @@ class MCPSettingsPayload(BaseModel):
 def read_mcp_settings(request: Request) -> dict[str, Any]:
     """Return MCP state, indexed folders, permissions and local client launch details."""
     config = get_mcp_config()
-    scheme = request.url.scheme
-    host = request.headers.get("host") or request.url.netloc
-    base_url = f"{scheme}://{host}".rstrip("/")
+    # The settings page is served by the frontend port (e.g. 7261), but
+    # the MCP ASGI apps are mounted only on the backend/API server. Advertise
+    # that backend port explicitly instead of reusing the browser's Host header.
+    from app.api.routes import _get_network_config
+    from app.services.mcp_endpoint import build_backend_mcp_origin
+    network = _get_network_config()
+    base_url = build_backend_mcp_origin(
+        request.url.scheme,
+        request.url.hostname or "127.0.0.1",
+        int(network["api_port"]),
+    )
 
     project_root = Path(
         os.environ.get("ROSH_PROJECT_ROOT") or Path(__file__).resolve().parents[3]
