@@ -1466,7 +1466,7 @@ class FaceWorker:
                 await asyncio.to_thread(unload_yunet_runtime)
                 await asyncio.to_thread(unload_adaface_runtime)
             except Exception:
-                logger.warning("Could not release local face/VLM models after Stage 8.", exc_info=True)
+                logger.warning("Could not release local YuNet/AdaFace models after Stage 8.", exc_info=True)
             self.running = False
             self.current = None
             logger.info("[SYSTEM_EVENT] Stage 8 face-worker stopped.")
