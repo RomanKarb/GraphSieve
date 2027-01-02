@@ -592,7 +592,7 @@ function AppShell(){
   const resumeUpdateOverlay=updateFlow.status==='installing'||updateFlow.status==='complete'||updateFlow.status==='failed'||updateFlow.status==='recovered'
     ?<UpdateFlowScreen flow={updateFlow} onProgress={resumeUpdateProgress} onReturn={resumeUpdateReturn}/>
     :null;
-  if(!authReady)return <><div className="auth-screen"><div className="auth-card"><div className="brand-mark"><Sparkles size={22}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>{resumeUpdateOverlay}</>;
+  if(!authReady)return <><div className="auth-screen"><div className="auth-card"><div className="brand-mark"><img src="/graphsieve-icon.svg" alt="" aria-hidden="true" style={{width:"100%",height:"100%",display:"block",objectFit:"cover",borderRadius:"inherit"}}/></div><h1>Graph<span>Sieve</span></h1><p>Проверяю защищённую сессию…</p><div className="auth-loading"/></div></div>{resumeUpdateOverlay}</>;
   if(setupRequired&&!user)return <><AuthScreen mode="setup" onAuthenticated={(u)=>{setUser(u);setSetupRequired(false);setQuickSetup(true)}}/>{resumeUpdateOverlay}</>;
   if(!user)return <><AuthScreen mode="login" onAuthenticated={setUser}/>{resumeUpdateOverlay}</>;
   const handleUpdateProgress=(progress:any)=>{
@@ -646,7 +646,7 @@ function AppShell(){
   return <div className="app-shell">
     {mobile&&<button className="sidebar-backdrop" aria-label="Закрыть меню" onClick={()=>setMobile(false)}/>}
     <aside className={`sidebar ${mobile?'mobile-open':''}`}>
-      <div className="brand"><div className="brand-mark"><Sparkles size={20}/></div><div><b>Graph<span>Sieve</span></b><small>PERSONAL ARCHIVE AI</small></div><button className="mobile-close icon-btn" onClick={()=>setMobile(false)}><X/></button></div>
+      <div className="brand"><div className="brand-mark"><img src="/graphsieve-icon.svg" alt="" aria-hidden="true" style={{width:"100%",height:"100%",display:"block",objectFit:"cover",borderRadius:"inherit"}}/></div><div><b>Graph<span>Sieve</span></b><small>PERSONAL ARCHIVE AI</small></div><button className="mobile-close icon-btn" onClick={()=>setMobile(false)}><X/></button></div>
       <div className="workspace-wrap">
         <button className="workspace" type="button" aria-expanded={workspaceOpen} onClick={()=>setWorkspaceOpen(v=>!v)}>
           <div className="workspace-icon"><Archive size={16}/></div><div><b>Моя библиотека</b><small>{user.display_name||user.username}</small></div><ChevronDown className={workspaceOpen?'workspace-chevron open':''} size={14}/>
@@ -1000,7 +1000,7 @@ function AuthScreen({mode,onAuthenticated}:{mode:'setup'|'login';onAuthenticated
     }catch(err:any){setError(err.message||'Не удалось выполнить вход')}
     finally{setBusy(false)}
   };
-  return <div className="auth-screen"><div className="auth-card"><div className="auth-logo"><div className="brand-mark"><Sparkles size={22}/></div><div><b>Graph<span>Sieve</span></b><small>PRIVATE MEDIA SERVER</small></div></div>
+  return <div className="auth-screen"><div className="auth-card"><div className="auth-logo"><div className="brand-mark"><img src="/graphsieve-icon.svg" alt="" aria-hidden="true" style={{width:"100%",height:"100%",display:"block",objectFit:"cover",borderRadius:"inherit"}}/></div><div><b>Graph<span>Sieve</span></b><small>PRIVATE MEDIA SERVER</small></div></div>
     <div className="auth-kicker"><Shield size={14}/>{mode==='setup'?'ПЕРВОНАЧАЛЬНАЯ НАСТРОЙКА':'ЗАЩИЩЁННЫЙ ДОСТУП'}</div>
     <h1>{mode==='setup'?'Создай аккаунт владельца':'С возвращением'}</h1>
     <p>{mode==='setup'?'Этот первый аккаунт получит полный контроль над библиотекой и сможет приглашать других пользователей. Создай его на ПК через 127.0.0.1; регистрация с телефона по Wi-Fi закрыта.':'Войди, чтобы открыть личную медиатеку.'}</p>
