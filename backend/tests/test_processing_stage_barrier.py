@@ -15,6 +15,11 @@ from app.workers.processing_pipeline import (
 from app.services.ai import _stream_fragment_text, normalize_llm_payload
 from app.services.media_preview import image_profile_limits
 from app.services.analytics import estimate_operation_seconds, fallback_operation_seconds, merge_estimation_buckets
+from app.services.processing_status import (
+    PROCESSING_ACTIVE_JOB_STATUSES,
+    PROCESSING_FAILED_JOB_STATUSES,
+    normalize_processing_job_status,
+)
 
 
 class StreamAndVisionNormalizationTests(unittest.TestCase):
@@ -92,6 +97,18 @@ class CatalogStageClockTests(unittest.TestCase):
         second = ProcessingPipelineMixin()
         self.assertEqual(first._activate_catalog_stage_clock(7, 2, now=100.0), 100.0)
         self.assertEqual(second._activate_catalog_stage_clock(7, 2, now=170.0), 170.0)
+
+
+class ProcessingBarrierLegacyStatusTests(unittest.TestCase):
+    def test_legacy_retry_wait_is_a_queued_stage_barrier_row(self):
+        self.assertEqual(normalize_processing_job_status("retry_wait"), "queued")
+        self.assertIn("queued", PROCESSING_ACTIVE_JOB_STATUSES)
+        self.assertIn("processing", PROCESSING_ACTIVE_JOB_STATUSES)
+        self.assertIn("retry_wait", PROCESSING_ACTIVE_JOB_STATUSES)
+
+    def test_legacy_failed_jobs_are_terminal_failures_not_a_clear_barrier(self):
+        self.assertIn("failed", PROCESSING_FAILED_JOB_STATUSES)
+        self.assertIn("error", PROCESSING_FAILED_JOB_STATUSES)
 
 
 class ProcessingStageBarrierTests(unittest.TestCase):

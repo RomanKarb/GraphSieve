@@ -21,6 +21,11 @@ from app.services.advanced_media import scene_frames
 from app.services.face_engine import persist_face_detections
 from app.services.modules import module_registry
 from app.services.analytics import record_operation, record_operation_in_session
+from app.services.processing_status import (
+    PROCESSING_ACTIVE_JOB_STATUSES,
+    PROCESSING_FAILED_JOB_STATUSES,
+    normalize_processing_job_status,
+)
 from app.services.ai import (
     ensure_str, ensure_list_of_str, ensure_bool, ensure_float,
     normalize_llm_payload, fallback_media_description, fallback_media_tags,
@@ -376,13 +381,13 @@ class ProcessingPipelineMixin:
             select(Job)
             .join(latest_jobs, Job.id == latest_jobs.c.job_id)
             .join(MediaFile, Job.file_id == MediaFile.id)
-            .where(Job.status.in_(("queued", "processing")), MediaFile.is_missing.is_(False))
+            .where(Job.status.in_(PROCESSING_ACTIVE_JOB_STATUSES), MediaFile.is_missing.is_(False))
         )
         failed_query = (
             select(Job)
             .join(latest_jobs, Job.id == latest_jobs.c.job_id)
             .join(MediaFile, Job.file_id == MediaFile.id)
-            .where(Job.status == "error", MediaFile.is_missing.is_(False))
+            .where(Job.status.in_(PROCESSING_FAILED_JOB_STATUSES), MediaFile.is_missing.is_(False))
         )
         scope = catalog_path_filter(db, catalog_id)
         if scope is not None:
@@ -399,6 +404,21 @@ class ProcessingPipelineMixin:
         total_files = max(1, int(db.scalar(total_query) or 0))
         jobs = db.scalars(active_query.order_by(Job.id)).all()
         failed_jobs = db.scalars(failed_query.order_by(Job.id)).all()
+        barrier_now = datetime.utcnow()
+        retry_status_normalized = False
+        for job in jobs:
+            normalized_status = normalize_processing_job_status(job.status)
+            if normalized_status != job.status:
+                # Keep retry_after intact: the worker sees the row in the
+                # correct stage, but must not claim it before its retry time.
+                job.status = normalized_status
+                if str(job.stage or "").strip().lower() == "retry_wait":
+                    # Legacy workers did not persist a trustworthy resume point.
+                    job.stage = "queued"
+                job.updated_at = barrier_now
+                retry_status_normalized = True
+        if retry_status_normalized:
+            db.flush()
 
         migrated_legacy_records = False
         for job in jobs:
@@ -697,12 +717,30 @@ class ProcessingPipelineMixin:
         if not jobs:
             return None
 
-        queued = [job for job in jobs if stages[int(job.id)] == target and job.status == "queued"]
+        queued = [
+            job for job in jobs
+            if stages[int(job.id)] == target
+            and job.status == "queued"
+            and (job.retry_after is None or job.retry_after <= barrier_now)
+        ]
+        retry_waiting = [
+            job for job in jobs
+            if stages[int(job.id)] == target
+            and job.status == "queued"
+            and job.retry_after is not None
+            and job.retry_after > barrier_now
+        ]
         processing = [job for job in jobs if stages[int(job.id)] == target and job.status == "processing"]
+        retry_after_epoch = min(
+            (job.retry_after.timestamp() for job in retry_waiting),
+            default=None,
+        )
         return {
             "stage_index": target,
             "queued_ids": [int(job.id) for job in queued],
             "processing_ids": [int(job.id) for job in processing],
+            "retry_wait_ids": [int(job.id) for job in retry_waiting],
+            "retry_after": retry_after_epoch,
             "stage_by_job": stages,
             "blocked": False,
         }

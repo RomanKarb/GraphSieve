@@ -9,6 +9,25 @@ from app.services.face_stage import (
     resolve_face_stage_status,
     should_requeue_face_scan,
 )
+from app.services.processing_status import (
+    PROCESSING_ACTIVE_JOB_STATUSES,
+    PROCESSING_FAILED_JOB_STATUSES,
+    normalize_processing_job_status,
+)
+
+
+class SharedProcessingBarrierStateTests(unittest.TestCase):
+    def test_retry_wait_normalizes_to_queued_without_changing_terminal_states(self):
+        self.assertEqual(normalize_processing_job_status("retry_wait"), "queued")
+        self.assertEqual(normalize_processing_job_status("queued"), "queued")
+        self.assertEqual(normalize_processing_job_status("processing"), "processing")
+        self.assertEqual(normalize_processing_job_status("failed"), "failed")
+
+    def test_processor_and_face_worker_share_barrier_statuses(self):
+        self.assertEqual(PROCESSING_ACTIVE_JOB_STATUSES, ("queued", "processing", "retry_wait"))
+        self.assertEqual(PROCESSING_FAILED_JOB_STATUSES, ("error", "failed"))
+        self.assertNotIn("error", PROCESSING_ACTIVE_JOB_STATUSES)
+        self.assertNotIn("failed", PROCESSING_ACTIVE_JOB_STATUSES)
 
 
 class FaceStageMediaScopeTests(unittest.TestCase):
