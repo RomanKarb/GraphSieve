@@ -1,9 +1,9 @@
 {
-  "version": "0.17.94",
+  "version": "0.17.95",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T05:37:33Z",
-  "release_notes": "Save Ollama Vision object bounding boxes and enable object highlighting in Photos Viewer",
+  "published_at": "2027-01-02T05:49:36.014Z",
+  "release_notes": "Restore real queued, processing, completed and failed file counters for stage 8",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
