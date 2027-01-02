@@ -22,6 +22,7 @@ from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, 
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
 from app.services.face_video_keyfaces import select_video_keyfaces
+from app.services.face_recognition_settings import get_face_recognition_settings
 from app.services.processing_scope import processing_scope, catalog_path_filter
 from app.services.analytics import record_operation
 from app.services.face_engine import (
@@ -37,7 +38,7 @@ from app.services.face_engine import (
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 64
-MAX_VIDEO_FACE_FRAMES = 48
+MAX_VIDEO_FACE_FRAMES = 4
 
 
 def _profile_count(db, profile_id: int) -> tuple[int, int]:
@@ -135,7 +136,7 @@ SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.48
 SOFT_ASSIGNMENT_MIN_MARGIN = 0.06
 VIDEO_KEYFACE_COSINE_THRESHOLD = 0.55
 VIDEO_KEYFACE_MIN_MARGIN = 0.04
-VIDEO_KEYFACES_PER_PERSON = 3
+VIDEO_KEYFACES_PER_PERSON = 2
 VIDEO_KEYFACE_MIN_TIME_GAP = 0.75
 PROFILE_POSE_NOSE_OFFSET_RATIO = 0.22
 
@@ -158,10 +159,13 @@ def _is_extreme_profile_pose(region: FaceRegion) -> bool:
 
 def _is_core_face(region: FaceRegion) -> bool:
     """Whether this face is sufficiently large, confident and frontal to seed a person."""
+    config = get_face_recognition_settings()
+    minimum_side = max(CORE_FACE_MIN_SIZE, int(config["min_face_size_px"]))
+    minimum_score = max(CORE_FACE_SCORE_THRESHOLD, float(config["det_score"]))
     return bool(
-        float(region.score or 0.0) >= CORE_FACE_SCORE_THRESHOLD
-        and int(region.width or 0) >= CORE_FACE_MIN_SIZE
-        and int(region.height or 0) >= CORE_FACE_MIN_SIZE
+        float(region.score or 0.0) >= minimum_score
+        and int(region.width or 0) >= minimum_side
+        and int(region.height or 0) >= minimum_side
         and not _is_extreme_profile_pose(region)
     )
 
@@ -252,28 +256,29 @@ POOR_FACE_LOW_SCORE_SIDE = 32
 
 def _is_mergeable_identity_face(region: FaceRegion) -> bool:
     """Allow good medium-size/profile crops to reconcile duplicate identities."""
+    config = get_face_recognition_settings()
     return bool(
-        min(int(region.width or 0), int(region.height or 0)) >= 36
-        and float(region.score or 0.0) >= 0.68
-        and float(region.sharpness or 0.0) >= 8.0
+        min(int(region.width or 0), int(region.height or 0)) >= max(36, int(config["min_face_size_px"]))
+        and float(region.score or 0.0) >= float(config["det_score"])
+        and float(region.sharpness or 0.0) >= max(8.0, float(config["min_sharpness"]))
     )
 
 
 def _is_poor_quality_face(region: FaceRegion) -> bool:
-    """Reject only crops with almost no recoverable identity information."""
+    """Apply the configured detector confidence, face-size and sharpness floors."""
     if bool(region.is_verified):
         return False
+    config = get_face_recognition_settings()
     min_side = min(int(region.width or 0), int(region.height or 0))
     score = float(region.score or 0.0)
     sharpness = float(region.sharpness or 0.0)
-    if min_side < POOR_FACE_MIN_SIDE:
+    if min_side < max(POOR_FACE_MIN_SIDE, int(config["min_face_size_px"])):
         return True
-    if min_side < POOR_FACE_BLUR_SIDE and sharpness < POOR_FACE_MIN_SHARPNESS:
+    if score < float(config["det_score"]):
+        return True
+    if sharpness < float(config["min_sharpness"]):
         return True
     if min_side < POOR_FACE_LOW_SCORE_SIDE and score < POOR_FACE_LOW_SCORE and sharpness < 10.0:
-        return True
-    # Severe blur can destroy identity details even on a larger detection.
-    if min_side < 64 and sharpness < 2.5:
         return True
     return False
 
@@ -351,7 +356,8 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
                 score = float(np.median(similarities))
                 # A profile with several exemplars needs broad agreement, not
                 # one accidental high-scoring pair.
-                if similarities.size >= 4 and float(np.percentile(similarities, 25)) < 0.45:
+                configured_similarity = float(get_face_recognition_settings()["similarity_threshold"])
+                if similarities.size >= 4 and float(np.percentile(similarities, 25)) < max(0.30, configured_similarity - 0.08):
                     continue
                 pair_scores[(left_id, right_id)] = score
                 best_by_profile[left_id].append((score, right_id))
@@ -373,7 +379,8 @@ def _merge_duplicate_core_profiles(db, profiles_by_id: dict[int, FaceProfile]) -
             # Single-exemplar identities require a higher bar than robust clusters.
             left_n = len(vectors_by_profile[left_id])
             right_n = len(vectors_by_profile[right_id])
-            threshold = 0.55 if left_n == 1 and right_n == 1 else 0.53
+            configured_similarity = float(get_face_recognition_settings()["similarity_threshold"])
+            threshold = min(0.70, configured_similarity + (0.07 if left_n == 1 and right_n == 1 else 0.05))
             if (
                 score >= threshold
                 and left_best is not None and left_best[0] == right_id and left_best[2] >= 0.025
@@ -597,9 +604,9 @@ def _collapse_video_observations(db, file_ids: list[int], feature_version: str) 
             candidates,
             vectors,
             qualities,
-            similarity_threshold=VIDEO_KEYFACE_COSINE_THRESHOLD,
+            similarity_threshold=min(0.70, max(VIDEO_KEYFACE_COSINE_THRESHOLD, float(get_face_recognition_settings()["similarity_threshold"]) + 0.07)),
             min_margin=VIDEO_KEYFACE_MIN_MARGIN,
-            max_keyfaces=VIDEO_KEYFACES_PER_PERSON,
+            max_keyfaces=int(get_face_recognition_settings()["max_keyfaces_per_person"]),
             min_time_gap=VIDEO_KEYFACE_MIN_TIME_GAP,
         )
         rows_by_id = {int(row.id): row for row in candidates}
@@ -675,6 +682,7 @@ class FaceWorker:
         self.last_error = ""
         self._stop = False
         self._mutation_lock = threading.RLock()
+        self._recluster_state = {"running": False, "status": "idle", "processed": 0, "total": 0, "message": "", "error": ""}
 
     def start(self, loop=None):
         """Compatibility entry point: wake the sole catalog Processing Worker."""
@@ -703,9 +711,14 @@ class FaceWorker:
         self.start()
 
     def status(self) -> dict:
+        recognition = get_face_recognition_settings()
+        face_media_type_filter = (
+            MediaFile.media_type.in_(("image", "video"))
+            if recognition["video_enabled"] else MediaFile.media_type == "image"
+        )
         with SessionLocal() as db:
             face_media_filter = (
-                MediaFile.media_type.in_(("image", "video")),
+                face_media_type_filter,
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
             )
@@ -804,7 +817,7 @@ class FaceWorker:
                 .join(MediaFile, MediaFile.id == FaceRegion.file_id)
                 .where(
                     FaceRegion.status == "detected",
-                    MediaFile.media_type.in_(("image", "video")),
+                    face_media_type_filter,
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
@@ -813,7 +826,7 @@ class FaceWorker:
                 select(func.count(MediaFile.id))
                 .where(
                     MediaFile.stage == "face_detection",
-                    MediaFile.media_type.in_(("image", "video")),
+                    face_media_type_filter,
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                     ~MediaFile.id.in_(select(FaceScanJob.file_id)),
@@ -861,6 +874,7 @@ class FaceWorker:
             "pending_scan": pending_scan,
             "pending_vectorization": pending_vector,
             "models": models,
+            "recluster": dict(self._recluster_state),
             "progress": {
                 "scan_total": sum(scan_counts.values()),
                 "scan_done": scan_counts.get("completed", 0),
@@ -870,8 +884,10 @@ class FaceWorker:
 
     def enqueue_file_ids(self, db, file_ids) -> int:
         """Queue stage-8 face analysis for completed stage-7 files without resetting prior success."""
-        if not settings.enable_face_detection:
+        recognition = get_face_recognition_settings()
+        if not recognition["enabled"]:
             return 0
+        allowed_types = ("image", "video") if recognition["video_enabled"] else ("image",)
         ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
         if not ids:
             return 0
@@ -884,7 +900,7 @@ class FaceWorker:
                     MediaFile.id.in_(batch),
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
-                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.media_type.in_(allowed_types),
                 )
             ).all()
             batch_media_ids = [int(media.id) for media in media_rows]
@@ -1204,9 +1220,11 @@ class FaceWorker:
             "error_details": error_details,
         }
 
-    def enqueue_all(self, db) -> int:
+    def enqueue_all(self, db, media_types: tuple[str, ...] | None = None) -> int:
         # Manual rescan is still stage 8: never enqueue media whose latest AI
         # job has not durably completed stage 7.
+        recognition = get_face_recognition_settings()
+        allowed_types = tuple(media_types or (("image", "video") if recognition["video_enabled"] else ("image",)))
         latest_jobs = (
             select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
             .group_by(Job.file_id)
@@ -1221,7 +1239,7 @@ class FaceWorker:
             .where(
                 MediaFile.is_missing.is_(False),
                 MediaFile.is_hidden.is_(False),
-                MediaFile.media_type.in_(("image", "video")),
+                MediaFile.media_type.in_(allowed_types),
                 Job.status == "completed",
                 or_(
                     stage7.status.in_(("completed", "skipped")),
@@ -1659,13 +1677,18 @@ class FaceWorker:
             if int(db.scalar(select(func.count()).select_from(active_jobs_query.subquery())) or 0):
                 return None
 
+            recognition = get_face_recognition_settings()
+            scan_media_type_filter = (
+                MediaFile.media_type.in_(("image", "video"))
+                if recognition["video_enabled"] else MediaFile.media_type == "image"
+            )
             scan_query = (
                 select(FaceScanJob)
                 .join(MediaFile, MediaFile.id == FaceScanJob.file_id)
                 .where(
                     FaceScanJob.status == "pending",
                     MediaFile.stage == "face_detection",
-                    MediaFile.media_type.in_(("image", "video")),
+                    scan_media_type_filter,
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
@@ -1759,8 +1782,9 @@ class FaceWorker:
             db.commit()
 
     def _scan_media(self, media_id: int):
-        if not settings.enable_face_detection:
-            raise RuntimeError("Включи «Обнаружение лиц» в настройках анализа перед пересканированием.")
+        recognition = get_face_recognition_settings()
+        if not recognition["enabled"]:
+            raise RuntimeError("Включи распознавание лиц в настройках перед пересканированием.")
         with SessionLocal() as db:
             media = db.get(MediaFile, media_id)
             if not media or media.is_missing or not Path(media.path).is_file():
@@ -1778,6 +1802,9 @@ class FaceWorker:
                 raise RuntimeError(message)
             detections.extend(faces)
         elif media_type == "video":
+            if not recognition["video_enabled"]:
+                logger.info("Stage 8 skipped video media_id=%s because video face search is disabled.", media_id)
+                return
             data_root = resolve_data_path(settings.data_dir)
             frame_dir = data_root / "frames" / f"faces_{media_id}_{uuid.uuid4().hex[:8]}"
             frame_dir.mkdir(parents=True, exist_ok=True)
@@ -1786,7 +1813,7 @@ class FaceWorker:
                 frames = scene_frames(
                     path, str(frame_dir),
                     interval_seconds=max(1, int(settings.video_frame_interval)),
-                    max_frames=MAX_VIDEO_FACE_FRAMES,
+                    max_frames=int(recognition['video_frame_limit']),
                     min_scene_seconds=float(settings.scene_min_seconds),
                     threshold=float(settings.scene_detection_threshold),
                     use_scenes=bool(settings.enable_scene_detection),
@@ -1834,12 +1861,17 @@ class FaceWorker:
 
             # Stage 3 may persist raw YuNet detections, but stage 8 must not
             # vectorize them until the file has completed the graph stage.
+            recognition = get_face_recognition_settings()
+            vector_media_type_filter = (
+                MediaFile.media_type.in_(("image", "video"))
+                if recognition["video_enabled"] else MediaFile.media_type == "image"
+            )
             regions_query = (
                 select(FaceRegion)
                 .join(MediaFile, MediaFile.id == FaceRegion.file_id)
                 .where(
                     FaceRegion.status == "detected",
-                    MediaFile.media_type.in_(("image", "video")),
+                    vector_media_type_filter,
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
                 )
@@ -1949,13 +1981,15 @@ class FaceWorker:
         with self._mutation_lock:
             return self._vectorize_and_cluster_locked(region_ids)
 
-    def _vectorize_and_cluster_locked(self, region_ids: list[int]):
-        """Vectorize the current batch, then deterministically re-cluster the entire face archive."""
+    def _vectorize_and_cluster_locked(self, region_ids: list[int], *, allow_reembed: bool = True):
+        """Vectorize when allowed, then deterministically re-cluster the entire face archive."""
         from app.services.face_adaface import ADA_MODEL, extract_embeddings
 
         requested_ids = sorted({int(value) for value in (region_ids or []) if str(value).isdigit()})
         if not requested_ids:
             return []
+        recognition = get_face_recognition_settings()
+        cluster_similarity = float(recognition["similarity_threshold"])
         vectors: dict[int, np.ndarray] = {}
         errors: dict[int, str] = {}
         with SessionLocal() as db:
@@ -1973,6 +2007,8 @@ class FaceWorker:
             cached = feature_from_blob(stored_feature) if stored_model == ADA_MODEL["feature_version"] else None
             if cached is not None:
                 vectors[region_id] = cached
+                continue
+            if not allow_reembed:
                 continue
             try:
                 crop = crop_blob
@@ -2160,10 +2196,11 @@ class FaceWorker:
                 scored = []
                 for profile_id, (profile, centroid) in anchor_centroids.items():
                     similarity = float(np.dot(vector, centroid))
-                    threshold = (
+                    threshold = max(
+                        cluster_similarity,
                         MANUAL_PROFILE_THRESHOLD
                         if (profile.manual_name or profile_id in verified_profile_ids)
-                        else AUTOMATIC_PROFILE_THRESHOLD
+                        else AUTOMATIC_PROFILE_THRESHOLD,
                     )
                     scored.append((similarity, threshold, profile_id))
                 scored.sort(key=lambda item: (-item[0], item[2]))
@@ -2201,7 +2238,7 @@ class FaceWorker:
                         metric="euclidean",
                         cluster_selection_method="eom",
                         cluster_selection_epsilon=float(
-                            np.sqrt(2.0 * (1.0 - CORE_CLUSTER_COSINE_THRESHOLD))
+                            np.sqrt(2.0 * (1.0 - cluster_similarity))
                         ),
                         approx_min_span_tree=True,
                         core_dist_n_jobs=1,
@@ -2214,13 +2251,13 @@ class FaceWorker:
                             n_clusters=None,
                             metric="cosine",
                             linkage="average",
-                            distance_threshold=1.0 - CORE_CLUSTER_COSINE_THRESHOLD,
+                            distance_threshold=1.0 - cluster_similarity,
                         ).fit_predict(matrix)
                     except ImportError:
                         # Conservative deterministic fallback: every member must
                         # match every existing group member at cosine >= 0.52.
                         core_clusters = _split_cluster_by_cosine(
-                            core_unassigned, all_vectors_by_id
+                            core_unassigned, all_vectors_by_id, threshold=cluster_similarity
                         )
                 if labels is not None:
                     grouped_labels: dict[int, list[FaceRegion]] = {}
@@ -2235,7 +2272,7 @@ class FaceWorker:
                             grouped_labels.setdefault(label, []).append(row)
                     for members in grouped_labels.values():
                         core_clusters.extend(
-                            _split_cluster_by_cosine(members, all_vectors_by_id)
+                            _split_cluster_by_cosine(members, all_vectors_by_id, threshold=cluster_similarity)
                         )
                     core_clusters.extend([[row] for row in noise_rows])
 
@@ -2318,8 +2355,8 @@ class FaceWorker:
                 match = _best_centroid_match(
                     vector,
                     core_centroids,
-                    0.52 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
-                    0.08 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
+                    min(0.70, cluster_similarity + 0.04) if degraded else cluster_similarity,
+                    SOFT_ASSIGNMENT_MIN_MARGIN,
                 )
                 if match is None:
                     # No match means a standalone passerby observation. Do not
@@ -2394,6 +2431,98 @@ class FaceWorker:
             "phase_progress": max(0, min(100, int(progress))),
         }
 
+    def recluster_existing(self) -> dict:
+        """Rebuild clusters from stored 512D embeddings without neural inference."""
+        with self._mutation_lock:
+            self._recluster_state = {
+                "running": True, "status": "processing", "processed": 0, "total": 0,
+                "message": "Подготовка сохранённых эмбеддингов…", "error": "",
+            }
+            try:
+                from app.services.face_adaface import ADA_MODEL
+                from app.services.face_cleanup import clear_face_data_for_media, prune_orphaned_face_crops
+
+                recognition = get_face_recognition_settings()
+                media_types = ("image", "video") if recognition["video_enabled"] else ("image",)
+                removed_video = 0
+                with SessionLocal() as db:
+                    if not recognition["video_enabled"]:
+                        video_ids = db.scalars(select(MediaFile.id).where(
+                            MediaFile.media_type == "video",
+                            MediaFile.is_missing.is_(False),
+                        )).all()
+                        if video_ids:
+                            cleanup = clear_face_data_for_media(db, video_ids, rescan_on_restore=False)
+                            removed_video = int(cleanup.get("regions", 0))
+                            prune_orphaned_face_crops(db)
+                    else:
+                        # Reconsider all prior video duplicates with their cached embeddings.
+                        db.query(FaceRegion).filter(
+                            FaceRegion.status == "video_duplicate"
+                        ).update({
+                            "status": "detected",
+                            "profile_id": None,
+                            "keyface_id": None,
+                            "is_single": False,
+                            "is_single_passerby": False,
+                            "error": "",
+                        }, synchronize_session=False)
+                    db.commit()
+                    region_ids = db.scalars(
+                        select(FaceRegion.id)
+                        .join(MediaFile, MediaFile.id == FaceRegion.file_id)
+                        .where(
+                            FaceRegion.status.in_(("detected", "clustered")),
+                            FaceRegion.feature.is_not(None),
+                            FaceRegion.feature_model == ADA_MODEL["feature_version"],
+                            MediaFile.media_type.in_(media_types),
+                            MediaFile.is_missing.is_(False),
+                            MediaFile.is_hidden.is_(False),
+                        )
+                        .order_by(FaceRegion.id)
+                    ).all()
+                    self._recluster_state.update({
+                        "processed": 0,
+                        "total": len(region_ids),
+                        "message": "Пересборка кластеров на сохранённых 512D-векторах…",
+                    })
+
+                # allow_reembed=False means this action never invokes AdaFace inference.
+                changed_profiles = self._vectorize_and_cluster_locked(
+                    [int(value) for value in region_ids],
+                    allow_reembed=False,
+                ) if region_ids else []
+                result = {
+                    "ok": True,
+                    "processed": len(region_ids),
+                    "changed_profiles": len(changed_profiles),
+                    "removed_video_regions": removed_video,
+                }
+                self._recluster_state = {
+                    "running": False,
+                    "status": "completed",
+                    "processed": len(region_ids),
+                    "total": len(region_ids),
+                    "message": (
+                        "Кластеры пересобраны без повторного запуска нейросети. "
+                        f"Удалено видео-кропов: {removed_video}."
+                    ),
+                    "error": "",
+                    **result,
+                }
+                return dict(self._recluster_state)
+            except Exception as exc:
+                logger.exception("Face cluster-only recalculation failed")
+                self._recluster_state = {
+                    "running": False,
+                    "status": "error",
+                    "processed": self._recluster_state.get("processed", 0),
+                    "total": self._recluster_state.get("total", 0),
+                    "message": "Не удалось пересобрать кластеры.",
+                    "error": str(exc)[:1200],
+                }
+                return dict(self._recluster_state)
+
     def recompute_and_reevaluate(self, profile_ids: list[int] | None = None) -> int:
         with self._mutation_lock:
             return self._recompute_and_reevaluate_locked(profile_ids)
@@ -2448,9 +2577,9 @@ class FaceWorker:
                     if profile_id != int(region.profile_id or 0)
                 }
                 threshold = (
-                    CORE_CLUSTER_COSINE_THRESHOLD
+                    max(cluster_similarity, CORE_CLUSTER_COSINE_THRESHOLD)
                     if _is_core_face(region)
-                    else SOFT_ASSIGNMENT_COSINE_THRESHOLD
+                    else cluster_similarity
                 )
                 match = _best_centroid_match(
                     vector,
