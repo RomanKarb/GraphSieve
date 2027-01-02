@@ -1,9 +1,9 @@
 {
-  "version": "0.17.99",
+  "version": "0.17.100",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T06:49:00.000Z",
-  "release_notes": "Improve face detection quality, validate five-point landmarks, and collapse repeated video detections into linked keyfaces.",
+  "published_at": "2027-01-02T08:15:00.000Z",
+  "release_notes": "Add dedicated face-recognition settings, configurable video frame/keyface limits, quality and clustering filters, cached-vector reclustering, and advertise the backend MCP endpoint.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

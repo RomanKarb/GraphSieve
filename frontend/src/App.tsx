@@ -3,7 +3,7 @@ import {useEffect,useMemo,useRef,useState,type FormEvent} from 'react';
 import {createPortal} from 'react-dom';
 import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react-router-dom';
 import {AnimatePresence,motion} from 'framer-motion';
-import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, Music2, X, Trash2, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart, FileImage, UploadCloud} from 'lucide-react';
+import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, Music2, X, Trash2, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart, FileImage, UploadCloud, ScanFace} from 'lucide-react';
 import {api, getAccessToken} from './lib/api';
 import appVersion from '../../version.json';
 import {I18nProvider,useI18n} from './i18n';
@@ -1864,6 +1864,7 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
     {settingsTab==='modules'&&<ModulesSettings notify={notify} currentUser={currentUser}/>}
     {settingsTab==='logs'&&<SystemLogsSettings/>}
     {settingsTab==='mcp'&&<MCPSettingsPage notify={notify}/>}
+    {settingsTab==='faces'&&<FaceRecognitionSettingsPage notify={notify} currentUser={currentUser}/>}
     {settingsTab==='general'&&<>
     <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='databases'?'active':''} onClick={()=>goSettings('/settings/general/databases')}>Базы данных и поиск</button><button className={settingsSubTab==='analytics'?'active':''} onClick={()=>goSettings('/settings/general/analytics')}>Аналитика</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
     {analysisConfigGuard?.pending&&<div className="hint-box" role="status"><span>Настройки анализа сохранены и ждут безопасной границы. Текущая операция не прерывается. {analysisConfigGuard.current_stage?`Сейчас выполняется: ${analysisConfigGuard.current_stage}. `:''}{analysisConfigGuard.affected_stages?.length?`Затронутые этапы: ${analysisConfigGuard.affected_stages.join(', ')}.`:''}</span></div>}
@@ -2057,8 +2058,8 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
       </div>
     </div>
     {message&&<div className="hint-box"><CheckCircle2 size={17}/><span>{message}</span></div>}
-    <div className="section-row"><div><h3>Параметры анализа</h3><p>OCR и обнаружение лиц запускаются во время AI-обработки.</p></div></div>
-    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')} {policy('enable_face_detection','Обнаружение и распознавание лиц','YuNet обнаруживает лица и сохраняет 5 landmarks; AdaFace IR-101 WebFace12M строит 512D-векторы на этапе 8. Загрузка доступна на странице «Лица (локально)» и в настройках модулей.')}</div>
+    <div className="section-row"><div><h3>Параметры анализа</h3><p>OCR и другие модули запускаются во время AI-обработки. Параметры лиц вынесены в отдельную вкладку.</p></div></div>
+    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')}</div>
     <div className="settings-actions"><span className="muted">Настройки анализа сохраняются автоматически.</span><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить состояние</button></div>
     <div className="hint-box"><SlidersHorizontal size={17}/><span>Каталоги добавляются отдельно. Полный поиск использует список доступных дисков; мониторинг работает только для каталогов с включённым «Следить за новыми файлами».</span></div>
     </>}

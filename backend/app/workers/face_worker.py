@@ -2529,6 +2529,7 @@ class FaceWorker:
 
     def _recompute_and_reevaluate_locked(self, profile_ids: list[int] | None = None) -> int:
         """Reconcile every singleton against every known core person, not only this batch."""
+        cluster_similarity = float(get_face_recognition_settings()["similarity_threshold"])
         moved = 0
         with SessionLocal() as db:
             # Re-evaluation is also the migration path for already-clustered

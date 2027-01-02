@@ -624,7 +624,7 @@ def _current_session(request: Request) -> str | None:
 
 @router.get('/health')
 def health():
-    return {"ok":True,"service":"GraphSieve","version":"0.10.0"}
+    return {"ok":True,"service":"GraphSieve","version":"0.17.100"}
 
 @router.get('/dashboard')
 def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -7510,6 +7510,9 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
     # Persist the desired state immediately, while runtime workers continue using
     # their stable settings until the safe checkpoint publishes the staged diff.
     save_config(overrides=pending)
+    if "enable_face_detection" in updates:
+        from app.services.face_recognition_settings import save_face_recognition_settings
+        save_face_recognition_settings({"enabled": bool(pending.get("enable_face_detection", settings.enable_face_detection))})
     current_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
@@ -7558,6 +7561,9 @@ def set_workload_preset(payload:dict):
     deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
     pending = stage_runtime_config_changes(updates, deferred_keys)
     save_config(overrides=pending)
+    if "enable_face_detection" in updates:
+        from app.services.face_recognition_settings import save_face_recognition_settings
+        save_face_recognition_settings({"enabled": bool(pending.get("enable_face_detection", settings.enable_face_detection))})
     current_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
@@ -9444,7 +9450,7 @@ def modules_uninstall(module_id: str):
     except ValueError as exc: raise HTTPException(400, str(exc))
     except Exception as exc: raise HTTPException(500, f'Не удалось удалить модуль из окружения проекта: {exc}')@router.get('/health')
 def health():
-    return {"ok":True,"service":"GraphSieve","version":"0.10.0"}
+    return {"ok":True,"service":"GraphSieve","version":"0.17.100"}
 
 @router.get('/dashboard')
 def dashboard(request:Request,actor:User=Depends(require_user),db:Session=Depends(get_db)):
@@ -16187,6 +16193,9 @@ def set_model_config(payload:dict, request:Request, actor:User=Depends(require_a
     # Persist the desired state immediately, while runtime workers continue using
     # their stable settings until the safe checkpoint publishes the staged diff.
     save_config(overrides=pending)
+    if "enable_face_detection" in updates:
+        from app.services.face_recognition_settings import save_face_recognition_settings
+        save_face_recognition_settings({"enabled": bool(pending.get("enable_face_detection", settings.enable_face_detection))})
     current_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
@@ -16235,6 +16244,9 @@ def set_workload_preset(payload:dict):
     deferred_keys = {key for key in updates if analysis_busy and key in ANALYSIS_RUNTIME_KEYS}
     pending = stage_runtime_config_changes(updates, deferred_keys)
     save_config(overrides=pending)
+    if "enable_face_detection" in updates:
+        from app.services.face_recognition_settings import save_face_recognition_settings
+        save_face_recognition_settings({"enabled": bool(pending.get("enable_face_detection", settings.enable_face_detection))})
     current_siglip_runtime = (
         bool(settings.enable_siglip),
         str(settings.siglip_model),
