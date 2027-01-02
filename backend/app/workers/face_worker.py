@@ -22,7 +22,7 @@ from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, 
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import (
     face_observation_key, is_face_media_type, resolve_face_stage_status,
-    should_requeue_face_scan,
+    should_requeue_face_scan, face_stage_finalize_ids,
 )
 from app.services.face_video_keyfaces import select_video_keyfaces
 from app.services.face_recognition_settings import get_face_recognition_settings
@@ -1296,10 +1296,16 @@ class FaceWorker:
             )
             for file_id in ids
         }
-        # A durable terminal Stage-8 failure wins over a stale completed scan row.
+        # The durable Stage-8 journal wins over stale auxiliary YuNet queue rows.
         for file_id, journal_status in stage8_record_status_by_file.items():
             if journal_status == "failed":
                 statuses[file_id] = "failed"
+            elif (
+                journal_status == "completed"
+                and file_id not in detected_file_ids
+                and file_id not in error_file_ids
+            ):
+                statuses[file_id] = "completed"
         errors_ids = {file_id for file_id, state in statuses.items() if state == "failed"}
         processing_ids = {file_id for file_id, state in statuses.items() if state == "processing"}
         pending_ids = {file_id for file_id, state in statuses.items() if state == "pending"}
@@ -1319,9 +1325,9 @@ class FaceWorker:
             # FaceScanJob can finish just before the catalog worker commits the
             # stage-8 journal. Finalize only those rows, once, and never rewrite
             # the graph/vectors for files already durably completed.
-            "finalize_file_ids": sorted(
-                file_id for file_id in completed_ids
-                if stage8_record_status_by_file.get(file_id) != "completed"
+            "finalize_file_ids": face_stage_finalize_ids(
+                completed_ids,
+                stage8_record_status_by_file,
             ),
             "error_file_ids": sorted(errors_ids),
             "error_details": error_details,
