@@ -5262,13 +5262,23 @@ def _processing_stage_summary_impl(
         if scope_filter is not None:
             face_media_query = face_media_query.where(scope_filter)
         face_total = int(db.scalar(face_media_query) or 0)
-        face_video_ready_query = select(func.count(MediaFile.id)).where(
-            *face_media_filters,
-            MediaFile.media_type == "video",
-        )
-        if scope_filter is not None:
-            face_video_ready_query = face_video_ready_query.where(scope_filter)
-        face_video_skipped_ready = int(db.scalar(face_video_ready_query) or 0) if not face_video_enabled else 0
+        face_video_skipped_ready = 0
+        if not face_disabled and not face_video_enabled:
+            for media_row, job_row in rows:
+                if (
+                    media_row.media_type != "video"
+                    or media_row.is_missing or media_row.is_hidden
+                    or job_row is None or job_row.status != "completed"
+                ):
+                    continue
+                stage7_record = record_map.get((int(job_row.id), 7))
+                stage7_ready = (
+                    stage7_record is not None and stage7_record.status in {"completed", "skipped"}
+                ) or (stage7_record is None and bool(media_row.analysis_fingerprint))
+                stage8_record = record_map.get((int(job_row.id), 8))
+                stage8_terminal = stage8_record is not None and stage8_record.status in {"completed", "failed"}
+                if stage7_ready and not stage8_terminal:
+                    face_video_skipped_ready += 1
         eligible_media_query = select(func.count(MediaFile.id)).where(
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
@@ -14172,13 +14182,23 @@ def _processing_stage_summary_impl(
         if scope_filter is not None:
             face_media_query = face_media_query.where(scope_filter)
         face_total = int(db.scalar(face_media_query) or 0)
-        face_video_ready_query = select(func.count(MediaFile.id)).where(
-            *face_media_filters,
-            MediaFile.media_type == "video",
-        )
-        if scope_filter is not None:
-            face_video_ready_query = face_video_ready_query.where(scope_filter)
-        face_video_skipped_ready = int(db.scalar(face_video_ready_query) or 0) if not face_video_enabled else 0
+        face_video_skipped_ready = 0
+        if not face_disabled and not face_video_enabled:
+            for media_row, job_row in rows:
+                if (
+                    media_row.media_type != "video"
+                    or media_row.is_missing or media_row.is_hidden
+                    or job_row is None or job_row.status != "completed"
+                ):
+                    continue
+                stage7_record = record_map.get((int(job_row.id), 7))
+                stage7_ready = (
+                    stage7_record is not None and stage7_record.status in {"completed", "skipped"}
+                ) or (stage7_record is None and bool(media_row.analysis_fingerprint))
+                stage8_record = record_map.get((int(job_row.id), 8))
+                stage8_terminal = stage8_record is not None and stage8_record.status in {"completed", "failed"}
+                if stage7_ready and not stage8_terminal:
+                    face_video_skipped_ready += 1
         eligible_media_query = select(func.count(MediaFile.id)).where(
             MediaFile.is_missing.is_(False),
             MediaFile.is_hidden.is_(False),
