@@ -419,7 +419,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   // Stage 8 is one archive-wide worker, not a file-parallel queue.
   queued:hasLiveStageCounts?Number(liveStage.queued??0):Number(jobCounts.queued||0),
   processing:hasLiveStageCounts?Number(liveStage.processing??0):Number(jobCounts.processing||0),
-  completed:hasLiveStageCounts?Number(liveStage.completed||0):Number(jobCounts.completed||0),
+  completed:hasLiveStageCounts?Number(liveStage.processed??(Number(liveStage.completed||0)+Number(liveStage.skipped||0))):Number(jobCounts.completed||0),
   error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
  };
  const stageIsBlocked=current.stage==='stage_blocked'||current.stage==='stage_8_blocked'||current.stage==='stage_9_failed';
@@ -520,7 +520,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   : stageIsOllama
    ? (current.warning||'Проверяю адрес Ollama и установленные модели.')
    : stageIsAi
-    ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${current.name||current.path?'Файл: '+(current.name||current.path):'Ожидание очереди'} · Всего файлов: ${activeCatalog?.total??'—'}`
+    ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${current.name||current.path?'Файл: '+(current.name||current.path):'Ожидание очереди'} · Всего файлов: ${activeCatalog?.total??'—'}${isFaceStage&&liveStage?.worker_blocked_reason?' · '+liveStage.worker_blocked_reason:''}`
     : stageIsHash
      ? `Каталог: ${current.catalog_name||activeCatalog?.name||'—'} · ${hash.current?.path||'Подготовка файлов перед AI-анализом'}`
      : 'Подготовка файлов, контроль очереди и запуск AI-анализа.';
@@ -614,7 +614,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     </button>
     <button type="button" className="processing-queue-card is-completed" onClick={()=>openCounterDetails('completed','Файлы, завершившие текущий этап')}>
      <span className="processing-queue-card-icon"><CheckCircle2 size={17}/></span>
-     <span className="processing-queue-card-content"><small>Успешно</small><b>{counts.completed.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?'Завершили текущий этап':'Открыть список файлов'}</em></span>
+     <span className="processing-queue-card-content"><small>Успешно</small><b>{counts.completed.toLocaleString('ru-RU')}</b><em>{hasLiveStageCounts?(Number(liveStage.skipped||0)>0?String(liveStage.completed||0)+' завершено · '+String(liveStage.skipped||0)+' пропущено':'Завершили текущий этап'):'Открыть список файлов'}</em></span>
     </button>
    </div>
 

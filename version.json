@@ -1,9 +1,9 @@
 {
-  "version": "0.17.104",
+  "version": "0.17.105",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T08:56:21.328Z",
-  "release_notes": "Fix processing timers: show per-file elapsed time separately from the shared catalog-stage clock.",
+  "published_at": "2027-01-02T09:55:00.116Z",
+  "release_notes": "Fix stage-8 face-worker queue stalls, align catalog barriers, and show completed plus intentionally skipped files in stage counters.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
