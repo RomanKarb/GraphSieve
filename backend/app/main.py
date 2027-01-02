@@ -744,6 +744,19 @@ async def startup():
                 exc_info=True,
             )
     visual_worker.start()
+    if settings.enable_nudenet:
+        try:
+            queued_nude = nude_worker.enqueue_all()
+            if queued_nude:
+                _app_logger.info(
+                    "Queued %s existing media for the current NudeNet/18+ scoring revision",
+                    queued_nude,
+                )
+        except Exception:
+            _app_logger.warning(
+                "NudeNet scoring-revision startup backfill could not be queued",
+                exc_info=True,
+            )
     nude_worker.start()
     _app_logger.info(
         "[SYSTEM_EVENT] Auxiliary enrichment workers started: visual=%s nude=%s; stage 8 is owned by the unified Processing Worker (enabled=%s).",

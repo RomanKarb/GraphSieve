@@ -1,6 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import json
 import unittest
-from app.services.multimodal import combine_nsfw_scores, nudenet_risk_score, parse_transcript_segments
+from types import SimpleNamespace
+
+from app.services.multimodal import (
+    combine_nsfw_scores,
+    nudenet_risk_score,
+    parse_transcript_segments,
+    should_review_nsfw_score,
+    store_adult_ai_vote,
+    load_adult_ai_vote,
+    resolve_adult_evidence,
+    apply_ai_adult_vote,
+)
 
 class MultimodalScoringTests(unittest.TestCase):
     def test_explicit_nudenet_labels_produce_normalized_score(self):
@@ -24,6 +36,71 @@ class MultimodalScoringTests(unittest.TestCase):
 
     def test_borderline_scores_are_weighted(self):
         self.assertEqual(combine_nsfw_scores(40, 80, 0.7, "unknown"), 62.0)
+
+    def test_high_nudenet_scores_are_also_sent_for_ollama_false_positive_review(self):
+        self.assertTrue(should_review_nsfw_score(91.0, enabled=True))
+        self.assertTrue(should_review_nsfw_score(75.8, enabled=True))
+        self.assertFalse(should_review_nsfw_score(19.9, enabled=True))
+        self.assertFalse(should_review_nsfw_score(91.0, enabled=False))
+        self.assertTrue(should_review_nsfw_score(0.0, enabled=True, full_check=True))
+
+    def test_low_confidence_stage4_vote_alone_does_not_mark_adult(self):
+        decision = resolve_adult_evidence(0.0, True, 0.75)
+        self.assertFalse(decision["is_adult"])
+        self.assertEqual(decision["classification"], "safe")
+
+    def test_moderate_nudenet_and_stage4_positive_votes_are_corroborated(self):
+        decision = resolve_adult_evidence(42.0, True, 0.75)
+        self.assertTrue(decision["is_adult"])
+        self.assertTrue(decision["ai_corroborated"])
+        self.assertEqual(decision["classification"], "suspected")
+
+    def test_strong_nudenet_vote_is_sufficient_without_stage4_confirmation(self):
+        decision = resolve_adult_evidence(82.0, False, 0.0)
+        self.assertTrue(decision["is_adult"])
+        self.assertEqual(decision["classification"], "suspected")
+
+    def test_high_confidence_stage4_vote_is_sufficient_without_nudenet(self):
+        decision = resolve_adult_evidence(0.0, True, 0.91)
+        self.assertTrue(decision["is_adult"])
+        self.assertTrue(decision["confirmed"])
+
+    def test_stage4_safe_result_cannot_erase_a_positive_nudenet_result(self):
+        media = SimpleNamespace(
+            adult_source="nudenet_score",
+            is_nsfw=True,
+            nsfw_final_score=88.0,
+            nsfw_llm_score=0.0,
+            is_adult=True,
+            adult_classification="suspected",
+            adult_confidence=0.88,
+            adult_reason="NudeNet explicit detection",
+        )
+        apply_ai_adult_vote(media, False, 0.99, nudenet_threshold=60.0)
+        self.assertTrue(media.is_adult)
+        self.assertEqual(media.adult_source, "nudenet_score")
+        self.assertEqual(media.adult_classification, "suspected")
+
+    def test_dual_evidence_survives_stage4_persisted_vote(self):
+        metadata = store_adult_ai_vote('{"camera":"test"}', True, 0.72, "Vision saw explicit content")
+        vote = load_adult_ai_vote(metadata)
+        self.assertEqual(vote["adult_content"], True)
+        self.assertAlmostEqual(vote["confidence"], 0.72)
+        self.assertEqual(json.loads(metadata)["camera"], "test")
+        media = SimpleNamespace(
+            adult_source="hybrid_nsfw",
+            is_nsfw=False,
+            nsfw_final_score=36.0,
+            nsfw_llm_score=0.0,
+            is_adult=True,
+            adult_classification="suspected",
+            adult_confidence=0.72,
+            adult_reason="",
+            source_metadata=metadata,
+        )
+        apply_ai_adult_vote(media, True, 0.72, nudenet_threshold=60.0)
+        self.assertTrue(media.is_adult)
+        self.assertEqual(media.adult_source, "hybrid_nsfw")
 
     def test_transcript_segments_preserve_timestamp_and_speaker(self):
         rows = parse_transcript_segments(7, "84.0-87.5: [ROMA] Какая хорошая поездка!\ninvalid line")

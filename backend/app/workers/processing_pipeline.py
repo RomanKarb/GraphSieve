@@ -10,7 +10,9 @@ from app.services.metadata import extract_metadata, IMAGE_EXT, VIDEO_EXT, AUDIO_
 from app.services.audio_analysis import analyze_audio, whisper_vad_filter_for_path
 from app.services.media_preview import create_media_thumbnail, create_video_thumbnail
 from app.services.analysis import extract_ocr, extract_ocr_detailed, extract_ocr_blocks_detailed, detect_faces_detailed
-from app.services.multimodal import parse_transcript_segments
+from app.services.multimodal import (
+    parse_transcript_segments, store_adult_ai_vote, apply_ai_adult_vote,
+)
 from app.core.config import settings, resolve_data_path
 from app.services.resource_scheduler import scheduler
 from app.services.content_access import _has_adult_marker
@@ -905,19 +907,22 @@ class ProcessingPipelineMixin:
                     media.semantic_note = ensure_str(repaired.get("semantic_note"), max_length=500)
                     media.ai_media_type = ensure_str(repaired.get("media_type") or context_data["media_type"], max_length=80)
                     media.ocr_text = ensure_str(repaired.get("visible_text") or media.ocr_text, max_length=12000)
-                    media.adult_reason = ensure_str(repaired.get("adult_reason"), max_length=1000)
-                    media.adult_confidence = repaired["adult_confidence"]
-                    # Never downgrade a previously reviewed/protected adult classification.
-                    repaired_threshold = ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
-                    if media.adult_source not in {"reviewed", "folder", "group"} and settings.auto_classify_adult:
-                        if repaired["adult_content"] and repaired["adult_confidence"] >= repaired_threshold:
-                            media.is_adult = True
-                            media.adult_classification = "confirmed"
-                            media.adult_source = "ai"
-                        elif media.adult_source in {"ai", "ai_suspected", "ai_below_threshold"}:
-                            media.is_adult = False
-                            media.adult_classification = "safe"
-                            media.adult_source = "ai_below_threshold"
+                    media.source_metadata = store_adult_ai_vote(
+                        media.source_metadata,
+                        repaired["adult_content"],
+                        repaired["adult_confidence"],
+                        repaired.get("adult_reason"),
+                    )
+                    apply_ai_adult_vote(
+                        media,
+                        repaired["adult_content"],
+                        repaired["adult_confidence"],
+                        adult_threshold=settings.adult_classification_threshold,
+                        nudenet_threshold=settings.nsfw_score_threshold,
+                        enabled=settings.auto_classify_adult,
+                        path_hint=_has_adult_marker(media.path) and media.adult_source not in {"reviewed", "manual"},
+                        reason=repaired.get("adult_reason"),
+                    )
                     media.analysis_quality = ensure_str(repaired.get("_quality"), "recovered", 24)
                     media.analysis_error = ""
                     media.ai_raw_response = ensure_str(repaired.get("_raw_response"), max_length=24000)
@@ -1823,36 +1828,21 @@ class ProcessingPipelineMixin:
                         audit.get("review_recommended", False),
                     )
                 adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, minimum=0.0, maximum=1.0)
-                protected_source = media.adult_source in {"reviewed", "folder", "group"}
-                threshold = ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
-                path_hint = _has_adult_marker(path) and media.adult_source != 'reviewed'
-                adult_flag = bool(
-                    not protected_source
-                    and settings.auto_classify_adult
-                    and ensure_bool(result.get("adult_content"), False)
-                    and adult_confidence >= threshold
+                adult_content = ensure_bool(result.get("adult_content"), False)
+                adult_reason = ensure_str(result.get("adult_reason"), max_length=1000)
+                media.source_metadata = store_adult_ai_vote(
+                    media.source_metadata, adult_content, adult_confidence, adult_reason
                 )
-                if path_hint:
-                    adult_flag = True
-                if adult_flag:
-                    media.is_adult = True
-                    media.adult_classification = 'confirmed'
-                    media.adult_confidence = 1.0 if path_hint else adult_confidence
-                    media.adult_reason = ensure_str(
-                        "Обнаружен маркер 18+ в пути каталога." if path_hint else
-                        result.get("adult_reason") or "Автоматическая локальная классификация AI.",
-                        max_length=1000,
-                    )
-                    media.adult_source = 'folder' if path_hint else 'ai'
-                elif not protected_source and media.adult_source != 'reviewed' and settings.auto_classify_adult:
-                    # Do not mark a file as adult merely because a model emitted
-                    # adult_content=true: the confidence threshold is authoritative.
-                    # This also clears stale low-confidence auto-flags on re-analysis.
-                    media.is_adult = False
-                    media.adult_classification = 'safe'
-                    media.adult_confidence = adult_confidence
-                    media.adult_reason = ensure_str(result.get("adult_reason") or "Сигнал ниже порога классификации 18+.", max_length=1000)
-                    media.adult_source = "ai_below_threshold"
+                apply_ai_adult_vote(
+                    media,
+                    adult_content,
+                    adult_confidence,
+                    adult_threshold=settings.adult_classification_threshold,
+                    nudenet_threshold=settings.nsfw_score_threshold,
+                    enabled=settings.auto_classify_adult,
+                    path_hint=_has_adult_marker(path) and media.adult_source not in {"reviewed", "manual"},
+                    reason=adult_reason,
+                )
                 db.commit()
             self.ai.trace(
                 "-> Записано в БД",

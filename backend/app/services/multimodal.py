@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Shared scoring and normalization helpers for multimodal media indexing."""
 from __future__ import annotations
+import json
 import re
 from typing import Any
 
@@ -69,6 +70,206 @@ def combine_nsfw_scores(nudenet_score: Any, llm_score: Any = None,
     if full_check or 20.0 <= nude <= 75.0:
         return clamp_score(nude * 0.45 + vision * 0.55)
     return nude
+
+
+NSFW_SCORING_REVISION = "hybrid-evidence-v2"
+_PROTECTED_ADULT_SOURCES = {"reviewed", "manual", "folder", "group"}
+
+
+def _confidence(value: Any) -> float:
+    try:
+        result = float(value or 0.0)
+        if result > 1.0 and result <= 100.0:
+            result /= 100.0
+        return round(max(0.0, min(1.0, result)), 4)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def should_review_nsfw_score(
+    nudenet_score: Any, *, enabled: bool = True, full_check: bool = False
+) -> bool:
+    """Review every meaningful NudeNet signal, including strong scores above 75."""
+    return bool(enabled and (full_check or clamp_score(nudenet_score) >= 20.0))
+
+
+def load_adult_ai_vote(source_metadata: Any) -> dict | None:
+    """Read the independent Stage-4 adult vote persisted inside source metadata."""
+    try:
+        metadata = json.loads(source_metadata or "{}") if isinstance(source_metadata, str) else source_metadata
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    vote = metadata.get("adult_ai_vote")
+    if not isinstance(vote, dict) or "adult_content" not in vote:
+        return None
+    raw_flag = vote.get("adult_content")
+    if isinstance(raw_flag, bool):
+        flag = raw_flag
+    else:
+        flag = str(raw_flag or "").strip().casefold() in {"1", "true", "yes", "да", "adult", "nsfw"}
+    return {
+        "adult_content": flag,
+        "confidence": _confidence(vote.get("confidence")),
+        "reason": str(vote.get("reason") or "")[:500],
+    }
+
+
+def store_adult_ai_vote(
+    source_metadata: Any, adult_content: Any, confidence: Any, reason: Any = ""
+) -> str:
+    """Persist Stage-4 evidence without replacing EXIF or other source metadata."""
+    try:
+        metadata = json.loads(source_metadata or "{}") if isinstance(source_metadata, str) else source_metadata
+    except (TypeError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    metadata = dict(metadata)
+    flag = adult_content if isinstance(adult_content, bool) else (
+        str(adult_content or "").strip().casefold() in {"1", "true", "yes", "да", "adult", "nsfw"}
+    )
+    vote = {
+        "adult_content": bool(flag),
+        "confidence": _confidence(confidence),
+        "reason": str(reason or "")[:500],
+    }
+    metadata["adult_ai_vote"] = vote
+    encoded = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > 24000:
+        compact = {"adult_ai_vote": vote}
+        audit = metadata.get("vision_face_audit")
+        if isinstance(audit, dict):
+            compact["vision_face_audit"] = audit
+        for key, value in metadata.items():
+            if key in compact:
+                continue
+            candidate = {**compact, str(key): value}
+            if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) <= 24000:
+                compact = candidate
+        encoded = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    return encoded
+
+
+def resolve_adult_evidence(
+    nudenet_score: Any,
+    ai_adult_content: Any = False,
+    ai_confidence: Any = 0.0,
+    *,
+    nudenet_threshold: Any = 60.0,
+    ai_threshold: Any = 0.86,
+    corroboration_nudenet_score: Any = 20.0,
+    corroboration_ai_confidence: Any = 0.60,
+    llm_confidence: Any = 0.0,
+) -> dict:
+    """Resolve two independent adult signals without promoting either weak vote alone."""
+    nude = clamp_score(nudenet_score)
+    try:
+        threshold = max(0.0, min(100.0, float(nudenet_threshold)))
+    except (TypeError, ValueError):
+        threshold = 60.0
+    try:
+        ai_limit = max(0.0, min(1.0, float(ai_threshold)))
+    except (TypeError, ValueError):
+        ai_limit = 0.86
+    ai_flag = bool(ai_adult_content)
+    ai_conf = _confidence(ai_confidence)
+    llm_conf = _confidence(llm_confidence)
+    nudenet_positive = nude >= threshold
+    ai_strong = ai_flag and ai_conf >= ai_limit
+    ai_corroborated = (
+        ai_flag
+        and ai_conf >= _confidence(corroboration_ai_confidence)
+        and nude >= clamp_score(corroboration_nudenet_score)
+    )
+    is_adult = bool(nudenet_positive or ai_strong or ai_corroborated)
+    confirmed = bool(ai_strong or (nudenet_positive and llm_conf >= 0.90))
+    return {
+        "is_adult": is_adult,
+        "confirmed": confirmed,
+        "classification": "confirmed" if confirmed else "suspected" if is_adult else "safe",
+        "nudenet_positive": nudenet_positive,
+        "ai_strong": ai_strong,
+        "ai_corroborated": ai_corroborated,
+        "ai_confidence": ai_conf,
+        "nudenet_score": nude,
+    }
+
+
+def apply_ai_adult_vote(
+    media: Any,
+    adult_content: Any,
+    confidence: Any,
+    *,
+    adult_threshold: Any = 0.86,
+    nudenet_threshold: Any = 60.0,
+    enabled: bool = True,
+    path_hint: bool = False,
+    reason: Any = "",
+) -> bool:
+    """Apply Stage-4 output without erasing independently confirmed NudeNet evidence."""
+    source = str(getattr(media, "adult_source", "") or "").casefold()
+    if source in _PROTECTED_ADULT_SOURCES:
+        return False
+
+    ai_flag = bool(adult_content)
+    ai_conf = _confidence(confidence)
+    detector_score = clamp_score(getattr(media, "nsfw_final_score", 0.0))
+    try:
+        detector_threshold = max(0.0, min(100.0, float(nudenet_threshold)))
+    except (TypeError, ValueError):
+        detector_threshold = 60.0
+    detector_positive = bool(getattr(media, "is_nsfw", False)) or detector_score >= detector_threshold
+    corroborated = ai_flag and ai_conf >= 0.60 and detector_score >= 20.0
+    detector_positive = detector_positive or corroborated
+
+    if path_hint:
+        media.is_adult = True
+        media.adult_classification = "confirmed"
+        media.adult_confidence = 1.0
+        media.adult_reason = "Обнаружен маркер 18+ в пути каталога."
+        media.adult_source = "folder"
+        return True
+
+    if not enabled:
+        return False
+
+    try:
+        ai_limit = max(0.0, min(1.0, float(adult_threshold)))
+    except (TypeError, ValueError):
+        ai_limit = 0.86
+
+    clean_reason = str(reason or "")[:1000]
+    if ai_flag and ai_conf >= ai_limit:
+        media.is_adult = True
+        media.adult_classification = "confirmed"
+        media.adult_confidence = max(ai_conf, detector_score / 100.0 if detector_positive else 0.0)
+        media.adult_reason = clean_reason or "Автоматическая локальная классификация AI."
+        media.adult_source = "hybrid_nsfw" if detector_positive else "ai"
+    elif detector_positive:
+        media.is_adult = True
+        if str(getattr(media, "adult_classification", "") or "") not in {"confirmed", "suspected"}:
+            media.adult_classification = "suspected"
+        media.adult_confidence = max(
+            _confidence(getattr(media, "adult_confidence", 0.0)),
+            detector_score / 100.0,
+        )
+        if source not in {"nudenet_score", "hybrid_nsfw"}:
+            media.adult_source = "hybrid_nsfw" if float(getattr(media, "nsfw_llm_score", 0.0) or 0.0) > 0 else "nudenet_score"
+        if clean_reason and not getattr(media, "adult_reason", ""):
+            media.adult_reason = clean_reason
+        elif not getattr(media, "adult_reason", ""):
+            media.adult_reason = "Положительное обнаружение NudeNet сохранено при записи результата Vision."
+    else:
+        # A weak Stage-4-only positive remains evidence, not an adult classification.
+        # The independent vote stays in source_metadata for the NudeNet corroboration pass.
+        media.is_adult = False
+        media.adult_classification = "safe"
+        media.adult_confidence = ai_conf
+        media.adult_reason = clean_reason or "Сигнал ниже порога классификации 18+."
+        media.adult_source = "ai_below_threshold"
+    return True
 
 
 def _transcript_timecode_seconds(value: str) -> float | None:

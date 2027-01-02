@@ -1,9 +1,9 @@
 {
-  "version": "0.17.95",
+  "version": "0.17.96",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T05:49:36.014Z",
-  "release_notes": "Restore real queued, processing, completed and failed file counters for stage 8",
+  "published_at": "2027-01-02T06:34:03.853Z",
+  "release_notes": "Restore hybrid 18+ detection: preserve NudeNet and Ollama evidence, review strong detector scores, and reprocess stale NSFW results",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

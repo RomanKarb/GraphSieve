@@ -76,6 +76,14 @@ Ollama manages its own GPU offload and model retention. The catalog barrier ensu
 5. **Optional NudeNet queue** (`nude_detection_jobs`) independently checks images and selected video frames. It can backfill existing media without repeating Ollama Vision or Whisper; detector-only positives are marked suspected for review.
 6. **Optional SigLIP queue** (`visual_embedding_jobs`) builds a separate Qdrant image/video visual index. It uses selected video scene frames and does not repeat the general AI pipeline.
 
+### NSFW / 18+ evidence fusion
+
+NudeNet and Stage-4 Ollama Vision are independent voters. Stage 4 persists its raw `adult_content` flag, confidence and reason in `source_metadata.adult_ai_vote`; a low-confidence positive by itself remains below the 18+ threshold, so ordinary photos are not promoted on one weak model guess. A high-confidence Stage-4 positive can classify a file on its own. A meaningful NudeNet result can classify it on its own, and a medium NudeNet result (score ≥20) corroborated by a positive Stage-4 vote with confidence ≥0.60 is retained as `suspected`.
+
+The final writer combines these signals instead of allowing the last worker to overwrite the previous worker's decision. Stage 4 cannot clear a positive NudeNet result, and the NudeNet worker cannot clear a high-confidence Stage-4 positive. Manual review and folder/group protection take priority over automatic classification.
+
+When enabled, the dedicated Ollama NSFW review now checks every NudeNet score ≥20, including scores above 75. A high-confidence safe category can still suppress a detector false positive; a weak/uncertain Ollama answer does not dilute a strong NudeNet result. The scoring revision is part of the durable job fingerprint, and startup queues stale fingerprints once so existing media is re-evaluated without rerunning the full AI pipeline, Whisper or face processing.
+
 Hash jobs and AI jobs are SQLite rows. A worker records an owner, heartbeat and lease. At startup, abandoned `processing` rows are returned to their waiting state. Hashing retries transient failures up to three times. No source media is renamed, moved or deleted.
 
 ## Duplicate semantics

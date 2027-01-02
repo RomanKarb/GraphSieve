@@ -9,11 +9,23 @@ from app.db.database import SessionLocal
 from app.db.models import NudeDetectionJob, MediaFile
 from app.core.config import settings, resolve_data_path
 from app.services.advanced_media import detect_nudity, scene_frames
-from app.services.multimodal import nudenet_risk_score, combine_nsfw_scores
+from app.services.multimodal import (
+    nudenet_risk_score, combine_nsfw_scores, should_review_nsfw_score,
+    load_adult_ai_vote, resolve_adult_evidence, NSFW_SCORING_REVISION,
+)
 from app.services.ai import OllamaService
 from app.services.resource_scheduler import scheduler
 
 logger = logging.getLogger(__name__)
+
+
+def _model_fingerprint(content_fingerprint: str) -> str:
+    payload = (
+        f"{content_fingerprint}|revision:{NSFW_SCORING_REVISION}"
+        f"|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}"
+        f"|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}"
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 class NudeDetectionWorker:
     def __init__(self):
@@ -34,10 +46,10 @@ class NudeDetectionWorker:
 
     def enqueue_all(self):
         with SessionLocal() as db:
-            rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done',MediaFile.adult_source!='reviewed')).all()
+            rows=db.scalars(select(MediaFile).where(MediaFile.media_type.in_(['image','video']),MediaFile.is_missing.is_(False),MediaFile.hash_status=='done',MediaFile.adult_source.notin_({'reviewed','manual','folder','group'}))).all()
             count=0
             for media in rows:
-                fingerprint=hashlib.sha256(f'{media.content_fingerprint}|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}'.encode()).hexdigest()
+                fingerprint=_model_fingerprint(media.content_fingerprint)
                 job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==media.id))
                 if job and job.status=='done' and job.model_fingerprint==fingerprint: continue
                 if job:
@@ -140,9 +152,10 @@ class NudeDetectionWorker:
                         detections=detector.get('detections',[]) or []
                         nudenet_score=nudenet_risk_score(detections)
                         llm_vote=None
-                        should_review=bool(
-                            settings.enable_ollama_nsfw_review and
-                            (settings.nsfw_ollama_full_check or 20.0 <= nudenet_score <= 75.0)
+                        should_review = should_review_nsfw_score(
+                            nudenet_score,
+                            enabled=bool(settings.enable_ollama_nsfw_review),
+                            full_check=bool(settings.nsfw_ollama_full_check),
                         )
                         if should_review:
                             try:
@@ -196,7 +209,7 @@ class NudeDetectionWorker:
                 final_score=max((v['final_score'] for v in frame_votes),default=0.0)
                 confidence=max((v['detector_confidence'] for v in frame_votes),default=0.0)
                 evidence=[item for vote in frame_votes for item in vote['detections']][:40]
-                fingerprint=hashlib.sha256(f'{content_fingerprint}|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}'.encode()).hexdigest()
+                fingerprint=_model_fingerprint(content_fingerprint)
                 with SessionLocal() as db:
                     media=db.get(MediaFile,file_id); job=db.get(NudeDetectionJob,job_id)
                     if media:
@@ -206,18 +219,67 @@ class NudeDetectionWorker:
                         media.nsfw_final_score=final_score
                         media.nsfw_category=str(best_vote.get('category') or 'unknown')[:40]
                         threshold=max(0.0,min(100.0,float(settings.nsfw_score_threshold)))
-                        protected_source=media.adult_source in {'reviewed','folder','group'}
+                        protected_source=media.adult_source in {'reviewed','manual','folder','group'}
                         if not protected_source:
                             media.is_nsfw=final_score>=threshold
-                            media.is_adult=media.is_nsfw
-                            media.adult_classification='confirmed' if (
-                                media.is_nsfw and float(best_vote.get('llm_confidence') or 0)>=0.90
-                            ) else ('suspected' if media.is_nsfw else 'safe')
-                            media.adult_source='hybrid_nsfw' if llm_score is not None else 'nudenet_score'
-                            media.adult_confidence=final_score/100.0
+                            ai_vote=load_adult_ai_vote(media.source_metadata)
+                            if ai_vote is None and media.adult_source=='ai' and media.is_adult:
+                                ai_vote={
+                                    'adult_content': True,
+                                    'confidence': float(media.adult_confidence or 0.0),
+                                    'reason': str(media.adult_reason or '')[:500],
+                                }
+                            ai_flag=bool(
+                                settings.auto_classify_adult
+                                and ai_vote
+                                and ai_vote.get('adult_content')
+                            )
+                            ai_confidence=float(ai_vote.get('confidence') or 0.0) if ai_vote else 0.0
+                            decision=resolve_adult_evidence(
+                                final_score,
+                                ai_flag,
+                                ai_confidence,
+                                nudenet_threshold=threshold,
+                                ai_threshold=settings.adult_classification_threshold,
+                                corroboration_nudenet_score=20.0,
+                                corroboration_ai_confidence=0.60,
+                                llm_confidence=float(best_vote.get('llm_confidence') or 0.0),
+                            )
+                            media.is_adult=decision['is_adult']
+                            media.adult_classification=decision['classification']
+                            media.adult_confidence=max(
+                                ai_confidence if ai_flag else 0.0,
+                                final_score / 100.0,
+                            )
+                            if decision['is_adult']:
+                                if decision['nudenet_positive'] and (
+                                    decision['ai_strong'] or decision['ai_corroborated'] or llm_score is not None
+                                ):
+                                    media.adult_source='hybrid_nsfw'
+                                elif decision['ai_strong']:
+                                    media.adult_source='ai'
+                                elif decision['ai_corroborated']:
+                                    media.adult_source='hybrid_nsfw'
+                                else:
+                                    media.adult_source='nudenet_score'
+                            else:
+                                media.adult_source='ai_below_threshold' if ai_flag else (
+                                    'hybrid_nsfw' if llm_score is not None else 'nudenet_score'
+                                )
                             labels=', '.join(sorted({str(x.get('label') or '') for x in evidence if x.get('label')}))[:500]
-                            reason=str(best_vote.get('reason') or 'Совместная оценка локального детектора и Vision-модели.')
-                            media.adult_reason=(reason+' '+labels).strip()[:1000]
+                            reason_parts=[]
+                            if ai_flag and ai_vote and ai_vote.get('reason'):
+                                reason_parts.append(str(ai_vote['reason']))
+                            if best_vote.get('reason'):
+                                reason_parts.append(str(best_vote['reason']))
+                            if labels:
+                                reason_parts.append(labels)
+                            reason=' · '.join(part for part in reason_parts if part)
+                            media.adult_reason=(reason or (
+                                'Согласованных признаков контента 18+ не обнаружено.'
+                                if not decision['is_adult'] else
+                                'Положительное обнаружение локального детектора/AI.'
+                            ))[:1000]
                     if job: job.status='done'; job.error=''; job.retry_after=None; job.model_fingerprint=fingerprint
                     db.commit()
             except Exception as exc:
