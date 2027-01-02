@@ -1,9 +1,9 @@
 {
-  "version": "0.17.98",
+  "version": "0.17.99",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T06:37:13.500Z",
-  "release_notes": "Recover legacy Stage-4 adult votes from saved Ollama responses and keep NudeNet queue fingerprints in sync",
+  "published_at": "2027-01-02T06:49:00.000Z",
+  "release_notes": "Improve face detection quality, validate five-point landmarks, and collapse repeated video detections into linked keyfaces.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

@@ -14,6 +14,7 @@ from app.workers.face_worker import (
     _core_centroids_from_rows,
     _reevaluation_centroid_candidates,
     _is_core_face,
+    _is_mergeable_identity_face,
     _is_degraded_soft_face,
     _is_extreme_profile_pose,
     _is_poor_quality_face,
@@ -72,6 +73,14 @@ class FaceCoreSoftClusteringTests(unittest.TestCase):
         self.assertFalse(_is_poor_quality_face(weak_small))
         self.assertFalse(_is_poor_quality_face(usable_small))
         self.assertFalse(_is_poor_quality_face(usable_profile))
+
+    def test_good_medium_size_faces_can_reconcile_duplicate_profiles(self):
+        medium = make_region(1, score=0.70, width=40, height=42, sharpness=20.0)
+        blurry = make_region(2, score=0.90, width=40, height=42, sharpness=5.0)
+        tiny = make_region(3, score=0.90, width=30, height=30, sharpness=40.0)
+        self.assertTrue(_is_mergeable_identity_face(medium))
+        self.assertFalse(_is_mergeable_identity_face(blurry))
+        self.assertFalse(_is_mergeable_identity_face(tiny))
 
     def test_degraded_but_identifiable_faces_use_stricter_soft_assignment(self):
         small = make_region(1, width=30, height=32, score=0.70, sharpness=30.0)

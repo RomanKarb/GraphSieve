@@ -20,7 +20,7 @@ import numpy as np
 from sqlalchemy import select
 
 from app.core.config import resolve_data_path, settings
-from app.db.models import FaceRegion, IgnoredFace, MediaFile
+from app.db.models import FaceProfile, FaceRegion, IgnoredFace, MediaFile
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +33,11 @@ MODEL_MANIFEST = {
     },
 }
 
-CONFIDENCE_THRESHOLD = 0.50
-MIN_FACE_SIZE = 16
-FACE_DETECTOR_VERSION = "yunet-2023mar-softfaces-v2"
+# YuNet scores below 0.68 are too noisy for this personal-media archive.
+# Landmark geometry is validated separately; confidence alone is not enough.
+CONFIDENCE_THRESHOLD = 0.68
+MIN_FACE_SIZE = 24
+FACE_DETECTOR_VERSION = "yunet-2023mar-landmark-quality-v3"
 COSINE_THRESHOLD = 0.52
 MANUAL_PROFILE_THRESHOLD = 0.56
 AUTOMATIC_PROFILE_THRESHOLD = 0.52
@@ -287,13 +289,74 @@ _ARCFACE_TEMPLATE_112 = np.asarray([
 ], dtype=np.float32)
 
 
+def validate_face_geometry(
+    landmarks,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    image_width: int,
+    image_height: int,
+) -> bool:
+    """Fail closed on boxes without a plausible five-point human-face layout."""
+    try:
+        points = np.asarray(landmarks, dtype=np.float32).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return False
+    if points.shape != (5, 2) or not np.isfinite(points).all():
+        return False
+    if width < MIN_FACE_SIZE or height < MIN_FACE_SIZE:
+        return False
+    aspect = float(width) / max(1.0, float(height))
+    if aspect < 0.55 or aspect > 1.35:
+        return False
+    if x < 0 or y < 0 or x + width > image_width or y + height > image_height:
+        return False
+
+    # YuNet returns right eye, left eye, nose, right mouth corner, left mouth corner.
+    # Sort pairs horizontally so mirrored inputs do not change the checks.
+    eyes = points[:2][np.argsort(points[:2, 0])]
+    mouth = points[3:5][np.argsort(points[3:5, 0])]
+    left_eye, right_eye = eyes
+    nose = points[2]
+    left_mouth, right_mouth = mouth
+    left, top = float(x), float(y)
+    right, bottom = float(x + width), float(y + height)
+    pad_x, pad_y = width * 0.12, height * 0.12
+    if np.any(points[:, 0] < left - pad_x) or np.any(points[:, 0] > right + pad_x):
+        return False
+    if np.any(points[:, 1] < top - pad_y) or np.any(points[:, 1] > bottom + pad_y):
+        return False
+
+    eye_distance = float(right_eye[0] - left_eye[0])
+    if eye_distance < max(7.0, width * 0.18) or eye_distance > width * 0.78:
+        return False
+    eye_y = float((left_eye[1] + right_eye[1]) / 2.0)
+    if abs(float(left_eye[1] - right_eye[1])) > height * 0.35:
+        return False
+    if not (top + height * 0.10 <= eye_y <= top + height * 0.62):
+        return False
+    if not (left_eye[0] - width * 0.20 <= nose[0] <= right_eye[0] + width * 0.20):
+        return False
+    if not (eye_y + height * 0.06 <= nose[1] <= top + height * 0.82):
+        return False
+
+    mouth_width = float(right_mouth[0] - left_mouth[0])
+    mouth_y = float((left_mouth[1] + right_mouth[1]) / 2.0)
+    if mouth_width < width * 0.16 or mouth_width > width * 0.88:
+        return False
+    if not (nose[1] + height * 0.04 <= mouth_y <= bottom - height * 0.04):
+        return False
+    if abs(float(left_mouth[1] - right_mouth[1])) > height * 0.40:
+        return False
+    return True
+
+
 def align_face_112(image, landmarks):
     """Align YuNet's five absolute landmarks to the canonical ArcFace 112x112 frame."""
     import cv2
 
-    points = np.asarray(landmarks, dtype=np.float32).reshape(5, 2)
-    if not np.isfinite(points).all():
-        raise ValueError("YuNet вернул некорректные landmarks.")
+    points = np.asarray(landmarks, dtype=np.float32).reshape(-1, 2)
     if points.shape != (5, 2) or not np.isfinite(points).all():
         raise ValueError("YuNet должен предоставить ровно 5 корректных landmarks.")
     transform, _inliers = cv2.estimateAffinePartial2D(
@@ -385,7 +448,7 @@ def detect_faces_detailed(
             for index, row in enumerate(rows):
                 x, y, w, h = [int(round(float(value))) for value in row[:4]]
                 score = float(row[14])
-                if score < CONFIDENCE_THRESHOLD or w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
+                if not np.isfinite(score) or score < CONFIDENCE_THRESHOLD or w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
                     continue
                 x = max(0, min(width - 1, x))
                 y = max(0, min(height - 1, y))
@@ -393,10 +456,23 @@ def detect_faces_detailed(
                 h = max(0, min(height - y, h))
                 if w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
                     continue
+                aspect = float(w) / max(1.0, float(h))
+                if aspect < 0.55 or aspect > 1.35:
+                    continue
                 landmarks_values = [float(value) for value in row[4:14]]
-                aligned = align_face_112(image, landmarks_values)
+                if not validate_face_geometry(landmarks_values, x, y, w, h, width, height):
+                    continue
+                try:
+                    aligned = align_face_112(image, landmarks_values)
+                except (ValueError, RuntimeError, cv2.error):
+                    logger.debug("YuNet candidate rejected: landmark alignment failed", exc_info=True)
+                    continue
                 context_crop = _square_context_crop(image, x, y, w, h)
-                gray_crop = cv2.cvtColor(context_crop, cv2.COLOR_BGR2GRAY)
+                # Measure detail on the face box itself, not on surrounding clothes/background.
+                face_roi = image[y:y + h, x:x + w]
+                if face_roi.size == 0:
+                    continue
+                gray_crop = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
                 sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
                 identity = str(media_id or hashlib.sha1(str(path).encode("utf-8", "ignore")).hexdigest()[:10])
                 frame_key = "image" if frame_time is None else str(int(round(float(frame_time) * 1000)))
@@ -461,6 +537,9 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
     """Upsert detections without overwriting user-confirmed assignments."""
     existing = db.scalars(select(FaceRegion).where(FaceRegion.file_id == file_id)).all()
     ignored = db.scalars(select(IgnoredFace).where(IgnoredFace.file_id == file_id)).all()
+    manual_profile_ids = set(db.scalars(
+        select(FaceProfile.id).where(FaceProfile.manual_name.is_(True))
+    ).all())
     used_ids: set[int] = set()
     accepted_count = 0
 
@@ -514,9 +593,11 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
             region.aligned_path = detection["aligned_path"]
             new_aligned_crop = detection.get("aligned_crop")
             crop_changed = bool(new_aligned_crop and new_aligned_crop != region.aligned_crop)
+            detector_changed = str(region.detector_version or "") != str(detection["detector_version"])
             region.aligned_crop = new_aligned_crop
             region.detector_version = detection["detector_version"]
-            if crop_changed:
+            region.keyface_id = None
+            if crop_changed or detector_changed:
                 # Geometry/alignment changed: rebuild the current checkpoint's
                 # 512D vector, but keep profile ownership and is_verified anchors.
                 region.feature = None
@@ -548,17 +629,46 @@ def _persist_face_detections_locked(db, file_id: int, detections: list[dict]) ->
             db.add(region)
             accepted_count += 1
 
+    orphaned_crop_paths = []
     for old in existing:
         if old.id in used_ids:
             continue
-        if old.is_verified or old.profile_id:
+        stale_detector_record = str(old.detector_version or "") != FACE_DETECTOR_VERSION
+        protected = bool(old.is_verified) or int(old.profile_id or 0) in manual_profile_ids
+        if stale_detector_record and protected:
+            # Preserve a user-confirmed/manual observation, but acknowledge the
+            # new detector generation so it does not trigger a rescan forever.
+            old.detector_version = FACE_DETECTOR_VERSION
+            old.keyface_id = None
             continue
-        db.delete(old)
+        if stale_detector_record or (not old.is_verified and not old.profile_id):
+            if old.thumbnail_path:
+                orphaned_crop_paths.append(old.thumbnail_path)
+            if old.aligned_path:
+                orphaned_crop_paths.append(old.aligned_path)
+            db.delete(old)
 
     db.flush()
+    data_root = resolve_data_path(settings.data_dir).resolve()
+    for relative in orphaned_crop_paths:
+        try:
+            candidate = (data_root / Path(relative)).resolve()
+            candidate.relative_to(data_root)
+            referenced = db.scalar(select(FaceRegion.id).where(
+                (FaceRegion.thumbnail_path == str(relative)) |
+                (FaceRegion.aligned_path == str(relative))
+            ).limit(1))
+            if referenced is None:
+                candidate.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logger.debug("Could not prune stale face crop %s", relative, exc_info=True)
+
     media = db.get(MediaFile, file_id)
     if media:
-        media.face_count = db.query(FaceRegion).filter(FaceRegion.file_id == file_id).count()
+        media.face_count = db.query(FaceRegion).filter(
+            FaceRegion.file_id == file_id,
+            FaceRegion.status != "video_duplicate",
+        ).count()
     return accepted_count
 
 

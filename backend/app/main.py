@@ -113,7 +113,7 @@ def migrate_existing_database():
             'cluster_count': 'INTEGER DEFAULT 0',
         },
         'users': {'can_view_adult': 'BOOLEAN DEFAULT 0'},
-        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'feature_model': "VARCHAR(100) DEFAULT ''", 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
+        'face_regions': {'profile_id': 'INTEGER', 'status': "VARCHAR(20) DEFAULT 'detected'", 'score': 'FLOAT DEFAULT 0', 'frame_time': 'FLOAT', 'landmarks': "TEXT DEFAULT '[]'", 'thumbnail_path': "VARCHAR(1024) DEFAULT ''", 'aligned_path': "VARCHAR(1024) DEFAULT ''", 'aligned_crop': 'BLOB', 'detector_version': "VARCHAR(40) DEFAULT 'legacy'", 'feature': 'BLOB', 'feature_dim': 'INTEGER DEFAULT 0', 'feature_model': "VARCHAR(100) DEFAULT ''", 'keyface_id': 'INTEGER', 'is_verified': 'BOOLEAN DEFAULT 0', 'is_single': 'BOOLEAN DEFAULT 0', 'is_single_passerby': 'BOOLEAN DEFAULT 0', 'error': "TEXT DEFAULT ''", 'sharpness': 'FLOAT DEFAULT 0'},
         'face_profiles': {'is_single_passerby': 'BOOLEAN DEFAULT 0'},
         'jobs': {'attempts': 'INTEGER DEFAULT 0', 'heartbeat_at': 'DATETIME', 'lease_until': 'DATETIME', 'retry_after': 'DATETIME', 'worker_id': "VARCHAR(80) DEFAULT ''"},
         'processing_stage_records': {
@@ -282,10 +282,33 @@ def migrate_existing_database():
                 "CREATE INDEX IF NOT EXISTS ix_face_regions_frame_time ON face_regions(frame_time)",
                 "CREATE INDEX IF NOT EXISTS ix_face_regions_is_verified ON face_regions(is_verified)",
                 "CREATE INDEX IF NOT EXISTS ix_face_regions_is_single ON face_regions(is_single)",
+                "CREATE INDEX IF NOT EXISTS ix_face_regions_keyface_id ON face_regions(keyface_id)",
             ):
                 conn.execute(text(index_sql))
             # Legacy Haar detections are never fed into AdaFace or shown in the new UI.
             conn.execute(text("UPDATE face_regions SET status='legacy' WHERE COALESCE(detector_version,'legacy')='legacy' AND status='detected'"))
+
+        # Queue a one-time re-detection for automatically generated observations
+        # made by the previous permissive YuNet generation. This replaces legacy
+        # false positives using the new confidence/landmark gates while protecting
+        # manually named and explicitly verified faces.
+        from app.services.face_engine import FACE_DETECTOR_VERSION
+        conn.execute(text(
+            "INSERT INTO face_scan_jobs (file_id,status,attempts,error,created_at,updated_at) "
+            "SELECT DISTINCT media.id,'pending',0,'',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP "
+            "FROM media_files AS media "
+            "JOIN face_regions AS face ON face.file_id=media.id "
+            "WHERE media.media_type IN ('image','video') "
+            "AND COALESCE(media.is_missing,0)=0 AND COALESCE(media.is_hidden,0)=0 "
+            "AND COALESCE(face.detector_version,'legacy') != :detector_version "
+            "AND COALESCE(face.is_verified,0)=0 "
+            "AND NOT EXISTS (SELECT 1 FROM face_profiles AS profile "
+            "WHERE profile.id=face.profile_id AND profile.manual_name=1) "
+            "ON CONFLICT(file_id) DO UPDATE SET "
+            "status=CASE WHEN face_scan_jobs.status='processing' THEN 'processing' ELSE 'pending' END, "
+            "attempts=CASE WHEN face_scan_jobs.status='processing' THEN face_scan_jobs.attempts ELSE 0 END, "
+            "error='',updated_at=CURRENT_TIMESTAMP"
+        ), {"detector_version": FACE_DETECTOR_VERSION})
 
 migrate_existing_database()
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
