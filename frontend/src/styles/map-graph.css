@@ -271,3 +271,12 @@
  .kg-legend{max-width:calc(100% - 18px);left:8px;bottom:8px;gap:7px 9px;padding:7px 8px}
  .kg-footnote{align-items:flex-start;flex-direction:column}
 }
+
+/* Knowledge graph viewport sizing and the opt-in single-face filter. */
+.knowledge-graph-page{width:100%;max-width:100%;min-width:0;overflow-x:clip}
+.kg-graph-shell{width:100%;max-width:100%;min-width:0}
+.kg-canvas{width:100%;max-width:100%;min-width:0;box-sizing:border-box}
+.kg-canvas canvas{width:100%!important;height:100%!important;max-width:none}
+.kg-single-face-filter{display:flex;align-items:center;gap:7px;flex:0 0 auto;padding:0 5px;color:#aab8cd;font-size:9px;white-space:nowrap;cursor:pointer}
+.kg-single-face-filter input{width:13px;height:13px;margin:0;accent-color:var(--accent,#d58a48);cursor:pointer}
+@media(max-width:760px){.kg-single-face-filter{order:3;padding:2px 0}.kg-ranges{order:4}}

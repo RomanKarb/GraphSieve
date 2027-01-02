@@ -65,12 +65,13 @@ def _json_values(raw, limit=30):
 @router.get("/graph/network")
 def graph_network(
     catalog_path: str = Query("", max_length=4096),
-    limit: int = Query(600, ge=100, le=1500),
+    limit: int = Query(120, ge=100, le=1500),
     depth: int = Query(3, ge=1, le=4),
     include_tags: bool = Query(True),
     include_groups: bool = Query(True),
     include_events: bool = Query(True),
     include_faces: bool = Query(True),
+    include_single_faces: bool = Query(False),
     include_locations: bool = Query(True),
     include_entities: bool = Query(True),
     include_similar: bool = Query(True),
@@ -295,22 +296,49 @@ def graph_network(
                 connect_media(int(file_id), node_id, "event", confidence or 0.8, "событие")
 
     if include_faces:
+        # Only successfully clustered observations form graph person nodes.
+        # This deliberately excludes the separate poor_quality bucket as well as
+        # detected/error/ignored records. Count distinct media files, not video
+        # frames, so a long clip cannot turn one appearance into a confirmed person.
         face_rows = db.execute(
-            select(FaceRegion.file_id, FaceProfile.id, FaceProfile.name)
+            select(
+                FaceRegion.file_id,
+                FaceProfile.id,
+                FaceProfile.name,
+                FaceProfile.manual_name,
+            )
             .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
             .where(
                 FaceRegion.file_id.in_(media_ids),
                 FaceRegion.profile_id.is_not(None),
-                FaceRegion.status.notin_(("ignored", "error")),
+                FaceRegion.status == "clustered",
             )
         ).all()
-        for file_id, profile_id, name in face_rows:
+        profile_media: dict[int, set[int]] = defaultdict(set)
+        profile_names: dict[int, tuple[str, bool]] = {}
+        for file_id, profile_id, name, manual_name in face_rows:
+            profile_key = int(profile_id)
+            profile_media[profile_key].add(int(file_id))
+            profile_names[profile_key] = (str(name or "").strip(), bool(manual_name))
+
+        for profile_id, linked_media_ids in profile_media.items():
+            name, _manually_named = profile_names.get(profile_id, ("", False))
+            is_named_person = bool(name)
+            if len(linked_media_ids) < 2 and not is_named_person and not include_single_faces:
+                continue
             node_id = f"person:{profile_id}"
             if put_node(
-                node_id, kind="person", label=name or f"Человек {profile_id}",
-                color="#e879a8", size_value=9,
+                node_id,
+                kind="person",
+                label=name or f"Человек {profile_id}",
+                color="#e879a8",
+                size_value=9,
+                media_count=len(linked_media_ids),
+                named=is_named_person,
             ):
-                connect_media(int(file_id), node_id, "person", 1.0, "лицо")
+                for file_id in linked_media_ids:
+                    connect_media(file_id, node_id, "person", 1.0, "лицо")
+
 
     # Shared context produces weighted file-to-file links. The node budget, bucket
     # cap and output cap prevent large generic tags from creating quadratic blowups.
@@ -444,8 +472,9 @@ def graph_network(
         "selected_catalog_path": catalog_path,
         "filters": {
             "tags": include_tags, "groups": include_groups, "events": include_events,
-            "faces": include_faces, "locations": include_locations,
-            "entities": include_entities, "similar": include_similar,
+            "faces": include_faces, "single_faces": include_single_faces,
+            "locations": include_locations, "entities": include_entities,
+            "similar": include_similar,
         },
     }
 

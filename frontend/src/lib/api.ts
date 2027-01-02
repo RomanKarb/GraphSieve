@@ -240,12 +240,13 @@ export const api = {
   graphNetwork: (options:any = {}) => {
     const params = new URLSearchParams({
       catalog_path: String(options.catalog_path || ''),
-      limit: String(options.limit ?? 600),
+      limit: String(options.limit ?? 120),
       depth: String(options.depth ?? 3),
       include_tags: String(options.include_tags !== false),
       include_groups: String(options.include_groups !== false),
       include_events: String(options.include_events !== false),
       include_faces: String(options.include_faces !== false),
+      include_single_faces: String(options.include_single_faces === true),
       include_locations: String(options.include_locations !== false),
       include_entities: String(options.include_entities !== false),
       include_similar: String(options.include_similar !== false),
