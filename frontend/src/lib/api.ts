@@ -146,6 +146,7 @@ export const api = {
   mediaDimensionsStatus: () => request<any>('/maintenance/media-dimensions'),
   startMediaDimensionsRepair: () => request<any>('/maintenance/media-dimensions', { method: 'POST' }),
   ocrBlocks: (id:number) => request<any>(`/media/${id}/ocr-blocks`),
+  objectBoxes: (id:number) => request<any>(`/media/${id}/object-boxes`),
   rescanOcr: (id:number) => request<any>(`/media/${id}/ocr/rescan`, { method: 'POST' }),
   previewOcrRebuildStatus: () => request<any>('/maintenance/previews-ocr'),
   startPreviewOcrRebuild: () => request<any>('/maintenance/previews-ocr', { method: 'POST' }),
