@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.17.83 — Face recognition safeguards and idle model lifecycle
+
+- SigLIP no longer imports PyTorch/Transformers while its queue is empty. It loads the framework only when a pending visual-embedding job exists, then unloads the model when the queue drains.
+- NudeNet checks for queued work before importing its inference runtime, reuses one detector/client across the queue, and releases both when the queue drains.
+- SigLIP status polling no longer imports PyTorch just to report CUDA state; an unloaded runtime is reported as not initialized.
+- Ollama model release is synchronized with the shared inference slot and all active catalog/background stage leases, including the parallel FaceWorker and NudeNet queues.
+- Whisper, RapidOCR, YuNet, AdaFace, SigLIP and NudeNet are released at the end of their respective queue/stage rather than between files.
+
+## 0.17.89 — Catalog-stage model lifecycle and idle resource cleanup
+
+- Ollama Vision, grouping, chat and embedding models are tracked and unloaded at catalog-stage boundaries instead of being pinned indefinitely.
+- Models remain resident while the same stage processes all eligible catalog files; Stage 3 releases Whisper and RapidOCR, Stage 8 releases YuNet/AdaFace and VLM, and the final catalog barrier releases remaining Ollama models.
+- The configured Ollama keep-alive is now honored as a fallback TTL; explicit stage cleanup is the primary release mechanism.
+- SigLIP remains loaded while its independent visual-embedding queue has work and unloads when the queue drains or the module is disabled.
+- Reduced idle polling for the Processor and hash worker to lower repeated database wakeups without disabling filesystem event monitoring.
+
+## 0.17.88 ? Ordered face-quality response contract
+
+- Removed model-generated face-region indices from VLM quality responses. Results are now paired with input crops by array order, preventing arbitrary hallucinated IDs from mapping a decision to the wrong face.
+- Require exactly one quality result per input image, a boolean face-validity value and a numeric confidence; malformed responses are logged and cannot mutate face profiles.
+- Kept the strict anatomical rule for face crops: an eye, nose or mouth must be visible; ears, skin, jaw, neck, shoulders and clothing alone are not faces.
+
+## 0.17.87 ? Stricter face evidence and validated-pair gating
+
+- Face quality review now evaluates only the actual crop and requires a visible central facial feature (eye, nose or mouth); skin, ear, jaw, neck, shoulder, clothing and nearby people outside the crop do not count as a face.
+- Each VLM quality decision logs region ID, true/false result and confidence for later diagnostics.
+- Pair-arbitration candidates are filtered before the review budget is applied; both profiles must have a high-confidence, positively validated face crop.
+- Added regression tests for visible-face evidence and for preventing unvalidated shoulder/clothing profiles from entering pair arbitration.
+
+## 0.17.86 ? Validated-face-only profile matching
+
+- Stage 8 now records only high-confidence VLM-positive face crops as eligible samples for profile-to-profile arbitration.
+- Candidate profile pairs are filtered before the VLM review limit is applied, so pairs without a positively validated face crop on both sides do not consume review slots.
+- Pair comparison now asks only whether two already-validated faces belong to the same person; face validity is decided separately by the quality review.
+- This prevents clothing/shoulder crops with deceptively similar AdaFace vectors from being used to merge person profiles.
+
+## 0.17.85 ? Specialized face VLM schema fix
+
+- Added an optional per-request system-prompt override to the Ollama client. Existing Stage-4 photo analysis keeps its current default instructions.
+- Stage-8 face quality and pair arbitration now send a task-specific system prompt that requires the exact items / same_person JSON contract instead of the generic description/tags/objects photo-analysis schema.
+- Face quality and pair review now log explicit schema-mismatch errors rather than silently treating a generic valid JSON object as a completed check.
+- Added regression coverage ensuring a task-specific Vision system prompt takes precedence without changing the default generic Vision prompt.
+
+## 0.17.84 ? Face VLM context-budget fix
+
+- Resize face-review context crops to a bounded 384 px before sending them to Ollama Vision.
+- Review at most two crops per quality request; split and retry a batch when Ollama reports context overflow.
+- Compare exactly one best context crop from each profile during pair arbitration, avoiding requests that accidentally contain multiple samples from only one side.
+- Retry oversized pair comparisons with smaller 256 px crops; failed comparisons leave profiles separate instead of guessing.
+- Added regression checks for the 4K context-overflow detector and the VLM image/sample budgets.
+
+## 0.17.83 ? Catalog face cleanup and stronger face review
+
+- Hiding a catalog now clears its face regions, ignored detections, orphaned person profiles and unreferenced face crops while retaining original media and other analysis.
+- Hidden catalogs no longer leave face cards or person names in face search; Stage 8 face scans are queued for a later restore.
+- Deleting a catalog removes face records and crop files in addition to the existing media/vector/graph cleanup. Shared media and profiles used by other catalogs remain intact.
+- Increased bounded VLM pair arbitration from 3 to 12 comparisons per batch and use original context crops for pair validation.
+- Switched the default local vision model to qwen2.5vl:3b, avoiding silent VLM review failures when llava:7b is not installed.
+- Added regression tests for shared profiles, restore queues, empty-profile cleanup and orphaned face crop pruning.
+
 ## 0.16.53 — Global face reconciliation and reliable updater handoff
 
 - Stage 8 now uses the complete AdaFace embedding archive for global identity clustering, including already-clustered profiles and one-observation passerby profiles; singleton reconciliation compares against every known core identity, not only profiles touched by the current batch.
@@ -211,3 +271,5 @@ Notable changes are documented here. This project is pre-release; the changelog 
 - Added opt-in multilingual SigLIP image/text encoder, separate Qdrant visual collection, visual text-to-image search, and a durable backfill queue.
 - Added retry backoff for AI jobs and controls to retry failed hash jobs.
 - Added processing capability/resource telemetry and advanced processing controls in the admin UI.
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -338,6 +338,31 @@ def _normalize_checkpoint_keys(raw_state: dict, expected_keys: set[str]) -> dict
     return mapped
 
 
+def unload_runtime() -> None:
+    """Release cached AdaFace weights and return CUDA memory to the driver."""
+    global _model, _device
+    with _lock:
+        model = _model
+        _model = None
+        _device = None
+        _runtime_info.update({
+            "initialized": False,
+            "backend": "not_initialized",
+            "label": "AdaFace не загружен",
+            "device_name": "",
+            "error": "",
+        })
+    del model
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _load_runtime():
     global _model, _device
     torch = _ensure_torch_runtime()
@@ -485,3 +510,5 @@ def extract_embeddings(
 
 def extract_embedding(crop: bytes | bytearray | memoryview | np.ndarray) -> np.ndarray:
     return extract_embeddings([crop])[0]
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

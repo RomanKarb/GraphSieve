@@ -3,7 +3,7 @@
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
   "published_at": "2027-01-02T00:37:25Z",
-  "release_notes": "Improve face quality review and singleton matching (#194)",
+  "release_notes": "Fix face validation and release background AI models after stage queues drain",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

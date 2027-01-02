@@ -46,6 +46,7 @@ from app.workers.hash_worker import hash_worker
 from app.workers.face_worker import face_worker, create_face_profile, recompute_profile_centroid
 from app.services.face_engine import ensure_face_models, face_models_status, _persist_lock
 from app.services.face_stage import face_observation_key
+from app.services.face_cleanup import clear_face_data_for_media, prune_orphaned_face_crops
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 from app.security.auth import require_user, require_admin, password_hasher, token_from_request, decode_access_token
 
@@ -2392,31 +2393,80 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     if processing_scope.get_active_catalog_id()==catalog_id:
         processing_scope.set_active_catalog_id(None)
 
+    exclusive_catalog_ids = set(disable_info.get('exclusive_file_ids') or []) - keep
+
     def is_active_exclusive(current):
         return (
             int((current or {}).get('catalog_id') or 0)==catalog_id
             and (current or {}).get("file_id") is not None
-            and int(current["file_id"]) not in keep
+            and int(current["file_id"]) in exclusive_catalog_ids
         )
+
+    def is_face_active_exclusive():
+        current = face_worker.current or {}
+        current_ids = set()
+        for value in (current.get("file_ids") or []):
+            try:
+                current_ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        try:
+            if current.get("file_id") is not None:
+                current_ids.add(int(current["file_id"]))
+        except (TypeError, ValueError):
+            pass
+        return bool(current_ids & exclusive_catalog_ids)
+
     deadline=time.monotonic()+6.0
     while time.monotonic()<deadline:
         ai_active=is_active_exclusive(processor.current)
         hash_active=is_active_exclusive(hash_worker.current)
-        if not ai_active and not hash_active:
+        face_active=is_face_active_exclusive()
+        if not ai_active and not hash_active and not face_active:
             break
         await asyncio.sleep(0.05)
     ai_active=is_active_exclusive(processor.current)
     hash_active=is_active_exclusive(hash_worker.current)
+    face_active=is_face_active_exclusive()
 
     if mode=='hide':
+        if ai_active or hash_active or face_active:
+            db.commit()
+            raise HTTPException(
+                409,
+                'Каталог уже выключен, но текущая операция ещё работает. Повтори скрытие после завершения операции: очистка лиц должна выполняться без гонки с анализатором.'
+            )
+
+        # A hidden catalog must not leave face cards, face crops or searchable
+        # person profiles behind. Original media and non-face analysis are kept.
+        with face_worker._mutation_lock:
+            face_cleanup = clear_face_data_for_media(
+                db,
+                disable_info.get('exclusive_file_ids') or [],
+                rescan_on_restore=True,
+            )
         db.commit()
+        crop_cleanup = prune_orphaned_face_crops(db)
+        watcher.refresh()
+        hub.publish_threadsafe({
+            'type':'library.changed',
+            'reason':'catalog-hidden-face-data-cleared',
+            'catalogs':[catalog_id],
+            'files':[],
+        })
         return {
             'ok':True,'mode':'hide','catalog_id':catalog_id,
-            'current_operation_finishing':bool(ai_active or hash_active),
-            'message':'Каталог выключен. Медиа скрыты, очереди AI и хеширования остановлены. Результаты анализа и хеши сохранены; включить каталог можно в любое время.'
+            'current_operation_finishing':False,
+            'hidden_media':len(disable_info.get('exclusive_file_ids') or []),
+            'preserved_shared_media':len(disable_info.get('shared_file_ids') or []),
+            'removed_face_regions':face_cleanup['regions'],
+            'removed_face_profiles':face_cleanup['profiles'],
+            'removed_face_previews':crop_cleanup['files'],
+            'queued_face_rescans_on_restore':face_cleanup['queued_scans'],
+            'message':'Каталог скрыт. Его файлы исключены из поиска, лица и превью лиц удалены, пустые профили очищены. При повторном включении лица можно построить заново; оригинальные медиа и остальной анализ сохранены.'
         }
 
-    if ai_active or hash_active:
+    if ai_active or hash_active or face_active:
         db.commit()
         raise HTTPException(409,'Текущая операция ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление данных после исчезновения текущего файла из очереди.')
 
@@ -2438,6 +2488,7 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         else:
             delete_ids.append(int(media.id))
 
+    face_cleanup = clear_face_data_for_media(db, delete_ids, rescan_on_restore=False)
     event_ids=[]
     removed_bytes=0
     thumbnails_dir=resolve_data_path(settings.data_dir)/'thumbnails'
@@ -2479,6 +2530,7 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             if event: db.delete(event)
     db.delete(catalog)
     db.commit()
+    crop_cleanup = prune_orphaned_face_crops(db)
     try:
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
@@ -2498,8 +2550,11 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     return {
         'ok':True,'mode':'delete','catalog_id':catalog_id,
         'deleted_media':len(delete_ids),'preserved_shared_media':len(shared_ids),
+        'deleted_face_regions':face_cleanup['regions'],
+        'deleted_face_profiles':face_cleanup['profiles'],
+        'deleted_face_previews':crop_cleanup['files'],
         'deleted_source_bytes':0,'unindexed_source_bytes':removed_bytes,
-        'message':f'Удалены анализы, хеши, очереди, ошибки, связи и индексы для {len(delete_ids)} файлов. Оригиналы на диске не удалялись; общие файлы другого каталога сохранены.'
+        'message':f'Удалены анализы, хеши, очереди, лица, превью лиц, пустые профили, связи и индексы для {len(delete_ids)} файлов. Оригиналы на диске не удалялись; общие файлы другого каталога сохранены.'
     }
 
 @router.post('/import-files')
@@ -11053,31 +11108,80 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     if processing_scope.get_active_catalog_id()==catalog_id:
         processing_scope.set_active_catalog_id(None)
 
+    exclusive_catalog_ids = set(disable_info.get('exclusive_file_ids') or []) - keep
+
     def is_active_exclusive(current):
         return (
             int((current or {}).get('catalog_id') or 0)==catalog_id
             and (current or {}).get("file_id") is not None
-            and int(current["file_id"]) not in keep
+            and int(current["file_id"]) in exclusive_catalog_ids
         )
+
+    def is_face_active_exclusive():
+        current = face_worker.current or {}
+        current_ids = set()
+        for value in (current.get("file_ids") or []):
+            try:
+                current_ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        try:
+            if current.get("file_id") is not None:
+                current_ids.add(int(current["file_id"]))
+        except (TypeError, ValueError):
+            pass
+        return bool(current_ids & exclusive_catalog_ids)
+
     deadline=time.monotonic()+6.0
     while time.monotonic()<deadline:
         ai_active=is_active_exclusive(processor.current)
         hash_active=is_active_exclusive(hash_worker.current)
-        if not ai_active and not hash_active:
+        face_active=is_face_active_exclusive()
+        if not ai_active and not hash_active and not face_active:
             break
         await asyncio.sleep(0.05)
     ai_active=is_active_exclusive(processor.current)
     hash_active=is_active_exclusive(hash_worker.current)
+    face_active=is_face_active_exclusive()
 
     if mode=='hide':
+        if ai_active or hash_active or face_active:
+            db.commit()
+            raise HTTPException(
+                409,
+                'Каталог уже выключен, но текущая операция ещё работает. Повтори скрытие после завершения операции: очистка лиц должна выполняться без гонки с анализатором.'
+            )
+
+        # A hidden catalog must not leave face cards, face crops or searchable
+        # person profiles behind. Original media and non-face analysis are kept.
+        with face_worker._mutation_lock:
+            face_cleanup = clear_face_data_for_media(
+                db,
+                disable_info.get('exclusive_file_ids') or [],
+                rescan_on_restore=True,
+            )
         db.commit()
+        crop_cleanup = prune_orphaned_face_crops(db)
+        watcher.refresh()
+        hub.publish_threadsafe({
+            'type':'library.changed',
+            'reason':'catalog-hidden-face-data-cleared',
+            'catalogs':[catalog_id],
+            'files':[],
+        })
         return {
             'ok':True,'mode':'hide','catalog_id':catalog_id,
-            'current_operation_finishing':bool(ai_active or hash_active),
-            'message':'Каталог выключен. Медиа скрыты, очереди AI и хеширования остановлены. Результаты анализа и хеши сохранены; включить каталог можно в любое время.'
+            'current_operation_finishing':False,
+            'hidden_media':len(disable_info.get('exclusive_file_ids') or []),
+            'preserved_shared_media':len(disable_info.get('shared_file_ids') or []),
+            'removed_face_regions':face_cleanup['regions'],
+            'removed_face_profiles':face_cleanup['profiles'],
+            'removed_face_previews':crop_cleanup['files'],
+            'queued_face_rescans_on_restore':face_cleanup['queued_scans'],
+            'message':'Каталог скрыт. Его файлы исключены из поиска, лица и превью лиц удалены, пустые профили очищены. При повторном включении лица можно построить заново; оригинальные медиа и остальной анализ сохранены.'
         }
 
-    if ai_active or hash_active:
+    if ai_active or hash_active or face_active:
         db.commit()
         raise HTTPException(409,'Текущая операция ещё завершает безопасную отмену. Каталог уже выключен; повтори удаление данных после исчезновения текущего файла из очереди.')
 
@@ -11099,6 +11203,7 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
         else:
             delete_ids.append(int(media.id))
 
+    face_cleanup = clear_face_data_for_media(db, delete_ids, rescan_on_restore=False)
     event_ids=[]
     removed_bytes=0
     thumbnails_dir=resolve_data_path(settings.data_dir)/'thumbnails'
@@ -11140,6 +11245,7 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
             if event: db.delete(event)
     db.delete(catalog)
     db.commit()
+    crop_cleanup = prune_orphaned_face_crops(db)
     try:
         # The catalog has been deleted, so remove its AI hierarchy as well.
         # Shared media rows remain in other catalog branches and are preserved.
@@ -11159,8 +11265,11 @@ async def remove_catalog(catalog_id:int,payload:dict,actor:User=Depends(require_
     return {
         'ok':True,'mode':'delete','catalog_id':catalog_id,
         'deleted_media':len(delete_ids),'preserved_shared_media':len(shared_ids),
+        'deleted_face_regions':face_cleanup['regions'],
+        'deleted_face_profiles':face_cleanup['profiles'],
+        'deleted_face_previews':crop_cleanup['files'],
         'deleted_source_bytes':0,'unindexed_source_bytes':removed_bytes,
-        'message':f'Удалены анализы, хеши, очереди, ошибки, связи и индексы для {len(delete_ids)} файлов. Оригиналы на диске не удалялись; общие файлы другого каталога сохранены.'
+        'message':f'Удалены анализы, хеши, очереди, лица, превью лиц, пустые профили, связи и индексы для {len(delete_ids)} файлов. Оригиналы на диске не удалялись; общие файлы другого каталога сохранены.'
     }
 
 @router.post('/import-files')
@@ -17777,3 +17886,5 @@ def modules_uninstall(module_id: str):
     try: return module_registry.uninstall(module_id)
     except ValueError as exc: raise HTTPException(400, str(exc))
     except Exception as exc: raise HTTPException(500, f'Не удалось удалить модуль из окружения проекта: {exc}')
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

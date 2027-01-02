@@ -121,25 +121,45 @@ class VisualEmbeddingWorker:
     def _run(self):
         while not self._stop.is_set():
             if not settings.enable_siglip:
-                self._wake.wait(2.0); self._wake.clear(); continue
+                siglip_encoder.unload()
+                self._wake.wait(5.0); self._wake.clear(); continue
             try:
                 from app.services.modules import module_registry
                 if not module_registry.is_enabled("siglip"):
+                    siglip_encoder.unload()
                     self._wake.wait(10.0); self._wake.clear(); continue
+            except Exception:
+                self._wake.wait(10.0); self._wake.clear(); continue
+
+            # An empty queue is the common idle state. Do not import torch,
+            # transformers or sentencepiece until a visual job actually exists.
+            with SessionLocal() as db:
+                now=datetime.utcnow()
+                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.status=='pending',or_(VisualEmbeddingJob.retry_after.is_(None),VisualEmbeddingJob.retry_after<=now)).order_by(VisualEmbeddingJob.id).limit(1))
+                if not job:
+                    siglip_encoder.unload()
+                    self._wake.wait(3.0); self._wake.clear(); continue
+                job_id=int(job.id)
+
+            allowed,delay,resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+            if not allowed and settings.pause_heavy_on_pressure:
+                self._wake.wait(delay); self._wake.clear(); continue
+
+            try:
                 import torch, transformers  # noqa: F401
                 import sentencepiece  # noqa: F401
                 import google.protobuf  # noqa: F401
             except Exception:
                 self._wake.wait(10.0); self._wake.clear(); continue
-            allowed,delay,resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
-            if not allowed and settings.pause_heavy_on_pressure:
-                self._wake.wait(delay); self._wake.clear(); continue
+
             with SessionLocal() as db:
+                job=db.get(VisualEmbeddingJob,job_id)
+                if job is None or job.status != 'pending':
+                    continue
                 now=datetime.utcnow()
-                job=db.scalar(select(VisualEmbeddingJob).where(VisualEmbeddingJob.status=='pending',or_(VisualEmbeddingJob.retry_after.is_(None),VisualEmbeddingJob.retry_after<=now)).order_by(VisualEmbeddingJob.id).limit(1))
-                if not job:
-                    self._wake.wait(1.0); self._wake.clear(); continue
-                job.status='processing'; job.attempts+=1; file_id=job.file_id; job_id=job.id; db.commit()
+                if job.retry_after is not None and job.retry_after > now:
+                    continue
+                job.status='processing'; job.attempts+=1; file_id=job.file_id; db.commit()
             try:
                 self.current={'job_id':job_id,'file_id':file_id,'stage':'embedding'}
                 with SessionLocal() as db:
@@ -217,3 +237,5 @@ class VisualEmbeddingWorker:
             time.sleep(.2 if settings.low_resource_mode else .03)
 
 visual_worker=VisualEmbeddingWorker()
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

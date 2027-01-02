@@ -38,6 +38,68 @@ from app.services.face_engine import (
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 64
 MAX_VIDEO_FACE_FRAMES = 80
+# The old cap of three pairs left most repeated soft-only identities unreviewed.
+MAX_VISION_PAIR_REVIEWS_PER_BATCH = 12
+MAX_VISION_QUALITY_IMAGES_PER_REQUEST = 2
+MAX_VISION_PAIR_SAMPLES_PER_PROFILE = 1
+VISION_FACE_MAX_IMAGE_SIDE = 384
+FACE_REVIEW_SYSTEM_PROMPT = (
+    "/no_think "
+    "Выполняй только задачу, описанную в пользовательском сообщении. "
+    "Верни ровно один валидный JSON-объект строго по указанной в нём схеме. "
+    "Не подменяй запрошенную схему универсальным описанием изображения. "
+    "Не добавляй description, tags, objects, visible_text и другие поля, "
+    "если они не перечислены в требуемой схеме. Не используй Markdown, "
+    "не добавляй пояснения вне JSON и не определяй личность людей."
+)
+FACE_QUALITY_PROMPT = (
+    "Проверь каждый отдельный контекстный кроп. Оцени только то, что реально видно "
+    "ВНУТРИ этого кропа. Не угадывай лицо по тому, что в исходной фотографии где-то "
+    "может находиться человек. "
+    "СТРОГОЕ ПРАВИЛО: valid_human_face=true только если внутри кропа отчётливо виден "
+    "хотя бы один узнаваемый центральный признак человеческого лица: глаз, нос или рот, "
+    "либо достаточно большая часть лица с различимой анатомией лица. "
+    "Ухо само по себе, волосы, кожа, лоб без глаз, подбородок, челюсть, шея, плечо, "
+    "грудь, спина, рука и одежда НЕ являются лицом. Если видно только шею/плечо/кофту, "
+    "верни false, даже если на полной фотографии лицо человека расположено рядом, "
+    "но не попало в данный кроп. "
+    "Настоящее частично обрезанное лицо с видимым глазом, носом или ртом считай лицом. "
+    "Очки, профиль, поворот головы, освещение или частичное перекрытие сами по себе "
+    "не являются причиной для отказа, если виден хотя бы один настоящий признак лица. "
+    "Не устанавливай личность и не делай выводов о чувствительных признаках. "
+    "Верни ровно один объект в массиве items для каждого входного изображения. "
+    "Порядок объектов в items строго совпадает с порядком изображений в запросе. "
+    "Не добавляй поля index, id, file_id и не выдумывай номера. "
+    "Уверенность оценивай именно в наличии лица внутри кропа, а не в наличии человека "
+    "на исходной фотографии. Верни только JSON вида "
+    '{"items":[{"valid_human_face":false,"confidence":0.98}]}'
+)
+
+
+def _is_vision_context_overflow(error: BaseException) -> bool:
+    """Recognize Ollama context-budget errors so image batches can be retried smaller."""
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "exceeds the available context size",
+            "context length",
+            "context window",
+            "context size",
+        )
+    )
+
+
+def _filter_face_pairs_to_validated_profiles(candidate_pairs, validated_profile_ids):
+    """Keep only profile pairs with at least one positively quality-validated face crop."""
+    valid_ids = {int(value) for value in (validated_profile_ids or set())}
+    return [
+        item for item in candidate_pairs
+        if len(item) >= 2
+        and len(item[1]) == 2
+        and int(item[1][0]) in valid_ids
+        and int(item[1][1]) in valid_ids
+    ]
 
 
 def _profile_count(db, profile_id: int) -> tuple[int, int]:
@@ -637,6 +699,7 @@ class FaceWorker:
         self._mutation_lock = threading.RLock()
         self.ai = None
         self._vision_reviewed_regions: set[int] = set()
+        self._vision_valid_regions: set[int] = set()
         self._vision_reviewed_pairs: set[tuple[int, int]] = set()
 
     def start(self, loop=None):
@@ -1396,6 +1459,10 @@ class FaceWorker:
 
     async def _run(self, *, stop_when_idle: bool = False):
         self.running = True
+        if self.ai is not None:
+            begin_stage = getattr(self.ai, "begin_stage", None)
+            if callable(begin_stage):
+                begin_stage("face-worker:stage8")
         logger.info("[SYSTEM_EVENT] Stage 8 executor entered by the main Processing Worker.")
         try:
             try:
@@ -1652,6 +1719,17 @@ class FaceWorker:
                     )
                 except Exception:
                     logger.exception("Could not release interrupted YuNet job_id=%s", scan_job_id)
+            try:
+                from app.services.face_engine import unload_runtime as unload_yunet_runtime
+                from app.services.face_adaface import unload_runtime as unload_adaface_runtime
+                await asyncio.to_thread(unload_yunet_runtime)
+                await asyncio.to_thread(unload_adaface_runtime)
+                if self.ai is not None:
+                    end_stage = getattr(self.ai, "end_stage", None)
+                    if callable(end_stage):
+                        await end_stage("face-worker:stage8", reason="face_stage_complete")
+            except Exception:
+                logger.warning("Could not release local face/VLM models after Stage 8.", exc_info=True)
             self.running = False
             self.current = None
             logger.info("[SYSTEM_EVENT] Stage 8 face-worker stopped.")
@@ -2511,10 +2589,16 @@ class FaceWorker:
 
         data_root = resolve_data_path(settings.data_dir)
 
-        def encode_sample(sample, *, context_first=False):
+        def encode_sample(
+            sample,
+            *,
+            context_first=False,
+            max_side: int = VISION_FACE_MAX_IMAGE_SIDE,
+        ):
             # For face-validity checks, use the unwarped context crop first.
-            # A 112x112 aligned crop can make a body fragment look face-like
-            # after a landmark transform; the context crop preserves the evidence.
+            # The aligned 112x112 image can make clothing/shoulder fragments look
+            # plausible after landmark warping. Downscale context crops before
+            # sending them to VLM so two images stay inside its 4K context budget.
             keys = ("thumbnail", "path") if context_first else ("path", "thumbnail")
             for key in keys:
                 value = sample.get(key)
@@ -2522,8 +2606,40 @@ class FaceWorker:
                     continue
                 try:
                     path = (data_root / Path(value)).resolve()
-                    if path.is_file():
-                        return base64.b64encode(path.read_bytes()).decode("ascii")
+                    if not path.is_file():
+                        continue
+                    payload = path.read_bytes()
+                    try:
+                        import cv2
+                        image = cv2.imdecode(
+                            np.frombuffer(payload, dtype=np.uint8),
+                            cv2.IMREAD_COLOR,
+                        )
+                        if image is not None:
+                            height, width = image.shape[:2]
+                            longest = max(height, width)
+                            side_limit = max(128, min(768, int(max_side)))
+                            if longest > side_limit:
+                                scale = side_limit / float(longest)
+                                resized = cv2.resize(
+                                    image,
+                                    (
+                                        max(1, int(round(width * scale))),
+                                        max(1, int(round(height * scale))),
+                                    ),
+                                    interpolation=cv2.INTER_AREA,
+                                )
+                                ok, encoded = cv2.imencode(
+                                    ".jpg",
+                                    resized,
+                                    [cv2.IMWRITE_JPEG_QUALITY, 86],
+                                )
+                                if ok:
+                                    payload = encoded.tobytes()
+                    except Exception:
+                        # Keep the original file if optional downscaling fails.
+                        pass
+                    return base64.b64encode(payload).decode("ascii")
                 except (OSError, ValueError):
                     continue
             return ""
@@ -2545,21 +2661,14 @@ class FaceWorker:
                 quality_candidates.append((sample, encoded))
 
         invalid_region_ids: set[int] = set()
-        quality_prompt = (
-            "Проверь каждый отдельный исходный контекстный кроп вокруг предполагаемого лица. "
-            "Определи, есть ли в нём реальное человеческое лицо, а не тело, плечо, часть предмета, "
-            "животное, рисунок, статуя, случайная текстура или размытое пятно. "
-            "Не устанавливай личность и не делай выводов о чувствительных признаках. "
-            "Не отвергай реальное лицо только из-за очков, поворота головы, профиля, освещения "
-            "или частичного перекрытия. Если кроп показывает только часть настоящего лица, "
-            "считай его допустимым, когда видимые признаки действительно принадлежат лицу. "
-            "Для каждого индекса верни boolean valid_human_face и confidence от 0 до 1. "
-            "Верни только JSON вида "
-            '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}.'
-        )
+        quality_prompt = FACE_QUALITY_PROMPT
         quality_reviewed = 0
-        for offset in range(0, len(quality_candidates), 8):
-            batch = quality_candidates[offset:offset + 8]
+        quality_batches = 0
+        quality_batch_size = MAX_VISION_QUALITY_IMAGES_PER_REQUEST
+        offset = 0
+        while offset < len(quality_candidates):
+            batch = quality_candidates[offset:offset + quality_batch_size]
+            quality_batches += 1
             try:
                 quality_raw = await self.ai.generate(
                     quality_prompt,
@@ -2567,8 +2676,9 @@ class FaceWorker:
                     images=[item[1] for item in batch],
                     thinking_role="vision",
                     thinking_override=False,
-                    options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 360},
+                    options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 220},
                     response_format="json",
+                    system_prompt_override=FACE_REVIEW_SYSTEM_PROMPT,
                     stream_context={
                         "media_id": "faces:quality-review",
                         "file_name": f"Проверка качества обнаруженных лиц · {offset + 1}-{offset + len(batch)}",
@@ -2576,45 +2686,77 @@ class FaceWorker:
                     },
                 )
                 quality_result = self.ai.parse_json(quality_raw, strict=True)
-            except Exception:
+            except Exception as exc:
+                if _is_vision_context_overflow(exc) and len(batch) > 1:
+                    quality_batch_size = max(1, len(batch) // 2)
+                    logger.warning(
+                        "Vision face-quality context overflow; retrying with %s image(s) per request.",
+                        quality_batch_size,
+                    )
+                    continue
                 logger.warning(
                     "Vision face-quality batch failed (offset=%s, size=%s); detections remain unmodified.",
                     offset, len(batch), exc_info=True,
                 )
+                offset += len(batch)
                 continue
 
             items = quality_result.get("items") if isinstance(quality_result, dict) else None
-            if not isinstance(items, list):
-                logger.warning("Vision quality response did not contain an items array (offset=%s)", offset)
+            if not isinstance(items, list) or len(items) != len(batch):
+                keys = sorted(str(key) for key in quality_result) if isinstance(quality_result, dict) else []
+                logger.error(
+                    "Vision face-quality schema mismatch (offset=%s): expected exactly %s ordered items; got %s keys=%s",
+                    offset,
+                    len(batch),
+                    len(items) if isinstance(items, list) else type(items).__name__,
+                    keys,
+                )
+                offset += len(batch)
                 continue
-            for item in items:
-                if not isinstance(item, dict):
+            for batch_index, item in enumerate(items):
+                if not isinstance(item, dict) or not isinstance(item.get("valid_human_face"), bool):
+                    logger.error(
+                        "Vision face-quality item schema mismatch (offset=%s item=%s): keys=%s",
+                        offset,
+                        batch_index,
+                        sorted(str(key) for key in item) if isinstance(item, dict) else type(item).__name__,
+                    )
                     continue
                 try:
-                    index = int(item.get("index"))
-                    confidence = float(item.get("confidence") or 0.0)
+                    confidence = float(item.get("confidence"))
                 except (TypeError, ValueError):
+                    logger.error(
+                        "Vision face-quality item missing numeric confidence (offset=%s item=%s).",
+                        offset,
+                        batch_index,
+                    )
                     continue
-                if (
-                    not np.isfinite(confidence)
-                    or not 0.0 <= confidence <= 1.0
-                    or not 0 <= index < len(batch)
-                    or not isinstance(item.get("valid_human_face"), bool)
-                ):
+                if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
                     continue
-                sample_id = int(batch[index][0]["id"])
+                sample_id = int(batch[batch_index][0]["id"])
                 self._vision_reviewed_regions.add(sample_id)
                 quality_reviewed += 1
-                if item["valid_human_face"] is False and confidence >= 0.85:
+                logger.info(
+                    "Stage 8 VLM face validity: region=%s valid=%s confidence=%.3f threshold=0.850",
+                    sample_id,
+                    item["valid_human_face"],
+                    confidence,
+                )
+                if confidence >= 0.85 and item["valid_human_face"] is True:
+                    self._vision_valid_regions.add(sample_id)
+                elif confidence >= 0.85 and item["valid_human_face"] is False:
+                    self._vision_valid_regions.discard(sample_id)
                     invalid_region_ids.add(sample_id)
+            offset += len(batch)
 
         if quality_reviewed or quality_candidates:
             logger.info(
-                "Stage 8 VLM face-quality review: candidates=%s reviewed=%s rejected=%s batches=%s",
+                "Stage 8 VLM face-quality review: candidates=%s reviewed=%s rejected=%s batches=%s max_images_per_request=%s",
                 len(quality_candidates),
                 quality_reviewed,
                 len(invalid_region_ids),
-                (len(quality_candidates) + 7) // 8,
+                quality_batches,
+                MAX_VISION_QUALITY_IMAGES_PER_REQUEST,
             )
 
         if invalid_region_ids:
@@ -2700,14 +2842,39 @@ class FaceWorker:
                     candidate_pairs.append((score, pair, uses_soft_probe))
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
+        # Pair arbitration may only see profiles that have at least one crop
+        # explicitly confirmed as a real human face by the quality pass above.
+        validated_region_ids = sorted(self._vision_valid_regions)
+        if validated_region_ids:
+            with SessionLocal() as db:
+                validated_profile_ids = {
+                    int(value)
+                    for value in db.scalars(
+                        select(FaceRegion.profile_id)
+                        .where(
+                            FaceRegion.id.in_(validated_region_ids),
+                            FaceRegion.status == "clustered",
+                            FaceRegion.profile_id.is_not(None),
+                        )
+                        .distinct()
+                    ).all()
+                    if value is not None
+                }
+        else:
+            validated_profile_ids = set()
+        candidate_pairs = _filter_face_pairs_to_validated_profiles(
+            candidate_pairs,
+            validated_profile_ids,
+        )
+
         reviewed_now = 0
-        review_total = min(3, len(candidate_pairs))
+        review_total = min(MAX_VISION_PAIR_REVIEWS_PER_BATCH, len(candidate_pairs))
         if not review_total:
             self._set_stage8_phase("vlm_arbitration", "Пограничных пар для Ollama VLM нет", 100)
         for score, pair, uses_soft_probe in candidate_pairs:
             if pair in self._vision_reviewed_pairs:
                 continue
-            if reviewed_now >= 3:
+            if reviewed_now >= MAX_VISION_PAIR_REVIEWS_PER_BATCH:
                 break
             reviewed_now += 1
             left_id, right_id = pair
@@ -2720,52 +2887,129 @@ class FaceWorker:
                 ):
                     self._vision_reviewed_pairs.add(pair)
                     continue
-                rows = db.scalars(
-                    select(FaceRegion).where(
-                        FaceRegion.profile_id.in_([left_id, right_id]),
-                        FaceRegion.status == "clustered",
-                        FaceRegion.aligned_path.is_not(None),
-                        FaceRegion.is_verified.is_(False),
-                    ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
-                    .limit(8)
-                ).all()
-                left_samples = [row for row in rows if int(row.profile_id or 0) == left_id][:2]
-                right_samples = [row for row in rows if int(row.profile_id or 0) == right_id][:2]
-                sample_objects = left_samples + right_samples
+                validated_region_ids = sorted(self._vision_valid_regions)
+                if not validated_region_ids:
+                    self._vision_reviewed_pairs.add(pair)
+                    continue
+
+                def best_pair_sample(profile_id: int):
+                    return db.scalar(
+                        select(FaceRegion).where(
+                            FaceRegion.profile_id == profile_id,
+                            FaceRegion.id.in_(validated_region_ids),
+                            FaceRegion.status == "clustered",
+                            FaceRegion.aligned_path.is_not(None),
+                            FaceRegion.is_verified.is_(False),
+                        ).order_by(
+                            FaceRegion.sharpness.desc(),
+                            FaceRegion.score.desc(),
+                            FaceRegion.id,
+                        ).limit(1)
+                    )
+
+                left_sample = best_pair_sample(left_id)
+                right_sample = best_pair_sample(right_id)
+                sample_objects = [row for row in (left_sample, right_sample) if row is not None]
                 encoded_pair = []
                 for region in sample_objects:
                     sample = {"path": region.aligned_path, "thumbnail": region.thumbnail_path}
-                    encoded_pair.append((int(region.id), encode_sample(sample)))
+                    # Compare the original context crop, not only the warped 112x112
+                    # alignment. This helps the VLM reject neck/shoulder/clothing false positives.
+                    encoded_pair.append((int(region.id), encode_sample(sample, context_first=True)))
             encoded_pair = [(region_id, encoded) for region_id, encoded in encoded_pair if encoded]
             if len(encoded_pair) < 2:
                 self._vision_reviewed_pairs.add(pair)
                 continue
 
             pair_prompt = (
-                "Сравни две предварительные группы лиц. Первые изображения принадлежат "
-                "профилю A, следующие — профилю B. Это может быть один и тот же человек "
-                "в очках, при другом освещении, повороте головы или с разницей в ракурсе. "
-                "Объединяй только при уверенном визуальном совпадении. Не считай одинаковые "
-                "плакаты, статуи или рисунки одним человеком. Верни только JSON: "
-                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true],'
-                '"valid_human_face_confidence":[0.98,0.97,0.96,0.98]}. '
-                "valid_human_face содержит один boolean для каждого изображения, а "
-                "valid_human_face_confidence — отдельную уверенность 0..1 для каждого boolean."
+                "Сравни два профиля, каждый из которых уже прошёл отдельную проверку качества "
+                "и подтверждён как реальное человеческое лицо. Первое изображение — профиль A, "
+                "второе — профиль B. Определи только одно: это один и тот же человек или разные люди? "
+                "Учитывай, что один и тот же человек может выглядеть иначе из-за очков, освещения, "
+                "поворота головы, расстояния и ракурса. Не считай одинаковые плакаты, рисунки или "
+                "статуи одним человеком. Не делай предположений о личности или чувствительных признаках. "
+                "Объединяй только при ясном совпадении устойчивых черт лица. "
+                "Верни только JSON с двумя ключами: "
+                '{"same_person":true,"confidence":0.93}. '
+                "same_person должен быть boolean; confidence — уверенность 0..1 именно в том, "
+                "что оба подтверждённых лица принадлежат одному человеку. "
+                "Не добавляй других полей."
             )
-            pair_raw = await self.ai.generate(
-                pair_prompt,
-                settings.vision_model,
-                images=[item[1] for item in encoded_pair],
-                thinking_role="vision",
-                thinking_override=False,
-                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
-                response_format="json",
-                stream_context={
-                    "media_id": f"faces:compare:{left_id}:{right_id}",
-                    "file_name": f"Vision-сравнение профилей {left_id} и {right_id}",
-                    "is_final": True,
-                },
-            )
+            pair_context = {
+                "media_id": f"faces:compare:{left_id}:{right_id}",
+                "file_name": f"Vision-сравнение профилей {left_id} и {right_id}",
+                "is_final": True,
+            }
+            pair_options = {
+                "temperature": 0.1,
+                "num_ctx": 4096,
+                "num_predict": 180,
+            }
+            try:
+                pair_raw = await self.ai.generate(
+                    pair_prompt,
+                    settings.vision_model,
+                    images=[item[1] for item in encoded_pair],
+                    thinking_role="vision",
+                    thinking_override=False,
+                    options=pair_options,
+                    response_format="json",
+                    system_prompt_override=FACE_REVIEW_SYSTEM_PROMPT,
+                    stream_context=pair_context,
+                )
+            except Exception as exc:
+                if not _is_vision_context_overflow(exc):
+                    self._vision_reviewed_pairs.add(pair)
+                    logger.warning(
+                        "Vision face-pair request failed for %s; leaving profiles separate.",
+                        pair,
+                        exc_info=True,
+                    )
+                    continue
+
+                # Rare large crops can still exceed 4K. Re-encode both context
+                # samples more aggressively and retry once before giving up.
+                smaller_pair = []
+                with SessionLocal() as db:
+                    for region_id in (int(item[0]) for item in encoded_pair):
+                        region = db.get(FaceRegion, region_id)
+                        if region is None:
+                            continue
+                        sample = {
+                            "path": str(region.aligned_path or ""),
+                            "thumbnail": str(region.thumbnail_path or ""),
+                        }
+                        encoded = encode_sample(
+                            sample,
+                            context_first=True,
+                            max_side=256,
+                        )
+                        if encoded:
+                            smaller_pair.append((region_id, encoded))
+                if len(smaller_pair) < 2:
+                    self._vision_reviewed_pairs.add(pair)
+                    continue
+                try:
+                    pair_raw = await self.ai.generate(
+                        pair_prompt,
+                        settings.vision_model,
+                        images=[item[1] for item in smaller_pair],
+                        thinking_role="vision",
+                        thinking_override=False,
+                        options=pair_options,
+                        response_format="json",
+                        system_prompt_override=FACE_REVIEW_SYSTEM_PROMPT,
+                        stream_context=pair_context,
+                    )
+                    encoded_pair = smaller_pair
+                except Exception:
+                    self._vision_reviewed_pairs.add(pair)
+                    logger.warning(
+                        "Vision face-pair retry failed for %s; leaving profiles separate.",
+                        pair,
+                        exc_info=True,
+                    )
+                    continue
             try:
                 pair_result = self.ai.parse_json(pair_raw, strict=True)
             except Exception:
@@ -2774,6 +3018,15 @@ class FaceWorker:
                 continue
             if not isinstance(pair_result, dict):
                 self._vision_reviewed_pairs.add(pair)
+                logger.error("Vision face-pair schema mismatch for %s: expected JSON object.", pair)
+                continue
+            if not isinstance(pair_result.get("same_person"), bool):
+                self._vision_reviewed_pairs.add(pair)
+                logger.error(
+                    "Vision face-pair schema mismatch for %s: expected same_person boolean; got keys=%s",
+                    pair,
+                    sorted(str(key) for key in pair_result),
+                )
                 continue
             try:
                 confidence = float(pair_result.get("confidence") or 0.0)
@@ -2781,17 +3034,6 @@ class FaceWorker:
                 confidence = 0.0
             if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
                 confidence = 0.0
-            valid_values = pair_result.get("valid_human_face")
-            pair_invalid_ids = _vision_invalid_region_ids(
-                valid_values,
-                pair_result.get("valid_human_face_confidence"),
-                [int(item[0]) for item in encoded_pair],
-            )
-            pair_valid = _vision_pair_faces_valid(
-                valid_values,
-                pair_result.get("valid_human_face_confidence"),
-                len(encoded_pair),
-            )
 
             self._vision_reviewed_pairs.add(pair)
             self._set_stage8_phase(
@@ -2807,48 +3049,10 @@ class FaceWorker:
                     or left_profile.manual_name or right_profile.manual_name
                 ):
                     continue
-                affected_pair_profiles = set()
-                for region_id in pair_invalid_ids:
-                    region = db.get(FaceRegion, region_id)
-                    if region and not region.is_verified and region.status == "clustered":
-                        if region.profile_id:
-                            affected_pair_profiles.add(int(region.profile_id))
-                        duplicate = db.scalar(select(IgnoredFace.id).where(
-                            IgnoredFace.file_id == region.file_id,
-                            IgnoredFace.frame_time == region.frame_time,
-                            IgnoredFace.x == region.x,
-                            IgnoredFace.y == region.y,
-                            IgnoredFace.width == region.width,
-                            IgnoredFace.height == region.height,
-                        ).limit(1))
-                        if duplicate is None:
-                            db.add(IgnoredFace(
-                                file_id=region.file_id,
-                                frame_time=region.frame_time,
-                                x=region.x,
-                                y=region.y,
-                                width=region.width,
-                                height=region.height,
-                            ))
-                        region.profile_id = None
-                        region.status = "ignored"
-                        region.error = "Vision: исключено как ложное обнаружение."
-                for affected_id in affected_pair_profiles:
-                    affected = db.get(FaceProfile, affected_id)
-                    if affected and not affected.manual_name:
-                        recompute_profile_centroid(db, affected)
-                        remaining = db.scalar(select(FaceRegion.id).where(
-                            FaceRegion.profile_id == affected_id,
-                            FaceRegion.status == "clustered",
-                        ).limit(1))
-                        if remaining is None:
-                            db.delete(affected)
                 pair_confidence_threshold = 0.88 if uses_soft_probe else 0.78
                 if (
                     pair_result.get("same_person") is True
                     and confidence >= pair_confidence_threshold
-                    and pair_valid
-                    and not pair_invalid_ids
                 ):
                     # Preserve the larger centroid as the target; both profiles must
                     # be automatic so a user's manually named identity is immutable.
@@ -2975,3 +3179,5 @@ class FaceWorker:
         return moved
 
 face_worker = FaceWorker()
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     kuzu_path: str = "./data/graph"
     data_dir: str = "./data"
     scan_extensions: str = ".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff,.heic,.cr2,.cr3,.nef,.arw,.dng,.orf,.rw2,.raf,.pef,.srw,.mp4,.mov,.mkv,.avi,.webm,.m4v,.3gp,.mts,.m2ts,.mp3,.wav,.flac,.ogg,.opus,.m4a,.aac,.wma,.aiff"
-    vision_model: str = "llava:7b"
+    vision_model: str = "qwen2.5vl:3b"
     # Bounded source render for Vision, SigLIP and local NSFW scoring.
     vision_image_size: int = 896
     text_model: str = "qwen2.5:7b"
@@ -95,3 +95,5 @@ def resolve_data_path(value: str) -> Path:
         return path
     # Relative runtime paths are anchored to backend/, never to the user's shell cwd.
     return (Path(__file__).resolve().parents[2] / path).resolve()
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

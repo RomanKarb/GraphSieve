@@ -74,6 +74,20 @@ def detect_nudity(path: str, threshold: float = .72) -> dict[str, Any]:
             gc.collect()
 
 
+def release_nudenet_detector() -> bool:
+    """Drop the cached NudeNet detector after its background queue has drained."""
+    global _NUDE_DETECTOR
+    with _NUDE_LOCK:
+        detector = _NUDE_DETECTOR
+        _NUDE_DETECTOR = None
+    if detector is None:
+        return False
+    del detector
+    import gc
+    gc.collect()
+    return True
+
+
 def scene_frames(video_path: str, output_dir: str, *, interval_seconds: int = 12,
                  max_frames: int = 24, min_scene_seconds: float = 1.0, threshold: float = 27.0, use_scenes: bool = True, duration_seconds: float = 0.0) -> list[tuple[str, float]]:
     """Prefer PySceneDetect scene boundaries; fall back to bounded FFmpeg sampling."""
@@ -122,3 +136,5 @@ def scene_frames(video_path: str, output_dir: str, *, interval_seconds: int = 12
         if target.is_file() and target.stat().st_size:
             results.append((str(target), float(seconds)))
     return results
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

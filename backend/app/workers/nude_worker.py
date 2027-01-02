@@ -19,6 +19,8 @@ class NudeDetectionWorker:
     def __init__(self):
         self._stop=threading.Event(); self._wake=threading.Event(); self._thread=None; self.current=None
         self._nudenet_import_error_logged = False
+        self.ai = OllamaService()
+        self._ollama_stage_active = False
 
     def start(self):
         if self._thread and self._thread.is_alive(): self._wake.set(); return
@@ -50,14 +52,55 @@ class NudeDetectionWorker:
             counts={row[0]:int(row[1]) for row in db.query(NudeDetectionJob.status,func.count(NudeDetectionJob.id)).group_by(NudeDetectionJob.status).all()}
         return {'running':bool(self._thread and self._thread.is_alive()),'current':self.current,'counts':counts}
 
+    def _begin_ollama_stage(self):
+        if not self._ollama_stage_active:
+            self.ai.begin_stage("nudenet-worker")
+            self._ollama_stage_active = True
+
+    def _release_stage_models(self, reason="nudenet_queue_drained"):
+        released = False
+        try:
+            from app.services.advanced_media import release_nudenet_detector
+            released = release_nudenet_detector()
+        except Exception:
+            logger.warning("Could not release the cached NudeNet detector.", exc_info=True)
+        if self._ollama_stage_active:
+            try:
+                asyncio.run(self.ai.end_stage("nudenet-worker", reason=reason))
+            except Exception:
+                logger.warning("Could not release Ollama after NudeNet queue drained.", exc_info=True)
+            finally:
+                self._ollama_stage_active = False
+        if released:
+            logger.info("Released cached NudeNet detector after %s.", reason)
+
     def _run(self):
         while not self._stop.is_set():
             if not settings.enable_nudenet:
-                self._wake.wait(2.0); self._wake.clear(); continue
+                if self._ollama_stage_active:
+                    self._release_stage_models("nudenet_disabled")
+                self._wake.wait(5.0); self._wake.clear(); continue
+            # Query the durable queue before importing ONNX/NudeNet; idle workers
+            # must not load a heavyweight inference runtime just to discover no work.
+            with SessionLocal() as db:
+                now=datetime.utcnow()
+                job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.status=='pending',or_(NudeDetectionJob.retry_after.is_(None),NudeDetectionJob.retry_after<=now)).order_by(NudeDetectionJob.id).limit(1))
+                if not job:
+                    if self._ollama_stage_active:
+                        self._release_stage_models("nudenet_queue_drained")
+                    self._wake.wait(3.0); self._wake.clear(); continue
+                job_id=int(job.id)
+
+            allowed,delay,_resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
+            if not allowed and settings.pause_heavy_on_pressure:
+                self._wake.wait(delay); self._wake.clear(); continue
+
             try:
                 from nudenet import NudeDetector  # noqa: F401
                 self._nudenet_import_error_logged = False
             except Exception:
+                if self._ollama_stage_active:
+                    self._release_stage_models("nudenet_runtime_unavailable")
                 if not self._nudenet_import_error_logged:
                     logger.warning(
                         "NudeNet worker is enabled but its runtime cannot be imported; retrying every 10 seconds",
@@ -65,15 +108,16 @@ class NudeDetectionWorker:
                     )
                     self._nudenet_import_error_logged = True
                 self._wake.wait(10.0); self._wake.clear(); continue
-            allowed,delay,_resources=scheduler.allow_heavy_task(low_resource_mode=settings.low_resource_mode)
-            if not allowed and settings.pause_heavy_on_pressure:
-                self._wake.wait(delay); self._wake.clear(); continue
+
             with SessionLocal() as db:
+                job=db.get(NudeDetectionJob,job_id)
+                if job is None or job.status != 'pending':
+                    continue
                 now=datetime.utcnow()
-                job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.status=='pending',or_(NudeDetectionJob.retry_after.is_(None),NudeDetectionJob.retry_after<=now)).order_by(NudeDetectionJob.id).limit(1))
-                if not job:
-                    self._wake.wait(1.0); self._wake.clear(); continue
-                job.status='processing'; job.attempts+=1; file_id=job.file_id; job_id=job.id; db.commit()
+                if job.retry_after is not None and job.retry_after > now:
+                    continue
+                job.status='processing'; job.attempts+=1; file_id=job.file_id; db.commit()
+            self._begin_ollama_stage()
             try:
                 self.current={'job_id':job_id,'file_id':file_id,'stage':'nudenet'}
                 with SessionLocal() as db:
@@ -104,7 +148,7 @@ class NudeDetectionWorker:
                             try:
                                 # OllamaService owns a cross-loop async-safe inference gate.
                                 # Never hold scheduler's threading.RLock while asyncio.run awaits HTTP.
-                                llm_vote = asyncio.run(OllamaService().classify_nsfw_image(frame_path))
+                                llm_vote = asyncio.run(self.ai.classify_nsfw_image(frame_path))
                             except Exception:
                                 logger.exception(
                                     "NudeNet Ollama review failed: media_id=%s frame=%s; keeping detector-only result",
@@ -184,5 +228,9 @@ class NudeDetectionWorker:
                         job.retry_after=datetime.utcnow()+timedelta(seconds=30*max(1,int(job.attempts or 1))) if retry else None
                     db.commit()
             self.current=None; time.sleep(.2 if settings.low_resource_mode else .03)
+        if self._ollama_stage_active:
+            self._release_stage_models("nudenet_worker_stopped")
 
 nude_worker=NudeDetectionWorker()
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]

@@ -554,6 +554,25 @@ def _rapid_ocr_engine(use_cuda: bool | None = None):
         return _RAPID_OCR
 
 
+def release_ocr_engine() -> None:
+    """Drop the cached RapidOCR/ONNX sessions after the catalog OCR stage drains."""
+    global _RAPID_OCR, _RAPID_OCR_DEVICE
+    with _RAPID_OCR_LOCK:
+        engine = _RAPID_OCR
+        _RAPID_OCR = None
+        _RAPID_OCR_DEVICE = None
+    del engine
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    logger.info("Released cached RapidOCR/ONNX sessions at the catalog stage boundary.")
+
+
 def _rapid_ocr_session_providers(engine, *, require_rec: bool = False) -> dict[str, list[str]]:
     """Inspect actual providers selected by ORT sessions after they have been created."""
     sessions = {}
@@ -886,3 +905,5 @@ def detect_faces(path: str):
     """Compatibility wrapper for callers that only need face rectangles."""
     faces, _status, _message = detect_faces_detailed(path)
     return faces
+
+[executed on device: ROSHKAM-PC (8158b889-95d4-46b5-9fb7-d67cca21929b)]
