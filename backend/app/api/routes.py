@@ -6146,6 +6146,10 @@ def _processing_stage_summary_impl(
 
 def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: Session, reason: str) -> dict[str, Any]:
     """Return queue counters without optional analytics/journal/Face Worker enrichment."""
+    from app.services.face_recognition_settings import get_face_recognition_settings
+    from app.services.face_stage import face_stage_media_types
+    face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
+    face_allowed_types = face_stage_media_types(face_video_enabled)
     catalog = None
     if catalog_id is not None:
         catalog = db.get(Catalog, catalog_id)
@@ -6275,12 +6279,25 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             "eta_complete": not remaining,
         })
 
+    eligible_all_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type in {"image", "video"} and not media.is_missing and not media.is_hidden
+    }
+    eligible_video_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type == "video" and not media.is_missing and not media.is_hidden
+    }
     eligible_ids = {
         int(media.id)
         for media, _job in rows
         if media.media_type in face_allowed_types and not media.is_missing and not media.is_hidden
     }
     face_disabled = not bool(settings.enable_face_detection)
+    face_total = len(eligible_all_ids)
+    face_video_skipped = len(eligible_video_ids) if (not face_disabled and not face_video_enabled) else 0
+    face_required_total = max(0, face_total - face_video_skipped)
     face_current = {}
     face_state = {}
     try:
@@ -6296,7 +6313,6 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     if str(active_one or "").isdigit():
         active_face_ids.add(int(active_one))
     face_processing = len(eligible_ids & active_face_ids) if not face_disabled else 0
-    face_total = len(eligible_ids)
     stage7_ready_ids = {
         int(value) for value in db.scalars(
             select(ProcessingStageRecord.file_id)
@@ -6313,11 +6329,11 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
     )
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
-    face_skipped = face_total if face_disabled else 0
-    face_pending = max(0, face_total - face_processing - face_skipped)
-    stage8_waiting = bool(not face_disabled and face_total > 0 and stage7_ready_total == 0)
+    face_skipped = face_total if face_disabled else face_video_skipped
+    face_pending = 0 if face_disabled else max(0, face_required_total - face_processing)
+    stage8_waiting = bool(not face_disabled and face_required_total > 0 and stage7_ready_total == 0)
     stage8_state = (
-        "skipped" if face_disabled or face_total == 0 else
+        "skipped" if face_disabled or face_required_total == 0 else
         "waiting_previous_stage" if stage8_waiting else
         "processing" if face_processing else "pending"
     )
@@ -6330,6 +6346,8 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
         "eligible_total": face_total,
+        "video_enabled": face_video_enabled,
+        "video_skipped": face_video_skipped,
         "stage7_ready_total": stage7_ready_total,
         "completed": 0,
         "skipped": face_skipped + non_visual_skipped,
@@ -6338,9 +6356,9 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "verified": 0,
         "unverified": 0,
         "remaining": face_pending,
-        "waiting_previous_stage_count": max(0, face_total - stage7_ready_total),
-        "waiting_for_stage": 7 if stage7_ready_total < face_total and not face_disabled else None,
-        "queued": max(0, stage7_ready_total - face_processing),
+        "waiting_previous_stage_count": max(0, face_required_total - stage7_ready_total),
+        "waiting_for_stage": 7 if stage7_ready_total < face_required_total and not face_disabled else None,
+        "queued": 0 if face_disabled else max(0, stage7_ready_total - face_processing),
         "processing": face_processing,
         "errors": 0,
         "progress": 0 if stage8_waiting else (100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total)),
@@ -6357,11 +6375,12 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "model_download": {},
         "worker_running": bool(face_state.get("running")),
         "worker_error": "Статистика Face Worker временно недоступна.",
+        "worker_blocked_reason": str(face_state.get("blocked_reason") or "Расширенная статистика Face Worker временно недоступна."),
         "current": face_current,
         "error_samples": [],
     })
     album_stage = _archive_album_stage_projection(db, catalog_id, total, actor)
-    if not face_disabled and face_total > 0:
+    if not face_disabled and face_required_total > 0 and face_total > 0:
         album_stage.update({
             "state": "waiting_previous_stage",
             "state_label": "Ожидает завершения этапа 8",
@@ -15017,6 +15036,10 @@ def _processing_stage_summary_impl(
 
 def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: Session, reason: str) -> dict[str, Any]:
     """Return queue counters without optional analytics/journal/Face Worker enrichment."""
+    from app.services.face_recognition_settings import get_face_recognition_settings
+    from app.services.face_stage import face_stage_media_types
+    face_video_enabled = bool(get_face_recognition_settings().get("video_enabled"))
+    face_allowed_types = face_stage_media_types(face_video_enabled)
     catalog = None
     if catalog_id is not None:
         catalog = db.get(Catalog, catalog_id)
@@ -15146,12 +15169,25 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
             "eta_complete": not remaining,
         })
 
+    eligible_all_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type in {"image", "video"} and not media.is_missing and not media.is_hidden
+    }
+    eligible_video_ids = {
+        int(media.id)
+        for media, _job in rows
+        if media.media_type == "video" and not media.is_missing and not media.is_hidden
+    }
     eligible_ids = {
         int(media.id)
         for media, _job in rows
         if media.media_type in face_allowed_types and not media.is_missing and not media.is_hidden
     }
     face_disabled = not bool(settings.enable_face_detection)
+    face_total = len(eligible_all_ids)
+    face_video_skipped = len(eligible_video_ids) if (not face_disabled and not face_video_enabled) else 0
+    face_required_total = max(0, face_total - face_video_skipped)
     face_current = {}
     face_state = {}
     try:
@@ -15167,7 +15203,6 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     if str(active_one or "").isdigit():
         active_face_ids.add(int(active_one))
     face_processing = len(eligible_ids & active_face_ids) if not face_disabled else 0
-    face_total = len(eligible_ids)
     stage7_ready_ids = {
         int(value) for value in db.scalars(
             select(ProcessingStageRecord.file_id)
@@ -15184,11 +15219,11 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         if job is not None and job.status == "completed" and media.media_type in {"image", "video"}
     )
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
-    face_skipped = face_total if face_disabled else 0
-    face_pending = max(0, face_total - face_processing - face_skipped)
-    stage8_waiting = bool(not face_disabled and face_total > 0 and stage7_ready_total == 0)
+    face_skipped = face_total if face_disabled else face_video_skipped
+    face_pending = 0 if face_disabled else max(0, face_required_total - face_processing)
+    stage8_waiting = bool(not face_disabled and face_required_total > 0 and stage7_ready_total == 0)
     stage8_state = (
-        "skipped" if face_disabled or face_total == 0 else
+        "skipped" if face_disabled or face_required_total == 0 else
         "waiting_previous_stage" if stage8_waiting else
         "processing" if face_processing else "pending"
     )
@@ -15201,6 +15236,8 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "description": "Упрощённая сводка: дополнительные данные Face Worker временно недоступны.",
         "total": total,
         "eligible_total": face_total,
+        "video_enabled": face_video_enabled,
+        "video_skipped": face_video_skipped,
         "stage7_ready_total": stage7_ready_total,
         "completed": 0,
         "skipped": face_skipped + non_visual_skipped,
@@ -15209,9 +15246,9 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "verified": 0,
         "unverified": 0,
         "remaining": face_pending,
-        "waiting_previous_stage_count": max(0, face_total - stage7_ready_total),
-        "waiting_for_stage": 7 if stage7_ready_total < face_total and not face_disabled else None,
-        "queued": max(0, stage7_ready_total - face_processing),
+        "waiting_previous_stage_count": max(0, face_required_total - stage7_ready_total),
+        "waiting_for_stage": 7 if stage7_ready_total < face_required_total and not face_disabled else None,
+        "queued": 0 if face_disabled else max(0, stage7_ready_total - face_processing),
         "processing": face_processing,
         "errors": 0,
         "progress": 0 if stage8_waiting else (100 if face_disabled or not total else round((face_skipped + non_visual_skipped) * 100 / total)),
@@ -15228,11 +15265,12 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
         "model_download": {},
         "worker_running": bool(face_state.get("running")),
         "worker_error": "Статистика Face Worker временно недоступна.",
+        "worker_blocked_reason": str(face_state.get("blocked_reason") or "Расширенная статистика Face Worker временно недоступна."),
         "current": face_current,
         "error_samples": [],
     })
     album_stage = _archive_album_stage_projection(db, catalog_id, total, actor)
-    if not face_disabled and face_total > 0:
+    if not face_disabled and face_required_total > 0 and face_total > 0:
         album_stage.update({
             "state": "waiting_previous_stage",
             "state_label": "Ожидает завершения этапа 8",
