@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Shared scoring and normalization helpers for multimodal media indexing."""
 from __future__ import annotations
+import hashlib
 import json
 import re
 from typing import Any
@@ -74,6 +75,23 @@ def combine_nsfw_scores(nudenet_score: Any, llm_score: Any = None,
 
 NSFW_SCORING_REVISION = "hybrid-evidence-v2"
 _PROTECTED_ADULT_SOURCES = {"reviewed", "manual", "folder", "group"}
+
+
+def nudenet_job_fingerprint(
+    content_fingerprint: Any,
+    *,
+    nudenet_threshold: Any,
+    nsfw_score_threshold: Any,
+    enable_ollama_nsfw_review: Any,
+    nsfw_ollama_full_check: Any,
+) -> str:
+    """One canonical fingerprint shared by the hash and NudeNet queue writers."""
+    payload = (
+        f"{content_fingerprint}|revision:{NSFW_SCORING_REVISION}"
+        f"|nudenet:{nudenet_threshold}|nsfw:{nsfw_score_threshold}"
+        f"|vision:{bool(enable_ollama_nsfw_review)}:{bool(nsfw_ollama_full_check)}"
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _confidence(value: Any) -> float:

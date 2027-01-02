@@ -8,6 +8,7 @@ from sqlalchemy import select, or_
 from app.db.database import SessionLocal
 from app.db.models import HashJob, MediaFile, Job, NudeDetectionJob
 from app.core.config import settings
+from app.services.multimodal import nudenet_job_fingerprint
 from app.services.processing_scope import processing_scope, catalog_path_filter, catalog_id_for_path
 
 try:
@@ -269,8 +270,14 @@ class HashWorker:
                             media.error=''
                         else:
                             db.add(Job(file_id=file_id,status="queued",stage="queued"))
-                if settings.enable_nudenet:
-                    nude_fingerprint=hashlib.sha256(f'{fingerprint}|nudenet:{settings.nudenet_threshold}'.encode()).hexdigest()
+                if settings.enable_nudenet and media.adult_source not in {'reviewed','manual','folder','group'}:
+                    nude_fingerprint=nudenet_job_fingerprint(
+                        fingerprint,
+                        nudenet_threshold=settings.nudenet_threshold,
+                        nsfw_score_threshold=settings.nsfw_score_threshold,
+                        enable_ollama_nsfw_review=settings.enable_ollama_nsfw_review,
+                        nsfw_ollama_full_check=settings.nsfw_ollama_full_check,
+                    )
                     nude_job=db.scalar(select(NudeDetectionJob).where(NudeDetectionJob.file_id==file_id))
                     if nude_job is None:
                         db.add(NudeDetectionJob(file_id=file_id,status='pending',model_fingerprint=nude_fingerprint))

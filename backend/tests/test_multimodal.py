@@ -12,6 +12,7 @@ from app.services.multimodal import (
     load_adult_ai_vote,
     resolve_adult_evidence,
     apply_ai_adult_vote,
+    nudenet_job_fingerprint,
 )
 
 class MultimodalScoringTests(unittest.TestCase):
@@ -36,6 +37,22 @@ class MultimodalScoringTests(unittest.TestCase):
 
     def test_borderline_scores_are_weighted(self):
         self.assertEqual(combine_nsfw_scores(40, 80, 0.7, "unknown"), 62.0)
+
+    def test_hash_and_nudenet_workers_share_one_revision_fingerprint(self):
+        args = {
+            "nudenet_threshold": 0.78,
+            "nsfw_score_threshold": 60,
+            "enable_ollama_nsfw_review": True,
+            "nsfw_ollama_full_check": False,
+        }
+        first = nudenet_job_fingerprint("sha256:abc", **args)
+        same = nudenet_job_fingerprint("sha256:abc", **args)
+        changed = nudenet_job_fingerprint(
+            "sha256:abc", **{**args, "nsfw_score_threshold": 55}
+        )
+        self.assertEqual(first, same)
+        self.assertNotEqual(first, changed)
+        self.assertEqual(len(first), 64)
 
     def test_high_nudenet_scores_are_also_sent_for_ollama_false_positive_review(self):
         self.assertTrue(should_review_nsfw_score(91.0, enabled=True))

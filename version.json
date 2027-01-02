@@ -1,9 +1,9 @@
 {
-  "version": "0.17.96",
+  "version": "0.17.97",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T06:34:03.853Z",
-  "release_notes": "Restore hybrid 18+ detection: preserve NudeNet and Ollama evidence, review strong detector scores, and reprocess stale NSFW results",
+  "published_at": "2027-01-02T06:36:15.129Z",
+  "release_notes": "Fix hybrid 18+ evidence fusion, high-score Ollama review, and synchronize NudeNet queue fingerprints",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

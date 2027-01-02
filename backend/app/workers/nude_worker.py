@@ -11,7 +11,7 @@ from app.core.config import settings, resolve_data_path
 from app.services.advanced_media import detect_nudity, scene_frames
 from app.services.multimodal import (
     nudenet_risk_score, combine_nsfw_scores, should_review_nsfw_score,
-    load_adult_ai_vote, resolve_adult_evidence, NSFW_SCORING_REVISION,
+    load_adult_ai_vote, resolve_adult_evidence, nudenet_job_fingerprint,
 )
 from app.services.ai import OllamaService
 from app.services.resource_scheduler import scheduler
@@ -20,12 +20,13 @@ logger = logging.getLogger(__name__)
 
 
 def _model_fingerprint(content_fingerprint: str) -> str:
-    payload = (
-        f"{content_fingerprint}|revision:{NSFW_SCORING_REVISION}"
-        f"|nudenet:{settings.nudenet_threshold}|nsfw:{settings.nsfw_score_threshold}"
-        f"|vision:{settings.enable_ollama_nsfw_review}:{settings.nsfw_ollama_full_check}"
+    return nudenet_job_fingerprint(
+        content_fingerprint,
+        nudenet_threshold=settings.nudenet_threshold,
+        nsfw_score_threshold=settings.nsfw_score_threshold,
+        enable_ollama_nsfw_review=settings.enable_ollama_nsfw_review,
+        nsfw_ollama_full_check=settings.nsfw_ollama_full_check,
     )
-    return hashlib.sha256(payload.encode()).hexdigest()
 
 class NudeDetectionWorker:
     def __init__(self):
