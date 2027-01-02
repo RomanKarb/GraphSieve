@@ -1,9 +1,9 @@
 {
-  "version": "0.17.101",
+  "version": "0.17.102",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T08:28:05.968Z",
-  "release_notes": "Optimize knowledge graph viewport rendering, startup focus, face filtering, and default file limits.",
+  "published_at": "2027-01-02T08:37:31.660Z",
+  "release_notes": "Fix knowledge graph blank-canvas regression, use canvas-matrix viewport culling, and restore reliable camera and pointer interactions.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

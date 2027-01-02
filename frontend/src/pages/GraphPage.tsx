@@ -70,14 +70,85 @@ const COLORS: Record<string, string> = {
 const idOf = (value: string | GraphNode | undefined) =>
   typeof value === 'string' ? value : value?.id || '';
 
+function getCanvasPoint(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  try {
+    const matrix = ctx.getTransform();
+    const point = {
+      x: matrix.a * x + matrix.c * y + matrix.e,
+      y: matrix.b * x + matrix.d * y + matrix.f,
+    };
+    return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : null;
+  } catch {
+    return null;
+  }
+}
+
+function getCanvasViewportPadding(ctx: CanvasRenderingContext2D) {
+  return Math.max(72, Math.min(180, Math.min(ctx.canvas.width, ctx.canvas.height) * 0.08));
+}
+
+function pointIntersectsCanvas(
+  point: { x: number; y: number } | null,
+  ctx: CanvasRenderingContext2D,
+  radius = 0,
+) {
+  if (!point) return true;
+  const padding = getCanvasViewportPadding(ctx) + Math.max(0, radius);
+  return point.x >= -padding
+    && point.x <= ctx.canvas.width + padding
+    && point.y >= -padding
+    && point.y <= ctx.canvas.height + padding;
+}
+
+function segmentIntersectsCanvas(
+  start: { x: number; y: number } | null,
+  end: { x: number; y: number } | null,
+  ctx: CanvasRenderingContext2D,
+) {
+  if (!start || !end) return true;
+  const padding = getCanvasViewportPadding(ctx);
+  const left = -padding;
+  const top = -padding;
+  const right = ctx.canvas.width + padding;
+  const bottom = ctx.canvas.height + padding;
+  if (
+    (start.x >= left && start.x <= right && start.y >= top && start.y <= bottom)
+    || (end.x >= left && end.x <= right && end.y >= top && end.y <= bottom)
+  ) return true;
+
+  // Liang-Barsky segment clipping retains links crossing the canvas even if
+  // both endpoints are outside the visible rectangle.
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p: number, q: number) => {
+    if (p === 0) return q >= 0;
+    const ratio = q / p;
+    if (p < 0) {
+      if (ratio > t1) return false;
+      t0 = Math.max(t0, ratio);
+    } else {
+      if (ratio < t0) return false;
+      t1 = Math.min(t1, ratio);
+    }
+    return true;
+  };
+  return clip(-dx, start.x - left)
+    && clip(dx, right - start.x)
+    && clip(-dy, start.y - top)
+    && clip(dy, bottom - start.y)
+    && t0 <= t1;
+}
+
 export function Graph({ askConfirm }: any) {
   const fgRef = useRef<any>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
   const savedPositions = useRef<Map<string, { x: number; y: number }>>(new Map());
   const requestSequence = useRef(0);
-  const viewportTransform = useRef<{ k: number; x: number; y: number } | null>(null);
   const initialCameraApplied = useRef(false);
+  const initialCameraTicks = useRef(0);
 
   const [network, setNetwork] = useState<GraphPayload>({ nodes: [], links: [] });
   const [loading, setLoading] = useState(false);
@@ -106,10 +177,6 @@ export function Graph({ askConfirm }: any) {
     })),
     links: (network.links || []).map((link) => ({ ...link })),
   }), [network]);
-  const graphNodeLookup = useMemo(
-    () => new Map(graphData.nodes.map((node) => [node.id, node])),
-    [graphData.nodes],
-  );
 
   const neighbors = useMemo(() => {
     const ids = new Set<string>();
@@ -174,7 +241,7 @@ export function Graph({ askConfirm }: any) {
       });
       if (sequence !== requestSequence.current) return;
       initialCameraApplied.current = false;
-      viewportTransform.current = null;
+      initialCameraTicks.current = 0;
       setNetwork(result);
       setHovered(null);
       setSelected((previous) => previous ? (result.nodes || []).find((node: GraphNode) => node.id === previous.id) || null : null);
@@ -306,6 +373,9 @@ export function Graph({ askConfirm }: any) {
     const radius = globalScale < 0.72 ? Math.min(radiusBase, 4.5) : radiusBase;
     const active = !hovered || neighbors.ids.has(node.id) || selectedNode;
     const color = COLORS[node.kind] || '#94a3b8';
+    const screenPoint = getCanvasPoint(ctx, x, y);
+    const screenRadius = radius * Math.max(0.01, globalScale);
+    if (!emphasized && !pointIntersectsCanvas(screenPoint, ctx, screenRadius)) return;
 
     ctx.save();
     ctx.globalAlpha = active ? 1 : 0.14;
@@ -431,29 +501,32 @@ export function Graph({ askConfirm }: any) {
     return 'rgba(100,116,139,.035)';
   }, [hovered, neighbors.edgeIds]);
 
-  const isNodeVisible = useCallback((node: GraphNode) => {
-    if (selected?.id === node.id || hovered?.id === node.id) return true;
-    const transform = viewportTransform.current;
-    if (!transform || typeof node.x !== 'number' || typeof node.y !== 'number') return true;
-    const scale = Math.max(0.001, Number(transform.k) || 1);
-    const padding = 120 / scale;
-    const left = -transform.x / scale - padding;
-    const right = (canvasWidth - transform.x) / scale + padding;
-    const top = -transform.y / scale - padding;
-    const bottom = (canvasHeight - transform.y) / scale + padding;
-    return node.x >= left && node.x <= right && node.y >= top && node.y <= bottom;
-  }, [canvasHeight, canvasWidth, hovered, selected]);
-
-  const isLinkVisible = useCallback((rawLink: GraphLink) => {
+  const paintLink = useCallback((rawLink: GraphLink, ctx: CanvasRenderingContext2D, globalScale: number) => {
     const link = rawLink as GraphLink;
-    const source = typeof link.source === 'string' ? graphNodeLookup.get(link.source) : link.source;
-    const target = typeof link.target === 'string' ? graphNodeLookup.get(link.target) : link.target;
-    if (!source || !target) return true;
-    return isNodeVisible(source) || isNodeVisible(target);
-  }, [graphNodeLookup, isNodeVisible]);
+    const source = typeof link.source === 'string' ? null : link.source;
+    const target = typeof link.target === 'string' ? null : link.target;
+    if (!source || !target || typeof source.x !== 'number' || typeof source.y !== 'number'
+      || typeof target.x !== 'number' || typeof target.y !== 'number') return;
+
+    const start = getCanvasPoint(ctx, source.x, source.y);
+    const end = getCanvasPoint(ctx, target.x, target.y);
+    if (!segmentIntersectsCanvas(start, end, ctx)) return;
+
+    ctx.save();
+    ctx.strokeStyle = paintLinkColor(link);
+    ctx.lineWidth = Math.max(
+      0.35,
+      Number(link.weight || 0.2) * (link.kind === 'similar' ? 1.15 : 1.7),
+    ) / Math.max(0.01, globalScale);
+    ctx.beginPath();
+    ctx.moveTo(source.x, source.y);
+    ctx.lineTo(target.x, target.y);
+    ctx.stroke();
+    ctx.restore();
+  }, [paintLinkColor]);
 
   const focusInitialNode = useCallback(() => {
-    if (initialCameraApplied.current || !graphData.nodes.length) return;
+    if (initialCameraApplied.current || !graphData.nodes.length || !fgRef.current) return;
     const degree = new Map<string, number>();
     for (const link of graphData.links) {
       const source = idOf(link.source);
@@ -470,9 +543,17 @@ export function Graph({ askConfirm }: any) {
       )[0];
     if (!focus) return;
     initialCameraApplied.current = true;
-    fgRef.current?.centerAt(focus.x, focus.y, 0);
-    fgRef.current?.zoom(focus.kind === 'media' ? 1.9 : 1.65, 500);
+    fgRef.current.centerAt(focus.x, focus.y, 0);
+    fgRef.current.zoom(focus.kind === 'media' ? 1.9 : 1.65, 500);
   }, [graphData.links, graphData.nodes]);
+
+  const tryFocusInitialNode = useCallback(() => {
+    if (initialCameraApplied.current) return;
+    initialCameraTicks.current += 1;
+    // Wait until D3 has seeded coordinates, then establish a readable camera.
+    if (initialCameraTicks.current < 18) return;
+    focusInitialNode();
+  }, [focusInitialNode]);
 
   const onNodeDragEnd = (node: GraphNode) => {
     node.fx = node.x;
@@ -600,12 +681,9 @@ export function Graph({ askConfirm }: any) {
               linkTarget="target"
               linkWidth={(link: GraphLink) => Math.max(0.35, Number(link.weight || 0.2) * (link.kind === 'similar' ? 1.15 : 1.7))}
               linkColor={paintLinkColor}
+              linkCanvasObject={paintLink}
+              linkCanvasObjectMode={() => 'replace'}
               linkLabel={(link: GraphLink) => link.label || link.kind}
-              nodeVisibility={(node: GraphNode) => isNodeVisible(node)}
-              linkVisibility={(link: GraphLink) => isLinkVisible(link)}
-              onZoom={(transform: { k: number; x: number; y: number }) => {
-                viewportTransform.current = transform;
-              }}
               linkDirectionalParticles={(link: GraphLink) => hovered && neighbors.edgeIds.has(link.id) ? 2 : 0}
               linkDirectionalParticleWidth={1.6}
               linkDirectionalParticleSpeed={0.004}
@@ -615,6 +693,11 @@ export function Graph({ askConfirm }: any) {
               d3VelocityDecay={0.32}
               enableNodeDrag
               enableZoomInteraction
+              enablePanInteraction
+              enablePointerInteraction
+              minZoom={0.18}
+              maxZoom={12}
+              onEngineTick={tryFocusInitialNode}
               onNodeHover={(node: any) => setHovered(node || null)}
               onNodeClick={(node: any) => setSelected(node)}
               onNodeDragEnd={(node: any) => onNodeDragEnd(node)}
