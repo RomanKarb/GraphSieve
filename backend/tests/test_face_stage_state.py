@@ -8,6 +8,7 @@ from app.services.face_stage import (
     is_face_media_type,
     face_stage_media_types,
     face_stage_skip_reason,
+    face_stage_executor_required,
     resolve_face_stage_status,
     should_requeue_face_scan,
 )
@@ -49,6 +50,14 @@ class FaceStageMediaScopeTests(unittest.TestCase):
         self.assertIn("поиск лиц в видео выключен", face_stage_skip_reason("video", video_enabled=False).lower())
         self.assertEqual(face_stage_skip_reason("video", video_enabled=True), "")
         self.assertIn("только фото и видео", face_stage_skip_reason("audio", video_enabled=False).lower())
+
+    def test_face_executor_runs_only_when_real_pending_or_processing_work_exists(self):
+        self.assertTrue(face_stage_executor_required({"pending": 1, "processing": 0}))
+        self.assertTrue(face_stage_executor_required({"pending": 0, "processing": 2}))
+        self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "completed": 8}))
+        self.assertFalse(face_stage_executor_required({"pending": 0, "processing": 0, "errors": 2}))
+        self.assertFalse(face_stage_executor_required(None))
+
 
 
 

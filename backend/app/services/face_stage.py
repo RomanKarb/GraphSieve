@@ -9,6 +9,19 @@ def face_stage_media_types(video_enabled: bool) -> tuple[str, ...]:
     return ("image", "video") if bool(video_enabled) else ("image",)
 
 
+def face_stage_executor_required(progress: object) -> bool:
+    """Run the Face Worker only while YuNet/AdaFace has real outstanding work."""
+    if not isinstance(progress, dict):
+        return False
+    for key in ("pending", "processing"):
+        try:
+            if max(0, int(progress.get(key) or 0)) > 0:
+                return True
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return False
+
+
 def face_stage_skip_reason(media_type: object, *, video_enabled: bool = True) -> str:
     """Explain why a media row is intentionally excluded from face recognition."""
     value = str(media_type or "").strip().lower()

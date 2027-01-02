@@ -20,7 +20,10 @@ from app.core.config import resolve_data_path, settings
 from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
-from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
+from app.services.face_stage import (
+    face_observation_key, is_face_media_type, resolve_face_stage_status,
+    should_requeue_face_scan,
+)
 from app.services.face_video_keyfaces import select_video_keyfaces
 from app.services.face_recognition_settings import get_face_recognition_settings
 from app.services.processing_scope import processing_scope, catalog_path_filter
@@ -1203,13 +1206,18 @@ class FaceWorker:
         """Return stage-8 readiness, including the AdaFace vectorization backlog."""
         ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
         if not ids:
-            return {"total": 0, "completed": 0, "pending": 0, "processing": 0, "errors": 0, "detected": 0}
+            return {
+                "total": 0, "completed": 0, "pending": 0, "processing": 0,
+                "errors": 0, "detected": 0, "completed_file_ids": [],
+                "pending_file_ids": [], "processing_file_ids": [], "finalize_file_ids": [],
+            }
         scan_states = {}
         scan_errors = {}
         detected_file_ids = set()
         error_file_ids = set()
         error_details = {}
         detected_regions = 0
+        stage8_record_status_by_file = {}
         with SessionLocal() as db:
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
@@ -1241,6 +1249,31 @@ class FaceWorker:
                         FaceRegion.file_id.in_(batch), FaceRegion.status == "detected"
                     )
                 ) or 0)
+                latest_face_jobs = (
+                    select(Job.file_id.label("file_id"), func.max(Job.id).label("job_id"))
+                    .where(Job.file_id.in_(batch))
+                    .group_by(Job.file_id)
+                    .subquery()
+                )
+                for stage_file_id, stage_status in db.execute(
+                    select(Job.file_id, ProcessingStageRecord.status)
+                    .join(
+                        latest_face_jobs,
+                        and_(
+                            latest_face_jobs.c.job_id == Job.id,
+                            latest_face_jobs.c.file_id == Job.file_id,
+                        ),
+                    )
+                    .join(
+                        ProcessingStageRecord,
+                        and_(
+                            ProcessingStageRecord.job_id == Job.id,
+                            ProcessingStageRecord.file_id == Job.file_id,
+                            ProcessingStageRecord.stage_index == 8,
+                        ),
+                    )
+                ).all():
+                    stage8_record_status_by_file[int(stage_file_id)] = str(stage_status or "")
 
         # A detected face is not automatically an active file: only IDs in the
         # current AdaFace/Vision batch are "processing". The rest stay queued.
@@ -1263,6 +1296,10 @@ class FaceWorker:
             )
             for file_id in ids
         }
+        # A durable terminal Stage-8 failure wins over a stale completed scan row.
+        for file_id, journal_status in stage8_record_status_by_file.items():
+            if journal_status == "failed":
+                statuses[file_id] = "failed"
         errors_ids = {file_id for file_id, state in statuses.items() if state == "failed"}
         processing_ids = {file_id for file_id, state in statuses.items() if state == "processing"}
         pending_ids = {file_id for file_id, state in statuses.items() if state == "pending"}
@@ -1276,6 +1313,16 @@ class FaceWorker:
             "processing": len(processing_ids),
             "errors": len(errors_ids),
             "detected": detected_regions,
+            "completed_file_ids": sorted(completed_ids),
+            "pending_file_ids": sorted(pending_ids),
+            "processing_file_ids": sorted(processing_ids),
+            # FaceScanJob can finish just before the catalog worker commits the
+            # stage-8 journal. Finalize only those rows, once, and never rewrite
+            # the graph/vectors for files already durably completed.
+            "finalize_file_ids": sorted(
+                file_id for file_id in completed_ids
+                if stage8_record_status_by_file.get(file_id) != "completed"
+            ),
             "error_file_ids": sorted(errors_ids),
             "error_details": error_details,
         }
