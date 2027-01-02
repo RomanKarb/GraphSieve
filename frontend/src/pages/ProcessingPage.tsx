@@ -417,8 +417,8 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const faceWorkerCurrent=isFaceStage?(liveStage?.current||{}):{};
  const counts={
   // Stage 8 is one archive-wide worker, not a file-parallel queue.
-  queued:isFaceStage?0:(hasLiveStageCounts?Number(liveStage.queued||0):Number(jobCounts.queued||0)),
-  processing:isFaceStage?(faceWorkerCurrent?.file_id?1:0):(hasLiveStageCounts?Number(liveStage.processing||0):Number(jobCounts.processing||0)),
+  queued:hasLiveStageCounts?Number(liveStage.queued??0):Number(jobCounts.queued||0),
+  processing:hasLiveStageCounts?Number(liveStage.processing??0):Number(jobCounts.processing||0),
   completed:hasLiveStageCounts?Number(liveStage.completed||0):Number(jobCounts.completed||0),
   error:hasLiveStageCounts?Number(liveStage.errors||0):Number(jobCounts.error||0),
  };
@@ -655,7 +655,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    {stageIsAi&&liveStage&&<div className="processing-queue-line">
     <span>Этап {currentStageIndex||1}/9</span>
     <span>Готово: <b>{liveStage.processed??0}/{liveStage.total??totalFilesForProgress}</b></span>
-    <span>В очереди: <b>{isFaceStage?0:(liveStage.queued??0)}</b></span>
+    <span>В очереди: <b>{liveStage.queued??0}</b></span>
     <span>В работе: <b>{liveStage.processing??0}</b></span>
     <span>Ошибки: <b>{liveStage.errors??0}</b></span>
    </div>}
