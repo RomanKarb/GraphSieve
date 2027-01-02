@@ -42,8 +42,6 @@ class Processor(ProcessingPipelineMixin):
         self.reset_target_stage = 1
         self.task = None
         self.ai = OllamaService()
-        # Stage 8 uses the same configured Ollama Vision client as the main pipeline.
-        face_worker.ai = self.ai
         self.vectors = VectorStore(); self.vectors.connect()
         self.graph = GraphStore(); self.graph.connect()
         self._group_vectors = {}
@@ -768,14 +766,19 @@ class Processor(ProcessingPipelineMixin):
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
                 # YuNet/SFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
-                next_model_stage_key = (active_catalog_id, stage_target)
+                # Stage 8 must sit between Ollama stages 4 and 9 without a model lease.
+                # Otherwise the stage-9 lease would keep stage-4's VLM resident in VRAM
+                # throughout face detection and AdaFace vectorization.
+                stage8_without_ollama = stage_barrier is None and settings.enable_face_detection
+                model_lease_stage = 8 if stage8_without_ollama else stage_target
+                next_model_stage_key = (active_catalog_id, model_lease_stage)
                 if (
                     self._active_model_stage_key is not None
                     and self._active_model_stage_key != next_model_stage_key
                 ):
                     await self._release_active_model_stage(reason="catalog_stage_transition")
                 self._active_model_stage_key = next_model_stage_key
-                if self.ai is not None:
+                if self.ai is not None and not stage8_without_ollama:
                     begin_stage = getattr(self.ai, "begin_stage", None)
                     if callable(begin_stage):
                         begin_stage(f"processor:{active_catalog_id}:{stage_target}")
@@ -814,7 +817,7 @@ class Processor(ProcessingPipelineMixin):
                             "stage_index": 8,
                             "stage_total": 9,
                             "progress": 0,
-                            "stage_label": "Этап 8/9 · YuNet + AdaFace + Ollama VLM",
+                            "stage_label": "Этап 8/9 · YuNet + AdaFace + HDBSCAN",
                             "catalog_id": grouping_scope,
                             "stage_started_at": (
                                 float(self.current.get("stage_started_at"))
@@ -825,8 +828,8 @@ class Processor(ProcessingPipelineMixin):
                             ),
                         }
                         # Stage 8 is no longer a second background worker. Run
-                        # its durable scan/vectorization/VLM queue inside this
-                        # processor task, then proceed directly to the stage-9 barrier.
+                        # its durable YuNet scan, AdaFace vectorization and local
+                        # clustering queue here, then proceed to the stage-9 barrier.
                         face_worker.paused = self.paused
                         await face_worker.run_until_idle()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
