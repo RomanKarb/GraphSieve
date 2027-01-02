@@ -1,9 +1,9 @@
 {
-  "version": "0.17.93",
+  "version": "0.17.94",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T05:25:32Z",
-  "release_notes": "Fix file/stage elapsed timers and correct ETA reporting across processing stages",
+  "published_at": "2027-01-02T05:37:33Z",
+  "release_notes": "Save Ollama Vision object bounding boxes and enable object highlighting in Photos Viewer",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
