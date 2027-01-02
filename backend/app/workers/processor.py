@@ -56,6 +56,7 @@ class Processor(ProcessingPipelineMixin):
         self.cancelled_job_ids: set[int] = set()
         self._last_logged_catalog_stage: tuple[int | None, int] | None = None
         self._last_archive_grouping_gate: str | None = None
+        self._active_model_stage_key: tuple[int | None, int] | None = None
         self._notification_run_had_work = False
 
     def _analysis_completion_snapshot(self, catalog_id=None) -> dict | None:
@@ -431,6 +432,36 @@ class Processor(ProcessingPipelineMixin):
         except Exception:
             logger.exception("Could not apply staged runtime configuration at a safe checkpoint.")
 
+    async def _release_active_model_stage(self, *, reason: str) -> None:
+        """Release stage-scoped models once the catalog-wide stage has fully drained."""
+        stage_key = self._active_model_stage_key
+        self._active_model_stage_key = None
+        if stage_key is None:
+            return
+        stage_index = int(stage_key[1])
+        if stage_index == 3:
+            try:
+                await self._release_whisper_model_safely()
+            except Exception:
+                logger.warning("Could not release Whisper after stage 3.", exc_info=True)
+            try:
+                from app.services.analysis import release_ocr_engine
+                await asyncio.to_thread(release_ocr_engine)
+            except Exception:
+                logger.warning("Could not release RapidOCR after stage 3.", exc_info=True)
+        if self.ai is not None:
+            end_stage = getattr(self.ai, "end_stage", None)
+            if callable(end_stage):
+                try:
+                    owner = f"processor:{stage_key[0]}:{stage_index}"
+                    await end_stage(owner, reason=f"{reason}:catalog={stage_key[0]}:stage={stage_index}")
+                except Exception:
+                    logger.warning("Could not release Ollama stage lease at a catalog boundary.", exc_info=True)
+        logger.info(
+            "[SYSTEM_EVENT] Released models after catalog=%s stage=%s (%s).",
+            stage_key[0], stage_index, reason,
+        )
+
     def _check_reset_request(self):
         current_job_id = (self.current or {}).get("job_id")
         if self.reset_target_job_id is not None and current_job_id == self.reset_target_job_id:
@@ -737,6 +768,17 @@ class Processor(ProcessingPipelineMixin):
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
                 # YuNet/SFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
+                next_model_stage_key = (active_catalog_id, stage_target)
+                if (
+                    self._active_model_stage_key is not None
+                    and self._active_model_stage_key != next_model_stage_key
+                ):
+                    await self._release_active_model_stage(reason="catalog_stage_transition")
+                self._active_model_stage_key = next_model_stage_key
+                if self.ai is not None:
+                    begin_stage = getattr(self.ai, "begin_stage", None)
+                    if callable(begin_stage):
+                        begin_stage(f"processor:{active_catalog_id}:{stage_target}")
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -1140,6 +1182,10 @@ class Processor(ProcessingPipelineMixin):
                                         "catalog_id": active_catalog_id}
                         await asyncio.sleep(2.0)
                         continue
+                # The stage-8 queue and any stage-9 grouping batch have both drained here.
+                # Keep models hot across files, but do not retain them while the catalog is idle.
+                if stage_barrier is None and not run_grouping_batch:
+                    await self._release_active_model_stage(reason="catalog_stage_complete")
                 needs_model_resources = (
                     stage_target == 4
                     or stage_target == 6
@@ -1176,7 +1222,7 @@ class Processor(ProcessingPipelineMixin):
                         if effective_stage_by_job.get(int(candidate.id), self._stage_index_for_job(candidate)) == stage_target
                     ), None)
                     if not job:
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(2.5)
                         continue
                     requested_stage = str(job.stage or "")
                     start_stage = (
@@ -1500,9 +1546,11 @@ class Processor(ProcessingPipelineMixin):
                 # In quiet/server modes, yield between files to avoid pegging the CPU/GPU.
                 await asyncio.sleep(0.65 if settings.low_resource_mode else 0.05)
         except asyncio.CancelledError:
-            # The stop button can also be pressed while the worker is idle
-            # (waiting for a queue/resource/hash). Clear the flag so the UI
-            # does not remain in "stopping" state after the task is gone.
+            # Stop/cancel is a real stage boundary: do not leave model weights resident.
+            try:
+                await self._release_active_model_stage(reason="worker_cancelled")
+            except Exception:
+                logger.warning("Model release after worker cancellation failed.", exc_info=True)
             self.stop_requested=False
             self.current=None
             return

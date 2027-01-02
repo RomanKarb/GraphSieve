@@ -16,6 +16,9 @@ class _IncompleteOllamaStreamError(RuntimeError):
 
 
 _OLLAMA_INFERENCE_LOCK = threading.Lock()
+_OLLAMA_USAGE_LOCK = threading.RLock()
+_OLLAMA_USED_MODELS: set[str] = set()
+_OLLAMA_ACTIVE_STAGE_LEASES: set[str] = set()
 
 
 @asynccontextmanager
@@ -36,6 +39,44 @@ def _strip_thinking_blocks(raw: str) -> str:
     value = re.sub(r"(?is)<think>.*$", "", value)
     return value.strip()
 
+
+
+
+
+def _generation_system_prompt(
+    thinking_role: str,
+    thinking: bool,
+    override: str | None = None,
+) -> str:
+    """Resolve a workload-specific system prompt without overriding explicit task schemas."""
+    if override is not None:
+        return str(override)
+    if thinking_role == "vision":
+        return (
+            "/no_think\\n"
+            "Отвечай СТРОГО на русском языке. Английские слова запрещены, "
+            "кроме исходного текста вывесок и экранов в поле visible_text. "
+            "Поле description — только плоская строка из 3–4 естественных "
+            "предложений на русском языке, не объект и не массив. Поля tags "
+            "и objects — только плоские массивы русских строк. visible_text "
+            "сохраняй дословно на языке оригинала. Верни один валидный JSON-объект."
+        )
+    if thinking_role == "grouping":
+        return (
+            "/no_think\\n"
+            "Пиши названия, описания и ключевые слова групп строго на русском языке. "
+            "Верни только валидный JSON без пояснений."
+        )
+    if thinking_role == "summarization":
+        return (
+            "/no_think\\n"
+            "Составляй итоговую сводку строго на русском языке. "
+            "Не добавляй сведения, которых нет во входных материалах. "
+            "Верни только формат ответа, который запрошен в задании."
+        )
+    if not thinking:
+        return "/no_think"
+    return ""
 
 
 def _stream_fragment_text(value) -> str:
@@ -471,6 +512,37 @@ class OllamaService:
         self.models_warning = ""
         self.base = self.refresh_base()
 
+    def _remember_model(self, name: str | None) -> None:
+        value = str(name or "").strip()
+        if not value:
+            return
+        with _OLLAMA_USAGE_LOCK:
+            _OLLAMA_USED_MODELS.add(value)
+
+    def begin_stage(self, owner: str) -> None:
+        """Hold shared Ollama models while any catalog/background stage still uses them."""
+        key = str(owner or "").strip()
+        if not key:
+            raise ValueError("Ollama stage owner must be non-empty.")
+        with _OLLAMA_USAGE_LOCK:
+            _OLLAMA_ACTIVE_STAGE_LEASES.add(key)
+
+    async def end_stage(self, owner: str, *, reason: str = "stage_complete") -> list[str]:
+        """Release one stage lease and unload models only after every consumer has drained."""
+        key = str(owner or "").strip()
+        with _OLLAMA_USAGE_LOCK:
+            if key:
+                _OLLAMA_ACTIVE_STAGE_LEASES.discard(key)
+            active_lease_count = len(_OLLAMA_ACTIVE_STAGE_LEASES)
+        if active_lease_count:
+            logger.info(
+                "Deferring Ollama unload at %s: %s stage lease(s) still active.",
+                reason,
+                active_lease_count,
+            )
+            return []
+        return await self.unload_used_models(reason=reason)
+
     def trace(self, message: str, *, media_id=None, file_name: str | None = None, **fields):
         """Write an immediate console + backend.log trace for pipeline boundaries."""
         label = str(file_name or (f"media_id={media_id}" if media_id is not None else "без файла"))
@@ -526,8 +598,8 @@ class OllamaService:
 
     @property
     def keep_alive(self) -> str | int:
-        # Keep active Ollama models resident between files; unload() explicitly sends 0.
-        return -1
+        # The configured TTL is a fallback; the pipeline explicitly unloads at stage barriers.
+        return str(getattr(settings, "ollama_keep_alive", "15m") or "15m")
 
     async def models(self):
         """List installed models from Ollama without relying on process environment proxies."""
@@ -702,7 +774,8 @@ class OllamaService:
         stream_context: dict | None = None,
         thinking_override: bool | None = None,
         response_format: str | dict | None = None,
-        keep_alive: str | int = -1,
+        keep_alive: str | int | None = None,
+        system_prompt_override: str | None = None,
     ):
         """Stream Ollama output while serializing all inference requests.
 
@@ -711,6 +784,9 @@ class OllamaService:
         """
         self.base = self.refresh_base()
         selected_model = ensure_str(model or (getattr(settings, "chat_model", "") if thinking_role == "assistant" else "") or settings.text_model, "qwen2.5:7b", 160)
+        self._remember_model(selected_model)
+        if keep_alive is None:
+            keep_alive = self.keep_alive
         role_fields = {
             "vision": "vision_thinking",
             "assistant": "assistant_thinking",
@@ -731,8 +807,6 @@ class OllamaService:
         if thinking_role == "vision":
             generation_options["repeat_penalty"] = 1.25
             generation_options["repeat_last_n"] = 128
-        if thinking_role in {"vision", "grouping", "summarization"}:
-            keep_alive = -1
         # Apply the Vision budget only after /api/show confirms whether the selected
         # model actually supports thinking. Other workloads retain the 512-token cap.
         stop_sequences = generation_options.get("stop") or []
@@ -967,6 +1041,7 @@ class OllamaService:
         await publish("started", model=selected_model)
         try:
             async with _ollama_inference_slot():
+                self._remember_model(selected_model)
                 async with self._http_client(httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)) as client:
                     if thinking_role == "vision":
                         # Vision must follow the live /model-config value exactly.
@@ -1005,33 +1080,11 @@ class OllamaService:
                         think_mode=thinking,
                         num_predict=generation_options["num_predict"],
                     )
-                    if thinking_role == "vision":
-                        system_prompt = (
-                            "/no_think\n"
-                            "Отвечай СТРОГО на русском языке. Английские слова запрещены, "
-                            "кроме исходного текста вывесок и экранов в поле visible_text. "
-                            "Поле description — только плоская строка из 3–4 естественных "
-                            "предложений на русском языке, не объект и не массив. Поля tags "
-                            "и objects — только плоские массивы русских строк. visible_text "
-                            "сохраняй дословно на языке оригинала. Верни один валидный JSON-объект."
-                        )
-                    elif thinking_role == "grouping":
-                        system_prompt = (
-                            "/no_think\n"
-                            "Пиши названия, описания и ключевые слова групп строго на русском языке. "
-                            "Верни только валидный JSON без пояснений."
-                        )
-                    elif thinking_role == "summarization":
-                        system_prompt = (
-                            "/no_think\\n"
-                            "Составляй итоговую сводку строго на русском языке. "
-                            "Не добавляй сведения, которых нет во входных материалах. "
-                            "Верни только формат ответа, который запрошен в задании."
-                        )
-                    elif not thinking:
-                        system_prompt = "/no_think"
-                    else:
-                        system_prompt = ""
+                    system_prompt = _generation_system_prompt(
+                        thinking_role,
+                        thinking,
+                        system_prompt_override,
+                    )
                     inference_prompt = str(prompt)
                     payload = {
                         "model": selected_model,
@@ -1574,7 +1627,7 @@ class OllamaService:
                 options={'temperature': 0.2, 'num_ctx': 4096, 'num_predict': 700, 'repeat_penalty': 1.25, 'repeat_last_n': 128},
                 thinking_role='vision',
                 thinking_override=False,
-                keep_alive=-1,
+                keep_alive=self.keep_alive,
                 response_format="json",
             )
             data = self.parse_json(raw, strict=True)
@@ -1691,6 +1744,7 @@ class OllamaService:
     async def embed(self, text: str, model: str | None = None):
         self.base = self.refresh_base()
         selected_model = ensure_str(model or settings.embedding_model)
+        self._remember_model(selected_model)
         input_text = ensure_str(text, max_length=32000)
         if not input_text:
             raise RuntimeError("Пустой текст нельзя отправить в embedding-модель.")
@@ -1712,6 +1766,7 @@ class OllamaService:
             return vector
 
         async with _ollama_inference_slot():
+            self._remember_model(selected_model)
             timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
             async with self._http_client(timeout) as client:
                 try:
@@ -1720,7 +1775,7 @@ class OllamaService:
                         json={
                             "model": selected_model,
                             "input": input_text,
-                            "keep_alive": -1,
+                            "keep_alive": self.keep_alive,
                             "options": {"num_ctx": 2048},
                         },
                     )
@@ -1764,6 +1819,7 @@ class OllamaService:
     ):
         self.base = self.refresh_base()
         selected_model = ensure_str(model or getattr(settings, "chat_model", "") or settings.text_model)
+        self._remember_model(selected_model)
         supplied_options = options if isinstance(options, dict) else {}
         chat_options = {"temperature": 0.2, "num_ctx": 4096, "num_predict": 512, **supplied_options}
         chat_options["num_ctx"] = 4096
@@ -1810,7 +1866,7 @@ class OllamaService:
             "model": selected_model,
             "messages": chat_messages,
             "stream": False,
-            "keep_alive": -1,
+            "keep_alive": self.keep_alive,
             "options": chat_options,
         }
         if think is not None:
@@ -1819,6 +1875,7 @@ class OllamaService:
             payload["format"] = response_format
 
         async with _ollama_inference_slot():
+            self._remember_model(selected_model)
             timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
             async with self._http_client(timeout) as client:
                 native_empty = ""
@@ -2086,3 +2143,52 @@ class OllamaService:
                 })
             response.raise_for_status()
             return response.json()
+
+    async def unload_used_models(
+        self,
+        *,
+        reason: str = "stage_complete",
+        force: bool = False,
+    ) -> list[str]:
+        """Unload tracked Ollama models only after every consumer has released its stage lease."""
+        with _OLLAMA_USAGE_LOCK:
+            active_count = len(_OLLAMA_ACTIVE_STAGE_LEASES)
+        if active_count and not force:
+            logger.info(
+                "Deferring Ollama unload at %s: %s stage lease(s) still active.",
+                reason,
+                active_count,
+            )
+            return []
+
+        unloaded: list[str] = []
+        failed: list[str] = []
+        async with _ollama_inference_slot():
+            # Re-check after acquiring the inference slot. A new stage may have
+            # started while this unload was waiting behind a request.
+            with _OLLAMA_USAGE_LOCK:
+                active_count = len(_OLLAMA_ACTIVE_STAGE_LEASES)
+                if active_count and not force:
+                    logger.info(
+                        "Deferring Ollama unload at %s: %s stage lease(s) became active.",
+                        reason,
+                        active_count,
+                    )
+                    return []
+                models = sorted(_OLLAMA_USED_MODELS)
+            for model_name in models:
+                try:
+                    await self.unload(model_name)
+                    unloaded.append(model_name)
+                except Exception:
+                    failed.append(model_name)
+                    logger.warning(
+                        "Could not unload Ollama model %s at %s.", model_name, reason, exc_info=True
+                    )
+        with _OLLAMA_USAGE_LOCK:
+            _OLLAMA_USED_MODELS.difference_update(unloaded)
+            _OLLAMA_USED_MODELS.update(failed)
+        if unloaded:
+            logger.info("Released %s Ollama model(s) at %s: %s", len(unloaded), reason, ", ".join(unloaded))
+        return unloaded
+

@@ -352,6 +352,18 @@ def _get_runtime(width: int, height: int):
         return _runtime["detector"]
 
 
+def unload_runtime() -> None:
+    """Release the cached OpenCV YuNet session after the complete face queue drains."""
+    detector = None
+    with _runtime_lock:
+        detector = _runtime.get("detector")
+        _runtime["detector"] = None
+        _runtime["detector_size"] = None
+    del detector
+    import gc
+    gc.collect()
+
+
 def detect_faces_detailed(
     path: str | Path,
     media_id: int | None = None,

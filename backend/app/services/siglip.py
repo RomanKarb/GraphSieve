@@ -102,15 +102,20 @@ class SigLIPEncoder:
         cuda_available = False
         cuda_version = None
         runtime_error = ""
-        try:
-            import torch
-
-            cuda_available = bool(torch.cuda.is_available())
-            cuda_version = torch.version.cuda
-            if cuda_available:
-                device_name = torch.cuda.get_device_name(0)
-        except Exception as exc:
-            runtime_error = f"{type(exc).__name__}: {exc}"
+        # Status polling must not import PyTorch just to ask whether CUDA exists.
+        # The model is loaded lazily by the worker only when a queued job appears.
+        torch = __import__("sys").modules.get("torch")
+        runtime_initialized = torch is not None
+        if torch is None:
+            cuda_available = None
+        else:
+            try:
+                cuda_available = bool(torch.cuda.is_available())
+                cuda_version = torch.version.cuda
+                if cuda_available:
+                    device_name = torch.cuda.get_device_name(0)
+            except Exception as exc:
+                runtime_error = f"{type(exc).__name__}: {exc}"
         dependency_detail = "; ".join(
             f"{name}: {detail}" for name, detail in dependency_errors.items()
         )
@@ -125,6 +130,7 @@ class SigLIPEncoder:
             "device": self._device,
             "dtype": self._dtype,
             "cuda_available": cuda_available,
+            "cuda_runtime_loaded": runtime_initialized,
             "cuda_version": cuda_version,
             "gpu_name": device_name,
             "dependencies": dependencies,
@@ -335,6 +341,8 @@ class SigLIPEncoder:
         """Release model memory immediately when the module is disabled."""
         with self._lock:
             model = self._model
+            if model is None and self._processor is None and not self._loaded_name:
+                return
             self._model = None
             self._processor = None
             self._device = None
