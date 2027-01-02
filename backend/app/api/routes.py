@@ -6361,10 +6361,22 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
     if not face_disabled and not face_video_enabled:
         terminal_video_ids = {
-            int(media.id) for media, job in rows
-            if media.media_type == "video" and job is not None
-            and (record_map.get((int(job.id), 8)) is not None)
-            and record_map[(int(job.id), 8)].status in {"completed", "failed"}
+            int(value) for value in db.scalars(
+                select(ProcessingStageRecord.file_id)
+                .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .join(
+                    latest_jobs,
+                    and_(
+                        latest_jobs.c.job_id == Job.id,
+                        latest_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.file_id.in_(eligible_video_ids),
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status.in_(("completed", "failed")),
+                )
+            ).all() if value is not None
         }
         face_video_skipped = len((eligible_video_ids & stage7_ready_ids) - terminal_video_ids)
     face_skipped = face_total if face_disabled else face_video_skipped
@@ -15289,10 +15301,22 @@ def _processing_stage_summary_fallback(catalog_id: int | None, actor: User, db: 
     stage7_ready_total = len(eligible_ids & stage7_ready_ids)
     if not face_disabled and not face_video_enabled:
         terminal_video_ids = {
-            int(media.id) for media, job in rows
-            if media.media_type == "video" and job is not None
-            and (record_map.get((int(job.id), 8)) is not None)
-            and record_map[(int(job.id), 8)].status in {"completed", "failed"}
+            int(value) for value in db.scalars(
+                select(ProcessingStageRecord.file_id)
+                .join(Job, ProcessingStageRecord.job_id == Job.id)
+                .join(
+                    latest_jobs,
+                    and_(
+                        latest_jobs.c.job_id == Job.id,
+                        latest_jobs.c.file_id == Job.file_id,
+                    ),
+                )
+                .where(
+                    ProcessingStageRecord.file_id.in_(eligible_video_ids),
+                    ProcessingStageRecord.stage_index == 8,
+                    ProcessingStageRecord.status.in_(("completed", "failed")),
+                )
+            ).all() if value is not None
         }
         face_video_skipped = len((eligible_video_ids & stage7_ready_ids) - terminal_video_ids)
     face_skipped = face_total if face_disabled else face_video_skipped
