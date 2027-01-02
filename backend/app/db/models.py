@@ -304,6 +304,8 @@ class FaceRegion(Base):
     feature: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     feature_dim: Mapped[int] = mapped_column(Integer, default=0)
     feature_model: Mapped[str] = mapped_column(String(100), default="")
+    # Non-keyframe observations in videos point to one of the retained keyfaces.
+    keyface_id: Mapped[int | None] = mapped_column(ForeignKey("face_regions.id", ondelete="SET NULL"), nullable=True, index=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_single: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_single_passerby: Mapped[bool] = mapped_column(Boolean, default=False, index=True)

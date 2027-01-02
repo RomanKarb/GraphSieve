@@ -18,14 +18,27 @@ from app.services.face_engine import (
     normalized_feature,
     ensure_face_models,
     align_face_112,
+    validate_face_geometry,
 )
 
 
 class FaceEngineUnitTests(unittest.TestCase):
-    def test_yunet_candidate_floor_keeps_small_and_low_confidence_faces_for_soft_stage(self):
-        self.assertEqual(CONFIDENCE_THRESHOLD, 0.50)
-        self.assertEqual(MIN_FACE_SIZE, 16)
-        self.assertEqual(FACE_DETECTOR_VERSION, "yunet-2023mar-softfaces-v2")
+    def test_yunet_candidate_floor_rejects_low_confidence_and_tiny_boxes(self):
+        self.assertEqual(CONFIDENCE_THRESHOLD, 0.68)
+        self.assertEqual(MIN_FACE_SIZE, 24)
+        self.assertEqual(FACE_DETECTOR_VERSION, "yunet-2023mar-landmark-quality-v3")
+
+    def test_landmark_geometry_accepts_a_plausible_face_layout(self):
+        landmarks = [30.0, 40.0, 70.0, 40.0, 50.0, 65.0, 35.0, 85.0, 65.0, 85.0]
+        self.assertTrue(validate_face_geometry(landmarks, 10, 10, 80, 100, 200, 200))
+
+    def test_landmark_geometry_rejects_background_like_unstructured_points(self):
+        landmarks = [30.0, 40.0, 32.0, 41.0, 31.0, 42.0, 34.0, 43.0, 35.0, 44.0]
+        self.assertFalse(validate_face_geometry(landmarks, 10, 10, 80, 100, 200, 200))
+
+    def test_landmark_geometry_rejects_non_finite_points(self):
+        landmarks = [30.0, 40.0, 70.0, 40.0, float("nan"), 65.0, 35.0, 85.0, 65.0, 85.0]
+        self.assertFalse(validate_face_geometry(landmarks, 10, 10, 80, 100, 200, 200))
 
     def test_feature_is_normalized_and_512_values_are_round_tripped(self):
         raw = np.arange(1, 513, dtype=np.float32)

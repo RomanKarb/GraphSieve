@@ -21,6 +21,7 @@ from app.db.database import SessionLocal
 from app.db.models import FaceProfile, FaceRegion, FaceScanJob, MediaFile, Job, ProcessingStageRecord, IgnoredFace
 from app.services.advanced_media import scene_frames
 from app.services.face_stage import face_observation_key, is_face_media_type, resolve_face_stage_status, should_requeue_face_scan
+from app.services.face_video_keyfaces import select_video_keyfaces
 from app.services.processing_scope import processing_scope, catalog_path_filter
 from app.services.analytics import record_operation
 from app.services.face_engine import (
@@ -36,7 +37,7 @@ from app.services.face_engine import (
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 64
-MAX_VIDEO_FACE_FRAMES = 80
+MAX_VIDEO_FACE_FRAMES = 48
 
 
 def _profile_count(db, profile_id: int) -> tuple[int, int]:
@@ -127,11 +128,15 @@ def _normalized_centroid(profile: FaceProfile) -> np.ndarray | None:
 # Stage 8.1: only these observations may create or shape a person's identity core.
 CORE_FACE_SCORE_THRESHOLD = 0.75
 CORE_FACE_MIN_SIZE = 48
-CORE_CLUSTER_COSINE_THRESHOLD = 0.52
+CORE_CLUSTER_COSINE_THRESHOLD = 0.56
 
-# Stage 8.2: weak/small/profile observations can only attach to a frozen core centroid.
-SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.44
-SOFT_ASSIGNMENT_MIN_MARGIN = 0.06
+# Stage 8.2: weak/small/profile observations may attach only with clear identity evidence.
+SOFT_ASSIGNMENT_COSINE_THRESHOLD = 0.50
+SOFT_ASSIGNMENT_MIN_MARGIN = 0.08
+VIDEO_KEYFACE_COSINE_THRESHOLD = 0.58
+VIDEO_KEYFACE_MIN_MARGIN = 0.04
+VIDEO_KEYFACES_PER_PERSON = 3
+VIDEO_KEYFACE_MIN_TIME_GAP = 0.75
 PROFILE_POSE_NOSE_OFFSET_RATIO = 0.22
 
 
@@ -238,11 +243,11 @@ def _best_centroid_match(
 # cannot create people or influence any identity centroid. The detector still
 # keeps its low candidate floor so a small-but-informative face can be rescued
 # by a strong match against an established person.
-POOR_FACE_MIN_SIDE = 18
-POOR_FACE_BLUR_SIDE = 28
-POOR_FACE_MIN_SHARPNESS = 5.0
-POOR_FACE_LOW_SCORE = 0.52
-POOR_FACE_LOW_SCORE_SIDE = 24
+POOR_FACE_MIN_SIDE = 22
+POOR_FACE_BLUR_SIDE = 36
+POOR_FACE_MIN_SHARPNESS = 7.0
+POOR_FACE_LOW_SCORE = 0.60
+POOR_FACE_LOW_SCORE_SIDE = 32
 
 
 def _is_poor_quality_face(region: FaceRegion) -> bool:
@@ -502,6 +507,139 @@ def _split_cluster_by_cosine(
         else:
             best_group.append(row)
     return groups
+
+
+def _video_face_quality(region: FaceRegion) -> float:
+    """Rank keyfaces by detector confidence, face resolution, sharpness and frontalness."""
+    score = max(0.0, min(1.0, float(region.score or 0.0)))
+    side = min(int(region.width or 0), int(region.height or 0))
+    resolution = max(0.0, min(1.0, side / 112.0))
+    sharpness = max(0.0, min(1.0, float(np.log1p(max(0.0, float(region.sharpness or 0.0))) / np.log1p(120.0)))
+    frontal = 0.0 if _is_extreme_profile_pose(region) else 1.0
+    return score * 0.25 + resolution * 0.20 + sharpness * 0.35 + frontal * 0.20
+
+
+def _collapse_video_observations(db, file_ids: list[int], feature_version: str) -> int:
+    """Keep 1–3 quality keyfaces per person in a video; retain other frames as links."""
+    ids = sorted({int(value) for value in (file_ids or []) if str(value).isdigit()})
+    if not ids:
+        return 0
+    videos = db.scalars(select(MediaFile).where(
+        MediaFile.id.in_(ids),
+        MediaFile.media_type == "video",
+        MediaFile.is_missing.is_(False),
+    )).all()
+    if not videos:
+        return 0
+
+    manual_profile_ids = set(db.scalars(
+        select(FaceProfile.id).where(FaceProfile.manual_name.is_(True))
+    ).all())
+    collapsed = 0
+    touched_profile_ids = set()
+    for media in videos:
+        rows = db.scalars(select(FaceRegion).where(
+            FaceRegion.file_id == media.id,
+            FaceRegion.status.in_(("detected", "clustered", "video_duplicate")),
+        ).order_by(FaceRegion.id)).all()
+        if not rows:
+            continue
+
+        # Do not finalize a video's keyfaces until every accepted detection has
+        # an embedding from the current checkpoint.
+        if any(
+            row.feature is None or str(row.feature_model or "") != feature_version
+            or feature_from_blob(row.feature) is None
+            for row in rows
+        ):
+            continue
+
+        candidates = []
+        vectors = {}
+        qualities = {}
+        for row in rows:
+            old_profile_id = int(row.profile_id or 0)
+            protected = bool(row.is_verified) or old_profile_id in manual_profile_ids
+            if protected:
+                if row.status == "video_duplicate":
+                    row.status = "detected"
+                row.keyface_id = None
+                continue
+            vector = feature_from_blob(row.feature)
+            if vector is None:
+                continue
+            if _is_poor_quality_face(row):
+                if old_profile_id:
+                    touched_profile_ids.add(old_profile_id)
+                row.profile_id = None
+                row.status = "poor_quality"
+                row.keyface_id = None
+                row.is_single = False
+                row.is_single_passerby = False
+                row.error = "Недостаточно деталей для надёжного распознавания (размер/резкость/уверенность)."
+                continue
+            candidates.append(row)
+            vectors[int(row.id)] = vector
+            qualities[int(row.id)] = _video_face_quality(row)
+
+        if not candidates:
+            continue
+        groups = select_video_keyfaces(
+            candidates,
+            vectors,
+            qualities,
+            similarity_threshold=VIDEO_KEYFACE_COSINE_THRESHOLD,
+            min_margin=VIDEO_KEYFACE_MIN_MARGIN,
+            max_keyfaces=VIDEO_KEYFACES_PER_PERSON,
+            min_time_gap=VIDEO_KEYFACE_MIN_TIME_GAP,
+        )
+        for group in groups:
+            keyface_ids = set(group["keyface_ids"])
+            duplicates = group["duplicate_to_keyface"]
+            for row in candidates:
+                region_id = int(row.id)
+                if region_id in keyface_ids:
+                    if row.status == "video_duplicate":
+                        row.status = "detected"
+                        row.profile_id = None
+                    row.keyface_id = None
+                    continue
+                keyface_id = duplicates.get(region_id)
+                if keyface_id is None:
+                    continue
+                if row.profile_id:
+                    touched_profile_ids.add(int(row.profile_id))
+                row.profile_id = None
+                row.status = "video_duplicate"
+                row.keyface_id = int(keyface_id)
+                row.is_single = False
+                row.is_single_passerby = False
+                row.error = "Повторное появление в видео; связано с опорным кадром."
+                collapsed += 1
+
+        media.face_count = int(db.scalar(select(func.count(FaceRegion.id)).where(
+            FaceRegion.file_id == media.id,
+            FaceRegion.status != "video_duplicate",
+        )) or 0)
+
+    # Profiles emptied by deduplication are stale automatic cards; preserve
+    # named/verified profiles and rebuild surviving centroids.
+    for profile_id in sorted(touched_profile_ids):
+        profile = db.get(FaceProfile, profile_id)
+        if profile is None or profile.manual_name:
+            continue
+        remaining = db.scalar(select(FaceRegion.id).where(
+            FaceRegion.profile_id == profile_id,
+            FaceRegion.status == "clustered",
+        ).limit(1))
+        if remaining is None:
+            db.delete(profile)
+        else:
+            recompute_profile_centroid(db, profile)
+    if collapsed:
+        db.flush()
+        logger.info("Stage 8 video keyface reduction: %s repeated observations linked to keyfaces.", collapsed)
+    return collapsed
 
 
 class FaceWorker:
@@ -1872,6 +2010,18 @@ class FaceWorker:
                     row.error = error[:1000]
             db.commit()
 
+        # Once the whole video has current 512D embeddings, retain a small,
+        # quality-ranked set of keyfaces and link the remaining observations.
+        with SessionLocal() as db:
+            affected_video_ids = db.scalars(select(FaceRegion.file_id).where(
+                FaceRegion.id.in_(requested_ids)
+            ).distinct()).all()
+            collapsed = _collapse_video_observations(
+                db, affected_video_ids, ADA_MODEL["feature_version"]
+            )
+            if collapsed:
+                db.commit()
+
         self._set_stage8_phase("clustering", "Глобальная кластеризация HDBSCAN", 0)
 
         with SessionLocal() as db:
@@ -2145,8 +2295,8 @@ class FaceWorker:
                 match = _best_centroid_match(
                     vector,
                     core_centroids,
-                    0.50 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
-                    0.08 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
+                    0.54 if degraded else SOFT_ASSIGNMENT_COSINE_THRESHOLD,
+                    0.10 if degraded else SOFT_ASSIGNMENT_MIN_MARGIN,
                 )
                 if match is None:
                     # No match means a standalone passerby observation. Do not
