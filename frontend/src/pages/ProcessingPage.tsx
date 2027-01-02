@@ -498,7 +498,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const stageTitle=stageIsBlocked
   ? `Ошибка: этап ${currentStageIndex||1}/9 остановлен`
   : stageIsFailureContinue
-   ? 'Ошибка Vision · перехожу к следующему файлу'
+   ? 'Ошибка распознавания лиц · перехожу к следующему файлу'
    : stageIsRetryWait
    ? `Этап ${currentStageIndex||1}/9 · ожидается повтор`
    : stageIsQueueWait
@@ -552,7 +552,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   const prompt=selectedStage===9
    ? 'Повторно выполнить финальный этап 9 — макро-кластеризацию по Qdrant и генерацию ИИ-альбомов через Ollama? Этапы 1–8 не перезапускаются; переименованные и закреплённые альбомы сохраняются.'
    : selectedStage===8
-    ? `Повторно выполнить этап 8 — глобальную кластеризацию лиц (YuNet + SFace + Vision) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
+    ? `Повторно выполнить этап 8 — глобальную кластеризацию лиц (YuNet + AdaFace 512D + HDBSCAN) для ${chosen?.total??0} фото и видео? Этапы 1–7 не запускаются; ручные подтверждения и имена сохраняются.`
     : `Перезапустить каталог с этапа ${selectedStage}/9 — «${chosen?.label||'этап'}»? Текущая операция безопасно завершит текущий запрос и остановится на ближайшей границе. Для каждого файла будут удалены результаты выбранного и всех последующих этапов; результаты предыдущих этапов сохранятся. Этапы 8 и 9 будут выполнены только после готовности предыдущих этапов.`;
   if(!await askConfirm(prompt))return;
   setStageRestartBusy(true);
@@ -784,7 +784,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
       return <div className="hint-box" style={{marginBottom:14,alignItems:'flex-start',border:'1px solid rgba(232,121,50,.28)'}}>
        <Activity size={16}/>
        <div style={{minWidth:0}}>
-        <b>Face Worker · YuNet / SFace / Vision</b>
+        <b>Face Worker · YuNet / AdaFace / HDBSCAN</b>
         <div style={{display:'flex',gap:12,flexWrap:'wrap',marginTop:5,fontSize:11}}>
          <span>Worker: <b>{faceStage.worker_running?'работает':'не запущен'}</b></span>
          <span>Модели: <b>{faceStage.models_ready?'проверены':'не подтверждены'}</b></span>
