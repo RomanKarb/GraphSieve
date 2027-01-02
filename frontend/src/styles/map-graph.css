@@ -280,3 +280,21 @@
 .kg-single-face-filter{display:flex;align-items:center;gap:7px;flex:0 0 auto;padding:0 5px;color:#aab8cd;font-size:9px;white-space:nowrap;cursor:pointer}
 .kg-single-face-filter input{width:13px;height:13px;margin:0;accent-color:var(--accent,#d58a48);cursor:pointer}
 @media(max-width:760px){.kg-single-face-filter{order:3;padding:2px 0}.kg-ranges{order:4}}
+
+
+/* Visible pan/zoom affordances and an always-fitted, interactive graph viewport. */
+.kg-canvas{cursor:grab;touch-action:none}
+.kg-canvas:active{cursor:grabbing}
+.kg-canvas canvas{cursor:grab!important;touch-action:none}
+.kg-canvas canvas:active{cursor:grabbing!important}
+.kg-viewport-hint{position:absolute;z-index:4;left:13px;top:13px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;max-width:min(520px,calc(100% - 112px));padding:8px 10px;border:1px solid rgba(115,136,171,.24);border-radius:9px;background:rgba(13,20,32,.88);color:#aab8cf;font-size:8px;line-height:1.35;backdrop-filter:blur(10px);pointer-events:none}
+.kg-viewport-hint b{color:#e1eaf8;font-size:7px;letter-spacing:.55px}
+.kg-viewport-hint i{width:1px;height:12px;background:#3a4960;margin:0 2px}
+.kg-canvas-controls{gap:0}
+.kg-zoom-readout{display:grid;place-items:center;min-width:40px;height:27px;border-top:1px solid #2c394d;border-bottom:1px solid #2c394d;color:#d9e3f3;font-size:9px;font-weight:750;font-variant-numeric:tabular-nums}
+.kg-canvas-controls button{height:32px}
+@media(max-width:760px){
+ .kg-viewport-hint{left:8px;top:8px;max-width:calc(100% - 86px);gap:5px;padding:7px 8px;font-size:7px}
+ .kg-viewport-hint b{font-size:6px}
+ .kg-viewport-hint i{display:none}
+}
