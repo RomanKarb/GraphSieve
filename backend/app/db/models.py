@@ -522,6 +522,14 @@ class AnalyticsSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class FaceRecognitionSettings(Base):
+    """Single local configuration document for YuNet/AdaFace face recognition."""
+    __tablename__ = "face_recognition_settings"
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class SystemUpdateAnalytics(Base):
     """Local timing for successfully installed system versions; no device identity."""
     __tablename__ = "system_update_analytics"

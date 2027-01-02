@@ -10,3 +10,5 @@
 @import '@vidstack/react/player/styles/default/layouts/audio.css';
 @import '@vidstack/react/player/styles/default/layouts/video.css';
 @import './styles/vidstack.css';
+
+@import './styles/face-settings.css';

@@ -3,7 +3,7 @@ import {useEffect,useMemo,useRef,useState,type FormEvent} from 'react';
 import {createPortal} from 'react-dom';
 import {BrowserRouter,useLocation,useNavigate,Routes,Route,Navigate} from 'react-router-dom';
 import {AnimatePresence,motion} from 'framer-motion';
-import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, Music2, X, Trash2, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart, FileImage, UploadCloud} from 'lucide-react';
+import {Activity,Archive,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Clapperboard,Command,Database,FolderPlus,GalleryHorizontal,HardDrive,Images,LayoutDashboard,Network,Pause,Play,Plus,RefreshCw,Search,Settings, Sparkles,Square,Tags,Video, Music2, X, Trash2, Image as ImageIcon, FolderOpen, CheckCircle2, AlertCircle, Cpu, Zap, Menu, MessageSquare, SlidersHorizontal, MapPinned, UserRound, Clock3, Copy, LogOut, Users, Shield, Globe2, Server, LockKeyhole, Smartphone, Monitor, Eye, EyeOff, Heart, FileImage, UploadCloud, ScanFace} from 'lucide-react';
 import {api, getAccessToken} from './lib/api';
 import appVersion from '../../version.json';
 import {I18nProvider,useI18n} from './i18n';
@@ -14,6 +14,7 @@ import {Processing} from './pages/ProcessingPage';
 import {Models} from './pages/ModelsPage';
 import {Graph} from './pages/GraphPage';
 import {FacesPage} from './pages/FacesPage';
+import {FaceRecognitionSettingsPage} from './pages/FaceRecognitionSettingsPage';
 import {MCPSettingsPage} from './pages/MCPSettingsPage';
 import {AnalyticsSettings} from './pages/AnalyticsSettingsPage';
 type DialogRequest={kind:'confirm'|'input';message:string;resolve:(value:any)=>void};
@@ -1630,10 +1631,10 @@ function DatabasePerformanceSettings({notify}:any){
 function SettingsPage({notify,currentUser,startUpdate}:any){
   const settingsLocation=useLocation();const settingsNavigate=useNavigate();
   const settingsPath=settingsLocation.pathname;
-  const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'|'mcp'>(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
+  const [settingsTab,setSettingsTab]=useState<'general'|'appearance'|'modules'|'logs'|'mcp'|'faces'>(settingsPath.includes('/faces')?'faces':settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');
   const [settingsSubTab,setSettingsSubTab]=useState<'processing'|'privacy'|'server'|'databases'|'analytics'>(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing');
   const goSettings=(path:string)=>settingsNavigate(path);
-  useEffect(()=>{setSettingsTab(settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
+  useEffect(()=>{setSettingsTab(settingsPath.includes('/faces')?'faces':settingsPath.includes('/mcp')?'mcp':settingsPath.includes('/appearance')?'appearance':settingsPath.includes('/plugins')?'modules':settingsPath.includes('/logs')?'logs':'general');setSettingsSubTab(settingsPath.includes('/analytics')?'analytics':settingsPath.includes('/databases')?'databases':settingsPath.includes('/privacy')?'privacy':settingsPath.includes('/server')||settingsPath.includes('/updates')?'server':'processing')},[settingsPath]);
   const [updatePrefs,setUpdatePrefs]=useState<any>({enabled:true,mode:'ask',current_version:'',current_release_notes:'',available_update:null});const [updatePrefsReady,setUpdatePrefsReady]=useState(false);const updatePrefsHydratedRef=useRef(false);const [updateSaveState,setUpdateSaveState]=useState<'idle'|'saving'|'saved'|'error'>('idle');const [updateBusy,setUpdateBusy]=useState(false);const [recovery,setRecovery]=useState<any>({auto_restart_after_crash:false,max_restarts_per_hour:5});const [recoveryBusy,setRecoveryBusy]=useState(false);const recoverySavedRef=useRef('');const recoverySaveSerialRef=useRef(0);const [updateCheck,setUpdateCheck]=useState<any>(null);
   const [info,setInfo]=useState<any>(null);const [service,setService]=useState<any>(null);const [menu,setMenu]=useState<any>(null);const [desktopNotifications,setDesktopNotifications]=useState<any>({enabled:false});const [notificationsBusy,setNotificationsBusy]=useState(false);const [visualIndex,setVisualIndex]=useState<any>(null);const [nudeIndex,setNudeIndex]=useState<any>(null);const [previewOcrRebuild,setPreviewOcrRebuild]=useState<any>({running:false,processed:0,total:0,thumbnail_errors:0,ocr_errors:0});
   const cfgLastSavedRef=useRef('');const cfgHydratedRef=useRef(false);const cfgSaveSerialRef=useRef(0);const [analysisConfigGuard,setAnalysisConfigGuard]=useState<any>(null);const [cfg,setCfg]=useState<any>({compute_device_mode:'auto',ocr_profile:'auto',enable_ocr:true,enable_face_detection:false,monitor_folders:true,auto_discover_folders:false,auto_ai_analysis:false,auto_create_groups:false,auto_fill_groups:false,block_analysis_on_stage_errors:true,auto_classify_adult:true,adult_shield_enabled:true,adult_password_required:false,adult_visibility_mode:'show',adult_unlock_mode:'session',adult_unlock_minutes:20,adult_settings_auth_mode:'owner_password',low_resource_mode:true,full_scan_include_removable:true,discovery_throttle_ms:80,monitor_debounce_seconds:2,enable_scene_detection:true,enable_perceptual_hash:true,enable_nudenet:false,enable_ollama_nsfw_review:true,nsfw_ollama_full_check:false,nsfw_score_threshold:60,enable_reverse_geocoding:false,enable_siglip:false,pause_heavy_on_pressure:true,nudenet_threshold:.78,scene_detection_threshold:27});
@@ -1856,12 +1857,14 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
       <button role="tab" aria-selected={settingsTab==='appearance'} className={settingsTab==='appearance'?'active':''} onClick={()=>goSettings('/settings/appearance')}><Eye size={15}/> Внешний вид и бэкапы</button>
       <button role="tab" aria-selected={settingsTab==='modules'} className={settingsTab==='modules'?'active':''} onClick={()=>goSettings('/settings/plugins')}><Database size={15}/> Плагины и модули</button>
       <button role="tab" aria-selected={settingsTab==='logs'} className={settingsTab==='logs'?'active':''} onClick={()=>goSettings('/settings/logs')}><Activity size={15}/> Журнал событий</button>
+      <button role="tab" aria-selected={settingsTab==='faces'} className={settingsTab==='faces'?'active':''} onClick={()=>goSettings('/settings/faces')}><ScanFace size={15}/> Распознавание лиц</button>
       <button role="tab" aria-selected={settingsTab==='mcp'} className={settingsTab==='mcp'?'active':''} onClick={()=>goSettings('/settings/mcp')}><Shield size={15}/> MCP</button>
     </div>
     {settingsTab==='appearance'&&<AppearanceBackupSettings notify={notify}/>}
     {settingsTab==='modules'&&<ModulesSettings notify={notify} currentUser={currentUser}/>}
     {settingsTab==='logs'&&<SystemLogsSettings/>}
     {settingsTab==='mcp'&&<MCPSettingsPage notify={notify}/>}
+    {settingsTab==='faces'&&<FaceRecognitionSettingsPage notify={notify} currentUser={currentUser}/>}
     {settingsTab==='general'&&<>
     <div className="settings-subtabs" role="tablist"><button className={settingsSubTab==='processing'?'active':''} onClick={()=>goSettings('/settings/general/processing')}>Обработка и сканирование</button><button className={settingsSubTab==='databases'?'active':''} onClick={()=>goSettings('/settings/general/databases')}>Базы данных и поиск</button><button className={settingsSubTab==='analytics'?'active':''} onClick={()=>goSettings('/settings/general/analytics')}>Аналитика</button><button className={settingsSubTab==='privacy'?'active':''} onClick={()=>goSettings('/settings/general/privacy')}>Приватность и 18+</button><button className={settingsSubTab==='server'?'active':''} onClick={()=>goSettings('/settings/server')}>Сервер и обслуживание</button></div>
     {analysisConfigGuard?.pending&&<div className="hint-box" role="status"><span>Настройки анализа сохранены и ждут безопасной границы. Текущая операция не прерывается. {analysisConfigGuard.current_stage?`Сейчас выполняется: ${analysisConfigGuard.current_stage}. `:''}{analysisConfigGuard.affected_stages?.length?`Затронутые этапы: ${analysisConfigGuard.affected_stages.join(', ')}.`:''}</span></div>}
@@ -2055,8 +2058,8 @@ api.recoverySettings().then((v:any)=>{setRecovery(v);recoverySavedRef.current=JS
       </div>
     </div>
     {message&&<div className="hint-box"><CheckCircle2 size={17}/><span>{message}</span></div>}
-    <div className="section-row"><div><h3>Параметры анализа</h3><p>OCR и обнаружение лиц запускаются во время AI-обработки.</p></div></div>
-    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')} {policy('enable_face_detection','Обнаружение и распознавание лиц','YuNet обнаруживает лица и сохраняет 5 landmarks; AdaFace IR-101 WebFace12M строит 512D-векторы на этапе 8. Загрузка доступна на странице «Лица (локально)» и в настройках модулей.')}</div>
+    <div className="section-row"><div><h3>Параметры анализа</h3><p>OCR и другие модули запускаются во время AI-обработки. Параметры лиц вынесены в отдельную вкладку.</p></div></div>
+    <div className="policy-grid">{policy('enable_ocr','OCR','Распознавать текст со скриншотов и фотографий. Нужен Tesseract.')}</div>
     <div className="settings-actions"><span className="muted">Настройки анализа сохраняются автоматически.</span><button className="subtle-btn" onClick={load}><RefreshCw size={15}/> Обновить состояние</button></div>
     <div className="hint-box"><SlidersHorizontal size={17}/><span>Каталоги добавляются отдельно. Полный поиск использует список доступных дисков; мониторинг работает только для каталогов с включённым «Следить за новыми файлами».</span></div>
     </>}

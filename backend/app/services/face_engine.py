@@ -21,6 +21,7 @@ from sqlalchemy import select
 
 from app.core.config import resolve_data_path, settings
 from app.db.models import FaceProfile, FaceRegion, IgnoredFace, MediaFile
+from app.services.face_recognition_settings import get_face_recognition_settings
 
 logger = logging.getLogger(__name__)
 
@@ -441,14 +442,17 @@ def detect_faces_detailed(
         image = decode_image(path)
         height, width = image.shape[:2]
         detector = _get_runtime(width, height)
+        recognition = get_face_recognition_settings()
         with _runtime_lock:
+            if hasattr(detector, "setScoreThreshold"):
+                detector.setScoreThreshold(float(recognition["det_score"]))
             _detector, raw_faces = detector.detect(image)
             rows = [] if raw_faces is None else raw_faces
             accepted = []
             for index, row in enumerate(rows):
                 x, y, w, h = [int(round(float(value))) for value in row[:4]]
                 score = float(row[14])
-                if not np.isfinite(score) or score < CONFIDENCE_THRESHOLD or w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
+                if not np.isfinite(score) or score < float(recognition["det_score"]) or w < int(recognition["min_face_size_px"]) or h < int(recognition["min_face_size_px"]):
                     continue
                 x = max(0, min(width - 1, x))
                 y = max(0, min(height - 1, y))
