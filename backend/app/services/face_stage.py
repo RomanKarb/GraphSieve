@@ -22,6 +22,17 @@ def face_stage_executor_required(progress: object) -> bool:
     return False
 
 
+def face_stage_finalize_ids(completed_file_ids, stage_status_by_file) -> list[int]:
+    """Return successful face files whose durable stage-8 row still needs final commit."""
+    statuses = stage_status_by_file if isinstance(stage_status_by_file, dict) else {}
+    result = {
+        int(value) for value in (completed_file_ids or [])
+        if str(value).isdigit()
+        and str(statuses.get(int(value), "") or "").strip().lower() not in {"completed", "failed"}
+    }
+    return sorted(result)
+
+
 def face_stage_skip_reason(media_type: object, *, video_enabled: bool = True) -> str:
     """Explain why a media row is intentionally excluded from face recognition."""
     value = str(media_type or "").strip().lower()
