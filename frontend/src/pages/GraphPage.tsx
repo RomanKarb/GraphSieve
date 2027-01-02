@@ -5,7 +5,7 @@ import { forceCollide } from 'd3-force';
 import {
   CalendarDays, ChevronRight, Database, Eye, FolderOpen, Image as ImageIcon,
   MapPin, Maximize2, Network, Play, RefreshCw, Search, Share2, SlidersHorizontal,
-  Sparkles, Square, Tag, Users, Video, X, ZoomIn,
+  Sparkles, Square, Tag, Users, Video, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { api } from '../lib/api';
 
@@ -70,85 +70,13 @@ const COLORS: Record<string, string> = {
 const idOf = (value: string | GraphNode | undefined) =>
   typeof value === 'string' ? value : value?.id || '';
 
-function getCanvasPoint(ctx: CanvasRenderingContext2D, x: number, y: number) {
-  try {
-    const matrix = ctx.getTransform();
-    const point = {
-      x: matrix.a * x + matrix.c * y + matrix.e,
-      y: matrix.b * x + matrix.d * y + matrix.f,
-    };
-    return Number.isFinite(point.x) && Number.isFinite(point.y) ? point : null;
-  } catch {
-    return null;
-  }
-}
-
-function getCanvasViewportPadding(ctx: CanvasRenderingContext2D) {
-  return Math.max(72, Math.min(180, Math.min(ctx.canvas.width, ctx.canvas.height) * 0.08));
-}
-
-function pointIntersectsCanvas(
-  point: { x: number; y: number } | null,
-  ctx: CanvasRenderingContext2D,
-  radius = 0,
-) {
-  if (!point) return true;
-  const padding = getCanvasViewportPadding(ctx) + Math.max(0, radius);
-  return point.x >= -padding
-    && point.x <= ctx.canvas.width + padding
-    && point.y >= -padding
-    && point.y <= ctx.canvas.height + padding;
-}
-
-function segmentIntersectsCanvas(
-  start: { x: number; y: number } | null,
-  end: { x: number; y: number } | null,
-  ctx: CanvasRenderingContext2D,
-) {
-  if (!start || !end) return true;
-  const padding = getCanvasViewportPadding(ctx);
-  const left = -padding;
-  const top = -padding;
-  const right = ctx.canvas.width + padding;
-  const bottom = ctx.canvas.height + padding;
-  if (
-    (start.x >= left && start.x <= right && start.y >= top && start.y <= bottom)
-    || (end.x >= left && end.x <= right && end.y >= top && end.y <= bottom)
-  ) return true;
-
-  // Liang-Barsky segment clipping retains links crossing the canvas even if
-  // both endpoints are outside the visible rectangle.
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  let t0 = 0;
-  let t1 = 1;
-  const clip = (p: number, q: number) => {
-    if (p === 0) return q >= 0;
-    const ratio = q / p;
-    if (p < 0) {
-      if (ratio > t1) return false;
-      t0 = Math.max(t0, ratio);
-    } else {
-      if (ratio < t0) return false;
-      t1 = Math.min(t1, ratio);
-    }
-    return true;
-  };
-  return clip(-dx, start.x - left)
-    && clip(dx, right - start.x)
-    && clip(-dy, start.y - top)
-    && clip(dy, bottom - start.y)
-    && t0 <= t1;
-}
-
 export function Graph({ askConfirm }: any) {
   const fgRef = useRef<any>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
   const savedPositions = useRef<Map<string, { x: number; y: number }>>(new Map());
   const requestSequence = useRef(0);
-  const initialCameraApplied = useRef(false);
-  const initialCameraTicks = useRef(0);
+  const [zoomScale, setZoomScale] = useState(1);
 
   const [network, setNetwork] = useState<GraphPayload>({ nodes: [], links: [] });
   const [loading, setLoading] = useState(false);
@@ -240,8 +168,6 @@ export function Graph({ askConfirm }: any) {
         include_similar: layers.similar,
       });
       if (sequence !== requestSequence.current) return;
-      initialCameraApplied.current = false;
-      initialCameraTicks.current = 0;
       setNetwork(result);
       setHovered(null);
       setSelected((previous) => previous ? (result.nodes || []).find((node: GraphNode) => node.id === previous.id) || null : null);
@@ -373,10 +299,9 @@ export function Graph({ askConfirm }: any) {
     const radius = globalScale < 0.72 ? Math.min(radiusBase, 4.5) : radiusBase;
     const active = !hovered || neighbors.ids.has(node.id) || selectedNode;
     const color = COLORS[node.kind] || '#94a3b8';
-    const screenPoint = getCanvasPoint(ctx, x, y);
-    const screenRadius = radius * Math.max(0.01, globalScale);
-    if (!emphasized && !pointIntersectsCanvas(screenPoint, ctx, screenRadius)) return;
-
+    // Do not suppress off-screen nodes here: ForceGraph's own canvas viewport
+    // performs clipping. A second transform/backing-store check hid valid nodes
+    // on some DPI and resize combinations.
     ctx.save();
     ctx.globalAlpha = active ? 1 : 0.14;
 
@@ -508,10 +433,7 @@ export function Graph({ askConfirm }: any) {
     if (!source || !target || typeof source.x !== 'number' || typeof source.y !== 'number'
       || typeof target.x !== 'number' || typeof target.y !== 'number') return;
 
-    const start = getCanvasPoint(ctx, source.x, source.y);
-    const end = getCanvasPoint(ctx, target.x, target.y);
-    if (!segmentIntersectsCanvas(start, end, ctx)) return;
-
+    // The canvas context clips edges at the viewport; keep crossing edges.
     ctx.save();
     ctx.strokeStyle = paintLinkColor(link);
     ctx.lineWidth = Math.max(
@@ -525,35 +447,23 @@ export function Graph({ askConfirm }: any) {
     ctx.restore();
   }, [paintLinkColor]);
 
-  const focusInitialNode = useCallback(() => {
-    if (initialCameraApplied.current || !graphData.nodes.length || !fgRef.current) return;
-    const degree = new Map<string, number>();
-    for (const link of graphData.links) {
-      const source = idOf(link.source);
-      const target = idOf(link.target);
-      degree.set(source, (degree.get(source) || 0) + 1);
-      degree.set(target, (degree.get(target) || 0) + 1);
-    }
-    const priority: Record<string, number> = { person: 2, group: 1, event: 1, media: 0 };
-    const focus = [...graphData.nodes]
-      .filter((node) => typeof node.x === 'number' && typeof node.y === 'number')
-      .sort((left, right) =>
-        ((degree.get(right.id) || 0) + (priority[right.kind] || 0))
-        - ((degree.get(left.id) || 0) + (priority[left.kind] || 0)),
-      )[0];
-    if (!focus) return;
-    initialCameraApplied.current = true;
-    fgRef.current.centerAt(focus.x, focus.y, 0);
-    fgRef.current.zoom(focus.kind === 'media' ? 1.9 : 1.65, 500);
-  }, [graphData.links, graphData.nodes]);
+  const fitGraphToView = useCallback(() => {
+    const graph = fgRef.current;
+    if (!graph || graphData.nodes.length === 0) return;
+    // Wait for the browser to apply the canvas dimensions before measuring
+    // the force-graph bounds. This also handles the first ResizeObserver pass.
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => graph.zoomToFit(650, 90));
+    });
+  }, [graphData.nodes.length]);
 
-  const tryFocusInitialNode = useCallback(() => {
-    if (initialCameraApplied.current) return;
-    initialCameraTicks.current += 1;
-    // Wait until D3 has seeded coordinates, then establish a readable camera.
-    if (initialCameraTicks.current < 18) return;
-    focusInitialNode();
-  }, [focusInitialNode]);
+  useEffect(() => {
+    if (!graphData.nodes.length) return;
+    const timer = window.setTimeout(() => {
+      fgRef.current?.zoomToFit(650, 90);
+    }, 850);
+    return () => window.clearTimeout(timer);
+  }, [graphData, canvasWidth, canvasHeight]);
 
   const onNodeDragEnd = (node: GraphNode) => {
     node.fx = node.x;
@@ -697,11 +607,13 @@ export function Graph({ askConfirm }: any) {
               enablePointerInteraction
               minZoom={0.18}
               maxZoom={12}
-              onEngineTick={tryFocusInitialNode}
               onNodeHover={(node: any) => setHovered(node || null)}
+              onZoom={(transform: any) => setZoomScale(Number(transform?.k || 1))}
+              onBackgroundClick={() => setSelected(null)}
               onNodeClick={(node: any) => setSelected(node)}
               onNodeDragEnd={(node: any) => onNodeDragEnd(node)}
-              onEngineStop={focusInitialNode}
+              onEngineStop={fitGraphToView}
+              autoPauseRedraw={false}
             />
           )}
           {loading && <div className="kg-loading"><span className="kg-loader"/> Обновляю данные графа…</div>}
@@ -713,9 +625,15 @@ export function Graph({ askConfirm }: any) {
               <span>Проверь каталоги или запусти построение AI-графа после анализа медиа.</span>
             </div>
           )}
-          <div className="kg-canvas-controls">
-            <button onClick={() => fgRef.current?.zoom((fgRef.current?.zoom() || 1) * 1.25, 180)} title="Приблизить"><ZoomIn size={15}/></button>
-            <button onClick={() => fgRef.current?.zoomToFit(600, 70)} title="Вписать граф"><Maximize2 size={15}/></button>
+          <div className="kg-viewport-hint" aria-label="Управление графом">
+            <b>ПЕРЕМЕЩЕНИЕ</b><span>Зажми пустое место и перетащи</span>
+            <i/><b>МАСШТАБ</b><span>Колесо мыши или кнопки справа</span>
+          </div>
+          <div className="kg-canvas-controls" aria-label="Масштаб графа">
+            <button type="button" onClick={() => fgRef.current?.zoom(Math.max(0.12, (fgRef.current?.zoom() || 1) / 1.25), 180)} title="Отдалить" aria-label="Отдалить"><ZoomOut size={15}/></button>
+            <button type="button" onClick={() => fgRef.current?.zoom(Math.min(12, (fgRef.current?.zoom() || 1) * 1.25), 180)} title="Приблизить" aria-label="Приблизить"><ZoomIn size={15}/></button>
+            <div className="kg-zoom-readout">{Math.round(zoomScale * 100)}%</div>
+            <button type="button" onClick={fitGraphToView} title="Вписать весь граф" aria-label="Вписать весь граф"><Maximize2 size={15}/></button>
           </div>
 
           {selected && (
