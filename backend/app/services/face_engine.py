@@ -448,7 +448,7 @@ def detect_faces_detailed(
             for index, row in enumerate(rows):
                 x, y, w, h = [int(round(float(value))) for value in row[:4]]
                 score = float(row[14])
-                if score < CONFIDENCE_THRESHOLD or w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
+                if not np.isfinite(score) or score < CONFIDENCE_THRESHOLD or w < MIN_FACE_SIZE or h < MIN_FACE_SIZE:
                     continue
                 x = max(0, min(width - 1, x))
                 y = max(0, min(height - 1, y))

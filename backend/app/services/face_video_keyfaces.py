@@ -87,10 +87,20 @@ def select_video_keyfaces(
         duplicate_to_keyface = {}
         selected_ids = {item[2] for item in keyfaces}
         for member in members:
-            _quality, _timestamp, region_id, vector = member
+            _quality, timestamp, region_id, vector = member
             if region_id in selected_ids:
                 continue
-            nearest = max(keyfaces, key=lambda item: float(np.dot(vector, item[3])))
+            # Cosine is the primary identity criterion. When several keyframes
+            # are equally similar (e.g. stable frontal video), attach the
+            # occurrence to the temporally closest exemplar.
+            nearest = max(
+                keyfaces,
+                key=lambda item: (
+                    float(np.dot(vector, item[3])),
+                    -abs(timestamp - item[1]),
+                    -int(item[2]),
+                ),
+            )
             duplicate_to_keyface[region_id] = int(nearest[2])
         result.append({
             "keyface_ids": [int(item[2]) for item in keyfaces],
