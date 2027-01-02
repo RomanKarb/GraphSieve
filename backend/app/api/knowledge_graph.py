@@ -322,8 +322,8 @@ def graph_network(
             profile_names[profile_key] = (str(name or "").strip(), bool(manual_name))
 
         for profile_id, linked_media_ids in profile_media.items():
-            name, manually_named = profile_names.get(profile_id, ("", False))
-            is_named_person = bool(name and manually_named)
+            name, _manually_named = profile_names.get(profile_id, ("", False))
+            is_named_person = bool(name)
             if len(linked_media_ids) < 2 and not is_named_person and not include_single_faces:
                 continue
             node_id = f"person:{profile_id}"
