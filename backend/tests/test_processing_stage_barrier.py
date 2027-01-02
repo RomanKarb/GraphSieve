@@ -73,6 +73,27 @@ class SourceMetadataSerializationTests(unittest.TestCase):
         self.assertLessEqual(len(parsed), 36)
 
 
+class CatalogStageClockTests(unittest.TestCase):
+    def test_stage_clock_is_shared_by_every_file_in_the_same_catalog_stage(self):
+        pipeline = ProcessingPipelineMixin()
+        first_file_stage_started = pipeline._activate_catalog_stage_clock(7, 2, now=100.0)
+        second_file_stage_started = pipeline._activate_catalog_stage_clock(7, 2, now=129.0)
+        self.assertEqual(first_file_stage_started, 100.0)
+        self.assertEqual(second_file_stage_started, 100.0)
+
+    def test_stage_clock_restarts_when_stage_or_catalog_changes(self):
+        pipeline = ProcessingPipelineMixin()
+        self.assertEqual(pipeline._activate_catalog_stage_clock(7, 2, now=100.0), 100.0)
+        self.assertEqual(pipeline._activate_catalog_stage_clock(7, 3, now=145.0), 145.0)
+        self.assertEqual(pipeline._activate_catalog_stage_clock(8, 3, now=190.0), 190.0)
+
+    def test_new_pipeline_instance_does_not_reuse_previous_catalog_stage_clock(self):
+        first = ProcessingPipelineMixin()
+        second = ProcessingPipelineMixin()
+        self.assertEqual(first._activate_catalog_stage_clock(7, 2, now=100.0), 100.0)
+        self.assertEqual(second._activate_catalog_stage_clock(7, 2, now=170.0), 170.0)
+
+
 class ProcessingStageBarrierTests(unittest.TestCase):
     @staticmethod
     def _record(status):

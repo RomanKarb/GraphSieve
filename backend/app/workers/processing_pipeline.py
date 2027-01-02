@@ -130,6 +130,23 @@ _STAGE_PROGRESS = {
 }
 
 class ProcessingPipelineMixin:
+    def _activate_catalog_stage_clock(self, catalog_id, stage_index, *, now=None):
+        """Keep a stable start time while the catalog-wide worker remains on one stage."""
+        try:
+            normalized_catalog_id = int(catalog_id) if catalog_id is not None else None
+        except (TypeError, ValueError, OverflowError):
+            normalized_catalog_id = None
+        try:
+            normalized_stage_index = int(stage_index)
+        except (TypeError, ValueError, OverflowError):
+            normalized_stage_index = 0
+
+        key = (normalized_catalog_id, normalized_stage_index)
+        if getattr(self, "_catalog_stage_clock_key", None) != key:
+            self._catalog_stage_clock_key = key
+            self._catalog_stage_started_at = float(now if now is not None else time.time())
+        return float(getattr(self, "_catalog_stage_started_at", now if now is not None else time.time()))
+
     async def _record_analytics(self, operation, media_type, size_bytes, media_duration_seconds, started_at):
         """Best-effort timing aggregation; must never fail or block the media pipeline."""
         try:
@@ -144,6 +161,8 @@ class ProcessingPipelineMixin:
         now = datetime.utcnow()
         stage_index, default_label = _STAGE_PROGRESS.get(stage, (1, stage))
         label = stage_label or default_label
+        catalog_stage_id = processing_scope.get_active_catalog_id()
+        catalog_stage_started_at = self._activate_catalog_stage_clock(catalog_stage_id, stage_index)
         job = db.get(Job, job_id)
         previous = self.current or {}
         same_file = int(previous.get("job_id") or 0) == int(job_id)
@@ -271,6 +290,7 @@ class ProcessingPipelineMixin:
             "stage_label": label,
             "file_started_at": file_started_at,
             "stage_started_at": stage_started_at,
+            "catalog_stage_started_at": catalog_stage_started_at,
             "media_type": media.media_type,
             "size_bytes": int(media.size or 0),
             "media_duration_seconds": float(media.duration or 0),

@@ -60,7 +60,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
  const ollamaStartedRef=useRef<number|null>(null);
  const hasActiveProcessingClock=(
   !['catalog_completed','stage_9_failed'].includes(String(status.current?.stage||''))
-  &&!!(status.current?.file_started_at||status.current?.stage_started_at)
+  &&!!(status.current?.file_started_at||status.current?.stage_started_at||status.current?.catalog_stage_started_at)
  );
  useEffect(()=>setControllerPaused(!!status.paused),[status.paused]);
  useEffect(()=>{
@@ -444,17 +444,20 @@ export function Processing({status,notify,askConfirm,Empty}:any){
   return Math.max(0,(clockNow-startedAtMs)/1000);
  };
  const etaSummary=liveSummaryData?.eta;
- const stageElapsed=(
-  !isFaceStage&&etaSummary?.current_stage_elapsed_seconds!=null
-   ?Math.max(0,Number(etaSummary.current_stage_elapsed_seconds))
-   :elapsedSince(current.stage_started_at)
+ // Stages 1-7 are catalogue-wide barriers: their clock starts when the first
+ // file enters that stage. Each file clock starts separately when it is dequeued.
+ // Stage 8 has its own global worker clock plus its face-worker file clock;
+ // Stage 9 is a catalogue operation with no current media file.
+ const currentStageIndexForClock=Number(current.stage_index||0);
+ const isCatalogPipelineStage=currentStageIndexForClock>=1&&currentStageIndexForClock<=7;
+ const stageElapsed=elapsedSince(
+  isCatalogPipelineStage
+   ?(current.catalog_stage_started_at??current.stage_started_at)
+   :current.stage_started_at
  );
- const isPerFilePipelineStage=!isFaceStage&&Number(current.stage_index||0)>=1&&Number(current.stage_index||0)<=7&&Boolean(current.job_id);
  const fileElapsed=isFaceStage
   ?elapsedSince(faceWorkerCurrent.file_started_at)
-  :(etaSummary?.current_file_elapsed_seconds!=null
-   ?Math.max(0,Number(etaSummary.current_file_elapsed_seconds))
-   :isPerFilePipelineStage?null:elapsedSince(current.file_started_at));
+  :elapsedSince(current.file_started_at);
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
   :null;
