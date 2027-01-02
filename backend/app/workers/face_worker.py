@@ -276,6 +276,126 @@ def _is_degraded_soft_face(region: FaceRegion) -> bool:
     )
 
 
+def _is_face_quality_review_candidate(region: FaceRegion, reviewed_ids: set[int] | None = None) -> bool:
+    """Include soft/singleton profiles in quality review; identity-core membership is irrelevant."""
+    try:
+        region_id = int(region.id)
+        return bool(
+            region_id not in (reviewed_ids or set())
+            and not bool(region.is_verified)
+            and str(region.status or "") == "clustered"
+            and (
+                bool(str(region.thumbnail_path or "").strip())
+                or bool(str(region.aligned_path or "").strip())
+            )
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _is_soft_singleton_probe(region: FaceRegion) -> bool:
+    """Allow a usable non-core singleton to become a VLM pair candidate, never an auto-merge."""
+    return bool(
+        not bool(region.is_verified)
+        and not _is_core_face(region)
+        and not _is_poor_quality_face(region)
+    )
+
+
+def _vision_invalid_region_ids(
+    valid_values,
+    confidence_values,
+    sample_ids: list[int],
+    threshold: float = 0.85,
+) -> set[int]:
+    """Quarantine a VLM-rejected crop only when it has its own explicit high confidence."""
+    if not isinstance(valid_values, list) or not isinstance(confidence_values, list):
+        return set()
+    invalid_ids = set()
+    for index, region_id in enumerate(sample_ids):
+        if index >= len(valid_values) or index >= len(confidence_values):
+            continue
+        if valid_values[index] is not False:
+            continue
+        try:
+            confidence = float(confidence_values[index])
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(confidence) and threshold <= confidence <= 1.0:
+            invalid_ids.add(int(region_id))
+    return invalid_ids
+
+
+def _vision_pair_faces_valid(
+    valid_values,
+    confidence_values,
+    expected_count: int,
+    threshold: float = 0.85,
+) -> bool:
+    """Require a high-confidence positive face check for every crop before VLM may merge profiles."""
+    if (
+        not isinstance(valid_values, list)
+        or not isinstance(confidence_values, list)
+        or len(valid_values) < expected_count
+        or len(confidence_values) < expected_count
+    ):
+        return False
+    for valid, raw_confidence in zip(valid_values[:expected_count], confidence_values[:expected_count]):
+        if valid is not True:
+            return False
+        try:
+            confidence = float(raw_confidence)
+        except (TypeError, ValueError):
+            return False
+        if not np.isfinite(confidence) or not threshold <= confidence <= 1.0:
+            return False
+    return True
+
+
+def _profile_soft_singleton_probes(db) -> dict[int, np.ndarray]:
+    """Build temporary probe vectors for usable soft-only profiles lacking a core centroid.
+
+    These vectors are only used to shortlist possible VLM comparisons. They are
+    never persisted as profile centroids and can never trigger an automatic merge.
+    A VLM-confirmed profile may contain several soft observations and still have
+    no core centroid, so probe eligibility must not depend on passerby status.
+    """
+    verified_profile_ids = select(FaceRegion.profile_id).where(
+        FaceRegion.profile_id.is_not(None),
+        FaceRegion.is_verified.is_(True),
+    ).distinct()
+    rows = db.scalars(
+        select(FaceRegion)
+        .join(FaceProfile, FaceProfile.id == FaceRegion.profile_id)
+        .where(
+            FaceProfile.manual_name.is_(False),
+            FaceProfile.id.not_in(verified_profile_ids),
+            FaceProfile.centroid.is_(None),
+            FaceRegion.status == "clustered",
+            FaceRegion.feature.is_not(None),
+            FaceRegion.is_verified.is_(False),
+        )
+        .order_by(FaceRegion.id)
+    ).all()
+    best_by_profile: dict[int, tuple[tuple[float, int, float], np.ndarray]] = {}
+    for region in rows:
+        if not _is_soft_singleton_probe(region):
+            continue
+        vector = feature_from_blob(region.feature)
+        if vector is None:
+            continue
+        profile_id = int(region.profile_id or 0)
+        quality = (
+            float(region.score or 0.0),
+            min(int(region.width or 0), int(region.height or 0)),
+            float(region.sharpness or 0.0),
+        )
+        previous = best_by_profile.get(profile_id)
+        if previous is None or quality > previous[0]:
+            best_by_profile[profile_id] = (quality, vector)
+    return {profile_id: item[1] for profile_id, item in best_by_profile.items()}
+
+
 def _profile_core_vectors(db, profiles_by_id: dict[int, FaceProfile]):
     """Return only high-utility face embeddings; never use dates or weak crops as identity evidence."""
     if not profiles_by_id:
@@ -2305,16 +2425,23 @@ class FaceWorker:
                     ).distinct()
                 ).all()
             }
-            if not changed_profile_ids:
-                return
-
-            verified_profile_ids = select(FaceRegion.profile_id).where(
-                FaceRegion.profile_id.is_not(None),
-                FaceRegion.is_verified.is_(True),
-            ).distinct()
-            # A profile with any user-confirmed region is a hard anchor and is
-            # never sent to the automatic VLM merge path.
-            unlocked_profiles = FaceProfile.id.not_in(verified_profile_ids)
+            verified_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceRegion.profile_id).where(
+                        FaceRegion.profile_id.is_not(None),
+                        FaceRegion.is_verified.is_(True),
+                    ).distinct()
+                ).all()
+            }
+            manual_profile_ids = {
+                int(value) for value in db.scalars(
+                    select(FaceProfile.id).where(FaceProfile.manual_name.is_(True))
+                ).all()
+            }
+            # A profile with any user-confirmed region or a manual name is a
+            # hard anchor and is never even considered by automatic VLM merging.
+            locked_profile_ids = verified_profile_ids | manual_profile_ids
+            unlocked_profiles = FaceProfile.id.not_in(locked_profile_ids)
             changed_profiles = db.scalars(
                 select(FaceProfile).where(
                     FaceProfile.id.in_(changed_profile_ids),
@@ -2366,11 +2493,31 @@ class FaceWorker:
                     "thumbnail": str(region.thumbnail_path or ""),
                 })
 
+            # Quality review is intentionally independent from profile centroids.
+            # Soft-only/singleton profiles have no core centroid but still need
+            # to be checked for false detections.
+            quality_rows = db.scalars(
+                select(FaceRegion).where(
+                    FaceRegion.id.in_(ids),
+                    FaceRegion.status == "clustered",
+                    FaceRegion.is_verified.is_(False),
+                    or_(
+                        and_(FaceRegion.aligned_path.is_not(None), FaceRegion.aligned_path != ""),
+                        and_(FaceRegion.thumbnail_path.is_not(None), FaceRegion.thumbnail_path != ""),
+                    ),
+                ).order_by(FaceRegion.sharpness.desc(), FaceRegion.score.desc(), FaceRegion.id)
+            ).all()
+
 
         data_root = resolve_data_path(settings.data_dir)
 
-        def encode_sample(sample):
-            for value in (sample.get("path"), sample.get("thumbnail")):
+        def encode_sample(sample, *, context_first=False):
+            # For face-validity checks, use the unwarped context crop first.
+            # A 112x112 aligned crop can make a body fragment look face-like
+            # after a landmark transform; the context crop preserves the evidence.
+            keys = ("thumbnail", "path") if context_first else ("path", "thumbnail")
+            for key in keys:
+                value = sample.get(key)
                 if not value:
                     continue
                 try:
@@ -2381,68 +2528,94 @@ class FaceWorker:
                     continue
             return ""
 
-        # First reject obvious non-human detections (statues, posters, drawings,
-        # and crops without a usable face). Four provisional people fit one prompt.
+        # Validate every new unverified detection in bounded batches, including
+        # weak/singleton profiles that have no identity-core centroid.
         quality_candidates = []
-        for profile in changed_profiles:
-            profile_id = int(profile.id)
-            for sample in samples_by_profile.get(profile_id, [])[:2]:
-                if sample["id"] in self._vision_reviewed_regions:
-                    continue
-                encoded = encode_sample(sample)
-                if encoded:
-                    quality_candidates.append((profile_id, sample, encoded))
-        quality_candidates = quality_candidates[:8]
+        for region in quality_rows:
+            if not _is_face_quality_review_candidate(region, self._vision_reviewed_regions):
+                continue
+            sample = {
+                "id": int(region.id),
+                "file_id": int(region.file_id),
+                "path": str(region.aligned_path or ""),
+                "thumbnail": str(region.thumbnail_path or ""),
+            }
+            encoded = encode_sample(sample, context_first=True)
+            if encoded:
+                quality_candidates.append((sample, encoded))
 
         invalid_region_ids: set[int] = set()
-        if quality_candidates:
-            quality_images = [item[2] for item in quality_candidates]
-            quality_prompt = (
-                "Проверь отдельные кропы автоматического детектора лиц. Каждый кадр может "
-                "быть настоящим человеческим лицом, статуей, портретом на плакате/экране, "
-                "рисунком, частью предмета или размытым пятном. Не устанавливай личность и "
-                "не делай выводов о чувствительных признаках. Для каждого индекса верни, "
-                "видно ли на изображении настоящее лицо живого человека и достаточно ли "
-                "чётко оно различимо. Верни только JSON вида "
-                '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}. '
-                "Используй confidence от 0 до 1. Не исключай реального человека только "
-                "из-за очков, поворота головы, освещения или необычного ракурса."
-            )
-            quality_raw = await self.ai.generate(
-                quality_prompt,
-                settings.vision_model,
-                images=quality_images,
-                thinking_role="vision",
-                thinking_override=False,
-                options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 180},
-                response_format="json",
-                stream_context={
-                    "media_id": "faces:quality-review",
-                    "file_name": "Проверка качества обнаруженных лиц",
-                    "is_final": True,
-                },
-            )
+        quality_prompt = (
+            "Проверь каждый отдельный исходный контекстный кроп вокруг предполагаемого лица. "
+            "Определи, есть ли в нём реальное человеческое лицо, а не тело, плечо, часть предмета, "
+            "животное, рисунок, статуя, случайная текстура или размытое пятно. "
+            "Не устанавливай личность и не делай выводов о чувствительных признаках. "
+            "Не отвергай реальное лицо только из-за очков, поворота головы, профиля, освещения "
+            "или частичного перекрытия. Если кроп показывает только часть настоящего лица, "
+            "считай его допустимым, когда видимые признаки действительно принадлежат лицу. "
+            "Для каждого индекса верни boolean valid_human_face и confidence от 0 до 1. "
+            "Верни только JSON вида "
+            '{"items":[{"index":0,"valid_human_face":true,"confidence":0.95}]}.'
+        )
+        quality_reviewed = 0
+        for offset in range(0, len(quality_candidates), 8):
+            batch = quality_candidates[offset:offset + 8]
             try:
+                quality_raw = await self.ai.generate(
+                    quality_prompt,
+                    settings.vision_model,
+                    images=[item[1] for item in batch],
+                    thinking_role="vision",
+                    thinking_override=False,
+                    options={"temperature": 0.1, "num_ctx": 4096, "num_predict": 360},
+                    response_format="json",
+                    stream_context={
+                        "media_id": "faces:quality-review",
+                        "file_name": f"Проверка качества обнаруженных лиц · {offset + 1}-{offset + len(batch)}",
+                        "is_final": True,
+                    },
+                )
                 quality_result = self.ai.parse_json(quality_raw, strict=True)
             except Exception:
-                quality_result = None
-                logger.warning("Vision quality response is not valid JSON", exc_info=True)
-            if isinstance(quality_result, dict) and isinstance(quality_result.get("items"), list):
-                for item in quality_result["items"]:
-                    if not isinstance(item, dict):
-                        continue
-                    try:
-                        index = int(item.get("index"))
-                        confidence = float(item.get("confidence") or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if 0 <= index < len(quality_candidates):
-                        sample_id = int(quality_candidates[index][1]["id"])
-                        self._vision_reviewed_regions.add(sample_id)
-                        if item.get("valid_human_face") is False and confidence >= 0.85:
-                            invalid_region_ids.add(sample_id)
-            else:
-                logger.warning("Vision quality response did not contain an items array")
+                logger.warning(
+                    "Vision face-quality batch failed (offset=%s, size=%s); detections remain unmodified.",
+                    offset, len(batch), exc_info=True,
+                )
+                continue
+
+            items = quality_result.get("items") if isinstance(quality_result, dict) else None
+            if not isinstance(items, list):
+                logger.warning("Vision quality response did not contain an items array (offset=%s)", offset)
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    index = int(item.get("index"))
+                    confidence = float(item.get("confidence") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not np.isfinite(confidence)
+                    or not 0.0 <= confidence <= 1.0
+                    or not 0 <= index < len(batch)
+                    or not isinstance(item.get("valid_human_face"), bool)
+                ):
+                    continue
+                sample_id = int(batch[index][0]["id"])
+                self._vision_reviewed_regions.add(sample_id)
+                quality_reviewed += 1
+                if item["valid_human_face"] is False and confidence >= 0.85:
+                    invalid_region_ids.add(sample_id)
+
+        if quality_reviewed or quality_candidates:
+            logger.info(
+                "Stage 8 VLM face-quality review: candidates=%s reviewed=%s rejected=%s batches=%s",
+                len(quality_candidates),
+                quality_reviewed,
+                len(invalid_region_ids),
+                (len(quality_candidates) + 7) // 8,
+            )
 
         if invalid_region_ids:
             with self._mutation_lock, SessionLocal() as db:
@@ -2492,32 +2665,46 @@ class FaceWorker:
         # Compare only the few closest automatic profile centroids near the AdaFace
         # decision boundary. Strong matches were already merged mathematically.
         with SessionLocal() as db:
-            # Soft-assigned samples must never pull automatic profiles together
-            # through a centroid that they themselves have already influenced.
-            current_centroids = _profile_core_centroids(db)
+            # The persisted centroids remain core-only. A temporary soft probe
+            # pool allows small/low-score singletons to be compared, but only
+            # after an explicit VLM pair confirmation can they be merged.
+            current_centroids = {
+                profile_id: vector
+                for profile_id, vector in _profile_core_centroids(db).items()
+                if profile_id not in locked_profile_ids
+            }
+            soft_probe_centroids = {
+                profile_id: vector
+                for profile_id, vector in _profile_soft_singleton_probes(db).items()
+                if profile_id not in current_centroids
+            }
 
+        candidate_centroids = {**current_centroids, **soft_probe_centroids}
+        soft_profile_ids = set(soft_probe_centroids)
         candidate_pairs = []
         lower_bound = max(0.18, AUTOMATIC_PROFILE_THRESHOLD - 0.16)
         for profile_id in changed_profile_ids:
-            left = current_centroids.get(profile_id)
+            left = candidate_centroids.get(profile_id)
             if left is None:
                 continue
-            for other_id, right in current_centroids.items():
+            for other_id, right in candidate_centroids.items():
                 if other_id == profile_id:
                     continue
                 pair = tuple(sorted((profile_id, other_id)))
                 if pair in self._vision_reviewed_pairs:
                     continue
                 score = float(np.dot(left, right))
-                if lower_bound <= score < AUTOMATIC_PROFILE_THRESHOLD + 0.08:
-                    candidate_pairs.append((score, pair))
+                uses_soft_probe = profile_id in soft_profile_ids or other_id in soft_profile_ids
+                upper_bound = 1.01 if uses_soft_probe else AUTOMATIC_PROFILE_THRESHOLD + 0.08
+                if lower_bound <= score < upper_bound:
+                    candidate_pairs.append((score, pair, uses_soft_probe))
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
 
         reviewed_now = 0
         review_total = min(3, len(candidate_pairs))
         if not review_total:
             self._set_stage8_phase("vlm_arbitration", "Пограничных пар для Ollama VLM нет", 100)
-        for score, pair in candidate_pairs:
+        for score, pair, uses_soft_probe in candidate_pairs:
             if pair in self._vision_reviewed_pairs:
                 continue
             if reviewed_now >= 3:
@@ -2560,8 +2747,10 @@ class FaceWorker:
                 "в очках, при другом освещении, повороте головы или с разницей в ракурсе. "
                 "Объединяй только при уверенном визуальном совпадении. Не считай одинаковые "
                 "плакаты, статуи или рисунки одним человеком. Верни только JSON: "
-                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true]}. '
-                "valid_human_face содержит один boolean для каждого переданного изображения."
+                '{"same_person":true,"confidence":0.92,"valid_human_face":[true,true,true,true],'
+                '"valid_human_face_confidence":[0.98,0.97,0.96,0.98]}. '
+                "valid_human_face содержит один boolean для каждого изображения, а "
+                "valid_human_face_confidence — отдельную уверенность 0..1 для каждого boolean."
             )
             pair_raw = await self.ai.generate(
                 pair_prompt,
@@ -2590,12 +2779,19 @@ class FaceWorker:
                 confidence = float(pair_result.get("confidence") or 0.0)
             except (TypeError, ValueError):
                 confidence = 0.0
+            if not np.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                confidence = 0.0
             valid_values = pair_result.get("valid_human_face")
-            pair_invalid_ids = set()
-            if isinstance(valid_values, list):
-                for index, valid in enumerate(valid_values[:len(encoded_pair)]):
-                    if valid is False:
-                        pair_invalid_ids.add(encoded_pair[index][0])
+            pair_invalid_ids = _vision_invalid_region_ids(
+                valid_values,
+                pair_result.get("valid_human_face_confidence"),
+                [int(item[0]) for item in encoded_pair],
+            )
+            pair_valid = _vision_pair_faces_valid(
+                valid_values,
+                pair_result.get("valid_human_face_confidence"),
+                len(encoded_pair),
+            )
 
             self._vision_reviewed_pairs.add(pair)
             self._set_stage8_phase(
@@ -2611,26 +2807,49 @@ class FaceWorker:
                     or left_profile.manual_name or right_profile.manual_name
                 ):
                     continue
+                affected_pair_profiles = set()
                 for region_id in pair_invalid_ids:
                     region = db.get(FaceRegion, region_id)
                     if region and not region.is_verified and region.status == "clustered":
                         if region.profile_id:
-                            affected_id = int(region.profile_id)
-                            affected = db.get(FaceProfile, affected_id)
-                            if affected and not affected.manual_name:
-                                recompute_profile_centroid(db, affected)
-                        db.add(IgnoredFace(
-                            file_id=region.file_id,
-                            frame_time=region.frame_time,
-                            x=region.x,
-                            y=region.y,
-                            width=region.width,
-                            height=region.height,
-                        ))
+                            affected_pair_profiles.add(int(region.profile_id))
+                        duplicate = db.scalar(select(IgnoredFace.id).where(
+                            IgnoredFace.file_id == region.file_id,
+                            IgnoredFace.frame_time == region.frame_time,
+                            IgnoredFace.x == region.x,
+                            IgnoredFace.y == region.y,
+                            IgnoredFace.width == region.width,
+                            IgnoredFace.height == region.height,
+                        ).limit(1))
+                        if duplicate is None:
+                            db.add(IgnoredFace(
+                                file_id=region.file_id,
+                                frame_time=region.frame_time,
+                                x=region.x,
+                                y=region.y,
+                                width=region.width,
+                                height=region.height,
+                            ))
                         region.profile_id = None
                         region.status = "ignored"
                         region.error = "Vision: исключено как ложное обнаружение."
-                if pair_result.get("same_person") is True and confidence >= 0.78:
+                for affected_id in affected_pair_profiles:
+                    affected = db.get(FaceProfile, affected_id)
+                    if affected and not affected.manual_name:
+                        recompute_profile_centroid(db, affected)
+                        remaining = db.scalar(select(FaceRegion.id).where(
+                            FaceRegion.profile_id == affected_id,
+                            FaceRegion.status == "clustered",
+                        ).limit(1))
+                        if remaining is None:
+                            db.delete(affected)
+                pair_confidence_threshold = 0.88 if uses_soft_probe else 0.78
+                if (
+                    pair_result.get("same_person") is True
+                    and confidence >= pair_confidence_threshold
+                    and pair_valid
+                    and not pair_invalid_ids
+                ):
                     # Preserve the larger centroid as the target; both profiles must
                     # be automatic so a user's manually named identity is immutable.
                     left_count = db.scalar(select(func.count(FaceRegion.id)).where(

@@ -243,6 +243,30 @@ def normalize_llm_payload(payload, *, file_name="", folder_name="", date_text=""
         "_parse_level": ensure_str(source.get("_parse_level", "normalized"), "normalized", 32),
         "_raw_response": ensure_str(source.get("_raw_response"), max_length=24000),
     })
+    audit_keys = ("vision_face_present", "vision_face_count", "vision_face_confidence")
+    if any(key in source for key in audit_keys):
+        raw_count = ensure_float(
+            source.get("vision_face_count"),
+            0.0,
+            minimum=0.0,
+            maximum=50.0,
+        )
+        result["vision_face_audit"] = {
+            "available": True,
+            "face_present": ensure_bool(source.get("vision_face_present"), raw_count > 0),
+            "face_count": int(round(raw_count)),
+            "confidence": min(
+                1.0,
+                ensure_float(
+                    source.get("vision_face_confidence"),
+                    0.0,
+                    minimum=0.0,
+                ),
+            ),
+        }
+    else:
+        # Missing fields are not equivalent to a verified zero-face result.
+        result["vision_face_audit"] = None
     return result
 
 
@@ -1266,6 +1290,12 @@ class OllamaService:
                 "visible_text (только уверенно читаемый текст в оригинальной письменности, без перевода), adult_content (true только при явной наготе/сексуальном "
                 "контенте для взрослых; купальники, обычная одежда, медицинские/художественные изображения сами по себе "
                 "не считаются 18+), adult_confidence (число 0..1), adult_reason (коротко по-русски). "
+                "vision_face_present (true, если на исходном изображении отчётливо видно хотя бы одно человеческое лицо, иначе false), "
+                "vision_face_count (целое число от 0 до 50 — оценка количества отдельных видимых человеческих лиц; считай только "
+                "лица с различимыми чертами, не угадывай невидимые/находящиеся за кадром лица), "
+                "vision_face_confidence (число 0..1 — уверенность именно в оценке количества). "
+                "Не определяй личность людей и не пытайся назвать их. Это независимая приблизительная проверка, "
+                "она не заменяет локальный детектор и не должна подгоняться под его результат. "
                 "Не начинай описание с канцелярских фраз «На изображении представлено/видно». Не повторяй один объект "
                 "несколько раз и не описывай его расположение координатами. Не возвращай пустой объект и не используй Markdown. "
                 "Учитывай имя файла и папку как подсказку, но не как доказательство. Не называй людей по имени, не угадывай "
@@ -1277,7 +1307,8 @@ class OllamaService:
                 "ровно 2 коротких предложения в description, не более 4 объектов (только русские названия, никаких координат "
                 "или position/bbox), 3–5 русских тегов, короткие mood и semantic_note. description оставь плоской строкой, "
                 "objects/tags — плоскими массивами русских строк. Видимый текст оставь только если он "
-                "действительно читается. Не дублируй объекты. Верни только полный валидный JSON с закрывающей скобкой.\\n\\n"
+                "действительно читается. Сохрани поля vision_face_present, vision_face_count и vision_face_confidence. "
+                "Не дублируй объекты. Верни только полный валидный JSON с закрывающей скобкой.\\n\\n"
             )
 
             for attempt in range(2):

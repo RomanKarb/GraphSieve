@@ -1765,6 +1765,46 @@ class ProcessingPipelineMixin:
                     media.audio_genre=ensure_str(result.get("genre") or media.audio_genre or "", max_length=255)
                     media.audio_mood=ensure_str(result.get("mood") or media.audio_mood or "", max_length=255)
                 media.thumbnail=thumbnail
+                vision_face_audit = result.get("vision_face_audit")
+                if isinstance(vision_face_audit, dict) and vision_face_audit.get("available"):
+                    try:
+                        stored_source_metadata = json.loads(media.source_metadata or "{}")
+                    except (TypeError, ValueError):
+                        stored_source_metadata = {}
+                    if not isinstance(stored_source_metadata, dict):
+                        stored_source_metadata = {}
+                    audit = {
+                        **vision_face_audit,
+                        "model": ensure_str(settings.vision_model, max_length=120),
+                        "stage": 4,
+                        "updated_at": datetime.utcnow().isoformat(),
+                    }
+                    # For still images, compare Ollama's independent estimate with
+                    # the persisted YuNet count. Keep both values; never overwrite
+                    # MediaFile.face_count with a language-model guess.
+                    if ext in IMAGE:
+                        detector_count = max(0, int(media.face_count or 0))
+                        audit["yunet_face_count"] = detector_count
+                        audit["count_delta"] = int(audit["face_count"]) - detector_count
+                        audit["review_recommended"] = bool(
+                            float(audit["confidence"] or 0.0) >= 0.65
+                            and int(audit["count_delta"]) != 0
+                        )
+                    # Keep the compact audit at the front so oversized EXIF
+                    # metadata cannot evict it from _metadata_json's bounded form.
+                    stored_source_metadata = {
+                        "vision_face_audit": audit,
+                        **stored_source_metadata,
+                    }
+                    media.source_metadata = _metadata_json(stored_source_metadata)
+                    logger.info(
+                        "Vision face audit media_id=%s: ollama=%s (confidence=%.2f), yunet=%s, review=%s",
+                        file_id,
+                        audit["face_count"],
+                        float(audit["confidence"] or 0.0),
+                        audit.get("yunet_face_count", "not-compared"),
+                        audit.get("review_recommended", False),
+                    )
                 adult_confidence = ensure_float(result.get("adult_confidence"), 0.0, minimum=0.0, maximum=1.0)
                 protected_source = media.adult_source in {"reviewed", "folder", "group"}
                 threshold = ensure_float(settings.adult_classification_threshold, 0.86, minimum=0.0, maximum=1.0)
