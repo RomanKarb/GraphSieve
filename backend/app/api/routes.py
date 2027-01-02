@@ -4385,6 +4385,16 @@ _STAGE_INDEX_BY_KEY = {
     "graph": 7, "completed": 7, "face_detection": 8, "face_ai": 8,
     "archive_grouping_batch": 9, "stage_9_failed": 9, "catalog_completed": 9,
 }
+_STAGE_LABEL_BY_INDEX = {
+    1: "Метаданные",
+    2: "Подготовка",
+    3: "OCR и локальное обнаружение лиц",
+    4: "Vision и сводка",
+    5: "События и связи",
+    6: "Семантический индекс",
+    7: "Граф связей",
+    8: "Кластеризация лиц",
+}
 
 
 def _archive_album_stage_projection(
@@ -4905,6 +4915,7 @@ def _processing_stage_summary_impl(
         stage_eta_measured_files = 0
         stage_eta_missing = 0
         stage_eta_overrun = False
+        stage_eta_uncertain = False
         stage_blocked_files = counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
@@ -4941,10 +4952,18 @@ def _processing_stage_summary_impl(
                 # never invent a growing 15% tail.
                 # A fallback/model estimate is not a historical average.
                 # Only claim an overrun when at least one real timing sample exists.
-                if prediction_samples := int(prediction.get("sample_count") or 0):
-                    if elapsed >= seconds:
+                prediction_samples = int(prediction.get("sample_count") or 0)
+                if elapsed >= seconds:
+                    # An exceeded estimate cannot be presented as zero remaining.
+                    # Without observed samples, even the "overrun" is only a
+                    # model warning, not a measured timing conclusion.
+                    if prediction_samples > 0:
                         stage_eta_overrun = True
-                seconds = max(0.0, seconds - elapsed)
+                    else:
+                        stage_eta_uncertain = True
+                    seconds = 0.0
+                else:
+                    seconds = max(0.0, seconds - elapsed)
             stage_eta_seconds += max(0.0, seconds)
             prediction_samples = int(prediction.get("sample_count") or 0)
             stage_eta_samples += prediction_samples
@@ -4966,7 +4985,12 @@ def _processing_stage_summary_impl(
             round(stage_eta_measured_files * 100 / coverage_denominator)
             if coverage_denominator else 100
         )
-        stage_eta_complete = stage_eta_missing == 0 and stage_blocked_files == 0
+        stage_eta_complete = (
+            stage_eta_missing == 0
+            and stage_blocked_files == 0
+            and not stage_eta_overrun
+            and not stage_eta_uncertain
+        )
         eta_stage_values[index] = {
             "seconds": round(stage_eta_seconds, 1),
             "sample_count": stage_eta_samples,
@@ -4977,6 +5001,7 @@ def _processing_stage_summary_impl(
             "blocked_files": stage_blocked_files,
             "coverage_percent": stage_eta_coverage,
             "overrun": stage_eta_overrun,
+            "uncertain": stage_eta_uncertain,
             "complete": stage_eta_complete,
         }
         stage_output.append({
@@ -5001,6 +5026,7 @@ def _processing_stage_summary_impl(
             "eta_missing_files": stage_eta_missing,
             "eta_blocked_files": stage_blocked_files,
             "eta_overrun": stage_eta_overrun,
+            "eta_uncertain": stage_eta_uncertain,
             "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
             "eta_complete": stage_eta_complete,
         })
@@ -5573,21 +5599,27 @@ def _processing_stage_summary_impl(
     current_file_precision_samples = 0
     current_file_fallback_stages = 0
     current_file_overrun = False
+    current_file_eta_uncertain = False
+    current_file_stage_breakdown = []
     current_pipeline_job_id = int(pipeline_current.get("job_id") or 0)
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
     current_file_elapsed_seconds = None
     current_stage_elapsed_seconds = None
-    # file_started_at is a Unix epoch captured exactly when the worker dequeues
-    # this file. It measures the real file wall-clock duration, including all of
-    # its stages; summing DB stage durations can under-report gaps between stages.
-    try:
-        file_started_epoch = float(pipeline_current.get("file_started_at") or 0)
-        file_age = time.time() - file_started_epoch
-        if file_started_epoch > 0 and math.isfinite(file_age) and 0.0 <= file_age <= 7 * 24 * 60 * 60:
-            current_file_elapsed_seconds = round(file_age, 1)
-    except (TypeError, ValueError, OverflowError):
-        pass
+    current_file_eta_uncertain = False
+    current_file_stage_breakdown = []
+    # The worker dequeues the same file again at every catalog-wide stage
+    # barrier, so its live file_started_at is reset on every stage. The first
+    # durable stage record is the stable start of this file's current run.
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
+        first_stage_record = record_map.get((current_pipeline_job_id, 1))
+        first_file_started_at = first_stage_record.started_at if first_stage_record else None
+        if first_file_started_at is not None:
+            try:
+                file_age = (eta_now - first_file_started_at).total_seconds()
+                if math.isfinite(file_age) and 0.0 <= file_age <= 7 * 24 * 60 * 60:
+                    current_file_elapsed_seconds = round(file_age, 1)
+            except (TypeError, ValueError, OverflowError):
+                pass
         active_stage_record = record_map.get((current_pipeline_job_id, current_pipeline_stage))
         if active_stage_record and active_stage_record.status == "processing" and active_stage_record.started_at:
             try:
@@ -5604,46 +5636,8 @@ def _processing_stage_summary_impl(
                     current_stage_elapsed_seconds = round(age, 1)
             except (TypeError, ValueError, OverflowError):
                 pass
-        # Keep the stage-journal reconstruction as a compatibility fallback
-        # for old workers that did not publish file_started_at.
-        prior_stage_seconds = 0.0
-        prior_stages_complete = True
-        for prior_index in range(1, current_pipeline_stage):
-            prior_record = record_map.get((current_pipeline_job_id, prior_index))
-            if not prior_record or prior_record.status not in {"completed", "skipped"}:
-                prior_stages_complete = False
-                break
-            prior_started = prior_record.started_at
-            prior_finished = prior_record.completed_at or prior_record.updated_at
-            if prior_started is None or prior_finished is None:
-                prior_stages_complete = False
-                break
-            try:
-                prior_duration = (prior_finished - prior_started).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                prior_stages_complete = False
-                break
-            if not math.isfinite(prior_duration) or not 0.0 <= prior_duration <= 24 * 60 * 60:
-                prior_stages_complete = False
-                break
-            prior_stage_seconds += prior_duration
-        active_started_timestamp = pipeline_current.get("stage_started_at")
-        try:
-            active_stage_seconds = time.time() - float(active_started_timestamp)
-            if not math.isfinite(active_stage_seconds) or not 0.0 <= active_stage_seconds <= 24 * 60 * 60:
-                active_stage_seconds = None
-        except (TypeError, ValueError, OverflowError):
-            active_stage_seconds = None
-        if current_file_elapsed_seconds is None:
-            if prior_stages_complete and active_stage_seconds is not None:
-                current_file_elapsed_seconds = round(prior_stage_seconds + active_stage_seconds, 1)
-            elif pipeline_current.get("file_started_at"):
-                try:
-                    fallback_file_elapsed = time.time() - float(pipeline_current["file_started_at"])
-                    if math.isfinite(fallback_file_elapsed) and 0.0 <= fallback_file_elapsed <= 24 * 60 * 60:
-                        current_file_elapsed_seconds = round(fallback_file_elapsed, 1)
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        # The file clock above is anchored to stage 1 and includes time spent
+        # waiting at catalog barriers between the file's individual stages.
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
         current_pair = next(
             ((media, job) for media, job in rows if job is not None and int(job.id) == current_pipeline_job_id),
@@ -5664,35 +5658,44 @@ def _processing_stage_summary_impl(
                     estimate_complete = False
                     break
                 prediction = predict_stage_seconds(current_media, estimate_stage)
-                seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
-                if int(prediction.get("sample_count") or 0) > 0:
+                predicted_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+                seconds = predicted_seconds
+                prediction_samples = int(prediction.get("sample_count") or 0)
+                component_samples = int(prediction.get("component_sample_count") or 0)
+                if prediction_samples > 0:
                     current_file_precision_samples += 1
                 else:
                     current_file_fallback_stages += 1
+                elapsed = 0.0
                 if estimate_stage == current_pipeline_stage:
-                    elapsed = 0.0
-                    # Use the durable timestamp of this exact active attempt,
-                    # not a transient UI clock that may have been reset on a label update.
-                    if stage_record and stage_record.status == "processing" and stage_record.started_at:
-                        try:
-                            age = (eta_now - stage_record.started_at).total_seconds()
-                            if math.isfinite(age) and 0.0 <= age <= 24 * 60 * 60:
-                                elapsed = age
-                        except (TypeError, ValueError, OverflowError):
-                            elapsed = 0.0
-                    if elapsed <= 0.0:
-                        started_timestamp = pipeline_current.get("stage_started_at")
-                        if started_timestamp:
-                            try:
-                                age = time.time() - float(started_timestamp)
-                                if math.isfinite(age) and 0.0 <= age <= 24 * 60 * 60:
-                                    elapsed = age
-                            except (TypeError, ValueError, OverflowError):
-                                elapsed = 0.0
+                    elapsed = max(0.0, float(current_stage_elapsed_seconds or 0.0))
                     if elapsed >= seconds:
-                        current_file_overrun = True
-                    seconds = max(0.0, seconds - elapsed)
+                        # The active step is still running beyond its prediction.
+                        # The remaining time is unknown; never return a false 0s.
+                        current_file_eta_uncertain = True
+                        if prediction_samples > 0:
+                            current_file_overrun = True
+                        seconds = 0.0
+                    else:
+                        seconds = max(0.0, seconds - elapsed)
                 estimate_total += max(0.0, seconds)
+                current_file_stage_breakdown.append({
+                    "stage_index": estimate_stage,
+                    "label": _STAGE_LABEL_BY_INDEX.get(estimate_stage, f"Этап {estimate_stage}"),
+                    "estimated_seconds": round(predicted_seconds, 1),
+                    "elapsed_seconds": round(elapsed, 1),
+                    "remaining_seconds": (
+                        None if estimate_stage == current_pipeline_stage and current_file_eta_uncertain
+                        else round(max(0.0, seconds), 1)
+                    ),
+                    "sample_count": prediction_samples,
+                    "component_sample_count": component_samples,
+                    "source": (
+                        "measured" if prediction_samples > 0
+                        else "mixed" if component_samples > 0
+                        else "model"
+                    ),
+                })
 
             if (
                 estimate_complete
@@ -5702,14 +5705,30 @@ def _processing_stage_summary_impl(
                 and int(current_media.id) not in face_error_file_ids
             ):
                 face_prediction = predict_stage_seconds(current_media, 8)
-                if int(face_prediction.get("sample_count") or 0) > 0:
+                face_seconds = max(0.1, float(face_prediction.get("average_seconds") or 0.1))
+                face_samples = int(face_prediction.get("sample_count") or 0)
+                face_components = int(face_prediction.get("component_sample_count") or 0)
+                if face_samples > 0:
                     current_file_precision_samples += 1
                 else:
                     current_file_fallback_stages += 1
-                estimate_total += max(0.1, float(face_prediction.get("average_seconds") or 0.1))
-            if estimate_complete:
+                estimate_total += face_seconds
+                current_file_stage_breakdown.append({
+                    "stage_index": 8,
+                    "label": _STAGE_LABEL_BY_INDEX[8],
+                    "estimated_seconds": round(face_seconds, 1),
+                    "elapsed_seconds": 0.0,
+                    "remaining_seconds": round(face_seconds, 1),
+                    "sample_count": face_samples,
+                    "component_sample_count": face_components,
+                    "source": "measured" if face_samples > 0 else "mixed" if face_components > 0 else "model",
+                })
+            if estimate_complete and not current_file_eta_uncertain:
                 current_file_eta_seconds = round(estimate_total, 1)
                 current_file_eta_complete = True
+            else:
+                current_file_eta_seconds = None
+                current_file_eta_complete = False
 
     if not current_pipeline_job_id and active_face_file_id is not None and str(active_face_file_id).isdigit():
         active_media = next(
@@ -5725,14 +5744,31 @@ def _processing_stage_summary_impl(
             else:
                 current_file_fallback_stages += 1
             if active_face_stage_elapsed >= estimated_face_seconds:
-                current_file_overrun = True
-                # The historical mean has been exceeded; zero is not a valid
-                # completion estimate while the face worker is still running.
+                if int(prediction.get("sample_count") or 0) > 0:
+                    current_file_overrun = True
+                else:
+                    current_file_eta_uncertain = True
                 current_file_eta_seconds = None
                 current_file_eta_complete = False
+                face_remaining = None
             else:
-                current_file_eta_seconds = round(estimated_face_seconds - active_face_stage_elapsed, 1)
+                face_remaining = round(estimated_face_seconds - active_face_stage_elapsed, 1)
+                current_file_eta_seconds = face_remaining
                 current_file_eta_complete = True
+            current_file_stage_breakdown.append({
+                "stage_index": 8,
+                "label": _STAGE_LABEL_BY_INDEX[8],
+                "estimated_seconds": round(estimated_face_seconds, 1),
+                "elapsed_seconds": round(active_face_stage_elapsed, 1),
+                "remaining_seconds": face_remaining,
+                "sample_count": int(prediction.get("sample_count") or 0),
+                "component_sample_count": int(prediction.get("component_sample_count") or 0),
+                "source": (
+                    "measured" if int(prediction.get("sample_count") or 0) > 0
+                    else "mixed" if int(prediction.get("component_sample_count") or 0) > 0
+                    else "model"
+                ),
+            })
 
     if fallback_eta_count:
         if saved_sample_count and journal_sample_count:
@@ -5900,6 +5936,8 @@ def _processing_stage_summary_impl(
             "current_stage_elapsed_seconds": current_stage_elapsed_seconds,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
+            "current_file_eta_uncertain": bool(current_file_eta_uncertain),
+            "current_file_stage_breakdown": current_file_stage_breakdown,
             "current_file_precision_samples": current_file_precision_samples if eta_enabled else 0,
             "current_file_mathematical_fallback_stages": current_file_fallback_stages if eta_enabled else 0,
             "current_file_overrun": current_file_overrun,
@@ -12950,6 +12988,16 @@ _STAGE_INDEX_BY_KEY = {
     "graph": 7, "completed": 7, "face_detection": 8, "face_ai": 8,
     "archive_grouping_batch": 9, "stage_9_failed": 9, "catalog_completed": 9,
 }
+_STAGE_LABEL_BY_INDEX = {
+    1: "Метаданные",
+    2: "Подготовка",
+    3: "OCR и локальное обнаружение лиц",
+    4: "Vision и сводка",
+    5: "События и связи",
+    6: "Семантический индекс",
+    7: "Граф связей",
+    8: "Кластеризация лиц",
+}
 
 
 def _archive_album_stage_projection(
@@ -13470,6 +13518,7 @@ def _processing_stage_summary_impl(
         stage_eta_measured_files = 0
         stage_eta_missing = 0
         stage_eta_overrun = False
+        stage_eta_uncertain = False
         stage_blocked_files = counts["failed"] + max(0, counts["unverified"] - inferred_completed)
         active_job_id = int(pipeline_current.get("job_id") or 0)
         active_stage_index = int(pipeline_current.get("stage_index") or 0)
@@ -13506,10 +13555,18 @@ def _processing_stage_summary_impl(
                 # never invent a growing 15% tail.
                 # A fallback/model estimate is not a historical average.
                 # Only claim an overrun when at least one real timing sample exists.
-                if prediction_samples := int(prediction.get("sample_count") or 0):
-                    if elapsed >= seconds:
+                prediction_samples = int(prediction.get("sample_count") or 0)
+                if elapsed >= seconds:
+                    # An exceeded estimate cannot be presented as zero remaining.
+                    # Without observed samples, even the "overrun" is only a
+                    # model warning, not a measured timing conclusion.
+                    if prediction_samples > 0:
                         stage_eta_overrun = True
-                seconds = max(0.0, seconds - elapsed)
+                    else:
+                        stage_eta_uncertain = True
+                    seconds = 0.0
+                else:
+                    seconds = max(0.0, seconds - elapsed)
             stage_eta_seconds += max(0.0, seconds)
             prediction_samples = int(prediction.get("sample_count") or 0)
             stage_eta_samples += prediction_samples
@@ -13531,7 +13588,12 @@ def _processing_stage_summary_impl(
             round(stage_eta_measured_files * 100 / coverage_denominator)
             if coverage_denominator else 100
         )
-        stage_eta_complete = stage_eta_missing == 0 and stage_blocked_files == 0
+        stage_eta_complete = (
+            stage_eta_missing == 0
+            and stage_blocked_files == 0
+            and not stage_eta_overrun
+            and not stage_eta_uncertain
+        )
         eta_stage_values[index] = {
             "seconds": round(stage_eta_seconds, 1),
             "sample_count": stage_eta_samples,
@@ -13542,6 +13604,7 @@ def _processing_stage_summary_impl(
             "blocked_files": stage_blocked_files,
             "coverage_percent": stage_eta_coverage,
             "overrun": stage_eta_overrun,
+            "uncertain": stage_eta_uncertain,
             "complete": stage_eta_complete,
         }
         stage_output.append({
@@ -13566,6 +13629,7 @@ def _processing_stage_summary_impl(
             "eta_missing_files": stage_eta_missing,
             "eta_blocked_files": stage_blocked_files,
             "eta_overrun": stage_eta_overrun,
+            "eta_uncertain": stage_eta_uncertain,
             "eta_coverage_percent": eta_stage_values[index]["coverage_percent"],
             "eta_complete": stage_eta_complete,
         })
@@ -14138,21 +14202,27 @@ def _processing_stage_summary_impl(
     current_file_precision_samples = 0
     current_file_fallback_stages = 0
     current_file_overrun = False
+    current_file_eta_uncertain = False
+    current_file_stage_breakdown = []
     current_pipeline_job_id = int(pipeline_current.get("job_id") or 0)
     current_pipeline_stage = int(pipeline_current.get("stage_index") or 0)
     current_file_elapsed_seconds = None
     current_stage_elapsed_seconds = None
-    # file_started_at is a Unix epoch captured exactly when the worker dequeues
-    # this file. It measures the real file wall-clock duration, including all of
-    # its stages; summing DB stage durations can under-report gaps between stages.
-    try:
-        file_started_epoch = float(pipeline_current.get("file_started_at") or 0)
-        file_age = time.time() - file_started_epoch
-        if file_started_epoch > 0 and math.isfinite(file_age) and 0.0 <= file_age <= 7 * 24 * 60 * 60:
-            current_file_elapsed_seconds = round(file_age, 1)
-    except (TypeError, ValueError, OverflowError):
-        pass
+    current_file_eta_uncertain = False
+    current_file_stage_breakdown = []
+    # The worker dequeues the same file again at every catalog-wide stage
+    # barrier, so its live file_started_at is reset on every stage. The first
+    # durable stage record is the stable start of this file's current run.
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
+        first_stage_record = record_map.get((current_pipeline_job_id, 1))
+        first_file_started_at = first_stage_record.started_at if first_stage_record else None
+        if first_file_started_at is not None:
+            try:
+                file_age = (eta_now - first_file_started_at).total_seconds()
+                if math.isfinite(file_age) and 0.0 <= file_age <= 7 * 24 * 60 * 60:
+                    current_file_elapsed_seconds = round(file_age, 1)
+            except (TypeError, ValueError, OverflowError):
+                pass
         active_stage_record = record_map.get((current_pipeline_job_id, current_pipeline_stage))
         if active_stage_record and active_stage_record.status == "processing" and active_stage_record.started_at:
             try:
@@ -14169,46 +14239,8 @@ def _processing_stage_summary_impl(
                     current_stage_elapsed_seconds = round(age, 1)
             except (TypeError, ValueError, OverflowError):
                 pass
-        # Keep the stage-journal reconstruction as a compatibility fallback
-        # for old workers that did not publish file_started_at.
-        prior_stage_seconds = 0.0
-        prior_stages_complete = True
-        for prior_index in range(1, current_pipeline_stage):
-            prior_record = record_map.get((current_pipeline_job_id, prior_index))
-            if not prior_record or prior_record.status not in {"completed", "skipped"}:
-                prior_stages_complete = False
-                break
-            prior_started = prior_record.started_at
-            prior_finished = prior_record.completed_at or prior_record.updated_at
-            if prior_started is None or prior_finished is None:
-                prior_stages_complete = False
-                break
-            try:
-                prior_duration = (prior_finished - prior_started).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                prior_stages_complete = False
-                break
-            if not math.isfinite(prior_duration) or not 0.0 <= prior_duration <= 24 * 60 * 60:
-                prior_stages_complete = False
-                break
-            prior_stage_seconds += prior_duration
-        active_started_timestamp = pipeline_current.get("stage_started_at")
-        try:
-            active_stage_seconds = time.time() - float(active_started_timestamp)
-            if not math.isfinite(active_stage_seconds) or not 0.0 <= active_stage_seconds <= 24 * 60 * 60:
-                active_stage_seconds = None
-        except (TypeError, ValueError, OverflowError):
-            active_stage_seconds = None
-        if current_file_elapsed_seconds is None:
-            if prior_stages_complete and active_stage_seconds is not None:
-                current_file_elapsed_seconds = round(prior_stage_seconds + active_stage_seconds, 1)
-            elif pipeline_current.get("file_started_at"):
-                try:
-                    fallback_file_elapsed = time.time() - float(pipeline_current["file_started_at"])
-                    if math.isfinite(fallback_file_elapsed) and 0.0 <= fallback_file_elapsed <= 24 * 60 * 60:
-                        current_file_elapsed_seconds = round(fallback_file_elapsed, 1)
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        # The file clock above is anchored to stage 1 and includes time spent
+        # waiting at catalog barriers between the file's individual stages.
     if current_pipeline_job_id and current_pipeline_stage in range(1, 8):
         current_pair = next(
             ((media, job) for media, job in rows if job is not None and int(job.id) == current_pipeline_job_id),
@@ -14229,35 +14261,44 @@ def _processing_stage_summary_impl(
                     estimate_complete = False
                     break
                 prediction = predict_stage_seconds(current_media, estimate_stage)
-                seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
-                if int(prediction.get("sample_count") or 0) > 0:
+                predicted_seconds = max(0.1, float(prediction.get("average_seconds") or 0.1))
+                seconds = predicted_seconds
+                prediction_samples = int(prediction.get("sample_count") or 0)
+                component_samples = int(prediction.get("component_sample_count") or 0)
+                if prediction_samples > 0:
                     current_file_precision_samples += 1
                 else:
                     current_file_fallback_stages += 1
+                elapsed = 0.0
                 if estimate_stage == current_pipeline_stage:
-                    elapsed = 0.0
-                    # Use the durable timestamp of this exact active attempt,
-                    # not a transient UI clock that may have been reset on a label update.
-                    if stage_record and stage_record.status == "processing" and stage_record.started_at:
-                        try:
-                            age = (eta_now - stage_record.started_at).total_seconds()
-                            if math.isfinite(age) and 0.0 <= age <= 24 * 60 * 60:
-                                elapsed = age
-                        except (TypeError, ValueError, OverflowError):
-                            elapsed = 0.0
-                    if elapsed <= 0.0:
-                        started_timestamp = pipeline_current.get("stage_started_at")
-                        if started_timestamp:
-                            try:
-                                age = time.time() - float(started_timestamp)
-                                if math.isfinite(age) and 0.0 <= age <= 24 * 60 * 60:
-                                    elapsed = age
-                            except (TypeError, ValueError, OverflowError):
-                                elapsed = 0.0
+                    elapsed = max(0.0, float(current_stage_elapsed_seconds or 0.0))
                     if elapsed >= seconds:
-                        current_file_overrun = True
-                    seconds = max(0.0, seconds - elapsed)
+                        # The active step is still running beyond its prediction.
+                        # The remaining time is unknown; never return a false 0s.
+                        current_file_eta_uncertain = True
+                        if prediction_samples > 0:
+                            current_file_overrun = True
+                        seconds = 0.0
+                    else:
+                        seconds = max(0.0, seconds - elapsed)
                 estimate_total += max(0.0, seconds)
+                current_file_stage_breakdown.append({
+                    "stage_index": estimate_stage,
+                    "label": _STAGE_LABEL_BY_INDEX.get(estimate_stage, f"Этап {estimate_stage}"),
+                    "estimated_seconds": round(predicted_seconds, 1),
+                    "elapsed_seconds": round(elapsed, 1),
+                    "remaining_seconds": (
+                        None if estimate_stage == current_pipeline_stage and current_file_eta_uncertain
+                        else round(max(0.0, seconds), 1)
+                    ),
+                    "sample_count": prediction_samples,
+                    "component_sample_count": component_samples,
+                    "source": (
+                        "measured" if prediction_samples > 0
+                        else "mixed" if component_samples > 0
+                        else "model"
+                    ),
+                })
 
             if (
                 estimate_complete
@@ -14267,14 +14308,30 @@ def _processing_stage_summary_impl(
                 and int(current_media.id) not in face_error_file_ids
             ):
                 face_prediction = predict_stage_seconds(current_media, 8)
-                if int(face_prediction.get("sample_count") or 0) > 0:
+                face_seconds = max(0.1, float(face_prediction.get("average_seconds") or 0.1))
+                face_samples = int(face_prediction.get("sample_count") or 0)
+                face_components = int(face_prediction.get("component_sample_count") or 0)
+                if face_samples > 0:
                     current_file_precision_samples += 1
                 else:
                     current_file_fallback_stages += 1
-                estimate_total += max(0.1, float(face_prediction.get("average_seconds") or 0.1))
-            if estimate_complete:
+                estimate_total += face_seconds
+                current_file_stage_breakdown.append({
+                    "stage_index": 8,
+                    "label": _STAGE_LABEL_BY_INDEX[8],
+                    "estimated_seconds": round(face_seconds, 1),
+                    "elapsed_seconds": 0.0,
+                    "remaining_seconds": round(face_seconds, 1),
+                    "sample_count": face_samples,
+                    "component_sample_count": face_components,
+                    "source": "measured" if face_samples > 0 else "mixed" if face_components > 0 else "model",
+                })
+            if estimate_complete and not current_file_eta_uncertain:
                 current_file_eta_seconds = round(estimate_total, 1)
                 current_file_eta_complete = True
+            else:
+                current_file_eta_seconds = None
+                current_file_eta_complete = False
 
     if not current_pipeline_job_id and active_face_file_id is not None and str(active_face_file_id).isdigit():
         active_media = next(
@@ -14290,14 +14347,31 @@ def _processing_stage_summary_impl(
             else:
                 current_file_fallback_stages += 1
             if active_face_stage_elapsed >= estimated_face_seconds:
-                current_file_overrun = True
-                # The historical mean has been exceeded; zero is not a valid
-                # completion estimate while the face worker is still running.
+                if int(prediction.get("sample_count") or 0) > 0:
+                    current_file_overrun = True
+                else:
+                    current_file_eta_uncertain = True
                 current_file_eta_seconds = None
                 current_file_eta_complete = False
+                face_remaining = None
             else:
-                current_file_eta_seconds = round(estimated_face_seconds - active_face_stage_elapsed, 1)
+                face_remaining = round(estimated_face_seconds - active_face_stage_elapsed, 1)
+                current_file_eta_seconds = face_remaining
                 current_file_eta_complete = True
+            current_file_stage_breakdown.append({
+                "stage_index": 8,
+                "label": _STAGE_LABEL_BY_INDEX[8],
+                "estimated_seconds": round(estimated_face_seconds, 1),
+                "elapsed_seconds": round(active_face_stage_elapsed, 1),
+                "remaining_seconds": face_remaining,
+                "sample_count": int(prediction.get("sample_count") or 0),
+                "component_sample_count": int(prediction.get("component_sample_count") or 0),
+                "source": (
+                    "measured" if int(prediction.get("sample_count") or 0) > 0
+                    else "mixed" if int(prediction.get("component_sample_count") or 0) > 0
+                    else "model"
+                ),
+            })
 
     if fallback_eta_count:
         if saved_sample_count and journal_sample_count:
@@ -14465,6 +14539,8 @@ def _processing_stage_summary_impl(
             "current_stage_elapsed_seconds": current_stage_elapsed_seconds,
             "current_file_seconds": current_file_eta_seconds if eta_enabled else None,
             "current_file_complete": bool(eta_enabled and current_file_eta_complete),
+            "current_file_eta_uncertain": bool(current_file_eta_uncertain),
+            "current_file_stage_breakdown": current_file_stage_breakdown,
             "current_file_precision_samples": current_file_precision_samples if eta_enabled else 0,
             "current_file_mathematical_fallback_stages": current_file_fallback_stages if eta_enabled else 0,
             "current_file_overrun": current_file_overrun,

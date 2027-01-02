@@ -449,11 +449,12 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    ?Math.max(0,Number(etaSummary.current_stage_elapsed_seconds))
    :elapsedSince(current.stage_started_at)
  );
+ const isPerFilePipelineStage=!isFaceStage&&Number(current.stage_index||0)>=1&&Number(current.stage_index||0)<=7&&Boolean(current.job_id);
  const fileElapsed=isFaceStage
   ?elapsedSince(faceWorkerCurrent.file_started_at)
   :(etaSummary?.current_file_elapsed_seconds!=null
    ?Math.max(0,Number(etaSummary.current_file_elapsed_seconds))
-   :elapsedSince(current.file_started_at));
+   :isPerFilePipelineStage?null:elapsedSince(current.file_started_at));
  const stageRemainingEstimate=liveStage?.eta_complete&&liveStage.eta_seconds!=null
   ?Number(liveStage.eta_seconds)
   :null;
@@ -483,6 +484,13 @@ export function Processing({status,notify,askConfirm,Empty}:any){
    ?'Это общий этап каталога, а не обработка отдельного файла'
    :'Остаток персональных этапов этого файла';
  const formatDuration=(seconds:number|null)=>seconds===null||!Number.isFinite(seconds)?'—':formatEta(seconds);
+ const currentFileEtaBreakdownText=(Array.isArray(etaSummary?.current_file_stage_breakdown)?etaSummary.current_file_stage_breakdown:[])
+  .map((item:any)=>{
+   const remaining=item.remaining_seconds==null?'остаток неизвестен':formatDuration(Number(item.remaining_seconds));
+   const source=item.source==='measured'?'замер':item.source==='mixed'?'частичные замеры':'модель';
+   return String(item.label||('Этап '+String(item.stage_index||'?')))+': '+remaining+' ('+source+')';
+  }).join(' · ');
+ const currentFileEtaUncertain=Boolean(etaSummary?.current_file_eta_uncertain);
  const currentFileLabel=String(isFaceStage
   ?(faceWorkerCurrent.name||(faceWorkerCurrent.path?String(faceWorkerCurrent.path).split(/[\\/]/).pop():'')||'Ожидание файла')
   :(current.name||(current.path?String(current.path).split(/[\\/]/).pop():'')||activeCatalog?.current_file||(current.stage==='archive_grouping_batch'?'Генерация ИИ-альбомов каталога':''))
@@ -611,13 +619,15 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     <div><small>Текущий файл · прошло</small><b>{fileElapsed===null?'—':formatDuration(fileElapsed)}</b><span>{current.name||current.path||'Ожидание файла'}</span></div>
     <div><small>Текущий этап · прошло</small><b>{stageElapsed===null?'—':formatDuration(stageElapsed)}</b><span>{current.stage_label||statusLabel(current.stage||'')}</span></div>
     <div>
-     <small>До конца файла · ETA</small>
+     <small>До завершения оставшихся этапов файла · ETA</small>
      <b>{formatDuration(currentFileRemainingEstimate!==null&&Number.isFinite(currentFileRemainingEstimate)?currentFileRemainingEstimate:null)}</b>
      <span>
-      {currentFileEtaOverrun?'Текущий этап дольше исторического среднего. ':''}
-      {etaSummary?.current_file_complete
-       ?currentFileEtaDescription+(Number(etaSummary.current_file_precision_samples||0)>0?' · '+Number(etaSummary.current_file_precision_samples)+' этапов по реальным замерам':'')+(Number(etaSummary.current_file_mathematical_fallback_stages||0)>0?' · '+Number(etaSummary.current_file_mathematical_fallback_stages)+' по модели':'')
-       :'Для текущего файла пока недостаточно данных'}
+      {currentFileEtaOverrun?'Текущий этап превысил реальный средний замер; остаток пока неизвестен. ':currentFileEtaUncertain?'Текущий этап вышел за модельную оценку; остаток пока неизвестен. ':''}
+      {currentFileEtaBreakdownText||(
+       etaSummary?.current_file_complete
+        ?currentFileEtaDescription+(Number(etaSummary.current_file_precision_samples||0)>0?' · '+Number(etaSummary.current_file_precision_samples)+' этапов по реальным замерам':'')+(Number(etaSummary.current_file_mathematical_fallback_stages||0)>0?' · '+Number(etaSummary.current_file_mathematical_fallback_stages)+' по модели':'')
+        :'Для текущего файла пока недостаточно данных'
+      )}
      </span>
     </div>
     <div>
@@ -625,7 +635,7 @@ export function Processing({status,notify,askConfirm,Empty}:any){
      <b>{formatDuration(stageRemainingEstimate!==null&&Number.isFinite(stageRemainingEstimate)?stageRemainingEstimate:null)}</b>
      <span>
       {liveStage
-       ?String(liveStage.remaining)+' файлов остаётся · '+String(liveStage.eta_estimated_files||0)+' в оценке · '+String(liveStage.eta_coverage_percent??0)+'% реальных замеров'+(stageEtaOverrun?' · текущий файл дольше среднего':'')+(Number(liveStage.eta_blocked_files||0)>0?' · '+Number(liveStage.eta_blocked_files)+' заблокировано ошибками':'')
+       ?String(liveStage.remaining)+' файлов остаётся · '+String(liveStage.eta_estimated_files||0)+' в оценке · '+String(liveStage.eta_coverage_percent??0)+'% реальных замеров'+(stageEtaOverrun?' · текущая операция дольше среднего':'')+(liveStage.eta_uncertain?' · текущая операция вышла за модельную оценку':'')+(Number(liveStage.eta_blocked_files||0)>0?' · '+Number(liveStage.eta_blocked_files)+' заблокировано ошибками':'')
        :'Нет статистики очереди этапа'}
      </span>
     </div>

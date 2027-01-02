@@ -529,6 +529,18 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                 job = Job(file_id=media.id, status="processing", stage="visual_analysis", error="")
                 db.add(job)
                 db.flush()
+                for stage_index in range(1, 4):
+                    stage_started = now - timedelta(seconds=50 - (stage_index - 1) * 10)
+                    db.add(ProcessingStageRecord(
+                        job_id=job.id,
+                        file_id=media.id,
+                        stage_index=stage_index,
+                        stage_key=f"completed_{stage_index}",
+                        status="completed",
+                        started_at=stage_started,
+                        completed_at=stage_started + timedelta(seconds=10),
+                        updated_at=stage_started + timedelta(seconds=10),
+                    ))
                 db.add(ProcessingStageRecord(
                     job_id=job.id,
                     file_id=media.id,
@@ -553,6 +565,7 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
                     "stage_index": 4,
                     "stage": "visual_analysis",
                     "stage_started_at": (now - timedelta(seconds=20)).timestamp(),
+                    "file_started_at": (now - timedelta(seconds=100)).timestamp(),
                     "catalog_id": catalog.id,
                 }
                 with (
@@ -571,9 +584,18 @@ class ProcessingStageSummaryEndpointTests(unittest.TestCase):
 
             stage4 = next(item for item in result["stages"] if item["index"] == 4)
             self.assertTrue(stage4["eta_overrun"])
-            self.assertEqual(stage4["eta_seconds"], 0.0)
+            self.assertFalse(stage4["eta_complete"])
+            self.assertIsNone(stage4["eta_seconds"])
             self.assertTrue(result["eta"]["current_file_overrun"])
-            self.assertEqual(result["eta"]["current_file_seconds"], 30.0)
+            self.assertFalse(result["eta"]["current_file_complete"])
+            self.assertIsNone(result["eta"]["current_file_seconds"])
+            self.assertEqual(result["eta"]["current_stage_elapsed_seconds"], 20.0)
+            self.assertEqual(result["eta"]["current_file_elapsed_seconds"], 50.0)
+            self.assertEqual(
+                [item["stage_index"] for item in result["eta"]["current_file_stage_breakdown"]],
+                [4, 5, 6, 7],
+            )
+            self.assertIsNone(result["eta"]["current_file_stage_breakdown"][0]["remaining_seconds"])
         finally:
             Base.metadata.drop_all(engine)
             engine.dispose()
