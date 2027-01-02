@@ -11,11 +11,11 @@
 
 [English version](README.en.md) · [Сообщить об ошибке](https://github.com/RomanKarb/GraphSieve/issues) · [Участие в разработке](CONTRIBUTING.md) · [Публикация на GitHub](GITHUB_PUBLISHING.md)
 
-> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.98**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
+> **Статус проекта: предварительный выпуск (<!-- VERSION:START -->**v0.17.99**<!-- VERSION:END -->).** Проект активно развивается. Перед использованием единственной копии важных данных сделайте резервную копию. Реальная производительность и совместимость зависят от оборудования, ОС, моделей и установленных медиакодеков.
 
 ### Что нового в последнем обновлении
 <!-- RELEASE_NOTES:START -->
-Recover legacy Stage-4 adult votes from saved Ollama responses and keep NudeNet queue fingerprints in sync
+Improve face detection quality, validate five-point landmarks, and collapse repeated video detections into linked keyfaces.
 <!-- RELEASE_NOTES:END -->
 
 
