@@ -1,9 +1,9 @@
 {
-  "version": "0.17.100",
+  "version": "0.17.101",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T08:15:00.000Z",
-  "release_notes": "Add dedicated face-recognition settings, configurable video frame/keyface limits, quality and clustering filters, cached-vector reclustering, and advertise the backend MCP endpoint.",
+  "published_at": "2027-01-02T08:28:05.968Z",
+  "release_notes": "Optimize knowledge graph viewport rendering, startup focus, face filtering, and default file limits.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

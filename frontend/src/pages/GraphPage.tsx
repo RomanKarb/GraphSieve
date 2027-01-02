@@ -76,13 +76,16 @@ export function Graph({ askConfirm }: any) {
   const imageCache = useRef<Map<string, HTMLImageElement>>(new Map());
   const savedPositions = useRef<Map<string, { x: number; y: number }>>(new Map());
   const requestSequence = useRef(0);
+  const viewportTransform = useRef<{ k: number; x: number; y: number } | null>(null);
+  const initialCameraApplied = useRef(false);
 
   const [network, setNetwork] = useState<GraphPayload>({ nodes: [], links: [] });
   const [loading, setLoading] = useState(false);
   const [graphError, setGraphError] = useState('');
   const [catalogPath, setCatalogPath] = useState('');
-  const [limit, setLimit] = useState(600);
+  const [limit, setLimit] = useState(120);
   const [depth, setDepth] = useState(3);
+  const [includeSingleFaces, setIncludeSingleFaces] = useState(false);
   const [layers, setLayers] = useState<Record<string, boolean>>({
     tags: true, groups: true, events: true, faces: true,
     locations: true, entities: true, similar: true,
@@ -103,6 +106,10 @@ export function Graph({ askConfirm }: any) {
     })),
     links: (network.links || []).map((link) => ({ ...link })),
   }), [network]);
+  const graphNodeLookup = useMemo(
+    () => new Map(graphData.nodes.map((node) => [node.id, node])),
+    [graphData.nodes],
+  );
 
   const neighbors = useMemo(() => {
     const ids = new Set<string>();
@@ -160,11 +167,14 @@ export function Graph({ askConfirm }: any) {
         include_groups: layers.groups,
         include_events: layers.events,
         include_faces: layers.faces,
+        include_single_faces: includeSingleFaces,
         include_locations: layers.locations,
         include_entities: layers.entities,
         include_similar: layers.similar,
       });
       if (sequence !== requestSequence.current) return;
+      initialCameraApplied.current = false;
+      viewportTransform.current = null;
       setNetwork(result);
       setHovered(null);
       setSelected((previous) => previous ? (result.nodes || []).find((node: GraphNode) => node.id === previous.id) || null : null);
@@ -173,7 +183,7 @@ export function Graph({ askConfirm }: any) {
     } finally {
       if (sequence === requestSequence.current) setLoading(false);
     }
-  }, [catalogPath, depth, layers, limit]);
+  }, [catalogPath, depth, includeSingleFaces, layers, limit]);
 
   useEffect(() => { loadGraph(); }, [loadGraph]);
 
@@ -286,24 +296,33 @@ export function Graph({ askConfirm }: any) {
     const node = rawNode as GraphNode;
     const x = Number(node.x || 0);
     const y = Number(node.y || 0);
-    const radius = node.kind === 'group' || node.kind === 'event'
+    const selectedNode = selected?.id === node.id;
+    const hoveredNode = hovered?.id === node.id;
+    const emphasized = selectedNode || hoveredNode;
+    const detailed = globalScale >= 1.2 || emphasized;
+    const radiusBase = node.kind === 'group' || node.kind === 'event'
       ? Number(node.size_value || 15)
       : node.kind === 'media' ? 10 : Number(node.size_value || 7);
-    const active = !hovered || neighbors.ids.has(node.id) || selected?.id === node.id;
-    const alpha = active ? 1 : 0.14;
+    const radius = globalScale < 0.72 ? Math.min(radiusBase, 4.5) : radiusBase;
+    const active = !hovered || neighbors.ids.has(node.id) || selectedNode;
     const color = COLORS[node.kind] || '#94a3b8';
 
     ctx.save();
-    ctx.globalAlpha = alpha;
+    ctx.globalAlpha = active ? 1 : 0.14;
+
     if (node.kind === 'media') {
       ctx.beginPath();
       ctx.arc(x, y, radius, 0, Math.PI * 2);
       ctx.fillStyle = '#1b2638';
-      ctx.shadowColor = selected?.id === node.id ? '#f5f7ff' : color;
-      ctx.shadowBlur = selected?.id === node.id ? 15 : 8;
+      if (detailed) {
+        ctx.shadowColor = selectedNode ? '#f5f7ff' : color;
+        ctx.shadowBlur = selectedNode ? 15 : 7;
+      }
       ctx.fill();
       ctx.shadowBlur = 0;
-      const url = node.thumbnail_url || '';
+
+      // Avoid creating image requests or drawing thumbnails while zoomed out.
+      const url = detailed ? (node.thumbnail_url || '') : '';
       let thumbnail = url ? imageCache.current.get(url) : undefined;
       if (url && !thumbnail) {
         thumbnail = new window.Image();
@@ -315,7 +334,7 @@ export function Graph({ askConfirm }: any) {
       if (thumbnail?.complete && thumbnail.naturalWidth > 0) {
         ctx.save();
         ctx.beginPath();
-        ctx.arc(x, y, radius - 1, 0, Math.PI * 2);
+        ctx.arc(x, y, Math.max(1, radius - 1), 0, Math.PI * 2);
         ctx.clip();
         const scale = Math.max((radius * 2) / thumbnail.width, (radius * 2) / thumbnail.height);
         const width = thumbnail.width * scale;
@@ -324,18 +343,23 @@ export function Graph({ askConfirm }: any) {
         ctx.restore();
       } else {
         ctx.beginPath();
-        ctx.arc(x, y, radius - 1, 0, Math.PI * 2);
+        ctx.arc(x, y, Math.max(1, radius - 1), 0, Math.PI * 2);
         ctx.fillStyle = node.media_type === 'video' ? '#3d5576' : '#2d405d';
         ctx.fill();
       }
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.strokeStyle = selected?.id === node.id ? '#ffffff' : color;
-      ctx.lineWidth = selected?.id === node.id ? 2.4 : 1.25;
-      ctx.stroke();
+      if (detailed) {
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = selectedNode ? '#ffffff' : color;
+        ctx.lineWidth = selectedNode ? 2.4 : 1.1;
+        ctx.stroke();
+      }
     } else {
       ctx.beginPath();
-      if (node.kind === 'tag') {
+      if (!detailed) {
+        // Low-detail mode collapses every semantic shape to a cheap point.
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+      } else if (node.kind === 'tag') {
         ctx.moveTo(x, y - radius);
         ctx.lineTo(x + radius, y);
         ctx.lineTo(x, y + radius);
@@ -359,19 +383,27 @@ export function Graph({ askConfirm }: any) {
       } else {
         ctx.arc(x, y, radius, 0, Math.PI * 2);
       }
-      ctx.shadowColor = color;
-      ctx.shadowBlur = node.kind === 'group' || node.kind === 'event' ? 24 : 9;
+      if (detailed) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = node.kind === 'group' || node.kind === 'event' ? 20 : 6;
+      }
       ctx.fillStyle = color;
       ctx.fill();
       ctx.shadowBlur = 0;
-      ctx.lineWidth = selected?.id === node.id ? 2.5 : 1;
-      ctx.strokeStyle = selected?.id === node.id ? '#ffffff' : 'rgba(255,255,255,.55)';
-      ctx.stroke();
+      if (detailed) {
+        ctx.lineWidth = selectedNode ? 2.3 : 0.8;
+        ctx.strokeStyle = selectedNode ? '#ffffff' : 'rgba(255,255,255,.42)';
+        ctx.stroke();
+      }
     }
 
-    const showLabel = node.kind === 'group' || node.kind === 'event'
-      ? globalScale > 0.42
-      : globalScale > 0.86 || (globalScale > 0.58 && node.kind !== 'media') || selected?.id === node.id;
+    const showLabel = emphasized || (
+      node.kind === 'group' || node.kind === 'event'
+        ? globalScale >= 1.0
+        : node.kind === 'media'
+          ? globalScale >= 1.85
+          : globalScale >= 1.35
+    );
     if (showLabel) {
       const fontSize = Math.max(9, Math.min(13, 10.5 / Math.max(0.7, globalScale)));
       const label = String(node.label || '').length > 32 ? `${String(node.label).slice(0, 30)}…` : String(node.label || '');
@@ -398,6 +430,49 @@ export function Graph({ askConfirm }: any) {
     }
     return 'rgba(100,116,139,.035)';
   }, [hovered, neighbors.edgeIds]);
+
+  const isNodeVisible = useCallback((node: GraphNode) => {
+    if (selected?.id === node.id || hovered?.id === node.id) return true;
+    const transform = viewportTransform.current;
+    if (!transform || typeof node.x !== 'number' || typeof node.y !== 'number') return true;
+    const scale = Math.max(0.001, Number(transform.k) || 1);
+    const padding = 120 / scale;
+    const left = -transform.x / scale - padding;
+    const right = (canvasWidth - transform.x) / scale + padding;
+    const top = -transform.y / scale - padding;
+    const bottom = (canvasHeight - transform.y) / scale + padding;
+    return node.x >= left && node.x <= right && node.y >= top && node.y <= bottom;
+  }, [canvasHeight, canvasWidth, hovered, selected]);
+
+  const isLinkVisible = useCallback((rawLink: GraphLink) => {
+    const link = rawLink as GraphLink;
+    const source = typeof link.source === 'string' ? graphNodeLookup.get(link.source) : link.source;
+    const target = typeof link.target === 'string' ? graphNodeLookup.get(link.target) : link.target;
+    if (!source || !target) return true;
+    return isNodeVisible(source) || isNodeVisible(target);
+  }, [graphNodeLookup, isNodeVisible]);
+
+  const focusInitialNode = useCallback(() => {
+    if (initialCameraApplied.current || !graphData.nodes.length) return;
+    const degree = new Map<string, number>();
+    for (const link of graphData.links) {
+      const source = idOf(link.source);
+      const target = idOf(link.target);
+      degree.set(source, (degree.get(source) || 0) + 1);
+      degree.set(target, (degree.get(target) || 0) + 1);
+    }
+    const priority: Record<string, number> = { person: 2, group: 1, event: 1, media: 0 };
+    const focus = [...graphData.nodes]
+      .filter((node) => typeof node.x === 'number' && typeof node.y === 'number')
+      .sort((left, right) =>
+        ((degree.get(right.id) || 0) + (priority[right.kind] || 0))
+        - ((degree.get(left.id) || 0) + (priority[left.kind] || 0)),
+      )[0];
+    if (!focus) return;
+    initialCameraApplied.current = true;
+    fgRef.current?.centerAt(focus.x, focus.y, 0);
+    fgRef.current?.zoom(focus.kind === 'media' ? 1.9 : 1.65, 500);
+  }, [graphData.links, graphData.nodes]);
 
   const onNodeDragEnd = (node: GraphNode) => {
     node.fx = node.x;
@@ -489,9 +564,17 @@ export function Graph({ askConfirm }: any) {
             </button>
           ))}
         </div>
+        <label className="kg-single-face-filter">
+          <input
+            type="checkbox"
+            checked={includeSingleFaces}
+            onChange={(event) => setIncludeSingleFaces(event.target.checked)}
+          />
+          <span>Одиночные лица</span>
+        </label>
         <div className="kg-ranges">
           <label><span>Глубина связей <b>{depth}</b></span><input type="range" min="1" max="4" step="1" value={depth} onChange={(event) => setDepth(Number(event.target.value))}/></label>
-          <label><span>Лимит файлов <b>{limit.toLocaleString('ru-RU')}</b></span><input type="range" min="200" max="1500" step="100" value={limit} onChange={(event) => setLimit(Number(event.target.value))}/></label>
+          <label><span>Лимит файлов <b>{limit.toLocaleString('ru-RU')}</b></span><input type="range" min="100" max="1500" step="50" value={limit} onChange={(event) => setLimit(Number(event.target.value))}/></label>
         </div>
       </section>
 
@@ -500,7 +583,7 @@ export function Graph({ askConfirm }: any) {
           <span><i/> ФИЗИЧЕСКАЯ СИМУЛЯЦИЯ <b>{network.nodes?.length || 0}</b> узлов · <b>{network.links?.length || 0}</b> рёбер</span>
           <span>{network.truncated ? `Показан срез из ${limit} файлов` : 'Все найденные связи в выбранной области'}</span>
         </div>
-        <div className="kg-canvas" style={{ height: canvasHeight }}>
+        <div ref={canvasRef} className="kg-canvas" style={{ height: canvasHeight }}>
           {network.nodes.length > 0 && (
             <ForceGraphCanvas
               ref={fgRef}
@@ -518,10 +601,16 @@ export function Graph({ askConfirm }: any) {
               linkWidth={(link: GraphLink) => Math.max(0.35, Number(link.weight || 0.2) * (link.kind === 'similar' ? 1.15 : 1.7))}
               linkColor={paintLinkColor}
               linkLabel={(link: GraphLink) => link.label || link.kind}
+              nodeVisibility={(node: GraphNode) => isNodeVisible(node)}
+              linkVisibility={(link: GraphLink) => isLinkVisible(link)}
+              onZoom={(transform: { k: number; x: number; y: number }) => {
+                viewportTransform.current = transform;
+              }}
               linkDirectionalParticles={(link: GraphLink) => hovered && neighbors.edgeIds.has(link.id) ? 2 : 0}
               linkDirectionalParticleWidth={1.6}
               linkDirectionalParticleSpeed={0.004}
-              cooldownTicks={260}
+              cooldownTicks={220}
+              cooldownTime={1800}
               d3AlphaDecay={0.025}
               d3VelocityDecay={0.32}
               enableNodeDrag
@@ -529,7 +618,7 @@ export function Graph({ askConfirm }: any) {
               onNodeHover={(node: any) => setHovered(node || null)}
               onNodeClick={(node: any) => setSelected(node)}
               onNodeDragEnd={(node: any) => onNodeDragEnd(node)}
-              onEngineStop={() => undefined}
+              onEngineStop={focusInitialNode}
             />
           )}
           {loading && <div className="kg-loading"><span className="kg-loader"/> Обновляю данные графа…</div>}
