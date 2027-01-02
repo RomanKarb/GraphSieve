@@ -55,6 +55,8 @@ class Processor(ProcessingPipelineMixin):
         self._last_logged_catalog_stage: tuple[int | None, int] | None = None
         self._last_archive_grouping_gate: str | None = None
         self._active_model_stage_key: tuple[int | None, int] | None = None
+        self._catalog_stage_clock_key: tuple[int | None, int] | None = None
+        self._catalog_stage_started_at: float | None = None
         self._notification_run_had_work = False
 
     def _analysis_completion_snapshot(self, catalog_id=None) -> dict | None:
@@ -386,6 +388,8 @@ class Processor(ProcessingPipelineMixin):
         """Cancel the unified pipeline at its next await and keep its durable resume marker."""
         self.stop_requested = True
         self.paused = False
+        self._catalog_stage_clock_key = None
+        self._catalog_stage_started_at = None
         face_worker.paused = False
         if self.task and not self.task.done():
             loop=self._event_loop
@@ -766,6 +770,12 @@ class Processor(ProcessingPipelineMixin):
                 # Stages 1-7 are durable per-file work. Stage 8 is the separate
                 # YuNet/AdaFace queue and must drain before catalog-level AI grouping.
                 stage_target = int(stage_barrier["stage_index"]) if stage_barrier else 9
+                # A catalog stage begins when the barrier opens, not when each
+                # successive file starts. Keep this timestamp stable for all
+                # files processed while the same catalog/stage remains active.
+                catalog_stage_started_at = self._activate_catalog_stage_clock(
+                    active_catalog_id, stage_target
+                )
                 with SessionLocal() as grouping_state_db:
                     grouping_scopes = archive_grouping_catalog_scopes(
                         grouping_state_db,
@@ -1176,7 +1186,8 @@ class Processor(ProcessingPipelineMixin):
                     self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 9,
                                     "stage_label": "Ожидание восстановления Ollama",
                                     "warning": self.ollama_blocked_reason,
-                                    "catalog_id": active_catalog_id}
+                                    "catalog_id": active_catalog_id,
+                                    "catalog_stage_started_at": self._catalog_stage_started_at}
                     await asyncio.sleep(1.0)
                     continue
 
@@ -1197,7 +1208,8 @@ class Processor(ProcessingPipelineMixin):
                         self.current = {"stage": "waiting_for_ollama", "stage_index": 4, "stage_total": 9,
                                         "stage_label": "Ollama недоступна — AI-очередь приостановлена",
                                         "warning": self.ollama_blocked_reason,
-                                        "catalog_id": active_catalog_id}
+                                        "catalog_id": active_catalog_id,
+                                        "catalog_stage_started_at": self._catalog_stage_started_at}
                         await asyncio.sleep(2.0)
                         continue
                 # The stage-8 queue and any stage-9 grouping batch have both drained here.
@@ -1221,6 +1233,7 @@ class Processor(ProcessingPipelineMixin):
                             "resources": resource_state,
                             "stage_label": f"Ожидание ресурсов перед этапом {stage_target}/9",
                             "catalog_id": active_catalog_id,
+                            "catalog_stage_started_at": catalog_stage_started_at,
                         }
                         await asyncio.sleep(wait_seconds)
                         continue
@@ -1282,6 +1295,7 @@ class Processor(ProcessingPipelineMixin):
                     # Start elapsed timers when this worker actually dequeues the file.
                     "file_started_at": time.time(),
                     "stage_started_at": None,
+                    "catalog_stage_started_at": catalog_stage_started_at,
                 }
                 self.ai.trace(
                     "-> Следующий файл выбран из очереди",

@@ -1,9 +1,9 @@
 {
-  "version": "0.17.103",
+  "version": "0.17.104",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T08:44:19.405Z",
-  "release_notes": "Redesign catalog removal dialog and add live backend progress for safe catalog cleanup.",
+  "published_at": "2027-01-02T08:56:21.328Z",
+  "release_notes": "Fix processing timers: show per-file elapsed time separately from the shared catalog-stage clock.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1
