@@ -4,23 +4,31 @@
       "name": "MegaSponsor",
       "avatar": "https://github.com/RomanKarb.png?size=100",
       "link": "https://t.me",
-      "badge": "💎 Главный спонсор"
+      "status": "💎 Главный спонсор",
+      "status_en": "💎 Platinum Sponsor",
+      "contribution": "Финансирование разработки",
+      "contribution_en": "Core development funding"
     }
   ],
+  "sponsors": [],
   "team": [
     {
       "name": "RoSHkam",
       "avatar": "https://github.com/RomanKarb.png?size=100",
       "link": "https://github.com/RomanKarb",
-      "role": "👑 Автор и разработчик"
+      "role": "👑 Автор проекта",
+      "role_en": "👑 Creator & Lead",
+      "contribution": "Архитектура, AI-поиск, распознавание лиц, граф связей",
+      "contribution_en": "Architecture, AI search, face recognition, knowledge graph"
     }
   ],
   "backers": [
     {
       "name": "Donater1",
-      "avatar": "https://github.com/RomanKarb.png?size=100",
-      "link": "https://github.com"
+      "avatar": "",
+      "link": "https://github.com",
+      "status": "❤️ Поддержал проект",
+      "status_en": "❤️ Backer"
     }
   ]
 }
-
