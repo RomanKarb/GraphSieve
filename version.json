@@ -1,9 +1,9 @@
 {
-  "version": "0.17.106",
+  "version": "0.17.107",
   "minimum_supported_version": "0.15.50",
   "channel": "stable",
-  "published_at": "2027-01-02T10:15:00.000Z",
-  "release_notes": "Fix blank knowledge graph canvas, fit all nodes into view on first render, remove over-aggressive canvas clipping, and add visible pan/zoom controls.",
+  "published_at": "2027-01-02T13:00:00.000Z",
+  "release_notes": "Fix the Stage-8 face queue when video recognition is disabled, expose worker idle/per-file timing diagnostics, and add timestamps to system logs.",
   "download_url": "https://github.com/RomanKarb/GraphSieve/archive/refs/heads/main.zip",
   "update_protocol_version": 2,
   "update_recovery_schema": 1

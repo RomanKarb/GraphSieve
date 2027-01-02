@@ -241,3 +241,9 @@ body:has(.catalog-remove-backdrop){overflow:hidden}
  .catalog-remove-error{margin:12px 14px 0}
  .catalog-remove-footer{padding:13px 14px 15px;margin-top:11px}
 }
+
+
+/* Face stage must explain idle/blocked states rather than looking like a frozen percentage. */
+.processing-face-stage-note{display:flex;flex-direction:column;gap:5px;margin:12px 0;padding:11px 13px;border:1px solid rgba(226,166,83,.32);border-left:3px solid #d99a45;border-radius:9px;background:rgba(118,78,28,.12)}
+.processing-face-stage-note b{font-size:10px;color:#f1c98b}
+.processing-face-stage-note span{font-size:10px;line-height:1.55;color:#bac6d8;overflow-wrap:anywhere}

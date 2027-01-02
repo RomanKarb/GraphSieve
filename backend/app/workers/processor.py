@@ -17,6 +17,7 @@ from app.services.advanced_media import scene_frames
 from app.services.modules import module_registry
 from app.services.analytics import record_operation, record_operation_in_session
 from app.services.runtime_config_guard import apply_pending_runtime_config
+from app.services.face_stage import face_stage_media_types, face_stage_skip_reason
 
 IMAGE = IMAGE_EXT
 VIDEO = VIDEO_EXT
@@ -58,6 +59,8 @@ class Processor(ProcessingPipelineMixin):
         self._catalog_stage_clock_key: tuple[int | None, int] | None = None
         self._catalog_stage_started_at: float | None = None
         self._notification_run_had_work = False
+        self._last_face_stage8_log_signature = None
+        self._last_face_stage8_log_at = 0.0
 
     def _analysis_completion_snapshot(self, catalog_id=None) -> dict | None:
         """Return a stable completed-run signature only when all file jobs are terminal."""
@@ -170,8 +173,15 @@ class Processor(ProcessingPipelineMixin):
         except Exception:
             logger.exception("Could not finalize GraphSieve analysis completion notification.")
 
-    def _completed_stage7_media_ids(self, catalog_id=None) -> list[int]:
-        """Get only visible images/videos with durable successful stage-7 records."""
+    def _stage7_ready_media_ids(
+        self,
+        catalog_id=None,
+        media_types: tuple[str, ...] = ("image", "video"),
+    ) -> list[int]:
+        """Get visible files with a durable stage-7 success, respecting catalog ownership."""
+        allowed_types = tuple(str(value).lower() for value in media_types if str(value).lower() in {"image", "video"})
+        if not allowed_types:
+            return []
         with SessionLocal() as db:
             latest_jobs = (
                 select(func.max(Job.id).label("job_id"), Job.file_id.label("file_id"))
@@ -190,11 +200,10 @@ class Processor(ProcessingPipelineMixin):
                 .where(
                     MediaFile.is_missing.is_(False),
                     MediaFile.is_hidden.is_(False),
-                    MediaFile.media_type.in_(("image", "video")),
+                    MediaFile.media_type.in_(allowed_types),
                     Job.status == "completed",
                     or_(
                         ProcessingStageRecord.status.in_(("completed", "skipped")),
-                        # Backfill media completed by older seven-stage releases.
                         and_(
                             ProcessingStageRecord.id.is_(None),
                             MediaFile.status == "completed",
@@ -206,8 +215,7 @@ class Processor(ProcessingPipelineMixin):
             scope_filter = catalog_path_filter(db, catalog_id)
             if scope_filter is not None:
                 query = query.where(scope_filter)
-            # Match archive grouping's catalog partitioning: a parent catalog
-            # never owns files assigned to an enabled nested catalog.
+            # A parent catalog never owns files assigned to an enabled nested catalog.
             if catalog_id is not None:
                 selected_catalog = db.get(Catalog, int(catalog_id))
                 parent_root = (
@@ -233,6 +241,75 @@ class Processor(ProcessingPipelineMixin):
                             prefix = child_root if child_root.endswith(separator) else child_root + separator
                             query = query.where(~MediaFile.path.startswith(prefix, autoescape=True))
             return [int(value) for value in db.scalars(query.order_by(MediaFile.id)).all()]
+
+    def _completed_stage7_media_ids(self, catalog_id=None) -> list[int]:
+        """Get only media types supported by the current face-recognition settings."""
+        from app.services.face_recognition_settings import get_face_recognition_settings
+        from app.services.face_stage import face_stage_media_types
+
+        recognition = get_face_recognition_settings()
+        return self._stage7_ready_media_ids(
+            catalog_id,
+            face_stage_media_types(bool(recognition.get("video_enabled"))),
+        )
+
+    def _mark_disabled_face_videos_skipped(self, catalog_id=None) -> int:
+        """Persist a visible skipped Stage-8 result for completed videos when video search is off."""
+        from app.services.face_recognition_settings import get_face_recognition_settings
+        from app.services.face_stage import face_stage_skip_reason
+
+        recognition = get_face_recognition_settings()
+        if not settings.enable_face_detection or recognition.get("video_enabled"):
+            return 0
+        video_ids = self._stage7_ready_media_ids(catalog_id, ("video",))
+        if not video_ids:
+            return 0
+        message = face_stage_skip_reason("video", video_enabled=False)
+        now = datetime.utcnow()
+        skipped = 0
+        with SessionLocal() as db:
+            for offset in range(0, len(video_ids), 500):
+                media_rows = db.scalars(
+                    select(MediaFile).where(MediaFile.id.in_(video_ids[offset:offset + 500]))
+                ).all()
+                for media in media_rows:
+                    latest_job_id = db.scalar(
+                        select(func.max(Job.id)).where(Job.file_id == media.id)
+                    )
+                    if not latest_job_id:
+                        continue
+                    record = db.scalar(select(ProcessingStageRecord).where(
+                        ProcessingStageRecord.job_id == latest_job_id,
+                        ProcessingStageRecord.stage_index == 8,
+                    ))
+                    if record is not None and record.status in {"completed", "failed", "skipped"}:
+                        continue
+                    if record is None:
+                        record = ProcessingStageRecord(
+                            job_id=latest_job_id,
+                            file_id=media.id,
+                            stage_index=8,
+                            stage_key="face_ai",
+                            status="skipped",
+                            message=message,
+                            started_at=now,
+                            completed_at=now,
+                        )
+                        db.add(record)
+                    else:
+                        record.stage_key = "face_ai"
+                        record.status = "skipped"
+                        record.message = message
+                        record.completed_at = now
+                        record.updated_at = now
+                    media.status = "completed"
+                    media.progress = 100
+                    media.stage = "completed"
+                    media.error = ""
+                    media.analysis_error = ""
+                    skipped += 1
+            db.commit()
+        return skipped
 
     @staticmethod
     def _mark_face_stage_completed(file_ids) -> int:
@@ -845,6 +922,14 @@ class Processor(ProcessingPipelineMixin):
                 if stage_barrier is None and settings.enable_face_detection:
                     stage8_pending = None
                     for grouping_scope in grouping_scopes:
+                        skipped_videos = self._mark_disabled_face_videos_skipped(grouping_scope)
+                        if skipped_videos:
+                            logger.info(
+                                "[SYSTEM_EVENT] Stage 8 skipped videos because video face search is disabled: "
+                                "catalog_id=%s files=%s.",
+                                grouping_scope,
+                                skipped_videos,
+                            )
                         face_file_ids = self._completed_stage7_media_ids(grouping_scope)
                         if not face_file_ids:
                             continue
@@ -873,6 +958,40 @@ class Processor(ProcessingPipelineMixin):
                         await face_worker.run_until_idle()
                         face_progress = face_worker.progress_for_file_ids(face_file_ids)
                         face_runtime_status = face_worker.status()
+                        face_settings = get_face_recognition_settings()
+                        progress_signature = (
+                            int(grouping_scope or 0),
+                            int(face_progress.get("total") or 0),
+                            int(face_progress.get("completed") or 0),
+                            int(face_progress.get("pending") or 0),
+                            int(face_progress.get("processing") or 0),
+                            int(face_progress.get("errors") or 0),
+                            int(face_progress.get("detected") or 0),
+                            bool(face_settings.get("video_enabled")),
+                            str(face_runtime_status.get("blocked_reason") or ""),
+                        )
+                        progress_log_now = time.monotonic()
+                        if (
+                            progress_signature != self._last_face_stage8_log_signature
+                            or progress_log_now - self._last_face_stage8_log_at >= 15.0
+                        ):
+                            logger.info(
+                                "[SYSTEM_EVENT] Stage 8 progress: catalog_id=%s total=%s completed=%s "
+                                "pending=%s processing=%s errors=%s detected_regions=%s video_enabled=%s "
+                                "worker_running=%s blocked_reason=%s.",
+                                grouping_scope,
+                                face_progress.get("total", 0),
+                                face_progress.get("completed", 0),
+                                face_progress.get("pending", 0),
+                                face_progress.get("processing", 0),
+                                face_progress.get("errors", 0),
+                                face_progress.get("detected", 0),
+                                bool(face_settings.get("video_enabled")),
+                                bool(face_runtime_status.get("running")),
+                                str(face_runtime_status.get("blocked_reason") or "none")[:500],
+                            )
+                            self._last_face_stage8_log_signature = progress_signature
+                            self._last_face_stage8_log_at = progress_log_now
                         error_ids = [
                             int(value) for value in face_progress.get("error_file_ids", [])
                             if str(value).isdigit()
@@ -908,6 +1027,7 @@ class Processor(ProcessingPipelineMixin):
                                 "detected": face_progress["detected"],
                                 "errors": face_progress["errors"],
                                 "stage_started_at": stage8_started_epoch,
+                                "blocked_reason": str(face_runtime_status.get("blocked_reason") or ""),
                             }
                             break
 
@@ -931,6 +1051,7 @@ class Processor(ProcessingPipelineMixin):
                             "face_processing": stage8_pending["processing"],
                             "face_detected": stage8_pending["detected"],
                             "face_errors": stage8_pending["errors"],
+                            "face_blocked_reason": stage8_pending["blocked_reason"],
                             "stage_started_at": stage8_pending["stage_started_at"],
                         }
                         await asyncio.sleep(1.0)

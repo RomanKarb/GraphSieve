@@ -688,6 +688,8 @@ class FaceWorker:
         self._stop = False
         self._mutation_lock = threading.RLock()
         self._recluster_state = {"running": False, "status": "idle", "processed": 0, "total": 0, "message": "", "error": ""}
+        self._last_idle_log_signature = None
+        self._last_idle_log_at = 0.0
 
     def start(self, loop=None):
         """Compatibility entry point: wake the sole catalog Processing Worker."""
@@ -829,6 +831,17 @@ class FaceWorker:
                 )
             ) or 0)
         models = face_models_status()
+        video_skipped = 0
+        if not recognition["video_enabled"]:
+            with SessionLocal() as db:
+                video_skipped = int(db.scalar(
+                    select(func.count(MediaFile.id)).where(
+                        MediaFile.media_type == "video",
+                        MediaFile.is_missing.is_(False),
+                        MediaFile.is_hidden.is_(False),
+                        *([scope_filter] if scope_filter is not None else []),
+                    )
+                ) or 0)
         pending_scan = scan_counts.get("pending", 0) + scan_counts.get("processing", 0)
         pending_vector = region_counts.get("detected", 0)
         with SessionLocal() as db:
@@ -851,14 +864,9 @@ class FaceWorker:
         stage8_pending_scan = stage8_scan_counts.get("pending", 0) + stage8_scan_counts.get("processing", 0)
         # Pending face rows may exist from an older/manual queue, but they
         # are not "active stage 8" while the catalog-wide 1–7 barrier is open.
-        stage8_active = bool(
-            self.current
-            or (
-                self.running and not self.paused
-                and not stage7_barrier_pending
-                and (stage8_pending_scan or stage8_vector_pending)
-            )
-        )
+        # A live worker loop is not a live media claim; only an actual file/batch
+        # operation belongs in the "processing" card.
+        stage8_active = bool(self.current)
         blocked_reason = ""
         if self.paused and (stage8_pending_scan or stage8_vector_pending):
             blocked_reason = "Face Worker на паузе; очередь этапа 8 не обрабатывается."
@@ -874,10 +882,19 @@ class FaceWorker:
                 f"В очереди YuNet осталось {stage8_pending_scan} файлов, "
                 "но Face Worker сейчас не выполняет задачу."
             )
-        elif not self.running and stage8_vector_pending:
+        elif not self.current and stage8_pending_scan:
             blocked_reason = (
-                f"AdaFace ожидает {stage8_vector_pending} обнаруженных лиц, "
-                "но Face Worker сейчас не выполняет задачу."
+                f"YuNet ожидает {stage8_pending_scan} файлов; сейчас нет активной обработки."
+            )
+        elif not self.current and stage8_vector_pending:
+            blocked_reason = (
+                f"AdaFace ожидает {stage8_vector_pending} обнаруженных лиц; "
+                "сейчас нет активного пакета векторизации."
+            )
+        elif stage8_unqueued:
+            blocked_reason = (
+                f"{stage8_unqueued} файлов этапа 8 не имеют записи FaceScanJob; "
+                "нужно восстановить постановку в очередь."
             )
         elif self.last_error:
             blocked_reason = str(self.last_error)[:1000]
@@ -900,6 +917,8 @@ class FaceWorker:
             "running": self.running,
             "paused": self.paused,
             "current": self.current,
+            "video_enabled": bool(recognition["video_enabled"]),
+            "video_skipped": video_skipped,
             "last_error": self.last_error,
             "stage": "8",
             "stage_label": "Анализ лиц · YuNet + AdaFace PyTorch + HDBSCAN",
@@ -1557,15 +1576,24 @@ class FaceWorker:
                                 "stage": "stage_8",
                                 "stage_label": "8/8 · YuNet: обнаружение лиц",
                             }
-                            logger.info("[SYSTEM_EVENT] YuNet started file_id=%s.", scan["file_id"])
+                            logger.info(
+                                "[SYSTEM_EVENT] YuNet started file_id=%s name=%s type=%s.",
+                                scan["file_id"], scan.get("name") or "", scan.get("media_type") or "",
+                            )
                             scan_started = time.perf_counter()
-                            await asyncio.to_thread(self._scan_media, scan["file_id"])
+                            detection_count = int(
+                                await asyncio.to_thread(self._scan_media, scan["file_id"]) or 0
+                            )
                             scan_elapsed = max(0.0, time.perf_counter() - scan_started)
                             await asyncio.to_thread(self._finish_scan, scan["job_id"], "")
                             await asyncio.to_thread(
                                 record_operation, "face_detection",
                                 scan.get("media_type", "image"), scan.get("size_bytes", 0),
                                 scan_elapsed, scan.get("duration", 0),
+                            )
+                            logger.info(
+                                "[SYSTEM_EVENT] YuNet completed file_id=%s name=%s faces=%s elapsed_seconds=%.2f.",
+                                scan["file_id"], scan.get("name") or "", detection_count, scan_elapsed,
                             )
                             self.last_error = ""
                         except asyncio.CancelledError:
@@ -1647,8 +1675,8 @@ class FaceWorker:
                                 )
                             self._set_stage8_phase("profile_assembly", "Финальная сборка профилей и аватаров", 100)
                             logger.info(
-                                "[SYSTEM_EVENT] AdaFace batch completed: regions=%s files=%s.",
-                                len(region_ids), len(active_file_ids),
+                                "[SYSTEM_EVENT] AdaFace batch completed: regions=%s files=%s elapsed_seconds=%.2f.",
+                                len(region_ids), len(active_file_ids), vectorization_elapsed,
                             )
                             self.last_error = ""
                         except asyncio.CancelledError:
@@ -1663,6 +1691,7 @@ class FaceWorker:
                     logger.exception("Unhandled Stage-8 worker iteration error; worker will recover and continue.")
                     await asyncio.sleep(1.0)
                 if stop_when_idle:
+                    await asyncio.to_thread(self._log_idle_state)
                     break
                 await asyncio.sleep(0.25)
         except asyncio.CancelledError:
@@ -1695,6 +1724,34 @@ class FaceWorker:
             self.current = None
             logger.info("[SYSTEM_EVENT] Stage 8 face-worker stopped.")
 
+    def _log_idle_state(self) -> None:
+        """Write a throttled, timestamped explanation when a Stage-8 pass finds no work."""
+        try:
+            state = self.status()
+            scan = state.get("scan") or {}
+            regions = state.get("regions") or {}
+            reason = str(state.get("blocked_reason") or "Очередь YuNet и AdaFace пуста.")
+            signature = (
+                tuple(sorted((str(key), int(value or 0)) for key, value in scan.items())),
+                tuple(sorted((str(key), int(value or 0)) for key, value in regions.items())),
+                int(state.get("stage8_unqueued") or 0),
+                bool(state.get("stage7_barrier_pending")),
+                bool(state.get("paused")),
+                reason,
+            )
+            now = time.monotonic()
+            if signature == self._last_idle_log_signature and now - self._last_idle_log_at < 15.0:
+                return
+            logger.info(
+                "[SYSTEM_EVENT] Stage 8 idle/waiting: scan=%s regions=%s unqueued=%s "
+                "stage7_barrier=%s paused=%s reason=%s.",
+                scan, regions, state.get("stage8_unqueued", 0),
+                bool(state.get("stage7_barrier_pending")), bool(state.get("paused")), reason,
+            )
+            self._last_idle_log_signature = signature
+            self._last_idle_log_at = now
+        except Exception:
+            logger.exception("[SYSTEM_EVENT] Could not inspect Stage-8 idle queue state.")
 
     def _take_next_scan(self):
         with SessionLocal() as db:
@@ -1879,6 +1936,7 @@ class FaceWorker:
         with SessionLocal() as db:
             persist_face_detections(db, media_id, detections)
             db.commit()
+        return len(detections)
 
     def _pending_regions(self):
         with SessionLocal() as db:

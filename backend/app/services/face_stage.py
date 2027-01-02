@@ -4,6 +4,21 @@
 FACE_MEDIA_TYPES = frozenset({"image", "video"})
 
 
+def face_stage_media_types(video_enabled: bool) -> tuple[str, ...]:
+    """Return media types that may enter the YuNet/AdaFace queue for current settings."""
+    return ("image", "video") if bool(video_enabled) else ("image",)
+
+
+def face_stage_skip_reason(media_type: object, *, video_enabled: bool = True) -> str:
+    """Explain why a media row is intentionally excluded from face recognition."""
+    value = str(media_type or "").strip().lower()
+    if value not in FACE_MEDIA_TYPES:
+        return "Не требуется · распознавание лиц поддерживает только фото и видео."
+    if value == "video" and not video_enabled:
+        return "Пропущено · поиск лиц в видео выключен в настройках."
+    return ""
+
+
 def is_face_media_type(media_type: object) -> bool:
     """Stage 8 only accepts still images and video; audio never enters its queue."""
     return str(media_type or "").strip().lower() in FACE_MEDIA_TYPES
@@ -36,6 +51,10 @@ def should_requeue_face_scan(scan_status: object, stage_status: object = None) -
     stage_state = str(stage_status or "").strip().lower()
     if scan_state == "error" or stage_state == "failed":
         return False
+    # A video skipped while video recognition was disabled must become runnable
+    # when the user enables it again; its old YuNet result may be absent.
+    if stage_state == "skipped":
+        return True
     return scan_state == "cancelled"
 
 

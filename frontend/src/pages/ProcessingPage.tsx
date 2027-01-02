@@ -588,6 +588,12 @@ export function Processing({status,notify,askConfirm,Empty}:any){
     </div>
    </div>
 
+   {isFaceStage&&(liveStage?.worker_blocked_reason||current.face_blocked_reason)&&(
+    <div className="processing-face-stage-note" role="status">
+     <b>Состояние очереди распознавания лиц</b>
+     <span>{liveStage?.worker_blocked_reason||current.face_blocked_reason}</span>
+    </div>
+   )}
    <div className="processing-global-progress">
     <div className="processing-global-progress-head">
      <span>Общий прогресс каталога · <b>{completedStageUnits.toLocaleString('ru-RU')} / {totalStageUnits.toLocaleString('ru-RU')} этапов-файлов</b></span>

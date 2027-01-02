@@ -6,6 +6,8 @@ from app.workers.face_worker import FaceWorker
 
 from app.services.face_stage import (
     is_face_media_type,
+    face_stage_media_types,
+    face_stage_skip_reason,
     resolve_face_stage_status,
     should_requeue_face_scan,
 )
@@ -39,6 +41,15 @@ class FaceStageMediaScopeTests(unittest.TestCase):
             with self.subTest(media_type=media_type):
                 self.assertFalse(is_face_media_type(media_type))
 
+    def test_video_setting_controls_exactly_which_media_types_enter_stage_eight(self):
+        self.assertEqual(face_stage_media_types(False), ("image",))
+        self.assertEqual(face_stage_media_types(True), ("image", "video"))
+
+    def test_disabled_video_has_a_specific_skip_reason_not_an_unfinished_queue_entry(self):
+        self.assertIn("поиск лиц в видео выключен", face_stage_skip_reason("video", video_enabled=False).lower())
+        self.assertEqual(face_stage_skip_reason("video", video_enabled=True), "")
+        self.assertIn("только фото и видео", face_stage_skip_reason("audio", video_enabled=False).lower())
+
 
 
     def test_passerby_observation_uses_media_and_unique_frame_timestamp(self):
@@ -63,6 +74,11 @@ class FaceStageRetryPolicyTests(unittest.TestCase):
         self.assertFalse(should_requeue_face_scan("error", "pending"))
         self.assertFalse(should_requeue_face_scan("completed", "failed"))
         self.assertFalse(should_requeue_face_scan("processing", "failed"))
+
+    def test_previously_skipped_video_is_requeued_after_video_search_is_enabled(self):
+        self.assertTrue(should_requeue_face_scan("completed", "skipped"))
+        self.assertTrue(should_requeue_face_scan("pending", "skipped"))
+        self.assertFalse(should_requeue_face_scan("error", "skipped"))
 
 
 class FaceStageStatusTests(unittest.TestCase):
