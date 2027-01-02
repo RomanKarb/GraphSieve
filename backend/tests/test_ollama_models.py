@@ -613,7 +613,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(method, "POST")
         self.assertEqual(url, "http://127.0.0.1:11434/api/generate")
         self.assertEqual(payload["format"], "json")
-        self.assertEqual(payload["keep_alive"], -1)
+        self.assertEqual(payload["keep_alive"], settings.ollama_keep_alive)
         self.assertEqual(payload["options"]["num_ctx"], 4096)
         self.assertEqual(payload["options"]["num_predict"], 800)
         self.assertEqual(payload["options"]["repeat_penalty"], 1.25)
@@ -797,7 +797,7 @@ class OllamaStreamRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(answer, '{"ok":true}')
         payload = client.post.await_args.kwargs["json"]
-        self.assertEqual(payload["keep_alive"], -1)
+        self.assertEqual(payload["keep_alive"], settings.ollama_keep_alive)
         self.assertEqual(payload["format"], "json")
         self.assertEqual(payload["options"]["num_ctx"], 4096)
         self.assertEqual(payload["options"]["num_predict"], 512)
